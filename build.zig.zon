@@ -1,6 +1,6 @@
 .{
     .name = .nanoattention,
-    .version = "0.3.7",
+    .version = "0.3.71",
     .fingerprint = 0x84f207eba01c7f1f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
