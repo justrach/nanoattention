@@ -4,7 +4,7 @@
 const std = @import("std");
 const exec = @import("exec.zig");
 const dflash2 = @import("dflash2.zig");
-const inkling_vision = @import("inkling_vision.zig");
+const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
 const Allocator = std.mem.Allocator;
@@ -17,7 +17,7 @@ pub const Request = struct {
     id: u32 = 0,
     tokens: []const u32,
     images: []const []const u8 = &.{},
-    max_image_tokens: u32 = inkling_vision.default_max_image_tokens,
+    max_image_tokens: u32 = vision_mod.default_max_image_tokens,
     max_tokens: u32 = 128,
     reset: bool = false,
     return_logits: bool = false,
@@ -134,7 +134,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .id = if (object.get("id")) |v| try jsonU32(v) else 0,
         .tokens = tokens,
         .images = images,
-        .max_image_tokens = if (object.get("max_image_tokens")) |v| try jsonU32(v) else inkling_vision.default_max_image_tokens,
+        .max_image_tokens = if (object.get("max_image_tokens")) |v| try jsonU32(v) else vision_mod.default_max_image_tokens,
         .max_tokens = if (object.get("max_tokens")) |v| try jsonU32(v) else 128,
         .reset = if (object.get("reset")) |v| try jsonBool(v) else false,
         .return_logits = if (object.get("return_logits")) |v| try jsonBool(v) else false,
@@ -183,21 +183,21 @@ pub fn expandImagePlaceholders(a: Allocator, tokens: []const u32, counts: []cons
     return out.items;
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const inkling_vision.VisionEncoder) !void {
+fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const request = try parse(a, line);
     if (draft != null and request.kv_in != null) return error.DraftWithKvCartridgeUnsupported;
 
-    var encoded_batch: ?inkling_vision.EncodedBatch = null;
+    var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
     var prompt_tokens: []const u32 = request.tokens;
     if (request.images.len > 0) {
         if (request.max_image_tokens == 0) return error.InvalidRequestInteger;
         const enc = vision orelse return error.VisionUnsupported;
         encoded_batch = try enc.encodeFiles(a, request.images, request.max_image_tokens);
-        prompt_tokens = try expandImagePlaceholders(a, request.tokens, encoded_batch.?.counts, encoded_batch.?.total_tokens, inkling_vision.image_token_id);
+        prompt_tokens = try expandImagePlaceholders(a, request.tokens, encoded_batch.?.counts, encoded_batch.?.total_tokens, enc.imageTokenId());
     }
 
     if (request.kv_in) |kv_path| {
@@ -216,9 +216,12 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         engine.reset();
         if (draft) |d| d.reset();
     }
+    if (encoded_batch) |eb| {
+        if (eb.uses_mrope) try engine.enableMrope();
+    }
 
     var vis_stream: ?exec.VisionStream = if (encoded_batch) |eb|
-        try exec.VisionStream.init(engine.ctx, engine.batch, eb.buffer, eb.width, eb.total_tokens, inkling_vision.image_token_id)
+        try eb.openStream(gpa, engine.ctx, engine.batch)
     else
         null;
     defer if (vis_stream) |*vs| vs.deinit();
@@ -329,14 +332,14 @@ pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft
     return runWithVision(engine, gpa, draft, null);
 }
 
-pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const inkling_vision.VisionEncoder) !void {
+pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
     return runImpl(engine, gpa, draft, vision) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const inkling_vision.VisionEncoder) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);

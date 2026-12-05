@@ -1190,6 +1190,363 @@ kernel void mk_qsa_prep_idx_pool(device const float *arena [[buffer(0)]], device
     }
 }
 
+// Interleaved 3D M-RoPE [11, 11, 10] lookup helper (section layout matching T/H/W grid positions).
+inline uint mk_mrope_pos(device const uint *mrope_pos, uint abs_pos, uint j, uint half_rot) {
+    device const uint *mp = mrope_pos + ulong(abs_pos) * 3ul;
+    const uint m = j % 3u;
+    const uint hw_limit = (half_rot / 3u) * 3u;
+    if (m == 1u) return mp[1];
+    if (m == 2u && j < hw_limit) return mp[2];
+    return mp[0];
+}
+
+// 1m. mk_qsa_prep_qkv_mrope: M-RoPE version of mk_qsa_prep_qkv (buffer(7) = mrope_pos).
+kernel void mk_qsa_prep_qkv_mrope(device const float *arena [[buffer(0)]], device float *qsa_q [[buffer(1)]],
+                                  device const uchar *qn_w [[buffer(2)]], device const uchar *kn_w [[buffer(3)]],
+                                  device const float *freqs [[buffer(4)]], device float *k_cache [[buffer(5)]],
+                                  device float *v_cache [[buffer(6)]], device const uint *mrope_pos [[buffer(7)]],
+                                  constant MK &p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tmp[4][256];
+    uint total_heads = p.heads + p.kv_heads;
+    uint unit = tgid * 4u + simd;
+    bool active = unit < p.rows * total_heads;
+    uint r = active ? (unit / total_heads) : 0u;
+    uint u = active ? (unit % total_heads) : 0u;
+    uint row = p.row0 + r;
+    uint abs_pos = p.pos + row;
+    uint q_dim = p.heads * p.dim;
+    uint kv_dim = p.kv_heads * p.dim;
+    uint E = (p.dim + 31u) / 32u;
+    uint half_rot = p.rot / 2u;
+
+    device const float *in_row = arena + p.x + ulong(row) * p.xs;
+    if (active) {
+        if (u < p.heads) {
+            device const float *qp = in_row + ulong(u) * (2u * p.dim);
+            float vals[8], s2 = 0.0f;
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                float v = (d < p.dim) ? qp[d] : 0.0f;
+                vals[e] = v;
+                s2 += v * v;
+            }
+            float inv = metal::precise::rsqrt(simd_sum(s2) / float(p.dim) + p.eps);
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                if (d < p.dim) tmp[simd][d] = (vals[e] * inv) * mk_load(qn_w, p.w, p.dtype, d);
+            }
+        } else {
+            uint g = u - p.heads;
+            device const float *kp = in_row + 2u * q_dim + ulong(g) * p.dim;
+            device const float *vp = in_row + 2u * q_dim + kv_dim + ulong(g) * p.dim;
+            ulong cache_base = ulong(abs_pos % p.capacity) * kv_dim + ulong(g) * p.dim;
+            float vals[8], s2 = 0.0f;
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                float v = (d < p.dim) ? kp[d] : 0.0f;
+                vals[e] = v;
+                s2 += v * v;
+                if (d < p.dim) v_cache[cache_base + d] = vp[d];
+            }
+            float inv = metal::precise::rsqrt(simd_sum(s2) / float(p.dim) + p.eps);
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                if (d < p.dim) tmp[simd][d] = (vals[e] * inv) * mk_load(kn_w, p.s, p.sdtype, d);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active) return;
+
+    device float *dst = (u < p.heads)
+        ? (qsa_q + ulong(r) * q_dim + ulong(u) * p.dim)
+        : (k_cache + ulong(abs_pos % p.capacity) * kv_dim + ulong(u - p.heads) * p.dim);
+    for (uint e = 0; e < E; ++e) {
+        uint d = lane + 32u * e;
+        if (d >= p.dim) continue;
+        float val = tmp[simd][d];
+        if (d >= p.rot) { dst[d] = val; continue; }
+        uint j = d < half_rot ? d : d - half_rot;
+        uint other_d = d < half_rot ? d + half_rot : d - half_rot;
+        float partner = tmp[simd][other_d];
+        uint pos_j = mk_mrope_pos(mrope_pos, abs_pos, j, half_rot);
+        float theta = float(pos_j) * freqs[p.z + j];
+        float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
+        dst[d] = (d < half_rot) ? (val * c - partner * s) : (partner * s + val * c);
+    }
+}
+
+// Register-direct M-RoPE QKV prep for dim == 256 && rot == 64 (buffer(7) = mrope_pos).
+kernel void mk_qsa_prep_qkv_r64_mrope(device const float *arena [[buffer(0)]], device float *qsa_q [[buffer(1)]],
+                                      device const uchar *qn_w [[buffer(2)]], device const uchar *kn_w [[buffer(3)]],
+                                      device const float *freqs [[buffer(4)]], device float *k_cache [[buffer(5)]],
+                                      device float *v_cache [[buffer(6)]], device const uint *mrope_pos [[buffer(7)]],
+                                      constant MK &p [[buffer(8)]],
+                                      uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint total_heads = p.heads + p.kv_heads;
+    const uint unit = gid / 32u;
+    if (unit >= p.rows * total_heads || p.dim != 256u || p.rot != 64u) return;
+    const uint r = unit / total_heads;
+    const uint u = unit % total_heads;
+    const uint row = p.row0 + r;
+    const uint abs_pos = p.pos + row;
+    const uint q_dim = p.heads * 256u;
+    const uint kv_dim = p.kv_heads * 256u;
+    device const float *in_row = arena + p.x + ulong(row) * p.xs;
+
+    float vals[8];
+    float s2 = 0.0f;
+    const bool is_q = (u < p.heads);
+    device const float *srcp = is_q
+        ? (in_row + ulong(u) * 512u)
+        : (in_row + 2u * q_dim + ulong(u - p.heads) * 256u);
+    device const float *vp = is_q ? nullptr : (srcp + kv_dim);
+    const ulong cache_base = is_q ? 0ul : (ulong(abs_pos % p.capacity) * kv_dim + ulong(u - p.heads) * 256u);
+
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint d = lane + 32u * e;
+        const float v = srcp[d];
+        vals[e] = v;
+        s2 += v * v;
+        if (!is_q) v_cache[cache_base + d] = vp[d];
+    }
+    const float inv = metal::precise::rsqrt(simd_sum(s2) / 256.0f + p.eps);
+    device const uchar *nw = is_q ? qn_w : kn_w;
+    const ulong nw_off = is_q ? p.w : p.s;
+    const uint nw_dt = is_q ? p.dtype : p.sdtype;
+
+    float nval[8];
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint d = lane + 32u * e;
+        nval[e] = (vals[e] * inv) * mk_load(nw, nw_off, nw_dt, d);
+    }
+
+    device float *dst = is_q
+        ? (qsa_q + ulong(r) * q_dim + ulong(u) * 256u)
+        : (k_cache + cache_base);
+    const uint pos_lane = mk_mrope_pos(mrope_pos, abs_pos, lane, 32u);
+    const float theta = float(pos_lane) * freqs[p.z + lane];
+    const float c = metal::precise::cos(theta);
+    const float s = metal::precise::sin(theta);
+    dst[lane] = nval[0] * c - nval[1] * s;
+    dst[lane + 32u] = nval[0] * s + nval[1] * c;
+    #pragma unroll
+    for (uint e = 2u; e < 8u; ++e) {
+        dst[lane + 32u * e] = nval[e];
+    }
+}
+
+kernel void mk_qsa_prep_idx_mrope(device const float *arena [[buffer(0)]], device float *qsa_iq [[buffer(1)]],
+                                  device const uchar *iqn_w [[buffer(2)]], device const float *freqs [[buffer(3)]],
+                                  device float *idx_raw_k [[buffer(4)]], device const uint *mrope_pos [[buffer(5)]],
+                                  constant MK &p [[buffer(8)]],
+                                  uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tmp[4][256];
+    bool need_iq = (p.kind != 0u);
+    uint total_units = need_iq ? (p.heads + 1u) : 1u;
+    uint unit = tgid * 4u + simd;
+    bool active = unit < p.rows * total_units;
+    uint r = active ? (unit / total_units) : 0u;
+    uint u = active ? (need_iq ? (unit % total_units) : p.heads) : 0u;
+    uint row = p.row0 + r;
+    uint abs_pos = p.pos + row;
+    uint E = (p.dim + 31u) / 32u;
+    uint half_rot = p.rot / 2u;
+    device const float *idx_base = arena + p.x + ulong(row) * p.xs + p.y;
+
+    if (active) {
+        if (u < p.heads) {
+            device const float *iqp = idx_base + ulong(u) * p.dim;
+            float vals[8], s2 = 0.0f;
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                float v = (d < p.dim) ? iqp[d] : 0.0f;
+                vals[e] = v;
+                s2 += v * v;
+            }
+            float inv = metal::precise::rsqrt(simd_sum(s2) / float(p.dim) + p.eps);
+            for (uint e = 0; e < E; ++e) {
+                uint d = lane + 32u * e;
+                if (d < p.dim) tmp[simd][d] = (vals[e] * inv) * mk_load(iqn_w, p.w, p.dtype, d);
+            }
+        } else {
+            device const float *ikp = idx_base + ulong(p.heads) * p.dim;
+            device float *dst = idx_raw_k + ulong(abs_pos % p.capacity) * p.dim;
+            for (uint d = lane; d < p.dim; d += 32u) dst[d] = ikp[d];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active || u >= p.heads) return;
+
+    device float *iq_out = qsa_iq + ulong(r) * (p.heads * p.dim) + ulong(u) * p.dim;
+    for (uint e = 0; e < E; ++e) {
+        uint d = lane + 32u * e;
+        if (d >= p.dim) continue;
+        float val = tmp[simd][d];
+        if (d >= p.rot) { iq_out[d] = val; continue; }
+        uint j = d < half_rot ? d : d - half_rot;
+        uint other_d = d < half_rot ? d + half_rot : d - half_rot;
+        float partner = tmp[simd][other_d];
+        uint pos_j = mk_mrope_pos(mrope_pos, abs_pos, j, half_rot);
+        float theta = float(pos_j) * freqs[p.z + j];
+        float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
+        iq_out[d] = (d < half_rot) ? (val * c - partner * s) : (partner * s + val * c);
+    }
+}
+
+kernel void mk_qsa_pool_blocks_packed_mrope(device const float *idx_raw_k [[buffer(0)]], device float *idx_block_k [[buffer(1)]],
+                                            device const uchar *ikn_w [[buffer(2)]], device const float *freqs [[buffer(3)]],
+                                            device const uint *mrope_pos [[buffer(4)]], constant MK &p [[buffer(8)]],
+                                            uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tmp[4][256];
+    const uint first_r = (p.every - 1u - ((p.pos + p.row0) % p.every)) % p.every;
+    const uint r = first_r + (tgid * 4u + simd) * p.every;
+    const bool active = r < p.rows;
+    const uint abs_pos = active ? (p.pos + p.row0 + r) : 0u;
+    const uint blk_start = active ? (abs_pos + 1u - p.every) : 0u;
+    const uint E = (p.dim + 31u) / 32u;
+    const uint half_rot = p.rot / 2u;
+    if (active) {
+        float vals[8], s2 = 0.0f;
+        for (uint e = 0; e < E; ++e) {
+            uint d = lane + 32u * e;
+            float acc = 0.0f;
+            if (d < p.dim) {
+                for (uint t = 0; t < p.every; ++t) {
+                    acc += idx_raw_k[ulong((blk_start + t) % p.capacity) * p.dim + d];
+                }
+                acc /= float(p.every);
+            }
+            vals[e] = acc;
+            s2 += acc * acc;
+        }
+        float inv = metal::precise::rsqrt(simd_sum(s2) / float(p.dim) + p.eps);
+        for (uint e = 0; e < E; ++e) {
+            uint d = lane + 32u * e;
+            if (d < p.dim) tmp[simd][d] = (vals[e] * inv) * mk_load(ikn_w, p.w, p.dtype, d);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active) return;
+
+    const ulong dst_slot = ((p.flags & 1u) != 0u) ? (ulong(abs_pos / p.every) % p.capacity) : (ulong(abs_pos) % p.capacity);
+    device float *dst = idx_block_k + dst_slot * p.dim;
+    for (uint e = 0; e < E; ++e) {
+        uint d = lane + 32u * e;
+        if (d >= p.dim) continue;
+        float val = tmp[simd][d];
+        if (d >= p.rot) { dst[d] = val; continue; }
+        uint j = d < half_rot ? d : d - half_rot;
+        uint other_d = d < half_rot ? d + half_rot : d - half_rot;
+        float partner = tmp[simd][other_d];
+        uint pos_j = mk_mrope_pos(mrope_pos, blk_start, j, half_rot);
+        float theta = float(pos_j) * freqs[p.z + j];
+        float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
+        dst[d] = (d < half_rot) ? (val * c - partner * s) : (partner * s + val * c);
+    }
+}
+
+kernel void mk_qsa_prep_idx_pool_mrope(device const float *arena [[buffer(0)]], device float *qsa_iq [[buffer(1)]],
+                                       device const uchar *iqn_w [[buffer(2)]], device const uchar *ikn_w [[buffer(3)]],
+                                       device const float *freqs [[buffer(4)]], device float *idx_raw_k [[buffer(5)]],
+                                       device float *idx_block_k [[buffer(6)]], device const uint *mrope_pos [[buffer(7)]],
+                                       constant MK &p [[buffer(8)]],
+                                       uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (p.dim != 128u || p.rot != 64u) return;
+    const uint iq_units = (p.kind != 0u) ? (p.rows * p.heads) : 0u;
+    const uint ik_units = p.rows;
+    const uint pool_units = p.pad_r;
+    const uint unit = gid / 32u;
+    if (unit >= iq_units + ik_units + pool_units) return;
+
+    if (unit < iq_units) {
+        const uint r = unit / p.heads;
+        const uint u = unit % p.heads;
+        const uint row = p.row0 + r;
+        const uint abs_pos = p.pos + row;
+        device const float *iqp = arena + p.x + ulong(row) * p.xs + p.y + ulong(u) * 128u;
+        float vals[4], s2 = 0.0f;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            const float v = iqp[lane + 32u * e];
+            vals[e] = v;
+            s2 += v * v;
+        }
+        const float inv = metal::precise::rsqrt(simd_sum(s2) / 128.0f + p.eps);
+        float nval[4];
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint d = lane + 32u * e;
+            nval[e] = (vals[e] * inv) * mk_load(iqn_w, p.w, p.dtype, d);
+        }
+        device float *iq_out = qsa_iq + ulong(r) * (p.heads * 128u) + ulong(u) * 128u;
+        const uint pos_lane = mk_mrope_pos(mrope_pos, abs_pos, lane, 32u);
+        const float theta = float(pos_lane) * freqs[p.z + lane];
+        const float c = metal::precise::cos(theta);
+        const float s = metal::precise::sin(theta);
+        iq_out[lane] = nval[0] * c - nval[1] * s;
+        iq_out[lane + 32u] = nval[0] * s + nval[1] * c;
+        iq_out[lane + 64u] = nval[2];
+        iq_out[lane + 96u] = nval[3];
+    } else if (unit < iq_units + ik_units) {
+        const uint r = unit - iq_units;
+        const uint row = p.row0 + r;
+        const uint abs_pos = p.pos + row;
+        device const float *ikp = arena + p.x + ulong(row) * p.xs + p.y + ulong(p.heads) * 128u;
+        device float *dst = idx_raw_k + ulong(abs_pos % p.capacity) * 128u;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint d = lane + 32u * e;
+            dst[d] = ikp[d];
+        }
+    } else {
+        const uint bo = unit - iq_units - ik_units;
+        const uint start_abs = p.pos + p.row0;
+        const uint first_r = (p.every - 1u - (start_abs % p.every)) % p.every;
+        const uint abs_pos = start_abs + first_r + bo * p.every;
+        const uint blk_start = abs_pos + 1u - p.every;
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint t = 0u; t < p.every; ++t) {
+            const uint pos_t = blk_start + t;
+            device const float *src_t = (pos_t >= start_abs)
+                ? (arena + p.x + ulong(pos_t - p.pos) * p.xs + p.y + ulong(p.heads) * 128u)
+                : (idx_raw_k + ulong(pos_t % p.capacity) * 128u);
+            #pragma unroll
+            for (uint e = 0u; e < 4u; ++e) {
+                acc[e] += src_t[lane + 32u * e];
+            }
+        }
+        float s2 = 0.0f;
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            acc[e] /= float(p.every);
+            s2 += acc[e] * acc[e];
+        }
+        const float inv = metal::precise::rsqrt(simd_sum(s2) / 128.0f + p.eps);
+        float nval[4];
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint d = lane + 32u * e;
+            nval[e] = (acc[e] * inv) * mk_load(ikn_w, p.s, p.sdtype, d);
+        }
+        const ulong dst_slot = ((p.flags & 1u) != 0u) ? (ulong(abs_pos / p.every) % p.pad_k) : (ulong(abs_pos) % p.pad_k);
+        device float *dst = idx_block_k + dst_slot * 128u;
+        const uint pos_lane = mk_mrope_pos(mrope_pos, blk_start, lane, 32u);
+        const float theta = float(pos_lane) * freqs[p.z + lane];
+        const float c = metal::precise::cos(theta);
+        const float s = metal::precise::sin(theta);
+        dst[lane] = nval[0] * c - nval[1] * s;
+        dst[lane + 32u] = nval[0] * s + nval[1] * c;
+        dst[lane + 64u] = nval[2];
+        dst[lane + 96u] = nval[3];
+    }
+}
+
 // 4. mk_qsa_score_blocks: computes non-negative block scores for query rows [row0..row0+rows).
 // Wait: qsa_iq is offset by chunk_r vs r; keep p.row0 = start row in forward, p.pad_r = row offset within qsa_iq.
 // Actually even simpler: write qsa_iq/qsa_q starting at `r = 0..rows-1` in prep, and here `p.pad_r` is row offset within batch.

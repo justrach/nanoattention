@@ -45,13 +45,15 @@ pub const Capture = struct {
     dst_row0: u32 = 0,
 };
 
-/// Optional multimodal embedding override scattered onto post-embed_norm (trace 0)
+/// Optional multimodal embedding override scattered onto embed_hook (or trace 0)
 /// rows during prefill.
 pub const EmbedOverride = struct {
     buffer: metal.Buffer,
     /// T x i32: -1 keeps text embedding; >= 0 copies that row from `buffer`.
     row_map: metal.Buffer,
     width: u32,
+    /// Optional per-visual-token relative M-RoPE offsets [dt, dh, dw, span_advance].
+    mrope_rel: ?[]const [4]u32 = null,
 };
 
 /// Chunk-aware multimodal prefill helper: binds visual embeddings to `token_id`
@@ -63,6 +65,8 @@ pub const VisionStream = struct {
     token_id: u32,
     cursor: u32 = 0,
     row_map_buf: metal.Buffer,
+    mrope_rel: ?[]const [4]u32 = null,
+    gpa: ?std.mem.Allocator = null,
 
     pub fn init(ctx: metal.Context, batch: u32, buffer: metal.Buffer, width: u32, total_tokens: u32, token_id: u32) !VisionStream {
         return .{
@@ -74,7 +78,45 @@ pub const VisionStream = struct {
         };
     }
 
+    pub fn initWithGrids(
+        gpa: std.mem.Allocator,
+        ctx: metal.Context,
+        batch: u32,
+        buffer: metal.Buffer,
+        width: u32,
+        total_tokens: u32,
+        token_id: u32,
+        grids: []const [2]u32,
+    ) !VisionStream {
+        var vs = try init(ctx, batch, buffer, width, total_tokens, token_id);
+        if (grids.len == 0) return vs;
+        var sum_tok: u64 = 0;
+        for (grids) |g| sum_tok += @as(u64, g[0]) * g[1];
+        if (sum_tok != total_tokens) {
+            vs.deinit();
+            return error.VisionTokenCountMismatch;
+        }
+        const rel = try gpa.alloc([4]u32, total_tokens);
+        var idx: usize = 0;
+        for (grids) |g| {
+            const lh = g[0];
+            const lw = g[1];
+            const adv = @max(lh, lw);
+            for (0..lh) |y| {
+                for (0..lw) |x| {
+                    const is_last = (y + 1 == lh and x + 1 == lw);
+                    rel[idx] = .{ 0, @intCast(y), @intCast(x), if (is_last) adv else 0 };
+                    idx += 1;
+                }
+            }
+        }
+        vs.mrope_rel = rel;
+        vs.gpa = gpa;
+        return vs;
+    }
+
     pub fn deinit(self: *VisionStream) void {
+        if (self.mrope_rel) |rel| if (self.gpa) |gpa| gpa.free(rel);
         self.row_map_buf.deinit();
     }
 
@@ -92,7 +134,7 @@ pub const VisionStream = struct {
             }
         }
         if (!has_img) return null;
-        return .{ .buffer = self.buffer, .row_map = self.row_map_buf, .width = self.width };
+        return .{ .buffer = self.buffer, .row_map = self.row_map_buf, .width = self.width, .mrope_rel = self.mrope_rel };
     }
 
     pub fn finish(self: *const VisionStream) !void {
@@ -305,6 +347,11 @@ pub const Engine = struct {
     gdn_tape_step_fold: u32 = 0,
     aligned_q4_buf: ?metal.Buffer = null,
     aligned_moe_bufs: []metal.Buffer = &.{},
+    /// Lazy 3D interleaved M-RoPE state (allocated only when multimodal vision is used).
+    mrope_enabled: bool = false,
+    mrope_pos_buf: ?metal.Buffer = null,
+    mrope_after: ?[]u32 = null,
+    mrope_cursor: u32 = 0,
     const max_gdn_tape_rows: u32 = 8;
     const LsaSlotKey = struct {
         row0: u32,
@@ -1429,6 +1476,33 @@ pub const Engine = struct {
             for (ts) |pair| for (pair) |mb| if (mb) |b| b.deinit();
             self.gpa.free(ts);
         }
+        if (self.mrope_pos_buf) |mb| mb.deinit();
+        if (self.mrope_after) |ma| self.gpa.free(ma);
+    }
+
+    /// Enable 3D interleaved M-RoPE tracking for multimodal turns, backfilling prior text positions.
+    pub fn enableMrope(self: *Engine) !void {
+        if (self.mrope_enabled) return;
+        if (self.mrope_pos_buf == null) {
+            self.mrope_pos_buf = try self.ctx.alloc(@as(usize, self.context) * 3);
+            errdefer {
+                self.mrope_pos_buf.?.deinit();
+                self.mrope_pos_buf = null;
+            }
+            self.mrope_after = try self.gpa.alloc(u32, @as(usize, self.context) + 1);
+        }
+        const pos_u32 = self.mrope_pos_buf.?.structs(u32);
+        const after = self.mrope_after.?;
+        after[0] = 0;
+        for (0..self.position) |i| {
+            const p: u32 = @intCast(i);
+            pos_u32[i * 3 + 0] = p;
+            pos_u32[i * 3 + 1] = p;
+            pos_u32[i * 3 + 2] = p;
+            after[i + 1] = p + 1;
+        }
+        self.mrope_cursor = self.position;
+        self.mrope_enabled = true;
     }
 
     /// Look up a bound weight by checkpoint tensor name.
@@ -1536,6 +1610,9 @@ pub const Engine = struct {
         self.out_end = if (self.out_end > rewound and self.out_first <= self.out_end - rewound) self.out_end - rewound else 0;
         if (self.out_end == 0) self.out_first = 0;
         self.position = new_position;
+        if (self.mrope_enabled) {
+            if (self.mrope_after) |ma| self.mrope_cursor = ma[new_position];
+        }
     }
 
     /// Logical reset: positions >= 0 are rewritten before any read, and conv
@@ -1560,6 +1637,8 @@ pub const Engine = struct {
         self.failed = false;
         self.out_first = 0;
         self.out_end = 0;
+        self.mrope_enabled = false;
+        self.mrope_cursor = 0;
         if (self.lsa_scratch) |b| @memset(std.mem.sliceAsBytes(b.floats()), 0);
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
     }
@@ -1743,8 +1822,8 @@ pub const Engine = struct {
             if (@as(u64, slots) * cap.width > cap.stride) return error.InvalidCaptureStride;
         }
         if (self.embed_override) |ov| {
-            if (self.program.traces.len == 0) return error.MissingEmbedTrace;
-            if (ov.width != self.program.traces[0].view.width) return error.InvalidEmbedOverrideWidth;
+            const hook = self.program.embed_hook orelse if (self.program.traces.len > 0) self.program.traces[0] else return error.MissingEmbedTrace;
+            if (ov.width != hook.view.width) return error.InvalidEmbedOverrideWidth;
             if (ov.row_map.len < @as(usize, T) * @sizeOf(i32)) return error.InvalidEmbedOverrideMap;
         }
         errdefer self.failed = true;
@@ -1776,6 +1855,31 @@ pub const Engine = struct {
         const tok = self.words(self.program.tokens);
         const words_ = self.arena.structs(u32);
         for (tokens, 0..) |t, i| words_[tok.off + i * tok.stride] = t;
+        var next_mrope_cursor: u32 = self.mrope_cursor;
+        if (self.mrope_enabled) {
+            const pos_u32 = self.mrope_pos_buf.?.structs(u32);
+            const after = self.mrope_after.?;
+            const ov_opt = self.embed_override;
+            const map_ptr: ?[*]const i32 = if (ov_opt) |ov| ov.row_map.structs(i32).ptr else null;
+            const rel_opt = if (ov_opt) |ov| ov.mrope_rel else null;
+            for (0..T) |r| {
+                const abs_p = self.position + @as(u32, @intCast(r));
+                if (map_ptr != null and rel_opt != null and map_ptr.?[r] >= 0) {
+                    const vi: usize = @intCast(map_ptr.?[r]);
+                    const rel = rel_opt.?[vi];
+                    pos_u32[@as(usize, abs_p) * 3 + 0] = next_mrope_cursor + rel[0];
+                    pos_u32[@as(usize, abs_p) * 3 + 1] = next_mrope_cursor + rel[1];
+                    pos_u32[@as(usize, abs_p) * 3 + 2] = next_mrope_cursor + rel[2];
+                    next_mrope_cursor += rel[3];
+                } else {
+                    pos_u32[@as(usize, abs_p) * 3 + 0] = next_mrope_cursor;
+                    pos_u32[@as(usize, abs_p) * 3 + 1] = next_mrope_cursor;
+                    pos_u32[@as(usize, abs_p) * 3 + 2] = next_mrope_cursor;
+                    next_mrope_cursor += 1;
+                }
+                after[@as(usize, abs_p) + 1] = next_mrope_cursor;
+            }
+        }
         const before = self.ctx.stats();
         const t_begin = io.now() catch 0; // decode climb 2
         var next_trace: usize = 0;
@@ -1940,10 +2044,11 @@ pub const Engine = struct {
             }
             const end = first + step.len();
             if (self.embed_override) |ov| {
-                if (!embed_override_done and self.program.traces[0].after_op < end) {
+                const hook = self.program.embed_hook orelse self.program.traces[0];
+                if (!embed_override_done and hook.after_op < end) {
                     embed_override_done = true;
                     self.ctx.nano_dispatch_flags = null;
-                    const v = self.program.traces[0].view;
+                    const v = hook.view;
                     const dst = self.words(v);
                     var sp: gpu.Params = .{
                         .rows = T,
@@ -2128,6 +2233,7 @@ pub const Engine = struct {
             self.gdn_tape_active = false;
         }
         self.position += T;
+        if (self.mrope_enabled) self.mrope_cursor = next_mrope_cursor;
         if (self.tap) |tap| tap.forwards += 1;
         self.out_first = out_first;
         self.out_end = T;
@@ -4291,7 +4397,33 @@ pub const Engine = struct {
                 .eps = a.eps,
             };
             const units = @as(usize, rows) * (a.heads + a.kv_heads);
-            if (a.dim == 256 and a.rot == 64) {
+            if (self.mrope_enabled) {
+                const mp = self.mrope_pos_buf orelse return error.MissingMropePos;
+                if (a.dim == 256 and a.rot == 64) {
+                    try gpu.dispatch(self.ctx, "mk_qsa_prep_qkv_r64_mrope", &.{
+                        self.arena,
+                        qq,
+                        qn.buffer,
+                        kn.buffer,
+                        self.tables,
+                        self.caches[a.k_cache].?,
+                        self.caches[a.v_cache].?,
+                        mp,
+                    }, &qp, units * 32, 32);
+                } else {
+                    const tgs = (units + 3) / 4;
+                    try gpu.dispatch(self.ctx, "mk_qsa_prep_qkv_mrope", &.{
+                        self.arena,
+                        qq,
+                        qn.buffer,
+                        kn.buffer,
+                        self.tables,
+                        self.caches[a.k_cache].?,
+                        self.caches[a.v_cache].?,
+                        mp,
+                    }, &qp, tgs * 128, 128);
+                }
+            } else if (a.dim == 256 and a.rot == 64) {
                 try gpu.dispatch(self.ctx, "mk_qsa_prep_qkv_r64", &.{
                     self.arena,
                     qq,
@@ -4346,15 +4478,29 @@ pub const Engine = struct {
             const iq_units: usize = if (is_sparse) @as(usize, rows) * a.idx_heads else 0;
             const total_units = iq_units + rows + n_out;
             self.ctx.nano_dispatch_flags = if (self.knobs.concurrent_scratch and !self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-            try gpu.dispatch(self.ctx, "mk_qsa_prep_idx_pool", &.{
-                self.arena,
-                self.qsa_iq orelse qq,
-                iqn.buffer,
-                ikn.buffer,
-                self.tables,
-                self.caches[a.idx_raw_k].?,
-                self.caches[a.idx_block_k].?,
-            }, &ip, total_units * 32, 32);
+            if (self.mrope_enabled) {
+                const mp = self.mrope_pos_buf orelse return error.MissingMropePos;
+                try gpu.dispatch(self.ctx, "mk_qsa_prep_idx_pool_mrope", &.{
+                    self.arena,
+                    self.qsa_iq orelse qq,
+                    iqn.buffer,
+                    ikn.buffer,
+                    self.tables,
+                    self.caches[a.idx_raw_k].?,
+                    self.caches[a.idx_block_k].?,
+                    mp,
+                }, &ip, total_units * 32, 32);
+            } else {
+                try gpu.dispatch(self.ctx, "mk_qsa_prep_idx_pool", &.{
+                    self.arena,
+                    self.qsa_iq orelse qq,
+                    iqn.buffer,
+                    ikn.buffer,
+                    self.tables,
+                    self.caches[a.idx_raw_k].?,
+                    self.caches[a.idx_block_k].?,
+                }, &ip, total_units * 32, 32);
+            }
             self.ctx.nano_dispatch_flags = null;
         } else {
             {
@@ -4378,13 +4524,25 @@ pub const Engine = struct {
                 const units = @as(usize, rows) * (if (is_sparse) a.idx_heads + 1 else 1);
                 const tgs = (units + 3) / 4;
                 self.ctx.nano_dispatch_flags = if (self.knobs.concurrent_scratch and !self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                try gpu.dispatch(self.ctx, "mk_qsa_prep_idx", &.{
-                    self.arena,
-                    self.qsa_iq orelse qq,
-                    iqn.buffer,
-                    self.tables,
-                    self.caches[a.idx_raw_k].?,
-                }, &ip, tgs * 128, 128);
+                if (self.mrope_enabled) {
+                    const mp = self.mrope_pos_buf orelse return error.MissingMropePos;
+                    try gpu.dispatch(self.ctx, "mk_qsa_prep_idx_mrope", &.{
+                        self.arena,
+                        self.qsa_iq orelse qq,
+                        iqn.buffer,
+                        self.tables,
+                        self.caches[a.idx_raw_k].?,
+                        mp,
+                    }, &ip, tgs * 128, 128);
+                } else {
+                    try gpu.dispatch(self.ctx, "mk_qsa_prep_idx", &.{
+                        self.arena,
+                        self.qsa_iq orelse qq,
+                        iqn.buffer,
+                        self.tables,
+                        self.caches[a.idx_raw_k].?,
+                    }, &ip, tgs * 128, 128);
+                }
                 self.ctx.nano_dispatch_flags = null;
             }
 
@@ -4404,12 +4562,23 @@ pub const Engine = struct {
                     .flags = 1,
                 };
                 const tgs = (@as(usize, n_out) + 3) / 4;
-                try gpu.dispatch(self.ctx, "mk_qsa_pool_blocks_packed", &.{
-                    self.caches[a.idx_raw_k].?,
-                    self.caches[a.idx_block_k].?,
-                    ikn.buffer,
-                    self.tables,
-                }, &pp, tgs * 128, 128);
+                if (self.mrope_enabled) {
+                    const mp = self.mrope_pos_buf orelse return error.MissingMropePos;
+                    try gpu.dispatch(self.ctx, "mk_qsa_pool_blocks_packed_mrope", &.{
+                        self.caches[a.idx_raw_k].?,
+                        self.caches[a.idx_block_k].?,
+                        ikn.buffer,
+                        self.tables,
+                        mp,
+                    }, &pp, tgs * 128, 128);
+                } else {
+                    try gpu.dispatch(self.ctx, "mk_qsa_pool_blocks_packed", &.{
+                        self.caches[a.idx_raw_k].?,
+                        self.caches[a.idx_block_k].?,
+                        ikn.buffer,
+                        self.tables,
+                    }, &pp, tgs * 128, 128);
+                }
                 pooled_blocks = true;
             }
         }

@@ -7,7 +7,8 @@ const frontend = @import("frontend.zig");
 const chat = @import("chat.zig");
 const tokenizer = @import("tokenizer.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
-const inkling_vision = @import("inkling_vision.zig");
+const qwen4_moe = @import("qwen4_moe.zig");
+const vision_mod = @import("vision.zig");
 const dflash2 = @import("dflash2.zig");
 const session_mod = @import("session.zig");
 const io = @import("io.zig");
@@ -70,7 +71,7 @@ pub const NanoSession = struct {
     gpa: std.mem.Allocator,
     load_arena: *std.heap.ArenaAllocator,
     loaded: *loader.Loaded,
-    vision: ?inkling_vision.VisionEncoder = null,
+    vision: ?vision_mod.VisionEncoder = null,
     draft: ?*dflash2.Draft = null,
     tok: ?tokenizer.Tokenizer,
     template: ?chat.Template,
@@ -209,14 +210,14 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
     };
     errdefer gpa.free(dev);
 
-    var vision: ?inkling_vision.VisionEncoder = null;
+    var vision: ?vision_mod.VisionEncoder = null;
     errdefer if (vision) |*v| v.deinit();
-    if (std.mem.eql(u8, loaded.program.meta.model_type, "inkling2_loop")) {
+    if (std.mem.eql(u8, mt, "inkling2_loop") or std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) {
         const cfg_path = std.fs.path.join(a, &.{ dir, "config.json" }) catch null;
         if (cfg_path) |cp| {
             if (loader.readFile(a, cp)) |cfg_bytes| {
-                if (inkling_vision.hasVisionConfig(a, cfg_bytes)) {
-                    vision = inkling_vision.VisionEncoder.init(gpa, loaded.ctx, loaded.store, cfg_bytes) catch |err| {
+                if (vision_mod.hasVisionConfig(a, cfg_bytes)) {
+                    vision = vision_mod.VisionEncoder.init(gpa, loaded.ctx, loaded.store, cfg_bytes) catch |err| {
                         setErrorFmt("cannot load vision tower: {s}", .{@errorName(err)});
                         return null;
                     };
@@ -336,8 +337,8 @@ fn isEos(s: *const NanoSession, id: u32) bool {
     return std.mem.indexOfScalar(u32, s.loaded.program.meta.eos, id) != null;
 }
 
-fn convertImageInputs(a: std.mem.Allocator, images: [*]const NanoImageInput, image_count: usize) ![]inkling_vision.ImageInput {
-    const out = try a.alloc(inkling_vision.ImageInput, image_count);
+fn convertImageInputs(a: std.mem.Allocator, images: [*]const NanoImageInput, image_count: usize) ![]vision_mod.ImageInput {
+    const out = try a.alloc(vision_mod.ImageInput, image_count);
     for (images[0..image_count], out) |inp, *dst| {
         const has_src = inp.source != null;
         const has_bytes = inp.bytes != null and inp.bytes_len > 0;
@@ -649,18 +650,24 @@ pub export fn nano_generate_tokens_with_images(
         setError("each NanoImageInput must set exactly one of source or bytes/bytes_len");
         return -1;
     };
-    const budget: u32 = if (max_image_tokens != 0) max_image_tokens else inkling_vision.default_max_image_tokens;
+    const budget: u32 = if (max_image_tokens != 0) max_image_tokens else vision_mod.default_max_image_tokens;
     var batch = enc.encodeInputs(a, inputs, budget) catch |err| {
         setErrorFmt("vision encode failed: {s}", .{@errorName(err)});
         return -1;
     };
     defer batch.deinit(s.gpa);
 
-    const prompt = session_mod.expandImagePlaceholders(a, tok_ptr[0..prompt_len], batch.counts, batch.total_tokens, inkling_vision.image_token_id) catch |err| {
+    const prompt = session_mod.expandImagePlaceholders(a, tok_ptr[0..prompt_len], batch.counts, batch.total_tokens, enc.imageTokenId()) catch |err| {
         setErrorFmt("image placeholder mismatch: {s}", .{@errorName(err)});
         return -1;
     };
-    var vis_stream = exec.VisionStream.init(s.loaded.ctx, s.loaded.engine.batch, batch.buffer, batch.width, batch.total_tokens, inkling_vision.image_token_id) catch |err| {
+    if (batch.uses_mrope) {
+        s.loaded.engine.enableMrope() catch |err| {
+            setErrorFmt("mrope enable failed: {s}", .{@errorName(err)});
+            return -1;
+        };
+    }
+    var vis_stream = batch.openStream(s.gpa, s.loaded.ctx, s.loaded.engine.batch) catch |err| {
         setErrorFmt("vision stream init failed: {s}", .{@errorName(err)});
         return -1;
     };
@@ -789,7 +796,7 @@ pub export fn nano_generate_multimodal(
         setError("each NanoImageInput must set exactly one of source or bytes/bytes_len");
         return -1;
     };
-    const budget: u32 = if (max_image_tokens != 0) max_image_tokens else inkling_vision.default_max_image_tokens;
+    const budget: u32 = if (max_image_tokens != 0) max_image_tokens else vision_mod.default_max_image_tokens;
     var batch = enc.encodeInputs(a, inputs, budget) catch |err| {
         setErrorFmt("vision encode failed: {s}", .{@errorName(err)});
         return -1;
@@ -815,12 +822,18 @@ pub export fn nano_generate_multimodal(
     };
 
     const prompt_text = if (s.loaded.engine.position == 0)
-        inkling2_loop.renderImageTurn(a, clean_sys_opt, clean_user.items, batch.counts, false) catch |err| {
+        (if (batch.uses_mrope)
+            qwen4_moe.renderImageTurn(a, clean_sys_opt, clean_user.items, batch.counts, false)
+        else
+            inkling2_loop.renderImageTurn(a, clean_sys_opt, clean_user.items, batch.counts, false)) catch |err| {
             setErrorFmt("image chat template render failed: {s}", .{@errorName(err)});
             return -1;
         }
     else
-        inkling2_loop.renderImageNextTurn(a, true, clean_user.items, batch.counts) catch |err| {
+        (if (batch.uses_mrope)
+            qwen4_moe.renderImageNextTurn(a, true, clean_user.items, batch.counts, false)
+        else
+            inkling2_loop.renderImageNextTurn(a, true, clean_user.items, batch.counts)) catch |err| {
             setErrorFmt("image next-turn template render failed: {s}", .{@errorName(err)});
             return -1;
         };
@@ -835,7 +848,13 @@ pub export fn nano_generate_multimodal(
         return -1;
     }
 
-    var vis_stream = exec.VisionStream.init(s.loaded.ctx, s.loaded.engine.batch, batch.buffer, batch.width, batch.total_tokens, inkling_vision.image_token_id) catch |err| {
+    if (batch.uses_mrope) {
+        s.loaded.engine.enableMrope() catch |err| {
+            setErrorFmt("mrope enable failed: {s}", .{@errorName(err)});
+            return -1;
+        };
+    }
+    var vis_stream = batch.openStream(s.gpa, s.loaded.ctx, s.loaded.engine.batch) catch |err| {
         setErrorFmt("vision stream init failed: {s}", .{@errorName(err)});
         return -1;
     };

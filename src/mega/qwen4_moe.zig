@@ -435,6 +435,7 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
 
     const embed_w = try b.weight(try b.print("{s}embed_tokens.weight", .{prefix}), &.{ c.vocab, h });
     try b.op(.{ .embed = .{ .table = embed_w, .tokens = b.view(tokens), .out = b.view(x_init) } });
+    try b.setEmbedHook(b.view(x_init));
     try b.op(.{ .hyper_init = .{ .x = b.view(x_init), .out = b.view(streams), .streams = c.hc_count } });
 
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
@@ -727,6 +728,38 @@ fn nextTurn(a: Allocator, closed: bool, user: []const u8, options: chat.Options)
     });
 }
 
+fn appendImagePlaceholders(out: *std.ArrayList(u8), a: Allocator, image_token_counts: []const u32) !void {
+    for (image_token_counts) |count| {
+        try out.appendSlice(a, "<|vision_start|>");
+        for (0..count) |_| try out.appendSlice(a, "<|image_pad|>");
+        try out.appendSlice(a, "<|vision_end|>");
+    }
+}
+
+/// Render an initial Qwen4 user turn with one or more images (matching chat_template.jinja).
+pub fn renderImageTurn(a: Allocator, system: ?[]const u8, user: []const u8, image_token_counts: []const u32, thinking: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const effort = if (thinking) "high" else "off";
+    try out.print(a, "<|im_start|>system\nReasoning effort is set to {s}.<|im_end|>\n", .{effort});
+    if (system) |sys| {
+        const trimmed = chat.trim(sys);
+        if (trimmed.len > 0) try out.print(a, "<|im_start|>system\n{s}<|im_end|>\n", .{trimmed});
+    }
+    try out.appendSlice(a, "<|im_start|>user\n");
+    try appendImagePlaceholders(&out, a, image_token_counts);
+    try out.print(a, "{s}<|im_end|>\n<|im_start|>assistant\n<think>{s}", .{ user, if (thinking) "" else "</think>" });
+    return out.items;
+}
+
+/// Render a follow-up Qwen4 user turn with one or more images.
+pub fn renderImageNextTurn(a: Allocator, closed: bool, user: []const u8, image_token_counts: []const u32, thinking: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{s}\n<|im_start|>user\n", .{if (closed) "" else "<|im_end|>"});
+    try appendImagePlaceholders(&out, a, image_token_counts);
+    try out.print(a, "{s}<|im_end|>\n<|im_start|>assistant\n<think>{s}", .{ user, if (thinking) "" else "</think>" });
+    return out.items;
+}
+
 fn hasModelPrefix(_: *const anyopaque, name: []const u8) bool {
     return std.mem.eql(u8, name, "model.embed_tokens.weight") or std.mem.eql(u8, name, "lm_head.weight");
 }
@@ -780,5 +813,22 @@ test "Qwen4-MoE builds valid IR, SplitMix64 PLE hashes, GDN+QSA+MoE, and 40 trac
     defer p.deinit();
     try std.testing.expectEqual(@as(usize, 4), p.traces.len);
     try std.testing.expectEqual(@as(u32, 32), p.traces[0].view.width);
+    try std.testing.expect(p.embed_hook != null);
+    try std.testing.expectEqual(@as(u32, 0), p.embed_hook.?.after_op);
+    try std.testing.expectEqual(@as(u32, 32), p.embed_hook.?.view.width);
     try std.testing.expectEqual(@as(u32, 10000019), nthPrimeAfter(9999999, 1));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const first = try renderImageTurn(ta, null, "Describe.", &.{2}, false);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|>Describe.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        first,
+    );
+    const next_t = try renderImageNextTurn(ta, true, "Again.", &.{ 1, 2 }, true);
+    try std.testing.expectEqualStrings(
+        "\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|image_pad|><|vision_end|>Again.<|im_end|>\n<|im_start|>assistant\n<think>",
+        next_t,
+    );
 }

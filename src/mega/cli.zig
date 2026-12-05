@@ -14,7 +14,8 @@ const tokenizer = @import("tokenizer.zig");
 const sample = @import("sample.zig");
 const dflash2 = @import("dflash2.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
-const inkling_vision = @import("inkling_vision.zig");
+const qwen4_moe = @import("qwen4_moe.zig");
+const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
@@ -224,7 +225,7 @@ const Options = struct {
     nope: frontend.NoPeMode = .off,
     draft: ?[]const u8 = null,
     images: std.ArrayList([]const u8) = .empty,
-    max_image_tokens: u32 = inkling_vision.default_max_image_tokens,
+    max_image_tokens: u32 = vision_mod.default_max_image_tokens,
     knobs_file: ?[]const u8 = null,
     knob_flags: std.ArrayList([]const u8) = .empty,
     sampling_model: bool = false,
@@ -923,17 +924,17 @@ fn loadDraft(ctx: *Context, engine: *exec.Engine, o: *const Options) !?*dflash2.
     return dflash2.Draft.init(ctx.gpa, engine, dd) catch |err| return fail("cannot load draft {s}: {s}", .{ dd, @errorName(err) });
 }
 
-fn loadVision(ctx: *Context, dir: []const u8, loaded: *const loader.Loaded, required: bool) !?inkling_vision.VisionEncoder {
+fn loadVision(ctx: *Context, dir: []const u8, loaded: *const loader.Loaded, required: bool) !?vision_mod.VisionEncoder {
     const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
     const cfg_bytes = loader.readFile(ctx.a, cfg_path) catch |err| {
         if (required) return fail("cannot read {s}: {s}", .{ cfg_path, @errorName(err) });
         return null;
     };
-    if (!inkling_vision.hasVisionConfig(ctx.a, cfg_bytes)) {
+    if (!vision_mod.hasVisionConfig(ctx.a, cfg_bytes)) {
         if (required) return fail("{s} has no vision_config (--image requires a vision-capable model)", .{dir});
         return null;
     }
-    return inkling_vision.VisionEncoder.init(ctx.gpa, loaded.ctx, loaded.store, cfg_bytes) catch |err| {
+    return vision_mod.VisionEncoder.init(ctx.gpa, loaded.ctx, loaded.store, cfg_bytes) catch |err| {
         if (required) return fail("cannot load vision encoder for {s}: {s}", .{ dir, @errorName(err) });
         return null;
     };
@@ -1045,12 +1046,13 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     defer if (sampler) |*s| s.deinit(ctx.gpa);
     const load_seconds = try io.now() - ctx.start;
 
-    var encoded_batch: ?inkling_vision.EncodedBatch = null;
+    var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(ctx.gpa);
     var vision_seconds: f64 = 0;
     if (o.images.items.len > 0) {
-        if (!std.mem.eql(u8, loaded.program.meta.model_type, "inkling2_loop"))
-            return fail("--image is currently supported for inkling2_loop models only", .{});
+        const mt = loaded.program.meta.model_type;
+        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text"))
+            return fail("--image is currently supported for inkling2_loop and qwen4_moe models only", .{});
         const v_start = try io.now();
         encoded_batch = vision.?.encodeFiles(ctx.a, o.images.items, o.max_image_tokens) catch |err|
             return fail("image encoding failed: {s}", .{@errorName(err)});
@@ -1060,7 +1062,10 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     const text = if (o.raw)
         prompt_text
     else if (encoded_batch) |eb|
-        try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
+        (if (eb.uses_mrope)
+            try qwen4_moe.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
+        else
+            try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking))
     else
         try renderTurn(ctx.a, template.?, o.system, try sanitize(ctx.a, prompt_text), o.thinking);
 
@@ -1069,8 +1074,11 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     if (ids.items.len == 0) return usageError("the prompt is empty", .{});
     if (ids.items.len > o.context) return fail("the prompt is {d} tokens; the context holds {d} (--context N)", .{ ids.items.len, o.context });
 
+    if (encoded_batch) |eb| {
+        if (eb.uses_mrope) try loaded.engine.enableMrope();
+    }
     var vis_stream: ?exec.VisionStream = if (encoded_batch) |eb|
-        try exec.VisionStream.init(loaded.ctx, loaded.engine.batch, eb.buffer, eb.width, eb.total_tokens, inkling_vision.image_token_id)
+        try eb.openStream(ctx.gpa, loaded.ctx, loaded.engine.batch)
     else
         null;
     defer if (vis_stream) |*vs| vs.deinit();
@@ -1235,7 +1243,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
             printErr("nano: the context is full ({d} positions); /reset to start over\n", .{engine.context});
             continue;
         }
-        var encoded_batch: ?inkling_vision.EncodedBatch = null;
+        var encoded_batch: ?vision_mod.EncodedBatch = null;
         defer if (encoded_batch) |*eb| eb.deinit(ctx.gpa);
         turn.vision_seconds = 0;
         if (pending_images.items.len > 0) {
@@ -1252,9 +1260,15 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         const user = try sanitize(ctx.a, message);
         const text = if (encoded_batch) |eb|
             (if (!started)
-                try inkling2_loop.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
+                (if (eb.uses_mrope)
+                    try qwen4_moe.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
+                else
+                    try inkling2_loop.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking))
             else
-                try inkling2_loop.renderImageNextTurn(ctx.a, closed, user, eb.counts))
+                (if (eb.uses_mrope)
+                    try qwen4_moe.renderImageNextTurn(ctx.a, closed, user, eb.counts, o.thinking)
+                else
+                    try inkling2_loop.renderImageNextTurn(ctx.a, closed, user, eb.counts)))
         else if (!started)
             try renderTurn(ctx.a, template, system, user, o.thinking)
         else
@@ -1269,8 +1283,11 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
             engine.reset();
             if (draft) |d| d.reset();
         }
+        if (encoded_batch) |eb| {
+            if (eb.uses_mrope) try engine.enableMrope();
+        }
         var vis_stream: ?exec.VisionStream = if (encoded_batch) |eb|
-            try exec.VisionStream.init(loaded.ctx, engine.batch, eb.buffer, eb.width, eb.total_tokens, inkling_vision.image_token_id)
+            try eb.openStream(ctx.gpa, engine.ctx, engine.batch)
         else
             null;
         defer if (vis_stream) |*vs| vs.deinit();
