@@ -33,7 +33,7 @@ Use `./nano chat` with the same directory for an interactive session. For Qwen4-
 ./nano run /path/to/Qwen4-35B-A3B-MLX-4bit --draft /path/to/Qwen4-35B-A3B-Dflash2 "Write an LRU cache in Python"
 ```
 
-For image prompts, use Qwen4-35B-A3B or the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs with either [Flint 1.1](https://huggingface.co/RecursiveSI/flint-v1.1-int4) (`group_size=32` INT4) or the [tested Flint 1.0 INT4 checkpoint](https://codegraff.com/flint) (`group_size=64` INT4).
+For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (or an `mlx-lm` export such as `mlx-community/Inkling-2-Mini-4bit`) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs with either [Flint 1.1](https://huggingface.co/RecursiveSI/flint-v1.1-int4) (`group_size=32` INT4) or the [tested Flint 1.0 INT4 checkpoint](https://codegraff.com/flint) (`group_size=64` INT4).
 
 ```sh
 ./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32

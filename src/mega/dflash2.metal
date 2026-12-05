@@ -1382,10 +1382,10 @@ inline void df_attention_gqa4_mma_keys_impl(
 
     simdgroup_bfloat8x8 q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15;
     simdgroup_float8x8 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15;
-    const device float *q_base = row_ok ? (arena + ulong(p.x) + ulong(p.row0 + fm) * p.xs + ulong(h) * 128u + fn) : nullptr;
+    const device float *q_base = arena + ulong(p.x) + ulong(p.row0 + (row_ok ? fm : 0u)) * p.xs + ulong(h) * 128u + fn;
 #define DF_MMA_INIT_QA(I) \
-    q##I.thread_elements()[0] = row_ok ? bfloat(q_base[(I) * 8u]) : bfloat(0.0f); \
-    q##I.thread_elements()[1] = row_ok ? bfloat(q_base[(I) * 8u + 1u]) : bfloat(0.0f); \
+    q##I.thread_elements()[0] = bfloat(select(0.0f, q_base[(I) * 8u], row_ok)); \
+    q##I.thread_elements()[1] = bfloat(select(0.0f, q_base[(I) * 8u + 1u], row_ok)); \
     a##I = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     DF_MMA_INIT_QA(0) DF_MMA_INIT_QA(1) DF_MMA_INIT_QA(2) DF_MMA_INIT_QA(3)
     DF_MMA_INIT_QA(4) DF_MMA_INIT_QA(5) DF_MMA_INIT_QA(6) DF_MMA_INIT_QA(7)
@@ -1782,10 +1782,10 @@ inline void df_attention_gqa8_mma_keys_impl(
 
     simdgroup_bfloat8x8 q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15;
     simdgroup_float8x8 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15;
-    const device float *q_base = row_ok ? (arena + ulong(p.x) + ulong(p.row0 + fm) * p.xs + ulong(h) * 128u + fn) : nullptr;
+    const device float *q_base = arena + ulong(p.x) + ulong(p.row0 + (row_ok ? fm : 0u)) * p.xs + ulong(h) * 128u + fn;
 #define DF_MMA8_INIT_QA(I) \
-    q##I.thread_elements()[0] = row_ok ? bfloat(q_base[(I) * 8u]) : bfloat(0.0f); \
-    q##I.thread_elements()[1] = row_ok ? bfloat(q_base[(I) * 8u + 1u]) : bfloat(0.0f); \
+    q##I.thread_elements()[0] = bfloat(select(0.0f, q_base[(I) * 8u], row_ok)); \
+    q##I.thread_elements()[1] = bfloat(select(0.0f, q_base[(I) * 8u + 1u], row_ok)); \
     a##I = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     DF_MMA8_INIT_QA(0) DF_MMA8_INIT_QA(1) DF_MMA8_INIT_QA(2) DF_MMA8_INIT_QA(3)
     DF_MMA8_INIT_QA(4) DF_MMA8_INIT_QA(5) DF_MMA8_INIT_QA(6) DF_MMA8_INIT_QA(7)

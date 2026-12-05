@@ -4559,10 +4559,10 @@ inline void mk_relative_mma_keys_impl(device const float *arena, device const bf
 
     simdgroup_bfloat8x8 q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15;
     simdgroup_float8x8 a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15;
-    const device float *q_base = row_ok ? (arena + p.x + ulong(row) * p.xs + h * 128u + fn) : nullptr;
+    const device float *q_base = arena + p.x + ulong(row) * p.xs + h * 128u + fn;
 #define MK_MMA_INIT_QA(I) \
-    q##I.thread_elements()[0] = row_ok ? bfloat(q_base[(I) * 8u]) : bfloat(0.0f); \
-    q##I.thread_elements()[1] = row_ok ? bfloat(q_base[(I) * 8u + 1u]) : bfloat(0.0f); \
+    q##I.thread_elements()[0] = bfloat(select(0.0f, q_base[(I) * 8u], row_ok)); \
+    q##I.thread_elements()[1] = bfloat(select(0.0f, q_base[(I) * 8u + 1u], row_ok)); \
     a##I = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     MK_MMA_INIT_QA(0) MK_MMA_INIT_QA(1) MK_MMA_INIT_QA(2) MK_MMA_INIT_QA(3)
     MK_MMA_INIT_QA(4) MK_MMA_INIT_QA(5) MK_MMA_INIT_QA(6) MK_MMA_INIT_QA(7)
@@ -4703,19 +4703,17 @@ inline void mk_relative_mma_keys_impl(device const float *arena, device const bf
     a##I.thread_elements()[1] *= factor; \
     simdgroup_bfloat8x8 v0, v1; \
     simdgroup_load(v0, vb + (I) * 8u, stride); \
-    if (partial_tile) { \
-        if (!v0_ok) { \
-            v0.thread_elements()[0] = bfloat(0.0f); \
-            v0.thread_elements()[1] = bfloat(0.0f); \
-        } \
+    { \
+        const bool keep0 = !partial_tile || v0_ok; \
+        v0.thread_elements()[0] = bfloat(select(0.0f, float(v0.thread_elements()[0]), keep0)); \
+        v0.thread_elements()[1] = bfloat(select(0.0f, float(v0.thread_elements()[1]), keep0)); \
     } \
     simdgroup_multiply_accumulate(a##I, p0, v0, a##I); \
     simdgroup_load(v1, vb + 8ul * stride + (I) * 8u, stride); \
-    if (partial_tile) { \
-        if (!v1_ok) { \
-            v1.thread_elements()[0] = bfloat(0.0f); \
-            v1.thread_elements()[1] = bfloat(0.0f); \
-        } \
+    { \
+        const bool keep1 = !partial_tile || v1_ok; \
+        v1.thread_elements()[0] = bfloat(select(0.0f, float(v1.thread_elements()[0]), keep1)); \
+        v1.thread_elements()[1] = bfloat(select(0.0f, float(v1.thread_elements()[1]), keep1)); \
     } \
     simdgroup_multiply_accumulate(a##I, p1, v1, a##I); \
 }

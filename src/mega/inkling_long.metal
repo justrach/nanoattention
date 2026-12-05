@@ -176,12 +176,14 @@ kernel void mk_relative_prefill_stripes(device const float *arena [[buffer(0)]],
     const uint fc = (((lane / 4) & 2) + lane % 2) * 2;
     const uint local = q0 + 8 * simd + fr, row = p.row0 + local, pos = start + local;
     const bool active = local < p.rows;
+    const uint safe_row = p.row0 + (active ? local : 0u);
     simdgroup_bfloat8x8 q_frag[D/8];
     simdgroup_float8x8 out[D/8];
     #pragma unroll
     for (uint j = 0; j < D/8; ++j) {
-        for (uint e = 0; e < 2; ++e)
-            q_frag[j].thread_elements()[e] = active ? bfloat(arena[p.x + row * p.xs + h * D + j * 8 + fc + e]) : bfloat(0.0f);
+        const ulong base = p.x + ulong(safe_row) * p.xs + h * D + j * 8 + fc;
+        q_frag[j].thread_elements()[0] = bfloat(select(0.0f, arena[base], active));
+        q_frag[j].thread_elements()[1] = bfloat(select(0.0f, arena[base + 1u], active));
         out[j] = make_filled_simdgroup_matrix<float,8,8>(0);
     }
     float maximum = part == 0 && active ? arena[p.s + row * p.every + h] * M_LOG2E_F : MK_STRIPE_EMPTY;
