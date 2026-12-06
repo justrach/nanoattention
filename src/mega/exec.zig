@@ -2170,7 +2170,7 @@ pub const Engine = struct {
                                 mx.mat[1].m = @bitCast(nrm.eps);
                                 try gpu.dispatch(self.ctx, "mk_m1_gdn_conv_delta_norm_gate_r1", &.{
                                     a_log.buffer, dt_bias.buffer, self.caches[cv.src].?, cw.buffer, nw.buffer, self.caches[g.state].?, self.arena,
-                                }, &mx, @as(usize, g.v_heads) * 256, 256);
+                                }, &mx, @as(usize, g.v_heads) * 512, 512);
                                 self.m1_skip_gdn_norm_gate = true;
                                 m1_deferred_glu = true;
                             }
@@ -3097,7 +3097,9 @@ pub const Engine = struct {
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                         }
                     } else if (p.n >= 2048 and p.n % 512 == 0 and p.m > 512 and p.m <= 2048) {
-                        if (stream_q4 and rows >= 4 and rows <= 8 and p.n % 512 == 0) {
+                        if (stream_q4 and al16 and rows >= 4 and rows <= 8 and p.n % 256 == 0) {
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_8s_nt1_k256_h2_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 63) / 64) * 256, 256);
+                        } else if (stream_q4 and rows >= 4 and rows <= 8 and p.n % 512 == 0) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_regmma_sk8_nt1_k64_al16" else "mk_q4_g64_fp32_regmma_sk8_nt1_k64";
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
                         } else if (stream_q4 and (rows == 2 or rows == 3) and p.n % 1024 == 0) {
@@ -3402,7 +3404,9 @@ pub const Engine = struct {
                 {
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
                     p.flags |= rows8PadFlag(self, l.x, row0, l.input_bf16);
-                    if (rows == 1 and p.m <= 512 and p.n >= 512) {
+                    if (rows == 1 and p.m <= 512 and p.n >= 512 and p.n % 256 == 0 and p.w % 16 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
+                        try gpu.dispatch(self.ctx, "mk_m1_bf16_decode_r1_nb", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 1) / 2) * 64, 64);
+                    } else if (rows == 1 and p.m <= 512 and p.n >= 512) {
                         try gpu.dispatch(self.ctx, "mk_bf16_decode_r1_sk2", &.{ w.buffer, self.arena }, &p, @as(usize, p.m) * 64, 64);
                     } else if (rows >= 2 and rows <= 8 and p.m <= 512 and p.n >= 512 and p.n % 512 == 0) {
                         const al16_w = p.w % 16 == 0;
@@ -5730,6 +5734,10 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                         }
                         if (rows == 2 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 1024 == 0) {
                             try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_multi_stream_r2", &.{ w0.buffer, self.arena }, &x, stream_tiles * 128, 128);
+                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                            var m1_t64: usize = 0;
+                            for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
+                            try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_8s_nt1_k256_h2_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 256, 256);
                         } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 128 == 0) {
                             var m1_t64: usize = 0;
                             for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
@@ -6102,7 +6110,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 const stream_q4 = (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.sdtype == 2 and p.bdtype == 2;
                 const al16 = p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0;
                 if (p.n == 8192) {
-                    if (stream_q4 and al16 and p.m % 2 == 0) {
+                    if (stream_q4 and al16 and rows >= 5 and rows <= 8) {
+                        try gpu.dispatch(self.ctx, "mk_m1_hyper_down_gate_sk8_mma_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
+                    } else if (stream_q4 and al16 and p.m % 2 == 0) {
                         const k: [:0]const u8 = if (rows <= 4) "mk_m1_hyper_down_gate_v4_al16" else "mk_m1_hyper_down_gate_v8_al16";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
                     } else if (stream_q4 and rows <= 4) {
