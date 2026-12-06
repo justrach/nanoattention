@@ -522,8 +522,24 @@ def build_workloads(tok, quick: bool = False) -> dict[str, tuple[list[int], int]
         add_special_tokens=False,
     )
 
+    # Matches the live "LRU cache in Python" coding showcase benchmark (~750 tokens, high AL)
+    msgs_lru = [
+        {
+            "role": "user",
+            "content": (
+                "Write a clean, well-documented LRU cache in Python from scratch using a doubly linked list and "
+                "hash map (no OrderedDict), supporting get, put, O(1) eviction, and a short usage example."
+            ),
+        }
+    ]
+    t_lru = tok.encode(
+        tok.apply_chat_template(msgs_lru, tokenize=False, add_generation_prompt=True, reasoning_effort="off"),
+        add_special_tokens=False,
+    )
+
     if quick:
         return {
+            "lru_python": (t_lru, 128),
             "pi_game": (t_game, 128),
             "pi_edit": (t_edit, 128),
             "pi_agent_repo": (t_agent, 128),
@@ -531,12 +547,38 @@ def build_workloads(tok, quick: bool = False) -> dict[str, tuple[list[int], int]
             "prose": (t_prose, 128),
         }
     return {
+        "lru_python": (t_lru, 768),
         "pi_game": (t_game, 384),
         "pi_edit": (t_edit, 512),
         "pi_agent_repo": (t_agent, 384),
         "coding_2k": (t_coding, 256),
         "prose": (t_prose, 256),
     }
+
+
+def build_context_sweep_prompts(tok, lengths: list[int], gen_tokens: int) -> dict[str, tuple[list[int], int]]:
+    """Build exact-length 1K -> 32K coding context prompts for like-for-like long-context DFlash2 scaling."""
+    base_unit = RING_CACHE_CODE + "\n\n"
+    unit_ids = tok.encode(base_unit, add_special_tokens=False)
+    head_ids = tok.encode(
+        "<|im_start|>system\nYou are an expert Python engineer.<|im_end|>\n<|im_start|>user\n"
+        "Review the repository snapshot below and implement a clean, thread-safe LRU cache with TTL expiration "
+        "and unit tests.\n\n",
+        add_special_tokens=False,
+    )
+    tail_ids = tok.encode(
+        "\n\nNow write the complete, runnable Python implementation.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        add_special_tokens=False,
+    )
+    out: dict[str, tuple[list[int], int]] = {}
+    for target_len in lengths:
+        body_need = max(0, target_len - len(head_ids) - len(tail_ids))
+        reps = (body_need + len(unit_ids) - 1) // len(unit_ids)
+        body = (unit_ids * max(1, reps))[:body_need]
+        ids = head_ids + body + tail_ids
+        label = f"{target_len // 1024}K" if target_len % 1024 == 0 else str(target_len)
+        out[label] = (ids, gen_tokens)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -708,7 +750,7 @@ def run_workload_suite(
             rid = 1
             dec_vals = []
             for name, (pids, max_tok) in workloads.items():
-                pf_list, dec_list, step_list = [], [], []
+                pf_list, dec_list, step_list, ms_step_list = [], [], [], []
                 runs_tokens = []
                 for _ in range(repeats):
                     r = sess.request(dict(id=rid, tokens=pids, max_tokens=max_tok, reset=True))
@@ -724,6 +766,8 @@ def run_workload_suite(
                         dec_list.append(len(gen) / ds)
                     if batches > 0:
                         step_list.append(len(gen) / batches)
+                        if ds > 0:
+                            ms_step_list.append((ds * 1000.0) / batches)
 
                 gen0 = runs_tokens[0]
                 out_tokens[name] = gen0
@@ -750,6 +794,7 @@ def run_workload_suite(
                     "pf_tps": round(statistics.median(pf_list), 1) if pf_list else 0.0,
                     "dec_tps": med_dec,
                     "tok_step": round(statistics.median(step_list), 2) if step_list else 1.0,
+                    "ms_step": round(statistics.median(ms_step_list), 2) if ms_step_list else 0.0,
                     "parity": f"{exact_cnt}/{total_cnt}",
                     "exact_prefix": prefix_cnt,
                     "repeat_exact": repeat_exact,
@@ -928,27 +973,44 @@ def render_markdown(report: dict) -> str:
                 lines.append(f"| `{case}` | **{f_row['pf_tps']:.2f}** | {fd} | {f_row['dispatches_per_tok']} |")
         lines.append("")
 
+    if report.get("context_sweep"):
+        lines.append("## 2. Long-Context Scaling (`1K -> 32K`): Prefill, DFlash2 Decode, `ms/step` & Parity")
+        ctx_keys = list(report["context_sweep"][0]["tasks"].keys())
+        lines.append("| Config | Context | Prefill (tok/s) | Decode (tok/s) | `ms/step` | AL (`tok/step`) | Greedy Parity |")
+        lines.append("|---|---|---:|---:|---:|---:|---|")
+        for row in report["context_sweep"]:
+            for ck in ctx_keys:
+                t = row["tasks"][ck]
+                rep_flag = "" if t["repeat_exact"] else " !NONDET"
+                lines.append(
+                    f"| `{row['label']}` | `{ck}` | **{t['pf_tps']:.1f}** | **{t['dec_tps']:.2f}** | "
+                    f"{t['ms_step']:.2f} | {t['tok_step']:.2f} | `{t['parity']}`{rep_flag} |"
+                )
+        lines.append("")
+
     if report.get("workloads"):
-        lines.append("## 2. Agentic Pi Coding, Structured Code & Prose (Raw vs DFlash2)")
+        lines.append("## 3. Agentic Pi Coding, Live LRU Python, Structured Code & Prose")
         task_names = list(report["workloads"][0]["tasks"].keys())
-        header = "| Config | 5-Task Geomean | Pi-3 Geomean | " + " | ".join(task_names) + " |"
-        sep = "|---|---:|---:|" + "|".join(["---"] * len(task_names)) + "|"
+        header = "| Config | Geomean | Pi-3 Geomean | Peak Decode | " + " | ".join(task_names) + " |"
+        sep = "|---|---:|---:|---:|" + "|".join(["---"] * len(task_names)) + "|"
         lines.extend([header, sep])
         for row in report["workloads"]:
             cells = []
+            peak_dec = 0.0
             for tn in task_names:
                 t = row["tasks"][tn]
+                peak_dec = max(peak_dec, t["dec_tps"])
                 rep_flag = "" if t["repeat_exact"] else " !NONDET"
-                cells.append(f"{t['dec_tps']:.2f} ({t['pf_tps']:.0f} pf, {t['parity']}{rep_flag})")
+                cells.append(f"{t['dec_tps']:.2f} ({t['ms_step']:.1f}ms, AL {t['tok_step']:.2f}, {t['parity']}{rep_flag})")
             lines.append(
-                f"| `{row['label']}` | **{row['geomean_dec']:.2f}** | **{row.get('pi3_geomean', 0.0):.2f}** | "
+                f"| `{row['label']}` | **{row['geomean_dec']:.2f}** | **{row.get('pi3_geomean', 0.0):.2f}** | **{peak_dec:.2f}** | "
                 + " | ".join(cells)
                 + " |"
             )
         lines.append("")
 
     if report.get("verify_logits"):
-        lines.append("## 3. Batched Verify (`M=2..8`) vs Sequential `M=1` FP32 Logit Audit")
+        lines.append("## 4. Batched Verify (`M=2..8`) vs Sequential `M=1` FP32 Logit Audit")
         lines.append("| Batch | `max_abs` | `mean_abs` | Cosine | Argmax Match |")
         lines.append("|---|---:|---:|---:|---|")
         for k, v in report["verify_logits"].items():
@@ -958,7 +1020,7 @@ def render_markdown(report: dict) -> str:
     if report.get("cartridge"):
         c = report["cartridge"]
         lines.extend([
-            "## 4. Wave 21 KV + GDN + DFlash2 Cartridge Swap",
+            "## 5. Wave 21 KV + GDN + DFlash2 Cartridge Swap",
             "| Metric | Result |",
             "|---|---|",
             f"| Saved Tokens | {c['saved_tokens']} |",
@@ -984,10 +1046,12 @@ def main() -> None:
     parser.add_argument("--stock-bin", type=Path, default=None, help="Prebuilt stock `nano` binary for A/B comparison")
     parser.add_argument("--compare-ref", type=str, default=None, help="Git ref (e.g. upstream/main) to build & compare A/B")
     parser.add_argument("--caps", type=str, default="4,6,8", help="Comma-separated DFlash2 verify caps to sweep")
+    parser.add_argument("--context-lengths", type=str, default="1024,4096,8192,16384,32768", help="Comma-separated lengths for 1K->32K scaling sweep")
     parser.add_argument("--repeats", type=int, default=2, help="Measured repeats per workload (after 1 warmup)")
-    parser.add_argument("--context", type=int, default=9216, help="Session/bench context length")
-    parser.add_argument("--quick", action="store_true", help="Fast sanity mode (1 repeat, cap 8, shorter gen, skip 8K)")
+    parser.add_argument("--context", type=int, default=9216, help="Session/bench context length for workload suite")
+    parser.add_argument("--quick", action="store_true", help="Fast sanity mode (1 repeat, cap 8, shorter gen, skip 16K/32K)")
     parser.add_argument("--skip-raw-bench", action="store_true", help="Skip raw `nano bench` length sweep")
+    parser.add_argument("--skip-context-sweep", action="store_true", help="Skip 1K->32K long-context DFlash2 sweep")
     parser.add_argument("--skip-cartridge", action="store_true", help="Skip Wave 21 cartridge swap test")
     parser.add_argument("--no-caffeinate", action="store_true", help="Do not spawn macOS caffeinate during run")
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write REPORT.md and results.json")
@@ -996,8 +1060,10 @@ def main() -> None:
     if args.quick:
         args.repeats = 1
         args.caps = "8"
+        args.context_lengths = "1024,4096"
 
     caps = [int(x.strip()) for x in args.caps.split(",") if x.strip()]
+    ctx_lengths = [int(x.strip()) for x in args.context_lengths.split(",") if x.strip()]
     out_dir = args.out_dir or (Path.cwd() / f"bench-qwen4-{time.strftime('%Y%m%d-%H%M%S')}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1024,7 +1090,7 @@ def main() -> None:
             zig_bin = zig_bin or find_zig(args.zig)
             stock_bin = build_ref_binary(args.compare_ref, zig_bin, out_dir / "nano-stock")
 
-        report: dict = {"hardware": hw, "raw_bench": {}, "workloads": [], "verify_logits": None, "cartridge": None}
+        report: dict = {"hardware": hw, "raw_bench": {}, "context_sweep": [], "workloads": [], "verify_logits": None, "cartridge": None}
 
         # 1. Raw `nano bench` length sweep
         if not args.skip_raw_bench:
@@ -1050,8 +1116,41 @@ def main() -> None:
                     stock_rows.append(row)
                 report["raw_bench"]["stock"] = stock_rows
 
-        # 2. Realistic Pi agentic coding, structured coding & prose workloads
+        # 2. Long-context scaling sweep (1K -> 32K): prefill, base raw M=1, DFlash2 decode, ms/step, AL, parity
         tok = load_tokenizer(args.model)
+        if not args.skip_context_sweep and ctx_lengths:
+            sweep_gen = 128 if args.quick else 256
+            sweep_ctx = max(ctx_lengths) + sweep_gen + 256
+            sweep_prompts = build_context_sweep_prompts(tok, ctx_lengths, sweep_gen)
+            print("[context-sweep]", {k: (len(v[0]), v[1]) for k, v in sweep_prompts.items()}, f"ctx={sweep_ctx}", flush=True)
+
+            print("[context-sweep] fork_raw ...", flush=True)
+            f_ctx_raw, f_ctx_toks = run_workload_suite(
+                "fork_raw", fork_bin, args.model, None, args.knobs, True, sweep_prompts, None, None, sweep_ctx, args.repeats, None
+            )
+            report["context_sweep"].append(f_ctx_raw)
+            if args.draft is not None:
+                top_cap = max(caps)
+                print(f"[context-sweep] fork_dflash_v{top_cap} ...", flush=True)
+                f_ctx_df, _ = run_workload_suite(
+                    f"fork_dflash_v{top_cap}", fork_bin, args.model, args.draft, args.knobs, True, sweep_prompts, top_cap, True, sweep_ctx, args.repeats, f_ctx_toks
+                )
+                report["context_sweep"].append(f_ctx_df)
+            if stock_bin is not None:
+                stock_knobs = Path("qwen4")
+                print("[context-sweep] stock_raw ...", flush=True)
+                s_ctx_raw, s_ctx_toks = run_workload_suite(
+                    "stock_raw", stock_bin, args.model, None, stock_knobs, False, sweep_prompts, None, None, sweep_ctx, args.repeats, None
+                )
+                report["context_sweep"].append(s_ctx_raw)
+                if args.draft is not None:
+                    print("[context-sweep] stock_dflash ...", flush=True)
+                    s_ctx_df, _ = run_workload_suite(
+                        "stock_dflash", stock_bin, args.model, args.draft, stock_knobs, False, sweep_prompts, None, None, sweep_ctx, args.repeats, s_ctx_toks
+                    )
+                    report["context_sweep"].append(s_ctx_df)
+
+        # 3. Realistic Pi agentic coding, live LRU Python, structured coding & prose workloads
         workloads = build_workloads(tok, quick=args.quick)
         print("[workloads]", {k: (len(v[0]), v[1]) for k, v in workloads.items()}, flush=True)
 
