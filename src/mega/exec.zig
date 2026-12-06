@@ -244,6 +244,11 @@ pub const Engine = struct {
     force_barrier: bool = false,
     moe_group_ready: ?struct { out_state: ir.StateId, off: u32, stride: u32, row0: u32, rows: u32, top_k: u32, experts: u32, gu_ntiles: u32, dn_ntiles: u32, b4_regmma_tgs: u32 = 0, bucket4: bool = false, wide: bool = false } = null,
     moe_down_deferred: ?struct { out_state: ir.StateId, out_off: u32, out_stride: u32, row0: u32, rows: u32, top_k: u32, width: u32 } = null,
+    m1_sh_down_defer: ?struct { linear: @FieldType(ir.Op, "linear"), sh_scalar: ir.View, combine_out: ?ir.View } = null,
+    m1_sh_glu_defer: ?struct { g_w: ir.WeightId, u_w: ir.WeightId, out: ir.View } = null,
+    m1_sh_already_combined: bool = false,
+    m1_skip_shared_gate_add: bool = false,
+    m1_skip_gdn_norm_gate: bool = false,
     moe_defer_reduce: bool = false,
     position: u32 = 0,
     failed: bool = false,
@@ -1934,6 +1939,18 @@ pub const Engine = struct {
         self.moe_prefill64_active = false;
         self.moe_down_deferred = null;
         self.moe_defer_reduce = false;
+        self.m1_sh_down_defer = null;
+        self.m1_sh_glu_defer = null;
+        self.m1_sh_already_combined = false;
+        self.m1_skip_shared_gate_add = false;
+        self.m1_skip_gdn_norm_gate = false;
+        defer {
+            self.m1_sh_down_defer = null;
+            self.m1_sh_glu_defer = null;
+            self.m1_sh_already_combined = false;
+            self.m1_skip_shared_gate_add = false;
+            self.m1_skip_gdn_norm_gate = false;
+        }
         const early_on = (T <= 8 and trace == null and self.tap == null and self.knobs.concurrent_scratch);
         const early_at: u64 = 24;
         const early2_at: u64 = 120;
@@ -2037,7 +2054,47 @@ pub const Engine = struct {
                         }
                         defer self.expert_bf16_out = false;
                         defer self.moe_defer_reduce = false;
-                        try self.encode(op_val, row0, T - row0);
+                        var m1_deferred_sh = false;
+                        if (trace == null and self.tap == null and T == 1 and row0 == 0 and self.m1_sh_down_defer == null and
+                            op_val == .linear and step_i + 2 < self.steps.len and self.steps[step_i + 1] == .op)
+                        {
+                            const l_sh = op_val.linear;
+                            const next_op = self.program.ops[self.steps[step_i + 1].op];
+                            if (next_op == .mlx_expert_down and !l_sh.input_bf16 and l_sh.x.width == 512 and l_sh.out.width % 4 == 0 and
+                                q4Fast(self.bound[l_sh.w], 512))
+                            {
+                                const shw = self.bound[l_sh.w];
+                                const qsh = shw.quant.?;
+                                const e_dn = next_op.mlx_expert_down;
+                                const dnw = self.bound[e_dn.down_w];
+                                const sh_x_ok = self.words(l_sh.x).off % 4 == 0 and self.words(e_dn.x).off % 4 == 0;
+                                if (sh_x_ok and qsh.group_size == 64 and qsh.scale_dtype == 2 and qsh.bias_dtype == 2 and
+                                    e_dn.x.width / e_dn.top_k == 512 and e_dn.out.width == l_sh.out.width and dnw.quant != null and
+                                    dnw.quant.?.bits == 4 and dnw.quant.?.group_size == 64 and dnw.quant.?.scale_dtype == 2 and dnw.quant.?.bias_dtype == 2)
+                                {
+                                    const step2 = self.steps[step_i + 2];
+                                    if (step2 == .shared_combine_norm or step2 == .shared_gate_add) {
+                                        const k2 = if (step2 == .shared_combine_norm) step2.shared_combine_norm else step2.shared_gate_add;
+                                        const m0 = self.program.ops[k2].binary;
+                                        const a1 = self.program.ops[k2 + 1].binary;
+                                        const other2 = if (a1.b.state == m0.out.state and a1.b.col == m0.out.col and a1.b.width == m0.out.width) a1.a else a1.b;
+                                        if (m0.kind == .mul and m0.a_act == .identity and m0.b_act == .sigmoid and a1.kind == .add and
+                                            m0.a.state == l_sh.out.state and m0.a.col == l_sh.out.col and m0.a.width == l_sh.out.width and
+                                            other2.state == e_dn.out.state and other2.col == e_dn.out.col and other2.width == e_dn.out.width)
+                                        {
+                                            self.m1_sh_down_defer = .{
+                                                .linear = l_sh,
+                                                .sh_scalar = m0.b,
+                                                .combine_out = if (step2 == .shared_gate_add) a1.out else null,
+                                            };
+                                            self.force_barrier = true;
+                                            m1_deferred_sh = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!m1_deferred_sh) try self.encode(op_val, row0, T - row0);
                         if (self.moe_group_ready) |gr| {
                             if (op_val != .route_topk_softmax and op_val != .mlx_expert_gate_up and !(op_val == .linear and op_val.linear.out.state != gr.out_state)) {
                                 self.moe_group_ready = null;
@@ -2049,7 +2106,121 @@ pub const Engine = struct {
                         if (!keep_group) self.moe_group_ready = null;
                         self.expert_routes = null;
                         self.expert_up_bf16 = null;
-                        try encodeFused(self, step, row0, T - row0);
+                        var m1_deferred_glu = false;
+                        if (step == .gdn_norm_gate and self.m1_skip_gdn_norm_gate) {
+                            self.m1_skip_gdn_norm_gate = false;
+                            self.force_barrier = true;
+                            m1_deferred_glu = true;
+                        } else if (trace == null and self.tap == null and T == 1 and row0 == 0 and
+                            step == .gdn_conv_delta and step_i + 1 < self.steps.len and self.steps[step_i + 1] == .gdn_norm_gate)
+                        {
+                            const gi = step.gdn_conv_delta;
+                            const ngi = self.steps[step_i + 1].gdn_norm_gate;
+                            const st = self.program.ops[gi].store;
+                            const cv = self.program.ops[gi + 1].conv;
+                            const g = self.program.ops[gi + 3].gated_delta_net;
+                            const nrm = self.program.ops[ngi].rmsnorm;
+                            const bin = self.program.ops[ngi + 1].binary;
+                            const cw = self.bound[cv.weight];
+                            const a_log = self.bound[g.a_log];
+                            const dt_bias = self.bound[g.dt_bias];
+                            const nw = self.bound[nrm.weight.?];
+                            const xv = self.words(st.src);
+                            const av = self.words(g.a);
+                            const bv = self.words(g.b);
+                            const zv = self.words(bin.b);
+                            const ov = self.words(bin.out);
+                            const ring_cap = self.program.states[cv.src].capacity(self.batch, self.context);
+                            if (cv.taps == 4 and g.k_head_dim == 128 and g.v_head_dim == 128 and
+                                g.v_heads % g.k_heads == 0 and ring_cap >= 4 and
+                                2 * g.k_heads * 128 + g.v_heads * 128 == st.src.width and
+                                nrm.x.state == g.out.state and self.words(nrm.x).off == self.words(g.out).off and nrm.x.width == g.out.width and
+                                xv.off % 4 == 0 and zv.off % 4 == 0 and ov.off % 4 == 0 and
+                                cw.quant == null and cw.tensor.dtype.isFloat() and
+                                a_log.quant == null and a_log.tensor.dtype.isFloat() and
+                                dt_bias.quant == null and dt_bias.tensor.dtype.isFloat() and
+                                nw.quant == null and nw.tensor.dtype.isFloat())
+                            {
+                                var mx: gpu.ParamsX = .{ .p = .{ .rows = 1, .row0 = row0, .pos = self.position }, .count = 2 };
+                                mx.p.w = a_log.tensor.offset;
+                                mx.p.dtype = @backingInt(a_log.tensor.dtype);
+                                mx.p.s = dt_bias.tensor.offset;
+                                mx.p.sdtype = @backingInt(dt_bias.tensor.dtype);
+                                mx.p.x = xv.off;
+                                mx.p.xs = xv.stride;
+                                mx.p.y = av.off;
+                                mx.p.ys = av.stride;
+                                mx.p.z = bv.off;
+                                mx.p.zs = bv.stride;
+                                mx.p.every = ov.off;
+                                mx.p.pad_k = ov.stride;
+                                mx.p.kv_heads = g.k_heads;
+                                mx.p.heads = g.v_heads;
+                                mx.p.m = g.v_head_dim;
+                                mx.p.eps = g.eps;
+                                mx.p.capacity = ring_cap;
+                                mx.p.act_b = @backingInt(bin.b_act);
+                                mx.mat[0].w = cw.tensor.offset;
+                                mx.mat[0].sdtype = @backingInt(cw.tensor.dtype);
+                                mx.mat[0].m = st.src.width;
+                                mx.mat[0].y = zv.off;
+                                mx.mat[0].ys = zv.stride;
+                                mx.mat[1].w = nw.tensor.offset;
+                                mx.mat[1].sdtype = @backingInt(nw.tensor.dtype);
+                                mx.mat[1].m = @bitCast(nrm.eps);
+                                try gpu.dispatch(self.ctx, "mk_m1_gdn_conv_delta_norm_gate_r1", &.{
+                                    a_log.buffer, dt_bias.buffer, self.caches[cv.src].?, cw.buffer, nw.buffer, self.caches[g.state].?, self.arena,
+                                }, &mx, @as(usize, g.v_heads) * 512, 512);
+                                self.m1_skip_gdn_norm_gate = true;
+                                m1_deferred_glu = true;
+                            }
+                        }
+                        if (!m1_deferred_glu and trace == null and self.tap == null and T == 1 and row0 == 0 and self.m1_sh_glu_defer == null and
+                            step == .glu and step_i + 1 < self.steps.len and self.steps[step_i + 1] == .op)
+                        {
+                            const gi = step.glu;
+                            const l0 = self.program.ops[gi].linear;
+                            const l1 = self.program.ops[gi + 1].linear;
+                            const b = self.program.ops[gi + 2].binary;
+                            const next_op = self.program.ops[self.steps[step_i + 1].op];
+                            if (next_op == .mlx_expert_gate_up and !l0.input_bf16 and !l1.input_bf16 and
+                                b.kind == .mul and b.a_act == .silu and b.b_act == .identity and
+                                l0.x.width == 2048 and l0.out.width % 8 == 0)
+                            {
+                                const egu = next_op.mlx_expert_gate_up;
+                                const inter_gu = egu.out.width / egu.top_k;
+                                if (egu.x.state == l0.x.state and egu.x.col == l0.x.col and egu.x.width == l0.x.width and
+                                    inter_gu == l0.out.width and self.words(l0.x).off % 4 == 0)
+                                {
+                                    const shg = self.bound[l0.w];
+                                    const shu = self.bound[l1.w];
+                                    const mgw = self.bound[egu.gate_w];
+                                    const muw = self.bound[egu.up_w];
+                                    if (shg.quant != null and shu.quant != null and mgw.quant != null and muw.quant != null) {
+                                        const qsg = shg.quant.?; const qsu = shu.quant.?;
+                                        const qmg = mgw.quant.?; const qmu = muw.quant.?;
+                                        if (qsg.bits == 4 and qsg.group_size == 64 and qsg.scale_dtype == 2 and qsg.bias_dtype == 2 and
+                                            qsu.bits == 4 and qsu.group_size == 64 and qsu.scale_dtype == 2 and qsu.bias_dtype == 2 and
+                                            qmg.bits == 4 and qmg.group_size == 64 and qmg.scale_dtype == 2 and qmg.bias_dtype == 2 and
+                                            qmu.bits == 4 and qmu.group_size == 64 and qmu.scale_dtype == 2 and qmu.bias_dtype == 2 and
+                                            @intFromPtr(qsg.scales.handle) == @intFromPtr(shg.buffer.handle) and
+                                            @intFromPtr(qsg.biases.handle) == @intFromPtr(shg.buffer.handle) and
+                                            @intFromPtr(qsu.scales.handle) == @intFromPtr(shu.buffer.handle) and
+                                            @intFromPtr(qsu.biases.handle) == @intFromPtr(shu.buffer.handle) and
+                                            @intFromPtr(qmg.scales.handle) == @intFromPtr(mgw.buffer.handle) and
+                                            @intFromPtr(qmg.biases.handle) == @intFromPtr(mgw.buffer.handle) and
+                                            @intFromPtr(qmu.scales.handle) == @intFromPtr(muw.buffer.handle) and
+                                            @intFromPtr(qmu.biases.handle) == @intFromPtr(muw.buffer.handle))
+                                        {
+                                            self.m1_sh_glu_defer = .{ .g_w = l0.w, .u_w = l1.w, .out = b.out };
+                                            self.force_barrier = true;
+                                            m1_deferred_glu = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!m1_deferred_glu) try encodeFused(self, step, row0, T - row0);
                         if (self.moe_down_deferred != null) try self.flushDeferredMoeReduce();
                         if (!keep_group) self.moe_group_ready = null;
                     },
@@ -2913,7 +3084,9 @@ pub const Engine = struct {
                     } else if (p.n >= 512 and p.n % 512 == 0 and p.m <= 512) {
                         try gpu.dispatch(self.ctx, "mk_q4_g64_verify_sk4_fast", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
                     } else if (p.n == 512 and p.m > 512) {
-                        if (stream_q4 and rows <= 4) {
+                        if (stream_q4 and al16 and p.m % 4 == 0) {
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_q4_k512_v8_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 64, 64);
+                        } else if (stream_q4 and rows <= 4) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_stream_k512_r4_al16" else "mk_q4_g64_fp32_stream_k512_r4";
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                         } else {
@@ -2924,7 +3097,9 @@ pub const Engine = struct {
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                         }
                     } else if (p.n >= 2048 and p.n % 512 == 0 and p.m > 512 and p.m <= 2048) {
-                        if (stream_q4 and rows == 4 and p.n % 512 == 0) {
+                        if (stream_q4 and al16 and rows >= 4 and rows <= 8 and p.n % 256 == 0) {
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_8s_nt1_k256_h2_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 63) / 64) * 256, 256);
+                        } else if (stream_q4 and rows >= 4 and rows <= 8 and p.n % 512 == 0) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_regmma_sk8_nt1_k64_al16" else "mk_q4_g64_fp32_regmma_sk8_nt1_k64";
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
                         } else if (stream_q4 and (rows == 2 or rows == 3) and p.n % 1024 == 0) {
@@ -2946,7 +3121,9 @@ pub const Engine = struct {
                             "mk_q4_g64_fp32_mma_intg_sk4_bn8";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                     } else if (p.n % 64 == 0 and p.m >= 32768) {
-                        if (stream_q4 and p.n % 128 == 0) {
+                        if (stream_q4 and al16 and p.n % 128 == 0) {
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_4s_nt4_k128_db_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 127) / 128) * 128, 128);
+                        } else if (stream_q4 and p.n % 128 == 0) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_regmma_4s_nt2_k128_db_al16" else "mk_q4_g64_fp32_regmma_4s_nt2_k128_db";
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 63) / 64) * 128, 128);
                         } else if (fast_q4 and p.n % 128 == 0) {
@@ -3065,6 +3242,31 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, mmKernel("mk_mm_q4", self.knobs), &.{ qb[0], qb[1], qb[2], self.arena, self.prep.? }, &p, simds * 32, self.knobs.mm_group);
                     self.prepWritten(l.out);
                 } else if (q4Fast(w, p.n)) {
+                    if (rows == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and
+                        (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.x % 4 == 0 and
+                        ((p.n == 2048 and p.m >= 16) or p.n == 4096 or p.n == 512))
+                    {
+                        if (p.n == 2048 and p.m > 32768) {
+                            const threads = ((@as(usize, p.m) + 7) / 8) * 32;
+                            const al16 = (p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0);
+                            const kn: [:0]const u8 = if (al16) "mk_m1_linear_q4_k2048_r8_al16" else "mk_m1_linear_q4_k2048_r8";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        } else if (p.n == 2048) {
+                            const threads = ((@as(usize, p.m) + 3) / 4) * 32;
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_q4_k2048_r4", &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        } else if (p.n == 4096 and p.m % 8 == 0) {
+                            const threads = (@as(usize, p.m) / 8) * 32;
+                            const al16 = (p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0);
+                            const kn: [:0]const u8 = if (al16) "mk_m1_linear_q4_k4096_r8_al16" else "mk_m1_linear_q4_k4096_r8";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 64));
+                        } else if (p.n == 4096) {
+                            const threads = ((@as(usize, p.m) + 3) / 4) * 32;
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_q4_k4096_r4", &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        } else {
+                            const threads = ((@as(usize, p.m) + 1) / 2) * 32;
+                            try gpu.dispatch(self.ctx, "mk_m1_linear_q4_k512_r2", &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        }
+                    } else {
                     const R = if (rows == 1) self.knobs.decode_rows else self.knobs.prefill_rows;
                     const TT = if (rows == 1) self.knobs.decode_tokens else self.knobs.prefill_tokens;
                     if (self.knobs.decode_q4_static and rows == 1 and TT == 1 and R == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and p.x % 4 == 0 and p.xs % 4 == 0) {
@@ -3099,6 +3301,7 @@ pub const Engine = struct {
                             else => tileKernel("mk_linear_q4", R, TT),
                         } else tileKernel("mk_linear_q4", R, TT);
                         try gpu.dispatch(self.ctx, kernel, &.{ qb[0], qb[1], qb[2], self.arena }, &p, simds * 32, self.knobs.linear_group);
+                    }
                     }
                 } else if (self.knobs.bf16_prefill_matrix and rows >= 16 and l.input_bf16 and
                     w.tensor.dtype == .bf16 and w.quant == null and p.m >= @as(u32, if (self.knobs.bf16_matrix_small) 64 else 512) and p.m % 64 == 0 and
@@ -3201,7 +3404,9 @@ pub const Engine = struct {
                 {
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
                     p.flags |= rows8PadFlag(self, l.x, row0, l.input_bf16);
-                    if (rows == 1 and p.m <= 512 and p.n >= 512) {
+                    if (rows == 1 and p.m <= 512 and p.n >= 512 and p.n % 256 == 0 and p.w % 16 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
+                        try gpu.dispatch(self.ctx, "mk_m1_bf16_decode_r1_nb", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 1) / 2) * 64, 64);
+                    } else if (rows == 1 and p.m <= 512 and p.n >= 512) {
                         try gpu.dispatch(self.ctx, "mk_bf16_decode_r1_sk2", &.{ w.buffer, self.arena }, &p, @as(usize, p.m) * 64, 64);
                     } else if (rows >= 2 and rows <= 8 and p.m <= 512 and p.n >= 512 and p.n % 512 == 0) {
                         const al16_w = p.w % 16 == 0;
@@ -3730,9 +3935,12 @@ pub const Engine = struct {
                             tapes[g.state][curr_idx].?,
                         }, &p, total_threads, @min(total_threads, 128));
                     }
+                } else if (rows == 1 and g.k_head_dim == 128 and g.v_head_dim % 4 == 0 and p.x % 4 == 0) {
+                    const gdn_threads = @as(usize, g.v_heads) * (g.v_head_dim / 4) * 32;
+                    try gpu.dispatch(self.ctx, "mk_m1_gdn_decode_d128_r4", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, gdn_threads, @min(gdn_threads, 64));
                 } else if (rows >= 16 and g.k_head_dim == 128 and g.v_head_dim == 128 and p.x % 4 == 0 and p.xs % 4 == 0) {
-                    const prefill_tgs = @as(usize, g.v_heads) * (g.v_head_dim / 16);
-                    try gpu.dispatch(self.ctx, "mk_gated_delta_net_prefill_c8_4dv", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, prefill_tgs * 128, 128);
+                    const prefill_tgs = @as(usize, g.v_heads) * (g.v_head_dim / 32);
+                    try gpu.dispatch(self.ctx, "mk_m1_gdn_prefill_c8_8s_4dv", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, prefill_tgs * 256, 256);
                 } else {
                     try gpu.dispatch(self.ctx, "mk_gated_delta_net", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, total_threads, @min(total_threads, 128));
                 }
@@ -3930,8 +4138,7 @@ pub const Engine = struct {
                 if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and r.experts <= 256 and r.top_k <= 16 and
                     @as(usize, rows) * r.top_k <= 128 and self.moe_group_buf != null and self.moe_inter > 0 and self.moe_hidden > 0 and self.tap == null)
                 {
-                    const use_sk2 = self.moe_hidden == 2048;
-                    const gu_ntiles = if (use_sk2) self.moe_inter else (self.moe_inter + 3) / 4;
+                    const gu_ntiles = (self.moe_inter + 3) / 4;
                     const dn_ntiles = (self.moe_hidden + 7) / 8;
                     const b4_regmma_tgs = (self.moe_inter + 31) / 32;
                     p.pad_r = gu_ntiles;
@@ -3992,7 +4199,7 @@ pub const Engine = struct {
                 self.moe_prefill64_active = false;
                 if (wide_stream_ok) {
                     const gb = self.moe_group_buf.?;
-                    const gu_ntiles = inter;
+                    const gu_ntiles = (inter + 3) / 4;
                     const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                     const b4_regmma_tgs = (inter + 31) / 32;
                     self.ctx.nano_dispatch_flags = null;
@@ -4003,10 +4210,10 @@ pub const Engine = struct {
                     const moe_al16 = gw.tensor.offset % 16 == 0 and uw.tensor.offset % 16 == 0 and
                         qg.scale_offset % 2 == 0 and qg.bias_offset % 2 == 0 and qu.scale_offset % 2 == 0 and qu.bias_offset % 2 == 0 and
                         e.x.width % 32 == 0;
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &bufs, &xp, gb, 0, 64);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &bufs, &xp, gb, 0, 32);
                     self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &bufs, &xp, gb, 12, 64);
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &bufs, &xp, gb, 24, 64);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &bufs, &xp, gb, 12, 128);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &bufs, &xp, gb, 24, 128);
                     try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_wb4_regmma_fp32", &bufs, &xp, gb, 112, 128);
                     self.ctx.nano_dispatch_flags = null;
                     self.force_barrier = true;
@@ -4025,10 +4232,7 @@ pub const Engine = struct {
                         const can_sorted = self.moe_down_tmp != null and ov.off % 4 == 0 and ov.stride == e.out.width and e.out.width % 4 == 0 and
                             self.moe_down_tmp.?.floats().len >= n_pairs * e.x.width;
                         const can_sorted64 = can_sorted and same_g_buf and same_u_buf and rows >= 512 and
-                            (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and e.x.width % 64 == 0 and
-                            gw.tensor.offset % 16 == 0 and uw.tensor.offset % 16 == 0 and
-                            qg.scale_offset % 2 == 0 and qg.bias_offset % 2 == 0 and
-                            qu.scale_offset % 2 == 0 and qu.bias_offset % 2 == 0;
+                            (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and e.x.width % 64 == 0;
                         if (can_sorted64) {
                             try gpu.dispatch(self.ctx, "mk_mlx_moe_group_prefill64", &.{ self.arena, gb }, &gp, 256, 256);
                             const x_sorted = self.moe_down_tmp.?;
@@ -4120,7 +4324,7 @@ pub const Engine = struct {
                     const gb = self.moe_group_buf.?;
                     const round_in = (xp.p.flags & gpu.flag_round_bf16) != 0;
                     if (!round_in) {
-                        const gu_ntiles = inter;
+                        const gu_ntiles = (inter + 3) / 4;
                         const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                         const b4_regmma_tgs = (inter + 31) / 32;
                         const saved_flags = self.ctx.nano_dispatch_flags;
@@ -4141,11 +4345,11 @@ pub const Engine = struct {
                         const moe_al16 = gw.tensor.offset % 16 == 0 and uw.tensor.offset % 16 == 0 and
                             qg.scale_offset % 2 == 0 and qg.bias_offset % 2 == 0 and qu.scale_offset % 2 == 0 and qu.bias_offset % 2 == 0 and
                             e.x.width % 32 == 0;
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &xp, gb, 0, 64);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &xp, gb, 0, 32);
                         self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &xp, gb, 12, 64);
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &xp, gb, 24, 64);
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &bufs, &xp, gb, 36, 64);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &xp, gb, 12, 128);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &xp, gb, 24, 128);
+                        try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_b4_regmma_fp32", &bufs, &xp, gb, 112, 128);
                         self.ctx.nano_dispatch_flags = null;
                     } else {
                         const gu_ntiles = (inter + 3) / 4;
@@ -4165,7 +4369,22 @@ pub const Engine = struct {
                     }
                 } else {
                     self.moe_group_ready = null;
-                    if (fast_ok and rows == 1) {
+                    if (fast_ok and rows == 1 and inter % 8 == 0 and (xp.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
+                        if (self.m1_sh_glu_defer) |gdef| {
+                            self.m1_sh_glu_defer = null;
+                            self.ctx.nano_dispatch_flags = null;
+                            const shgw = self.bound[gdef.g_w];
+                            const shuw = self.bound[gdef.u_w];
+                            xp.mat[2] = mat(self, shgw, gdef.out);
+                            xp.mat[3] = mat(self, shuw, gdef.out);
+                            const simds = (@as(usize, e.top_k) + 1) * (inter / 8);
+                            try gpu.dispatch(self.ctx, "mk_m1_moe_gate_up_shared_2p_r8_hx", &.{ gw.buffer, uw.buffer, shgw.buffer, shuw.buffer, self.arena }, &xp, simds * 32, @min(simds * 32, 64));
+                            self.force_barrier = true;
+                        } else {
+                            const simds = @as(usize, e.top_k) * (inter / 8);
+                            try gpu.dispatch(self.ctx, "mk_m1_moe_gate_up_2p_r8_hx", &.{ gw.buffer, qg.scales, qg.biases, uw.buffer, qu.scales, qu.biases, self.arena }, &xp, simds * 32, @min(simds * 32, 64));
+                        }
+                    } else if (fast_ok and rows == 1) {
                         const r_tiles = (inter + 1) / 2;
                         const simds = @as(usize, rows) * e.top_k * r_tiles;
                         try gpu.dispatch(self.ctx, "mk_mlx_moe_gate_up_q4_fast_r2", &.{ gw.buffer, qg.scales, qg.biases, uw.buffer, qu.scales, qu.biases, self.arena }, &xp, simds * 32, @min(simds * 32, 128));
@@ -4247,12 +4466,11 @@ pub const Engine = struct {
                     p.pad_k = self.moe_max_tiles;
                     if (self.knobs.q4_verify_mma and rows >= 24) {
                         const use_sorted = xv.stride == e.x.width and self.moe_down_tmp.?.floats().len >= n_pairs * e.out.width;
-                        if (use_sorted64 and use_sorted and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and
-                            k_dim % 64 == 0 and dw.tensor.offset % 16 == 0 and qd.scale_offset % 2 == 0 and qd.bias_offset % 2 == 0)
+                        if (use_sorted64 and use_sorted and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and k_dim % 64 == 0)
                         {
                             const dispatch_tiles = @min(n_pairs, n_pairs / 64 + e.experts);
                             const n_tiles32 = (e.out.width + 31) / 32;
-                            try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 64, 64);
+                            try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 128, 128);
                         } else {
                             const dispatch_tiles = @min(n_pairs, n_pairs / 32 + e.experts);
                             if (use_sorted) {
@@ -4301,9 +4519,9 @@ pub const Engine = struct {
                             (@as(usize, e.out.width) * (k_dim / 2)) % 16 == 0;
                         try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b1_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b1_fp32", &bufs, &p, gb, 48, 64);
                         self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs, &p, gb, 60, 64);
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs, &p, gb, 72, 64);
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs, &p, gb, 84, 64);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs, &p, gb, 60, 128);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs, &p, gb, 72, 128);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs, &p, gb, 84, 128);
                         self.ctx.nano_dispatch_flags = null;
                     } else {
                         const dn_ntiles = (e.out.width + 7) / 8;
@@ -4326,6 +4544,35 @@ pub const Engine = struct {
                         const red_threads = @as(usize, rows) * (e.out.width / 4);
                         try gpu.dispatch(self.ctx, "mk_mlx_moe_reduce_slots", &.{ self.moe_down_tmp.?, self.arena }, &p, red_threads, @min(red_threads, 256));
                         self.force_barrier = true;
+                    }
+                } else if (fast_ok and rows == 1 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
+                    const use_r8 = (e.out.width % 8 == 0);
+                    const threads = if (use_r8) (@as(usize, e.out.width) / 8) * 32 else ((@as(usize, e.out.width) + 3) / 4) * 32;
+                    const tg_dn: usize = if (use_r8) @min(threads, 64) else @min(threads, 128);
+                    if (self.m1_sh_down_defer) |def| {
+                        self.m1_sh_down_defer = null;
+                        self.ctx.nano_dispatch_flags = null;
+                        var mx: gpu.ParamsX = .{ .p = p, .count = 2 };
+                        if (def.combine_out) |cout| {
+                            const cv = self.words(cout);
+                            mx.p.y = cv.off;
+                            mx.p.ys = cv.stride;
+                            self.m1_skip_shared_gate_add = true;
+                        } else {
+                            self.m1_sh_already_combined = true;
+                        }
+                        const shw = self.bound[def.linear.w];
+                        const qsh = shw.quant.?;
+                        const shx = self.words(def.linear.x);
+                        const shg = self.words(def.sh_scalar);
+                        mx.mat[0] = .{ .w = shw.tensor.offset, .s = qsh.scale_offset, .b = qsh.bias_offset, .m = def.linear.out.width, .y = shx.off, .ys = shx.stride, .sdtype = qsh.scale_dtype, .bdtype = qsh.bias_dtype };
+                        mx.mat[1] = .{ .y = shg.off, .ys = shg.stride };
+                        const shb = Engine.quantBuffers(shw);
+                        const kdn: [:0]const u8 = if (use_r8) "mk_m1_moe_down_shared_nb_r8" else "mk_m1_moe_down_shared_nb_r4";
+                        try gpu.dispatch(self.ctx, kdn, &.{ dw.buffer, qd.scales, qd.biases, shb[0], shb[1], shb[2], self.arena }, &mx, threads, tg_dn);
+                    } else {
+                        const kdn: [:0]const u8 = if (use_r8) "mk_m1_moe_down_nb_r8" else "mk_m1_moe_down_nb_r4";
+                        try gpu.dispatch(self.ctx, kdn, &.{ dw.buffer, qd.scales, qd.biases, self.arena }, &p, threads, tg_dn);
                     }
                 } else if (fast_ok) {
                     const f_tiles = (e.out.width + 3) / 4;
@@ -5295,8 +5542,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 verifyQ4MmaWeight(sw, l.x.width) and l.x.width % 1024 == 0 and r.experts <= 256 and r.top_k <= 16 and
                 @as(usize, rows) * r.top_k <= 128 and self.moe_group_buf != null and self.moe_inter > 0 and self.moe_hidden > 0 and self.tap == null)
             {
-                const use_sk2 = l.x.width == 2048;
-                const gu_ntiles = if (use_sk2) self.moe_inter else (self.moe_inter + 3) / 4;
+                const gu_ntiles = (self.moe_inter + 3) / 4;
                 const dn_ntiles = (self.moe_hidden + 7) / 8;
                 var mx: gpu.ParamsX = .{ .p = p, .count = 1 };
                 mx.p.x = rlv.off;
@@ -5319,6 +5565,30 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 const qb = Engine.quantBuffers(sw);
                 try gpu.dispatch(self.ctx, "mk_qwen4_sh_scalar_route_tasks_b4", &.{ qb[0], qb[1], qb[2], self.arena, self.moe_group_buf.? }, &mx, 256, 256);
                 self.moe_group_ready = .{ .out_state = r.out.state, .off = rov.off, .stride = rov.stride, .row0 = row0, .rows = rows, .top_k = r.top_k, .experts = r.experts, .gu_ntiles = gu_ntiles, .dn_ntiles = dn_ntiles, .b4_regmma_tgs = b4_regmma_tgs, .bucket4 = true };
+                self.x2Written(l.out);
+                self.prepWritten(l.out);
+            } else if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(sw, l.x.width) and
+                sw.quant.?.scale_dtype == 2 and sw.quant.?.bias_dtype == 2 and
+                l.x.width >= 1024 and l.x.width % 1024 == 0 and l.out.width == 1 and
+                r.experts <= 256 and r.top_k > 0 and r.top_k <= 32 and lx.off % 4 == 0 and
+                (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
+            {
+                self.moe_group_ready = null;
+                var mx: gpu.ParamsX = .{ .p = p, .count = 1 };
+                mx.p.x = rlv.off;
+                mx.p.xs = rlv.stride;
+                mx.p.y = rov.off;
+                mx.p.ys = rov.stride;
+                mx.p.z = lx.off;
+                mx.p.zs = lx.stride;
+                mx.p.every = lo.off;
+                mx.p.pad_k = lo.stride;
+                mx.p.n = r.experts;
+                mx.p.m = r.top_k;
+                mx.p.dim = l.x.width;
+                mx.mat[0] = mat(self, sw, l.out);
+                const qb = Engine.quantBuffers(sw);
+                try gpu.dispatch(self.ctx, "mk_m1_sh_scalar_route_r1", &.{ qb[0], qb[1], qb[2], self.arena }, &mx, 64, 64);
                 self.x2Written(l.out);
                 self.prepWritten(l.out);
             } else {
@@ -5464,7 +5734,15 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                         }
                         if (rows == 2 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 1024 == 0) {
                             try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_multi_stream_r2", &.{ w0.buffer, self.arena }, &x, stream_tiles * 128, 128);
-                        } else if ((rows == 3 or rows == 4) and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                            var m1_t64: usize = 0;
+                            for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
+                            try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_8s_nt1_k256_h2_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 256, 256);
+                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 128 == 0) {
+                            var m1_t64: usize = 0;
+                            for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
+                            try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_4s_nt2_k128_db_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 128, 128);
+                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
                             const kname: [:0]const u8 = if (all_al16) "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64_al16" else "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64";
                             try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
                         } else if (all_bf16_sb and (x.p.flags & gpu.flag_rows8_pad) != 0 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
@@ -5516,8 +5794,27 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     x.mat[k] = mat(self, self.bound[l.w], l.out);
                     simds += ((@as(usize, l.out.width) + tile.r - 1) / tile.r) * tiles_t;
                 }
-                const kernel = if (staticFastR1Q4(self, &x)) "mk_multi_q4_fast_r1_2048" else if (staticFusedQ4(self, &x)) "mk_multi_q4_static_2048" else tileKernel("mk_multi_q4", tile.r, tile.t);
-                try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+                var all_bf16 = (rows == 1 and x.p.n == 2048 and x.p.group == 64 and x.p.x % 4 == 0 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0);
+                var all_m4 = true;
+                var all_al16 = true;
+                var m1_simds: usize = 0;
+                if (all_bf16) {
+                    for (0..m.count) |k| {
+                        if (x.mat[k].sdtype != 2 or x.mat[k].bdtype != 2) all_bf16 = false;
+                        const w_m = ops[m.first + k].linear.out.width;
+                        if (w_m % 4 != 0) all_m4 = false;
+                        if (x.mat[k].w % 16 != 0 or x.mat[k].s % 2 != 0 or x.mat[k].b % 2 != 0) all_al16 = false;
+                        m1_simds += (@as(usize, w_m) + 3) / 4;
+                    }
+                }
+                if (all_bf16) {
+                    const threads = m1_simds * 32;
+                    const kname: [:0]const u8 = if (all_m4 and all_al16) "mk_m1_multi_q4_k2048_r4_al16" else if (all_m4) "mk_m1_multi_q4_k2048_r4_nb" else "mk_m1_multi_q4_k2048_r4";
+                    try gpu.dispatch(self.ctx, kname, &.{ self.bound[l0.w].buffer, self.arena }, &x, threads, @min(threads, 64));
+                } else {
+                    const kernel = if (staticFastR1Q4(self, &x)) "mk_multi_q4_fast_r1_2048" else if (staticFusedQ4(self, &x)) "mk_multi_q4_static_2048" else tileKernel("mk_multi_q4", tile.r, tile.t);
+                    try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+                }
             }
         },
         .glu => |i| {
@@ -5549,11 +5846,14 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     if (stream_glu and x.p.n == 2048 and l0.out.width <= 1024) {
                         const glu_al16 = x.mat[0].w % 16 == 0 and x.mat[0].s % 2 == 0 and x.mat[0].b % 2 == 0 and
                             x.mat[1].w % 16 == 0 and x.mat[1].s % 2 == 0 and x.mat[1].b % 2 == 0;
-                        const k: [:0]const u8 = if (rows <= 4)
-                            (if (glu_al16) "mk_q4_g64_fp32_glu_stream_sk2_r4_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r4")
-                        else
-                            (if (glu_al16) "mk_q4_g64_fp32_glu_stream_sk2_r8_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r8");
-                        try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
+                        if (glu_al16) {
+                            const k: [:0]const u8 = if (rows <= 4) "mk_m1_glu_q4_k2048_v4_al16" else "mk_m1_glu_q4_k2048_v8_al16";
+                            const threads = @as(usize, l0.out.width) * 32;
+                            try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, threads, @min(threads, 64));
+                        } else {
+                            const k: [:0]const u8 = if (rows <= 4) "mk_q4_g64_fp32_glu_stream_sk2_r4" else "mk_q4_g64_fp32_glu_stream_sk2_r8";
+                            try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
+                        }
                     } else {
                         const fast_glu = x.p.n % 1024 == 0 and (x.p.flags & gpu.flag_rows8_pad) != 0 and stream_glu;
                         const k = if (fast_glu) "mk_q4_g64_fp32_mma_glu_intg_sk8_bn8_u4_fast" else "mk_q4_g64_fp32_mma_glu_intg_sk8_bn8";
@@ -5660,10 +5960,18 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 self.prepWritten(b.out);
                 return;
             }
-            const tile = linearTile(self, rows);
-            const simds = ((@as(usize, l0.out.width) + tile.r - 1) / tile.r) * ((@as(usize, rows) + tile.t - 1) / tile.t);
-            const kernel = if (staticFastR1Q4(self, &x)) "mk_glu_q4_fast_r1_2048" else if (staticFusedQ4(self, &x)) "mk_glu_q4_static_2048" else tileKernel("mk_glu_q4", tile.r, tile.t);
-            try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+            if (rows == 1 and x.p.n == 2048 and x.p.group == 64 and x.p.x % 4 == 0 and
+                x.mat[0].sdtype == 2 and x.mat[0].bdtype == 2 and x.mat[1].sdtype == 2 and x.mat[1].bdtype == 2 and
+                (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
+            {
+                const threads = @as(usize, l0.out.width) * 32;
+                try gpu.dispatch(self.ctx, "mk_m1_glu_q4_k2048_r1", &.{ self.bound[l0.w].buffer, self.arena }, &x, threads, @min(threads, 128));
+            } else {
+                const tile = linearTile(self, rows);
+                const simds = ((@as(usize, l0.out.width) + tile.r - 1) / tile.r) * ((@as(usize, rows) + tile.t - 1) / tile.t);
+                const kernel = if (staticFastR1Q4(self, &x)) "mk_glu_q4_fast_r1_2048" else if (staticFusedQ4(self, &x)) "mk_glu_q4_static_2048" else tileKernel("mk_glu_q4", tile.r, tile.t);
+                try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+            }
         },
         .norms => |i| {
             const n1 = ops[i].rmsnorm;
@@ -5731,6 +6039,10 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             try gpu.dispatch(self.ctx, "mk_gated_conv", &.{ self.caches[cv.src].?, w.buffer, self.arena }, &p, p.n, 64);
         },
         .shared_gate_add => |i| {
+            if (self.m1_skip_shared_gate_add) {
+                self.m1_skip_shared_gate_add = false;
+                return;
+            }
             const m0 = ops[i].binary;
             const a1 = ops[i + 1].binary;
             const other = if (a1.b.state == m0.out.state and a1.b.col == m0.out.col and a1.b.width == m0.out.width) a1.a else a1.b;
@@ -5776,6 +6088,16 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.heads = h.streams;
             const qb = Engine.quantBuffers(w);
             if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(w, p.n) and p.sdtype == 2 and p.bdtype == 2 and
+                p.n == 8192 and p.m % 4 == 0 and x.off % 4 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
+            {
+                const al16 = (p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0);
+                const kn: [:0]const u8 = if (al16) "mk_m1_hyper_down_gate_r4_s8_al16" else "mk_m1_hyper_down_gate_r4_s8";
+                try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 4) * 256, 256);
+            } else if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(w, p.n) and p.sdtype == 2 and p.bdtype == 2 and
+                p.n == 8192 and x.off % 4 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
+            {
+                try gpu.dispatch(self.ctx, "mk_m1_hyper_down_gate_k8192", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
+            } else if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(w, p.n) and p.sdtype == 2 and p.bdtype == 2 and
                 p.n >= 512 and p.n % 512 == 0 and x.off % 4 == 0 and x.stride % 4 == 0)
             {
                 try gpu.dispatch(self.ctx, "mk_q4_g64_hyper_down_gate_r1", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
@@ -5788,7 +6110,12 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 const stream_q4 = (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.sdtype == 2 and p.bdtype == 2;
                 const al16 = p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0;
                 if (p.n == 8192) {
-                    if (stream_q4 and rows <= 4) {
+                    if (stream_q4 and al16 and rows >= 5 and rows <= 8) {
+                        try gpu.dispatch(self.ctx, "mk_m1_hyper_down_gate_sk8_mma_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
+                    } else if (stream_q4 and al16 and p.m % 2 == 0) {
+                        const k: [:0]const u8 = if (rows <= 4) "mk_m1_hyper_down_gate_v4_al16" else "mk_m1_hyper_down_gate_v8_al16";
+                        try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
+                    } else if (stream_q4 and rows <= 4) {
                         const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_stream_sk16_bn1_r4_al16" else "mk_q4_g64_fp32_stream_sk16_bn1_r4";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 256, 256);
                     } else if (stream_q4 and rows >= 5) {
@@ -5830,9 +6157,17 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.heads = hm.streams;
             const qb = Engine.quantBuffers(w);
             if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(w, p.n) and p.sdtype == 2 and p.bdtype == 2 and
-                hm.streams == 4 and p.n == 256 and x.off % 4 == 0 and x.stride % 4 == 0)
+                hm.streams == 4 and p.n == 256 and p.m % 2 == 0 and x.off % 4 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
             {
-                try gpu.dispatch(self.ctx, "mk_q4_g64_hyper_up_mix_r1", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 3) / 4) * 128, 128);
+                const threads = (@as(usize, p.m) / 2) * 32;
+                const al16 = (p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0);
+                const kn: [:0]const u8 = if (al16) "mk_m1_hyper_up_mix_8l_r2_al16" else "mk_m1_hyper_up_mix_8l_r2";
+                try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+            } else if (rows == 1 and !l.input_bf16 and verifyQ4MmaWeight(w, p.n) and p.sdtype == 2 and p.bdtype == 2 and
+                hm.streams == 4 and p.n == 256 and x.off % 4 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
+            {
+                const threads = ((@as(usize, p.m) + 3) / 4) * 32;
+                try gpu.dispatch(self.ctx, "mk_m1_hyper_up_mix_r4", &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
             } else if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and verifyQ4MmaWeight(w, p.n) and
                 hm.streams == 4 and p.n == 256 and x.off % 4 == 0 and x.stride % 4 == 0)
             {
@@ -5956,7 +6291,10 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 s.off % 4 == 0 and s.stride % 4 == 0 and
                 o.off % 4 == 0 and o.stride % 4 == 0;
             if (align_ok) {
-                if (self.moe_down_deferred) |d| {
+                if (self.m1_sh_already_combined) {
+                    self.m1_sh_already_combined = false;
+                    try gpu.dispatch(self.ctx, "mk_hyper_combine_rmsnorm_vec", &.{ wbuf, self.arena }, &x.p, @as(usize, rows) * x.p.heads * tg, tg);
+                } else if (self.moe_down_deferred) |d| {
                     if (d.out_state == other.state and d.out_off == ov.off and d.out_stride == ov.stride and
                         d.row0 == row0 and d.rows == rows and d.width == n.group and self.moe_down_tmp != null)
                     {

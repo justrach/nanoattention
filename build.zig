@@ -150,7 +150,8 @@ pub fn build(b: *std.Build) void {
     speculative_bench.step.dependOn(&proofs.step);
     b.installArtifact(speculative_bench);
     const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
-    nano.step.dependOn(&proofs.step);
+    const skip_proofs = b.option(bool, "skip-proofs", "Skip Lean proof check") orelse false;
+    if (!skip_proofs) nano.step.dependOn(&proofs.step);
     const install_nano = b.addInstallArtifact(nano, .{});
     b.getInstallStep().dependOn(&install_nano.step);
     b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
