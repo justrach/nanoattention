@@ -98,6 +98,15 @@ Every optimization wave had to clear **four gates** before being committed:
   - Interleaved 4K sessions switched in **`0.30–0.34 s` TTFT** (`41–51 ms` flush, `0.14 s` reload) vs `~6.8 s` cold Wave 20 / `~24.2 s` stock.
   - Brand-new sessions sharing a 2.5K system prompt got an immediate Turn-1 cartridge hit (`reused=2,484`, cutting prefill time in half).
 
+### Wave 22 — 100% Pure-FP32 `M=1..8` Decode/Verify & Eliminating `1024.0f` Cancellation (`dcf9e6c`)
+- **Root-caused M4 Pro `NondeterministicBenchmark` & M1 Max DFlash2 parity drift:**
+  1. 11 target `M=2..8` verify kernels + 3 `M=1`/`M=4` kernels (`mk_m1_moe_gate_up_2p_r8_hx`, `mk_m1_moe_gate_up_shared_2p_r8_hx`, `mk_m1_glu_q4_k2048_v4_al16`) still cast activations/weights to `half`.
+  2. `m1_dot8_f32_raw` accumulated `(1024.0 + nibble) * x` and subtracted `1024.0f * sum(x)` afterward — **catastrophically canceling 10 bits of FP32 mantissa** across all 40 layers (`0.001–0.004` logit drift between `M=1` and `M=2..8`, flipping ~1% of near-tie MoE router boundaries into `0.22–0.52` logit spikes!).
+- **Fix:** Converted all 14 kernels to 100% pure-FP32 (`simdgroup_float8x8`, all `<= 8.0 KB` TG mem / `3 TGs/core`) and subtracted `1024.0h` / `64.0h` *inside* `m1_dot8_f32_raw` before multiplying by `float2 x` (eliminating all 19 post-accumulation `bias_corr` subtractions with zero extra DRAM traffic).
+- **Verified on M1 Max:**
+  - `M=2/4/6/8` vs `M=1` logit error dropped up to **20,894×** (`0.52236 → 0.000025`, `0.22103 → 0.000039`), matching stock FP32 machine epsilon.
+  - **100.0% exact token parity across all 20/20 runs (`2,048/2,048` tokens)** on `pi_game` (`384/384`), `pi_edit` (`512/512`), `pi_dungeon` (`512/512`), `prose` (`384/384`), and `coding_2k` (`256/256`) across `v4`, `v6`, `v8`, and `v8` repeat (`84.5–85.0 tok/s` 5-task geomean, `141.9 tok/s` `coding_2k`, `70.4 tok/s` raw `M=1`).
+
 ---
 
 ## 5. Dead Ends, Failed Experiments & Pitfalls
