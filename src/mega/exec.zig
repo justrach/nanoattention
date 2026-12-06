@@ -3935,8 +3935,8 @@ pub const Engine = struct {
                     const gdn_threads = @as(usize, g.v_heads) * (g.v_head_dim / 4) * 32;
                     try gpu.dispatch(self.ctx, "mk_m1_gdn_decode_d128_r4", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, gdn_threads, @min(gdn_threads, 64));
                 } else if (rows >= 16 and g.k_head_dim == 128 and g.v_head_dim == 128 and p.x % 4 == 0 and p.xs % 4 == 0) {
-                    const prefill_tgs = @as(usize, g.v_heads) * (g.v_head_dim / 16);
-                    try gpu.dispatch(self.ctx, "mk_gated_delta_net_prefill_c8_4dv", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, prefill_tgs * 128, 128);
+                    const prefill_tgs = @as(usize, g.v_heads) * (g.v_head_dim / 32);
+                    try gpu.dispatch(self.ctx, "mk_m1_gdn_prefill_c8_8s_4dv", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, prefill_tgs * 256, 256);
                 } else {
                     try gpu.dispatch(self.ctx, "mk_gated_delta_net", &.{ a_log.buffer, dt_bias.buffer, self.arena, self.caches[g.state].? }, &p, total_threads, @min(total_threads, 128));
                 }
@@ -4228,10 +4228,7 @@ pub const Engine = struct {
                         const can_sorted = self.moe_down_tmp != null and ov.off % 4 == 0 and ov.stride == e.out.width and e.out.width % 4 == 0 and
                             self.moe_down_tmp.?.floats().len >= n_pairs * e.x.width;
                         const can_sorted64 = can_sorted and same_g_buf and same_u_buf and rows >= 512 and
-                            (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and e.x.width % 64 == 0 and
-                            gw.tensor.offset % 16 == 0 and uw.tensor.offset % 16 == 0 and
-                            qg.scale_offset % 2 == 0 and qg.bias_offset % 2 == 0 and
-                            qu.scale_offset % 2 == 0 and qu.bias_offset % 2 == 0;
+                            (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and e.x.width % 64 == 0;
                         if (can_sorted64) {
                             try gpu.dispatch(self.ctx, "mk_mlx_moe_group_prefill64", &.{ self.arena, gb }, &gp, 256, 256);
                             const x_sorted = self.moe_down_tmp.?;
@@ -4465,12 +4462,11 @@ pub const Engine = struct {
                     p.pad_k = self.moe_max_tiles;
                     if (self.knobs.q4_verify_mma and rows >= 24) {
                         const use_sorted = xv.stride == e.x.width and self.moe_down_tmp.?.floats().len >= n_pairs * e.out.width;
-                        if (use_sorted64 and use_sorted and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and
-                            k_dim % 64 == 0 and dw.tensor.offset % 16 == 0 and qd.scale_offset % 2 == 0 and qd.bias_offset % 2 == 0)
+                        if (use_sorted64 and use_sorted and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and k_dim % 64 == 0)
                         {
                             const dispatch_tiles = @min(n_pairs, n_pairs / 64 + e.experts);
                             const n_tiles32 = (e.out.width + 31) / 32;
-                            try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 64, 64);
+                            try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 128, 128);
                         } else {
                             const dispatch_tiles = @min(n_pairs, n_pairs / 32 + e.experts);
                             if (use_sorted) {
