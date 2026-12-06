@@ -5,7 +5,7 @@ This branch (`feat/m1-max-apple7-opt`) adds zero-spill Apple7 Metal kernels, 100
 ## Build
 
 ```bash
-zig build -Doptimize=ReleaseFast -Dskip-proofs=true
+zig build nano -Doptimize=ReleaseFast -Dskip-proofs=true
 ```
 
 This produces `zig-out/bin/nano`.
@@ -46,3 +46,5 @@ python3 tools/qwen4_adapter_stream.py \
 
 - Determinism (`DET_64`, `DET_2048`, `DET_4096`, repeat & concurrent-vs-serial): **`0.00e+00`**.
 - Precision vs clean FP32 reference (`coding_0_512+16`): **`mean_KL = 0.0160`** (`80x` lower than stock FP16 prefill `1.2726`), `pos0_abs = 0.0064`.
+
+See [M1_MAX_APPLE7_ENGINEERING_LOG.md](M1_MAX_APPLE7_ENGINEERING_LOG.md) for the full wave-by-wave engineering log, measurement methodology, dead ends, and pitfalls.
