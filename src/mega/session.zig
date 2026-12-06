@@ -118,7 +118,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .array => |array| array.items,
         else => return error.InvalidTokens,
     };
-    if (items.len == 0) return error.EmptyPrompt;
+    if (items.len == 0 and object.get("kv_out") == null) return error.EmptyPrompt;
     const tokens = try a.alloc(u32, items.len);
     for (items, tokens) |item, *token| token.* = try jsonU32(item);
     var images: []const []const u8 = &.{};
@@ -190,7 +190,45 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     defer arena.deinit();
     const a = arena.allocator();
     const request = try parse(a, line);
-    if (draft != null and request.kv_in != null) return error.DraftWithKvCartridgeUnsupported;
+    // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2 cartridge support.
+    if (request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
+        if (engine.failed) return error.ModelNeedsReset;
+        const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
+        const out_path = request.kv_out.?;
+        _ = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
+        if (draft) |d| {
+            try engine.ctx.finish();
+            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
+            try d.saveCartridge(a, df_path);
+        }
+        const bytes = engine.stateBytes(engine.position);
+        const response: Response = .{
+            .id = request.id,
+            .tokens = &.{},
+            .eos = false,
+            .cache_before = engine.position,
+            .cache_after = engine.position,
+            .prefill_tokens = 0,
+            .decode_forward_tokens = 0,
+            .reused_prefix_tokens = engine.position,
+            .prefill_seconds = 0,
+            .decode_seconds = 0,
+            .kv_allocated_bytes = bytes.allocated,
+            .kv_valid_bytes = bytes.valid,
+            .speculative_batches = 0,
+            .speculative_proposed = 0,
+            .speculative_accepted = 0,
+            .prefill_forwards = 0,
+            .dispatches = 0,
+            .prefill_logits = null,
+            .final_logits = null,
+            .image_token_counts = null,
+        };
+        const json = try std.json.Stringify.valueAlloc(a, response, .{});
+        try io.out(json);
+        try io.out("\n");
+        return;
+    }
 
     var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
@@ -204,6 +242,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
 
     if (request.kv_in) |kv_path| {
         _ = try kv_cartridge.load(engine, a, kv_path);
+        if (draft) |d| {
+            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
+            try d.loadCartridge(a, df_path, engine.position);
+        }
     }
     var check_req = request;
     check_req.tokens = prompt_tokens;
@@ -314,6 +356,11 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     if (request.kv_out) |out_path| {
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
         _ = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
+        if (draft) |d| {
+            try engine.ctx.finish();
+            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
+            try d.saveCartridge(a, df_path);
+        }
     }
     const bytes = engine.stateBytes(engine.position);
     const response: Response = .{

@@ -10,6 +10,11 @@ const io = @import("io.zig");
 const weights = @import("weights");
 const metal = weights.metal;
 
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn close(c_int) c_int;
+extern "c" fn rename([*:0]const u8, [*:0]const u8) c_int;
+extern "c" fn unlink([*:0]const u8) c_int;
+
 pub const SoftcapMode = enum { before_correction, after_correction };
 
 pub const Config = struct {
@@ -897,6 +902,62 @@ pub const Draft = struct {
 
     pub fn reset(self: *Draft) void {
         self.ctx_pos = 0;
+        self.dcut.reset();
+    }
+
+    pub fn saveCartridge(self: *const Draft, a: std.mem.Allocator, path: []const u8) !void {
+        const kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        const ring_words: usize = (@as(usize, self.ring_cap) * kv_dim + 1) / 2;
+        const tmp = try std.fmt.allocPrintSentinel(a, "{s}.tmp", .{path}, 0);
+        const final = try a.dupeSentinel(u8, path, 0);
+        const fd = open(tmp, 0x1 | 0x200 | 0x400, @as(c_uint, 0o644));
+        if (fd < 0) return error.CannotCreateFile;
+        errdefer {
+            _ = close(fd);
+            _ = unlink(tmp);
+        }
+        var hdr: [32]u8 = @splat(0);
+        @memcpy(hdr[0..8], "NANODF01");
+        std.mem.writeInt(u32, hdr[8..12], 1, .little);
+        std.mem.writeInt(u32, hdr[12..16], self.ctx_pos, .little);
+        std.mem.writeInt(u32, hdr[16..20], @intCast(self.layers.len), .little);
+        std.mem.writeInt(u32, hdr[20..24], self.ring_cap, .little);
+        std.mem.writeInt(u32, hdr[24..28], kv_dim, .little);
+        std.mem.writeInt(u32, hdr[28..32], @intCast(ring_words), .little);
+        try io.writeAll(fd, &hdr);
+        for (self.k_rings, self.v_rings) |kr, vr| {
+            try io.writeAll(fd, std.mem.sliceAsBytes(kr.floats()[0..ring_words]));
+            try io.writeAll(fd, std.mem.sliceAsBytes(vr.floats()[0..ring_words]));
+        }
+        if (close(fd) != 0) return error.OutputFailed;
+        if (rename(tmp, final) != 0) return error.CannotRenameFile;
+    }
+
+    pub fn loadCartridge(self: *Draft, a: std.mem.Allocator, path: []const u8, expected_pos: u32) !void {
+        const kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        const ring_words: usize = (@as(usize, self.ring_cap) * kv_dim + 1) / 2;
+        const ring_bytes: usize = ring_words * 4;
+        const map = try metal.Mapping.open(a, path);
+        defer map.deinit();
+        const raw = map.bytes;
+        const expected_len: usize = 32 + self.layers.len * 2 * ring_bytes;
+        if (raw.len != expected_len) return error.TruncatedCartridge;
+        if (!std.mem.eql(u8, raw[0..8], "NANODF01")) return error.InvalidCartridgeMagic;
+        if (std.mem.readInt(u32, raw[8..12], .little) != 1) return error.UnsupportedCartridgeVersion;
+        const ctx_pos = std.mem.readInt(u32, raw[12..16], .little);
+        const n_layers = std.mem.readInt(u32, raw[16..20], .little);
+        const r_cap = std.mem.readInt(u32, raw[20..24], .little);
+        const k_dim = std.mem.readInt(u32, raw[24..28], .little);
+        const r_words = std.mem.readInt(u32, raw[28..32], .little);
+        if (ctx_pos != expected_pos or n_layers != self.layers.len or r_cap != self.ring_cap or k_dim != kv_dim or r_words != ring_words) return error.CartridgeStateMismatch;
+        var off: usize = 32;
+        for (self.k_rings, self.v_rings) |kr, vr| {
+            @memcpy(std.mem.sliceAsBytes(kr.floats()[0..ring_words]), raw[off..][0..ring_bytes]);
+            off += ring_bytes;
+            @memcpy(std.mem.sliceAsBytes(vr.floats()[0..ring_words]), raw[off..][0..ring_bytes]);
+            off += ring_bytes;
+        }
+        self.ctx_pos = ctx_pos;
         self.dcut.reset();
     }
 

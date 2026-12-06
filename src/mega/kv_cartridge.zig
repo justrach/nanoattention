@@ -95,9 +95,10 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
         const rows: u32 = switch (s.kind) {
             .sequence => pos,
             .ring => @min(pos, s.horizon),
+            .recurrent => if (pos > 0) 1 else 0,
             else => unreachable,
         };
-        const first_pos: u32 = pos - rows;
+        const first_pos: u32 = if (s.kind == .recurrent) 0 else pos - rows;
         const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
         try entries.append(a, .{
             .state_id = id,
@@ -168,7 +169,7 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
             const width: usize = e.s.width;
             if (e.rows > cap) return error.CartridgeCapacityExceeded;
             if (dtype == .f32) {
-                if (e.s.kind == .sequence and e.first_pos == 0) {
+                if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
                     const total_floats = @as(usize, e.rows) * width;
                     try io.writeAll(fd, std.mem.sliceAsBytes(floats[0..total_floats]));
                 } else {
@@ -290,7 +291,10 @@ pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadS
         seen[sid] = true;
 
         if (kind_raw != @backingInt(s.kind) or width != s.width or horizon != s.horizon) return error.CartridgeStateMismatch;
-        if (first_pos > pos or @as(u64, first_pos) + rows > pos) return error.InvalidCartridgeRange;
+        if (s.kind == .recurrent) {
+            const exp_rows: u32 = if (pos > 0) 1 else 0;
+            if (first_pos != 0 or rows != exp_rows) return error.InvalidCartridgeRange;
+        } else if (first_pos > pos or @as(u64, first_pos) + rows > pos) return error.InvalidCartridgeRange;
         const cap = s.capacity(engine.batch, engine.context);
         if (rows > cap) return error.CartridgeCapacityExceeded;
         const expected_bytes: u64 = @as(u64, rows) * width * elem_bytes;
@@ -322,7 +326,7 @@ pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadS
         const width: usize = e.s.width;
         const src_bytes = raw[e.data_offset..][0..e.data_bytes];
         if (dtype == .f32) {
-            if (e.s.kind == .sequence and e.first_pos == 0) {
+            if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
                 @memcpy(std.mem.sliceAsBytes(dst[0 .. @as(usize, e.rows) * width]), src_bytes);
             } else {
                 const row_bytes = width * 4;
