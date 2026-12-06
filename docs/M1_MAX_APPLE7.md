@@ -48,3 +48,27 @@ python3 tools/qwen4_adapter_stream.py \
 - Precision vs clean FP32 reference (`coding_0_512+16`): **`mean_KL = 0.0160`** (`80x` lower than stock FP16 prefill `1.2726`), `pos0_abs = 0.0064`.
 
 See [M1_MAX_APPLE7_ENGINEERING_LOG.md](M1_MAX_APPLE7_ENGINEERING_LOG.md) for the full wave-by-wave engineering log, measurement methodology, dead ends, and pitfalls.
+
+## One-Command Benchmark & A/B Verification Suite
+
+To reproduce all benchmarks on any Apple Silicon Mac (M1/M2/M3/M4/M5, including rented or Ultra machines) with zero external prompt fixtures:
+
+```bash
+# Benchmark current checkout (raw 64/2K/4K/8K, Pi agentic coding turns, structured code, prose,
+# DFlash2 v4/v6/v8 exact parity, M=2..8 logit audit, and Wave 21 cartridge swap):
+python3 tools/bench_qwen4_ab.py \
+  --model /path/to/qwen4-35b-a3b-4bit \
+  --draft /path/to/qwen4-35b-a3b-dflash2
+
+# Full apples-to-apples A/B comparison against upstream/main (builds stock in a temp worktree):
+python3 tools/bench_qwen4_ab.py \
+  --model /path/to/qwen4-35b-a3b-4bit \
+  --draft /path/to/qwen4-35b-a3b-dflash2 \
+  --compare-ref upstream/main
+
+# Fast ~3-minute sanity check:
+python3 tools/bench_qwen4_ab.py \
+  --model /path/to/qwen4-35b-a3b-4bit \
+  --draft /path/to/qwen4-35b-a3b-dflash2 \
+  --quick
+```
