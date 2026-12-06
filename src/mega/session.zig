@@ -21,6 +21,7 @@ pub const Request = struct {
     max_tokens: u32 = 128,
     reset: bool = false,
     return_logits: bool = false,
+    stream: bool = false,
     kv_in: ?[]const u8 = null,
     kv_out: ?[]const u8 = null,
     kv_dtype: ?[]const u8 = null,
@@ -108,7 +109,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "kv_in", "kv_out", "kv_dtype" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -138,6 +139,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .max_tokens = if (object.get("max_tokens")) |v| try jsonU32(v) else 128,
         .reset = if (object.get("reset")) |v| try jsonBool(v) else false,
         .return_logits = if (object.get("return_logits")) |v| try jsonBool(v) else false,
+        .stream = if (object.get("stream")) |v| try jsonBool(v) else false,
         .kv_in = if (object.get("kv_in")) |v| try jsonString(v) else null,
         .kv_out = if (object.get("kv_out")) |v| try jsonString(v) else null,
         .kv_dtype = if (object.get("kv_dtype")) |v| try jsonString(v) else null,
@@ -262,10 +264,25 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var spec_batches: usize = 0;
     var spec_proposed: usize = 0;
     var spec_accepted: usize = 0;
+    const StreamEmitter = struct {
+        id: u32,
+        fn onToken(ctx: *anyopaque, tok: u32, is_eos: bool) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var buf: [96]u8 = undefined;
+            const out_line = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"delta\":{d},\"eos\":{s}}}\n", .{
+                self.id,
+                tok,
+                if (is_eos) "true" else "false",
+            });
+            try io.out(out_line);
+        }
+    };
+    var emitter = StreamEmitter{ .id = request.id };
     if (draft) |d| {
         if (request.max_tokens > 0) {
             const first_tok = try engine.next(row);
-            const res = try d.decodeGreedy(engine, first_tok, generated, .{ .stop_on_eos = true, .commit_all = true });
+            const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
+            const res = try d.decodeGreedy(engine, first_tok, generated, .{ .stop_on_eos = true, .commit_all = true, .stream = stream_hook });
             count = res.count;
             eos = res.eos;
             row = res.last_row;
@@ -277,12 +294,14 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     } else {
         while (count < request.max_tokens) {
             const token = try engine.next(row);
+            const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
+            if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
             try engine.forward(&.{token}, 0);
             dispatches += engine.last.dispatches;
             row = 0;
             generated[count] = token;
             count += 1;
-            if (std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null) {
+            if (is_eos) {
                 eos = true;
                 break;
             }

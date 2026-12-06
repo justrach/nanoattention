@@ -959,8 +959,12 @@ pub const Draft = struct {
                 p.group = q.group_size;
                 if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out and n % 128 == 0) {
                     const al16 = w.tensor.offset % 16 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0;
-                    const kname: [:0]const u8 = if (al16) "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db_al16" else "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db";
-                    try gpu.dispatch(first_ctx, kname, &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
+                    if (al16 and rows >= 1 and rows <= 8) {
+                        try gpu.dispatch(first_ctx, "mk_m1_df_linear_regmma_4s_nt4_k128_db_al16", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 127) / 128) * 128, 128);
+                    } else {
+                        const kname: [:0]const u8 = if (al16) "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db_al16" else "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db";
+                        try gpu.dispatch(first_ctx, kname, &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
+                    }
                 } else if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out) {
                     try gpu.dispatch(first_ctx, "df_mlx_q4_g64_half_mma_4s_bn64_bk64_fast", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
                 } else {
