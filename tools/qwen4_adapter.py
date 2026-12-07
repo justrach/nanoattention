@@ -720,6 +720,7 @@ class Qwen4Backend(base.Backend):
                     and isinstance(rec.get("signature"), dict)
                     and isinstance(rec.get("raw"), str)
                     and isinstance(rec.get("thinking_prefilled"), bool)
+                    and (rec.get("close_suffix") is None or isinstance(rec.get("close_suffix"), str))
                 ):
                     loaded.append(rec)
             self.records = loaded
@@ -860,25 +861,27 @@ class Qwen4Backend(base.Backend):
             tok_ids = record.get("token_ids")
             if tok_ids is None:
                 tok_ids = list(self.tokenizer.encode(record["raw"], add_special_tokens=False))
-            splices[index] = (tok_ids, record["thinking_prefilled"])
+            splices[index] = (tok_ids, record["thinking_prefilled"], record.get("close_suffix", ""))
 
         text = self.tokenizer.apply_chat_template(
             rendered, tokenize=False, tools=tools, add_generation_prompt=True, reasoning_effort=effort
         )
         located = []
-        for index, (tok_ids, thinking_prefilled) in splices.items():
+        for index, (tok_ids, thinking_prefilled, close_suffix) in splices.items():
             wrapper = WRAPPER.format(SENTINEL.format(index))
             if text.count(wrapper) != 1:
                 raise AdapterError("recorded model turn did not render as expected", 500)
-            located.append((text.index(wrapper), wrapper, tok_ids, thinking_prefilled))
+            located.append((text.index(wrapper), wrapper, tok_ids, thinking_prefilled, close_suffix))
         located.sort(key=lambda item: item[0])
 
         ids = []
         cursor = 0
-        for pos, wrapper, tok_ids, thinking_prefilled in located:
+        for pos, wrapper, tok_ids, thinking_prefilled, close_suffix in located:
             open_prefix = "<|im_start|>assistant\n<think>" if thinking_prefilled else "<|im_start|>assistant\n<think></think>"
             ids.extend(self.tokenizer.encode(text[cursor:pos] + open_prefix, add_special_tokens=False))
             ids.extend(tok_ids)
+            if close_suffix:
+                ids.extend(self.tokenizer.encode(close_suffix, add_special_tokens=False))
             cursor = pos + len(wrapper) - 1
         if cursor < len(text):
             ids.extend(self.tokenizer.encode(text[cursor:], add_special_tokens=False))
@@ -1127,13 +1130,19 @@ class Qwen4Backend(base.Backend):
         normalized = base.normalize_messages(
             plan["reordered_messages"] + [message, dict(role="user", content="")]
         )[-2]
+        close_suffix = None
         if response["eos"] and not stopped_by_seq and raw.endswith(IM_END):
+            close_suffix = ""
+        elif not response["eos"] and not stopped_by_seq and generated and not parsed["tool_calls"]:
+            close_suffix = (THINK_CLOSE + IM_END) if (plan["thinking_prefilled"] and THINK_CLOSE not in raw) else IM_END
+        if close_suffix is not None:
             self.records.append(dict(
                 index=len(plan["reordered_messages"]),
                 prefix=base.fingerprint(plan["reordered_messages"]),
                 signature=base.assistant_signature(normalized),
                 raw=raw,
                 token_ids=list(generated),
+                close_suffix=close_suffix,
                 reasoning=parsed["reasoning_content"],
                 effort=plan["effort"],
                 thinking_prefilled=plan["thinking_prefilled"],

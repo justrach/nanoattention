@@ -692,7 +692,7 @@ kernel void df_multi_bf16_mma_m8n8_coal_sk4(
     const uint rows = min(p.rows, 8u);
     const bool round_out = (p.flags & MK_ROUND_OUT) != 0u;
     constant MKMat &mt = x.mat[which];
-    mk_bf16_mma_m8n8_intg_splitk_core<4u>(
+    mk_bf16_mma_m8n8_intg_splitk_core<4u, true>(
         src, p.x, p.xs, p.row0, rows, round_out,
         weights, mt.w, dst, mt.y, mt.ys,
         p.n, mt.m, local_tile * 8u, simd, lane, a_tg, b_tg, red);
@@ -4103,10 +4103,10 @@ inline void df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_impl(
     C[1][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     C[1][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    uint buf = 0u;
     for (uint k0 = 0u; k0 < p.n; k0 += 128u) {
-        threadgroup half *cur_As0 = As + buf * 2048u;
-        threadgroup half *cur_As1 = cur_As0 + 1024u;
+        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup half *cur_As0 = As;
+        threadgroup half *cur_As1 = As + 1024u;
         mk_fill_as_k128<half>(x_base, p.xs, rows0, k0, tid, 128u, cur_As0);
         if (rows1 > 0u) {
             mk_fill_as_k128<half>(x_base1, p.xs, rows1, k0, tid, 128u, cur_As1);
@@ -4145,7 +4145,6 @@ inline void df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_impl(
                 }
             }
         }
-        buf ^= 1u;
     }
 
     if (tile_col0 >= p.m) return;
@@ -4167,7 +4166,7 @@ kernel void df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db(
     device float *dst [[buffer(4)]], constant MK &p [[buffer(8)]],
     uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    alignas(16) threadgroup half As[4096u];
+    alignas(16) threadgroup half As[2048u];
     df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_impl<false>(src, wb, sb, bb, dst, p, tgid, simd, lane, As);
 }
 
@@ -4177,18 +4176,18 @@ kernel void df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_al16(
     device float *dst [[buffer(4)]], constant MK &p [[buffer(8)]],
     uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    alignas(16) threadgroup half As[4096u];
+    alignas(16) threadgroup half As[2048u];
     df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_impl<true>(src, wb, sb, bb, dst, p, tgid, simd, lane, As);
 }
 
-// High-TG-count (BN=32 -> 7760 TGs) zero-spill 8 KB draft lm_head for rows=9..16.
+// High-TG-count (BN=32 -> 7760 TGs) zero-spill 4 KB draft lm_head for rows=9..16.
 kernel void df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16(
     device const float *src [[buffer(0)]], device const uchar *wb [[buffer(1)]],
     device const uchar *sb [[buffer(2)]], device const uchar *bb [[buffer(3)]],
     device float *dst [[buffer(4)]], constant MK &p [[buffer(8)]],
     uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    alignas(16) threadgroup half As[4096u];
+    alignas(16) threadgroup half As[2048u];
     const uint tile_col0 = (tgid * 4u + simd) * 8u;
     const uint rows = min(p.rows, 16u);
     const uint rows0 = min(rows, 8u);
@@ -4207,13 +4206,11 @@ kernel void df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16(
     simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    uint buf = 0u;
     for (uint k0 = 0u; k0 < p.n; k0 += 128u) {
-        threadgroup half *cur_As0 = As + buf * 2048u;
-        threadgroup half *cur_As1 = cur_As0 + 1024u;
-        mk_fill_as_k128<half>(x_base, p.xs, rows0, k0, tid, 128u, cur_As0);
+        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        mk_fill_as_k128<half>(x_base, p.xs, rows0, k0, tid, 128u, As);
         if (rows1 > 0u) {
-            mk_fill_as_k128<half>(x_base1, p.xs, rows1, k0, tid, 128u, cur_As1);
+            mk_fill_as_k128<half>(x_base1, p.xs, rows1, k0, tid, 128u, As + 1024u);
         }
         const ulong g_off = ulong((k0 >> 6u) + (c >> 1u));
         const ulong kb = ulong((k0 >> 1u) + c * 16u);
@@ -4225,9 +4222,9 @@ kernel void df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16(
         #pragma unroll
         for (uint j = 0u; j < 16u; ++j) {
             simdgroup_half8x8 Xm0, Xm1, Wm;
-            simdgroup_load(Xm0, cur_As0 + j * 64u, 8u, ulong2(0), false);
+            simdgroup_load(Xm0, As + j * 64u, 8u, ulong2(0), false);
             if (rows1 > 0u) {
-                simdgroup_load(Xm1, cur_As1 + j * 64u, 8u, ulong2(0), false);
+                simdgroup_load(Xm1, As + 1024u + j * 64u, 8u, ulong2(0), false);
             }
             const uint byte_v = (wv[j >> 2u] >> ((j & 3u) * 8u)) & 0xffu;
             Wm.thread_elements()[0] = fma(half(byte_v & 0xfu), sc, bi);
@@ -4237,7 +4234,6 @@ kernel void df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16(
                 simdgroup_multiply_accumulate(C1, Wm, Xm1, C1);
             }
         }
-        buf ^= 1u;
     }
 
     const uint col = tile_col0 + fr;

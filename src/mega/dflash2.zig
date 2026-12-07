@@ -201,7 +201,7 @@ pub const DecodeResult = struct {
 pub const DCutState = struct {
     pub const default_verify_ratios = [_]f64{
         0.680, 0.705, 0.760, 0.815, 0.885, 0.936, 0.975, 1.000,
-        1.045, 1.085, 1.125, 1.165, 1.205, 1.245, 1.285, 1.325,
+        1.287, 1.332, 1.358, 1.376, 1.404, 1.434, 1.467, 1.498,
     };
     initialized: bool = false,
     draft_ms: f64 = 2.4,
@@ -210,7 +210,7 @@ pub const DCutState = struct {
 
     fn initVerifyMs() [16]f64 {
         var v: [16]f64 = undefined;
-        const base_8: f64 = 17.5;
+        const base_8: f64 = 18.875;
         for (0..16) |i| {
             const ratio = if (i < default_verify_ratios.len) default_verify_ratios[i] else (1.0 + 0.08 * @as(f64, @floatFromInt(i + 1 - default_verify_ratios.len)));
             v[i] = base_8 * ratio;
@@ -301,27 +301,37 @@ pub const DCutState = struct {
 };
 
 pub const HistoryMatcher = struct {
-    const table_buckets: usize = 16384;
-    const bucket_mask: u32 = table_buckets - 1;
-    const bucket_slots: usize = 4;
+    const table3_buckets: usize = 16384;
+    const bucket3_mask: u32 = table3_buckets - 1;
+    const table3_slots: usize = 4;
+
+    const table4_buckets: usize = 65536;
+    const bucket4_mask: u32 = table4_buckets - 1;
+    const table4_slots: usize = 8;
 
     tokens: std.ArrayList(u32) = .empty,
-    table: *[table_buckets][bucket_slots]u32,
+    table3: *[table3_buckets][table3_slots]u32,
+    table4: *[table4_buckets][table4_slots]u32,
 
     pub fn init(gpa: std.mem.Allocator) !HistoryMatcher {
-        const table = try gpa.create([table_buckets][bucket_slots]u32);
-        @memset(std.mem.asBytes(table), 0);
-        return .{ .table = table };
+        const table3 = try gpa.create([table3_buckets][table3_slots]u32);
+        errdefer gpa.destroy(table3);
+        const table4 = try gpa.create([table4_buckets][table4_slots]u32);
+        @memset(std.mem.asBytes(table3), 0);
+        @memset(std.mem.asBytes(table4), 0);
+        return .{ .table3 = table3, .table4 = table4 };
     }
 
     pub fn deinit(self: *HistoryMatcher, gpa: std.mem.Allocator) void {
         self.tokens.deinit(gpa);
-        gpa.destroy(self.table);
+        gpa.destroy(self.table3);
+        gpa.destroy(self.table4);
     }
 
     pub fn clear(self: *HistoryMatcher) void {
         self.tokens.clearRetainingCapacity();
-        @memset(std.mem.asBytes(self.table), 0);
+        @memset(std.mem.asBytes(self.table3), 0);
+        @memset(std.mem.asBytes(self.table4), 0);
     }
 
     fn hash4(a: u32, b: u32, c: u32, d: u32) u32 {
@@ -329,7 +339,7 @@ pub const HistoryMatcher = struct {
         h = (h ^ b) *% 0x85ebca77;
         h = (h ^ c) *% 0xc2b2ae3d;
         h = (h ^ d) *% 0x27d4eb2f;
-        return (h ^ (h >> 16)) & bucket_mask;
+        return (h ^ (h >> 16)) & bucket4_mask;
     }
 
     fn hash3(a: u32, b: u32, c: u32) u32 {
@@ -337,14 +347,15 @@ pub const HistoryMatcher = struct {
         h = (h ^ a) *% 0x9e3779b1;
         h = (h ^ b) *% 0x85ebca77;
         h = (h ^ c) *% 0xc2b2ae3d;
-        return (h ^ (h >> 16)) & bucket_mask;
+        return (h ^ (h >> 16)) & bucket3_mask;
     }
 
-    fn insertSlot(bucket: *[bucket_slots]u32, pos1: u32) void {
+    fn insertSlot(comptime N: usize, bucket: *[N]u32, pos1: u32) void {
         if (bucket[0] == pos1) return;
-        bucket[3] = bucket[2];
-        bucket[2] = bucket[1];
-        bucket[1] = bucket[0];
+        var i: usize = N - 1;
+        while (i > 0) : (i -= 1) {
+            bucket[i] = bucket[i - 1];
+        }
         bucket[0] = pos1;
     }
 
@@ -353,10 +364,10 @@ pub const HistoryMatcher = struct {
         const tok = toks[idx];
         const pos1: u32 = @intCast(idx + 1);
         if (idx >= 2) {
-            insertSlot(&self.table[hash3(toks[idx - 2], toks[idx - 1], tok)], pos1);
+            insertSlot(table3_slots, &self.table3[hash3(toks[idx - 2], toks[idx - 1], tok)], pos1);
         }
         if (idx >= 3) {
-            insertSlot(&self.table[hash4(toks[idx - 3], toks[idx - 2], toks[idx - 1], tok)], pos1);
+            insertSlot(table4_slots, &self.table4[hash4(toks[idx - 3], toks[idx - 2], toks[idx - 1], tok)], pos1);
         }
     }
 
@@ -378,7 +389,8 @@ pub const HistoryMatcher = struct {
     pub fn truncate(self: *HistoryMatcher, new_len: usize) void {
         if (new_len >= self.tokens.items.len) return;
         self.tokens.items.len = new_len;
-        @memset(std.mem.asBytes(self.table), 0);
+        @memset(std.mem.asBytes(self.table3), 0);
+        @memset(std.mem.asBytes(self.table4), 0);
         for (0..new_len) |idx| self.indexAt(idx);
     }
 
@@ -387,7 +399,7 @@ pub const HistoryMatcher = struct {
         const toks = self.tokens.items;
         const len = toks.len;
         if (len >= 3) {
-            const b4 = self.table[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+            const b4 = self.table4[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
             for (b4) |pos1| {
                 if (pos1 == 0) continue;
                 const idx: usize = pos1 - 1;
@@ -405,7 +417,7 @@ pub const HistoryMatcher = struct {
             }
         }
         if (allow_3gram and len >= 2) {
-            const b3 = self.table[hash3(toks[len - 2], toks[len - 1], anchor)];
+            const b3 = self.table3[hash3(toks[len - 2], toks[len - 1], anchor)];
             for (b3) |pos1| {
                 if (pos1 == 0) continue;
                 const idx: usize = pos1 - 1;
@@ -423,6 +435,50 @@ pub const HistoryMatcher = struct {
             }
         }
         return 0;
+    }
+
+    pub fn matchDraftVerified(
+        self: *const HistoryMatcher,
+        anchor: u32,
+        draft: []const u32,
+        min_agree: u32,
+        min_copy: u32,
+        out: []u32,
+    ) u32 {
+        if (out.len < min_copy or min_copy < 2 or draft.len < min_agree or min_agree < 1) return 0;
+        const toks = self.tokens.items;
+        const len = toks.len;
+        if (len < 3) return 0;
+        const b4 = self.table4[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+        var best_agree: u32 = 0;
+        var best_len: usize = 0;
+        var best_idx: usize = 0;
+        for (b4) |pos1| {
+            if (pos1 == 0) continue;
+            const idx: usize = pos1 - 1;
+            if (idx >= 3 and idx + 1 < len and
+                toks[idx] == anchor and toks[idx - 1] == toks[len - 1] and
+                toks[idx - 2] == toks[len - 2] and toks[idx - 3] == toks[len - 3])
+            {
+                const cand_len = @min(out.len, 1 + (len - (idx + 1)));
+                if (cand_len < min_copy) continue;
+                var agree: u32 = 0;
+                while (agree < draft.len and 1 + @as(usize, agree) < cand_len and
+                    toks[idx + 1 + agree] == draft[agree])
+                {
+                    agree += 1;
+                }
+                if (agree >= min_agree and (agree > best_agree or (agree == best_agree and cand_len > best_len))) {
+                    best_agree = agree;
+                    best_len = cand_len;
+                    best_idx = idx;
+                }
+            }
+        }
+        if (best_agree < min_agree) return 0;
+        out[0] = anchor;
+        @memcpy(out[1..best_len], toks[best_idx + 1 .. best_idx + best_len]);
+        return @intCast(best_len);
     }
 
     pub fn match(self: *const HistoryMatcher, anchor: u32, min_copy: u32, out: []u32) u32 {
@@ -2207,24 +2263,26 @@ pub const Draft = struct {
                 if (copy_cooldown > 0) {
                     copy_cooldown -= 1;
                 } else if (prefetched) {
-                    // Draft-verified escalation: only override a free pipelined DFlash2 draft
-                    // when a 4-gram history match agrees with DFlash2's first 2 predicted tokens.
-                    if (propose_size >= 3 and copy_cap >= 6) {
-                        const copy_len = self.history.matchNgram(anchor, 6, false, copy_cand[0..copy_cap]);
-                        if (copy_len >= 6 and copy_cand[1] == block[1] and copy_cand[2] == block[2]) {
-                            @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
-                            verify_size = copy_len;
-                            used_copy = true;
-                            prefetched = false;
+                    // Draft-verified escalation: override a free pipelined DFlash2 draft only when
+                    // DCut selects the full draft block and history agrees across all drafted tokens.
+                    if (propose_size >= 6 and copy_cap >= 12) {
+                        const dcut_horizon_ok = !self.dcut_enabled or
+                            self.dcut.selectVerifyLen(conf_buf[0 .. propose_size - 1], propose_size, self.dcut_r_min) == propose_size;
+                        if (dcut_horizon_ok) {
+                            const min_agree: u32 = propose_size - 1; // 7/7 for M=8
+                            const copy_len = self.history.matchDraftVerified(anchor, block[1..propose_size], min_agree, 12, copy_cand[0..copy_cap]);
+                            if (copy_len >= 12) {
+                                @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
+                                verify_size = copy_len;
+                                used_copy = true;
+                                prefetched = false;
+                            }
                         }
                     }
-                } else {
-                    // Not prefetched (start of decode or continuing a copy streak):
-                    // Start in fast M<=8 regime until a copy step proves a streak (acc >= 5), then escalate to 16.
-                    const cur_cap: u32 = if (copy_streak >= 1) copy_cap else @min(@as(u32, 8), copy_cap);
+                } else if (copy_streak >= 1) {
                     const min_copy: u32 = 4;
-                    if (cur_cap >= min_copy) {
-                        const copy_len = self.history.matchNgram(anchor, min_copy, false, copy_cand[0..cur_cap]);
+                    if (copy_cap >= min_copy) {
+                        const copy_len = self.history.matchNgram(anchor, min_copy, false, copy_cand[0..copy_cap]);
                         if (copy_len >= min_copy) {
                             @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
                             verify_size = copy_len;
@@ -2588,4 +2646,55 @@ test "dflash2 HistoryMatcher" {
 
     hm.clear();
     try testing.expectEqual(@as(u32, 0), hm.match(40, 3, &out));
+}
+
+test "dflash2 HistoryMatcher matchDraftVerified" {
+    const testing = std.testing;
+    var hm = try HistoryMatcher.init(testing.allocator);
+    defer hm.deinit(testing.allocator);
+
+    // Older 4-gram [10,20,30,40] agrees on 5 tokens [501..505]; newer 4-gram [10,20,30,40] agrees on only 2 tokens [501,502,999...].
+    try hm.appendSlice(testing.allocator, &.{
+        10, 20, 30, 40, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510,
+        90,
+        10, 20, 30, 40, 501, 502, 999, 998, 997, 996, 995, 994, 993, 992,
+        10, 20, 30,
+    });
+
+    var out: [16]u32 = @splat(0);
+    const draft = [_]u32{ 501, 502, 503, 504, 505, 888, 887 };
+
+    // Must skip newer slot (agree=2) and pick older slot agreeing on 5 tokens.
+    const got = hm.matchDraftVerified(40, &draft, 4, 10, &out);
+    try testing.expectEqual(@as(u32, 16), got);
+    try testing.expectEqualSlices(u32, &.{ 40, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 90, 10, 20, 30, 40 }, out[0..got]);
+
+    // Returns 0 when no slot meets min_agree.
+    const short_draft = [_]u32{ 501, 502, 777, 776, 775 };
+    try testing.expectEqual(@as(u32, 0), hm.matchDraftVerified(40, &short_draft, 4, 10, &out));
+
+    // Returns 0 when candidate continuation is shorter than min_copy.
+    var small_hm = try HistoryMatcher.init(testing.allocator);
+    defer small_hm.deinit(testing.allocator);
+    try small_hm.appendSlice(testing.allocator, &.{ 10, 20, 30, 40, 501, 502, 503, 504, 505, 10, 20, 30 });
+    try testing.expectEqual(@as(u32, 0), small_hm.matchDraftVerified(40, &draft, 4, 10, &out));
+}
+
+test "dflash2 DCutState calibrated ratios and M=9 boundary" {
+    const testing = std.testing;
+    const ratios = DCutState.default_verify_ratios;
+    for (1..ratios.len) |i| {
+        try testing.expect(ratios[i] > ratios[i - 1]);
+    }
+    try testing.expectEqual(@as(f64, 1.000), ratios[7]);
+    // M=9 crosses the 8-row verify kernel boundary (~29% jump on M3 Ultra).
+    try testing.expect(ratios[8] - ratios[7] > 0.25);
+
+    var dc: DCutState = .{};
+    // High cumulative survival across all 16 tokens prefers full block 16 (even across the M=9 jump).
+    const high_confs: [15]f32 = @splat(0.99);
+    try testing.expectEqual(@as(u32, 16), dc.selectVerifyLen(&high_confs, 16, 1));
+    // Moderate tail confidence (~0.80 per step after index 7) stops at M=8 instead of crossing into M=9..16.
+    const edge_confs = [_]f32{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80 };
+    try testing.expect(dc.selectVerifyLen(&edge_confs, 16, 1) <= 8);
 }

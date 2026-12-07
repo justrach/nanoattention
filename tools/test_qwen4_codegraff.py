@@ -553,6 +553,57 @@ class Qwen4AdapterTests(unittest.TestCase):
         self.assertEqual(backend.failures, 0)
         self.assertFalse(backend.needs_reset)
 
+    def test_length_truncated_reasoning_trailing_newline_reuses_prefix(self):
+        class TrimmingTokenizer(Qwen4CharTokenizer):
+            def apply_chat_template(self, messages, tokenize, add_generation_prompt, tools, reasoning_effort="low"):
+                assert tokenize is False
+                parts = ["<|im_start|>system\neffort={}|tools={}<|im_end|>\n".format(reasoning_effort, len(tools or []))]
+                for m in messages:
+                    role = m["role"]
+                    if role == "assistant":
+                        r = (m.get("reasoning_content") or "").strip()
+                        c = (m.get("content") or "").strip()
+                        parts.append("<|im_start|>assistant\n<think>{}</think>{}<|im_end|>\n".format(r, c))
+                    elif role == "tool":
+                        parts.append("<|im_start|>tool\n{}\n<|im_end|>\n".format(m.get("content", "")))
+                    else:
+                        parts.append("<|im_start|>{}\n{}<|im_end|>\n".format(role, m.get("content", "")))
+                if add_generation_prompt:
+                    parts.append("<|im_start|>assistant\n<think>")
+                    if reasoning_effort == "off":
+                        parts.append("</think>")
+                return "".join(parts)
+
+        tok = TrimmingTokenizer()
+        FakeQwen4Worker.instances = []
+        reply1 = tok.encode("plan step 1\n")  # no EOS -> length truncation inside <think> ending in '\n'
+        reply2 = tok.encode("</think>done<|im_end|>") + [3]
+        FakeQwen4Worker.replies = [reply1, reply2]
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [3], 1 << 20, 256, 10,
+            worker_factory=FakeQwen4Worker, reasoning_effort="low", warm_tokens=0,
+        )
+        m1 = [{"role": "user", "content": "step1"}]
+        res1 = backend.complete({"model": "qwen4", "messages": m1, "reasoning_effort": "low", "max_tokens": len(reply1)})
+        self.assertEqual(res1["choices"][0]["finish_reason"], "length")
+        msg1 = res1["choices"][0]["message"]
+        self.assertEqual(msg1["reasoning_content"], "plan step 1\n")
+
+        w = FakeQwen4Worker.instances[0]
+        turn1_prompt_len = len(w.requests[0]["tokens"])
+
+        m2 = m1 + [
+            {"role": "assistant", "content": msg1.get("content") or "", "reasoning_content": msg1["reasoning_content"]},
+            {"role": "user", "content": "step2"},
+        ]
+        res2 = backend.complete({"model": "qwen4", "messages": m2, "reasoning_effort": "low", "max_tokens": 64})
+        self.assertEqual(res2["nanoattention"]["cache_reset"], False)
+        self.assertEqual(res2["nanoattention"]["reused_prefix_tokens"], turn1_prompt_len + len(reply1))
+        self.assertEqual(backend.worker_starts, 1)
+        self.assertEqual(res2["choices"][0]["message"]["content"], "done")
+        close_toks = tok.encode("</think><|im_end|>")
+        self.assertEqual(w.requests[1]["tokens"][:len(close_toks)], close_toks)
+
 
 if __name__ == "__main__":
     unittest.main()

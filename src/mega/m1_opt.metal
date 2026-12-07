@@ -1945,7 +1945,7 @@ kernel void mk_m1_hyper_down_gate_sk8_mma_al16(
                 my_As[((j_loc + 1u) * 8u + k_lo) * 8u + r] = v.z;
                 my_As[((j_loc + 1u) * 8u + k_hi) * 8u + r] = v.w;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             const uint w = wv[sub];
             _Pragma("clang loop unroll(full)")
             for (uint jl = 0u; jl < 4u; ++jl) {
@@ -1956,9 +1956,10 @@ kernel void mk_m1_hyper_down_gate_sk8_mma_al16(
                 Wm.thread_elements()[1] = fma(float(byte_v >> 4u), sc, bi);
                 simdgroup_multiply_accumulate(C, Wm, Xm, C);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float *rp = As + simd * 64u;
     rp[fr * 8u + fc + 0u] = C.thread_elements()[0];
     rp[fr * 8u + fc + 1u] = C.thread_elements()[1];
@@ -2413,7 +2414,7 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
     device const uchar *bb [[buffer(2)]], device float *arena [[buffer(3)]],
     constant MK &p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    alignas(16) threadgroup float As[4096u];
+    alignas(16) threadgroup float As[2048u];
     const uint tile_col0 = (tgid * 4u + simd) * 16u;
     const uint rows = min(p.rows, 16u);
     const uint rows0 = min(rows, 8u);
@@ -2422,11 +2423,9 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
     const uint fr = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     const uint fc = (((lane >> 2u) & 2u) | (lane & 1u)) * 2u;
     const uint c = fc >> 1u;
-    const bool is_b = (c & 1u) != 0u;
     const ulong rb = ulong(p.n >> 1u), ng = ulong(p.n >> 6u);
     const device float *x_base = arena + p.x + ulong(p.row0) * p.xs;
     const device float *x_base1 = x_base + 8ul * p.xs;
-    const device uchar *sb_ptr = (is_b ? bb : sb) + (is_b ? p.b : p.s);
 
     simdgroup_float8x8 C0[2], C1[2];
     _Pragma("clang loop unroll(full)")
@@ -2435,13 +2434,11 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
         C1[nt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
-    uint buf = 0u;
     for (uint k0 = 0u; k0 < p.n; k0 += 128u) {
-        threadgroup float *cur_As0 = As + buf * 2048u;
-        threadgroup float *cur_As1 = cur_As0 + 1024u;
-        mk_fill_as_k128<float>(x_base, p.xs, rows0, k0, tid, 128u, cur_As0);
+        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        mk_fill_as_k128<float>(x_base, p.xs, rows0, k0, tid, 128u, As);
         if (rows1 > 0u) {
-            mk_fill_as_k128<float>(x_base1, p.xs, rows1, k0, tid, 128u, cur_As1);
+            mk_fill_as_k128<float>(x_base1, p.xs, rows1, k0, tid, 128u, As + 1024u);
         }
         const ulong g_off = ulong((k0 >> 6u) + (c >> 1u));
         const ulong kb = ulong((k0 >> 1u) + c * 16u);
@@ -2451,18 +2448,17 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
         for (uint nt = 0u; nt < 2u; ++nt) {
             const uint col = min(tile_col0 + nt * 8u + fr, p.m - 1u);
             wv[nt] = *reinterpret_cast<const device uint4 *>(wb + p.w + ulong(col) * rb + kb);
-            const float v_mine = m1_ld_bf16_al2(sb_ptr + (ulong(col) * ng + g_off) * 2ul);
-            const float v_other = simd_shuffle_xor(v_mine, 1u);
-            sc[nt] = is_b ? v_other : v_mine;
-            bi[nt] = is_b ? v_mine : v_other;
+            const ulong sb_off = (ulong(col) * ng + g_off) * 2ul;
+            sc[nt] = m1_ld_bf16_al2(sb + p.s + sb_off);
+            bi[nt] = m1_ld_bf16_al2(bb + p.b + sb_off);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         _Pragma("clang loop unroll(full)")
         for (uint j = 0u; j < 16u; ++j) {
             simdgroup_float8x8 Xm0, Xm1;
-            simdgroup_load(Xm0, cur_As0 + j * 64u, 8u, ulong2(0), false);
+            simdgroup_load(Xm0, As + j * 64u, 8u, ulong2(0), false);
             if (rows1 > 0u) {
-                simdgroup_load(Xm1, cur_As1 + j * 64u, 8u, ulong2(0), false);
+                simdgroup_load(Xm1, As + 1024u + j * 64u, 8u, ulong2(0), false);
             }
             const uint shf = (j & 3u) * 8u, widx = j >> 2u;
             _Pragma("clang loop unroll(full)")
@@ -2477,7 +2473,6 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
                 }
             }
         }
-        buf ^= 1u;
     }
 
     _Pragma("clang loop unroll(full)")
@@ -2493,7 +2488,6 @@ kernel void mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16(
         }
     }
 }
-
 
 // ---- Wave 18b: Apple7 8-SIMD (256th) Pipelined GDN Prefill (25% faster than c8_4dv, 0.00e+00 bit-exact!) ----
 kernel void mk_m1_gdn_prefill_c8_8s_4dv(device const uchar *a_log [[buffer(0)]], device const uchar *dt_bias [[buffer(1)]],

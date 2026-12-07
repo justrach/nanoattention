@@ -2140,7 +2140,7 @@ pub const Engine = struct {
             self.m1_skip_shared_gate_add = false;
             self.m1_skip_gdn_norm_gate = false;
         }
-        const early_on = (T <= 8 and trace == null and self.tap == null and self.knobs.concurrent_scratch);
+        const early_on = (T <= 16 and trace == null and self.tap == null and self.knobs.concurrent_scratch);
         const early_at: u64 = 24;
         const early2_at: u64 = 120;
         var flushed_early: u32 = 0;
@@ -4379,7 +4379,7 @@ pub const Engine = struct {
                 {
                     const gu_ntiles = (self.moe_inter + 3) / 4;
                     const dn_ntiles = (self.moe_hidden + 7) / 8;
-                    const b4_regmma_tgs: u32 = if (self.wide_gpu) (0x8000_0000 | self.moe_inter) else (self.moe_inter + 31) / 32;
+                    const b4_regmma_tgs: u32 = if (self.wide_gpu) (0x8000_0000 | ((self.moe_inter + 1) / 2)) else (self.moe_inter + 31) / 32;
                     p.pad_r = gu_ntiles;
                     p.taps = dn_ntiles;
                     p.kind = b4_regmma_tgs;
@@ -4428,7 +4428,9 @@ pub const Engine = struct {
                     qg.group_size == 64 and qu.group_size == 64 and
                     qg.scale_dtype == 2 and qg.bias_dtype == 2 and qu.scale_dtype == 2 and qu.bias_dtype == 2 and
                     xv.off % 4 == 0 and xv.stride % 4 == 0;
-                const wide_stream_ok = fast_ok and self.knobs.q4_verify_mma and
+                const small_b4_ok = fast_ok and self.knobs.q4_verify_mma and rows >= 2 and rows <= 16 and rows <= self.moe_down_rows and
+                    e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 128 and self.moe_group_buf != null and e.x.width % 1024 == 0;
+                const wide_stream_ok = fast_ok and self.knobs.q4_verify_mma and !small_b4_ok and
                     rows > 8 and rows <= 96 and rows <= self.moe_down_rows and
                     e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 1024 and
                     inter == 512 and self.moe_group_buf != null and self.moe_down_tmp != null and
@@ -4441,7 +4443,7 @@ pub const Engine = struct {
                     const gu_ntiles = (inter + 3) / 4;
                     const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                     const use_hi_gu = self.wide_gpu and e.x.width == 2048;
-                    const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | inter) else (inter + 31) / 32;
+                    const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | ((inter + 1) / 2)) else (inter + 31) / 32;
                     self.ctx.nano_dispatch_flags = null;
                     var gp: gpu.Params = .{ .rows = rows, .row0 = row0, .x = rv.off, .xs = rv.stride, .heads = e.top_k, .dim = e.experts, .pad_r = gu_ntiles, .taps = dn_ntiles, .kind = b4_regmma_tgs };
                     try gpu.dispatch(self.ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ self.arena, gb }, &gp, 256, 256);
@@ -4463,7 +4465,7 @@ pub const Engine = struct {
                     }
                     self.ctx.nano_dispatch_flags = null;
                     self.force_barrier = true;
-                } else if (prefill_ok and rows > 8 and rows <= self.moe_down_rows and e.experts <= 512 and e.top_k <= 256 and
+                } else if (prefill_ok and !small_b4_ok and rows > 8 and rows <= self.moe_down_rows and e.experts <= 512 and e.top_k <= 256 and
                     self.moe_group_buf != null and self.moe_max_tiles > 0)
                 {
                     self.moe_group_ready = null;
@@ -4564,16 +4566,14 @@ pub const Engine = struct {
                         try gpu.dispatch(self.ctx, "mk_mlx_moe_gate_up_q4_prefill_mma", &.{ gw.buffer, qg.scales, qg.biases, uw.buffer, qu.scales, qu.biases, self.arena, gb }, &xp, dispatch_tiles * n_tiles * 32, 32);
                     }
                     self.force_barrier = true;
-                } else if (fast_ok and self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and rows <= self.moe_down_rows and
-                    e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 128 and self.moe_group_buf != null and e.x.width % 1024 == 0)
-                {
+                } else if (small_b4_ok) {
                     const gb = self.moe_group_buf.?;
                     const round_in = (xp.p.flags & gpu.flag_round_bf16) != 0;
                     if (!round_in) {
                         const gu_ntiles = (inter + 3) / 4;
                         const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                         const use_hi_gu = self.wide_gpu and e.x.width == 2048;
-                        const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | inter) else (inter + 31) / 32;
+                        const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | ((inter + 1) / 2)) else (inter + 31) / 32;
                         const saved_flags = self.ctx.nano_dispatch_flags;
                         self.ctx.nano_dispatch_flags = null;
                         const ready = if (self.moe_group_ready) |gr|
@@ -4685,6 +4685,9 @@ pub const Engine = struct {
                     false;
                 const use_sorted64 = self.moe_prefill64_active;
                 self.moe_prefill64_active = false;
+                const small_b4_dn_ok = fast_ok and self.knobs.q4_verify_mma and rows >= 2 and rows <= 16 and rows <= self.moe_down_rows and
+                    e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 128 and
+                    self.moe_group_buf != null and self.moe_down_tmp != null;
                 if (fast_ok and self.knobs.q4_verify_mma and wide_tasks_ok and
                     rows > 8 and rows <= 96 and rows <= self.moe_down_rows and
                     e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 1024 and
@@ -4711,7 +4714,7 @@ pub const Engine = struct {
                         try gpu.dispatch(self.ctx, "mk_mlx_moe_reduce_slots", &.{ self.moe_down_tmp.?, self.arena }, &p, red_threads, @min(red_threads, 256));
                     }
                     self.force_barrier = true;
-                } else if (prefill_ok and rows > 8 and rows <= self.moe_down_rows and e.experts <= 512 and e.top_k <= 256 and
+                } else if (prefill_ok and !small_b4_dn_ok and rows > 8 and rows <= self.moe_down_rows and e.experts <= 512 and e.top_k <= 256 and
                     self.moe_group_buf != null and self.moe_down_tmp != null and self.moe_max_tiles > 0)
                 {
                     self.ctx.nano_dispatch_flags = null;
@@ -4746,10 +4749,7 @@ pub const Engine = struct {
                         try gpu.dispatch(self.ctx, "mk_mlx_moe_reduce_slots", &.{ self.moe_down_tmp.?, self.arena }, &p, red_threads, @min(red_threads, 256));
                     }
                     self.force_barrier = true;
-                } else if (fast_ok and self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and rows <= self.moe_down_rows and
-                    e.experts <= 256 and e.top_k <= 16 and @as(usize, rows) * e.top_k <= 128 and
-                    self.moe_group_buf != null and self.moe_down_tmp != null)
-                {
+                } else if (small_b4_dn_ok) {
                     const gb = self.moe_group_buf.?;
                     const round_in = (p.flags & gpu.flag_round_bf16) != 0;
                     if (!round_in) {
@@ -5798,7 +5798,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const lo = self.words(l.out);
             const rlv = self.words(r.logits);
             const rov = self.words(r.out);
-            if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and lx.off % 4 == 0 and lx.stride % 4 == 0 and
+            if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 16 and lx.off % 4 == 0 and lx.stride % 4 == 0 and
                 verifyQ4MmaWeight(sw, l.x.width) and l.x.width % 1024 == 0 and r.experts <= 256 and r.top_k <= 16 and
                 @as(usize, rows) * r.top_k <= 128 and self.moe_group_buf != null and self.moe_inter > 0 and self.moe_hidden > 0 and self.tap == null)
             {
@@ -5815,7 +5815,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 mx.p.pad_k = lo.stride;
                 mx.p.n = r.experts;
                 mx.p.m = r.top_k;
-                const b4_regmma_tgs: u32 = if (self.wide_gpu and l.x.width == 2048) (0x8000_0000 | self.moe_inter) else (self.moe_inter + 31) / 32;
+                const b4_regmma_tgs: u32 = if (self.wide_gpu and l.x.width == 2048) (0x8000_0000 | ((self.moe_inter + 1) / 2)) else (self.moe_inter + 31) / 32;
                 mx.p.dim = l.x.width;
                 mx.p.pad_r = gu_ntiles;
                 mx.p.taps = dn_ntiles;
@@ -5993,13 +5993,19 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                         if (rows >= 9 and rows <= 16) {
                             if (all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
                                 var m1_t64: usize = 0;
+                                var m8_tiles: usize = 0;
                                 for (0..m.count) |k| {
                                     const lk = ops[m.first + k].linear;
                                     m1_t64 += (@as(usize, lk.out.width) + 63) / 64;
+                                    m8_tiles += (@as(usize, lk.out.width) + 7) / 8;
                                     self.x2Written(lk.out);
                                     self.prepWritten(lk.out);
                                 }
-                                if (x.p.n % 256 == 0 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
+                                if (x.p.n % 1024 == 0 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
+                                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_sk8_bn8_m16_u4_fast_al16", &.{ w0.buffer, self.arena }, &x, m8_tiles * 256, 256);
+                                } else if (x.p.n % 512 == 0 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
+                                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_sk4_bn8_m16_u4_fast_al16", &.{ w0.buffer, self.arena }, &x, m8_tiles * 128, 128);
+                                } else if (x.p.n % 256 == 0 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
                                     try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_sk4_bn16_m16_bk32_fast_al16", &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
                                 } else {
                                     const kname: [:0]const u8 = if (x.p.n % 128 == 0) "mk_m1_multi_q4_regmma_8s_nt1_m16_k128_al16" else "mk_m1_multi_q4_regmma_8s_nt1_m16_k64_al16";
@@ -6179,8 +6185,12 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 x.mat[1] = mat(self, gw1, l1.out);
                 const glu_al16 = x.mat[0].w % 16 == 0 and x.mat[0].s % 2 == 0 and x.mat[0].b % 2 == 0 and
                     x.mat[1].w % 16 == 0 and x.mat[1].s % 2 == 0 and x.mat[1].b % 2 == 0;
-                const k: [:0]const u8 = if (glu_al16) "mk_q4_g64_fp32_glu_stream_sk2_r16_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r16";
-                try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
+                if (glu_al16 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
+                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_glu_intg_sk8_bn8_m16_u4_fast_al16", &.{ gw0.buffer, self.arena }, &x, ((@as(usize, l0.out.width) + 7) / 8) * 256, 256);
+                } else {
+                    const k: [:0]const u8 = if (glu_al16) "mk_q4_g64_fp32_glu_stream_sk2_r16_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r16";
+                    try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
+                }
                 self.x2Written(b.out);
                 self.prepWritten(b.out);
                 return;
@@ -6454,7 +6464,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 x.off % 4 == 0 and x.stride % 4 == 0)
             {
                 if (rows16PadOk(self, l.x, row0, l.input_bf16)) {
-                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_intg_sk16_bn8_m16_u4_fast_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 512, 512);
+                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_intg_sk8_bn8_m16_u4_fast_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
                 } else if (p.m % 2 == 0) {
                     try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_stream_sk8_bn2_r16_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
                 } else {
