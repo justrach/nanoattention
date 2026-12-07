@@ -193,7 +193,10 @@ pub const DecodeResult = struct {
 };
 
 pub const DCutState = struct {
-    pub const default_verify_ratios = [_]f64{ 0.680, 0.705, 0.760, 0.815, 0.885, 0.936, 0.975, 1.000 };
+    pub const default_verify_ratios = [_]f64{
+        0.680, 0.705, 0.760, 0.815, 0.885, 0.936, 0.975, 1.000,
+        1.045, 1.085, 1.125, 1.165, 1.205, 1.245, 1.285, 1.325,
+    };
     initialized: bool = false,
     draft_ms: f64 = 2.4,
     verify_ms: [16]f64 = initVerifyMs(),
@@ -291,6 +294,136 @@ pub const DCutState = struct {
     }
 };
 
+pub const HistoryMatcher = struct {
+    const table_buckets: usize = 16384;
+    const bucket_mask: u32 = table_buckets - 1;
+    const bucket_slots: usize = 4;
+
+    tokens: std.ArrayList(u32) = .empty,
+    table: *[table_buckets][bucket_slots]u32,
+
+    pub fn init(gpa: std.mem.Allocator) !HistoryMatcher {
+        const table = try gpa.create([table_buckets][bucket_slots]u32);
+        @memset(std.mem.asBytes(table), 0);
+        return .{ .table = table };
+    }
+
+    pub fn deinit(self: *HistoryMatcher, gpa: std.mem.Allocator) void {
+        self.tokens.deinit(gpa);
+        gpa.destroy(self.table);
+    }
+
+    pub fn clear(self: *HistoryMatcher) void {
+        self.tokens.clearRetainingCapacity();
+        @memset(std.mem.asBytes(self.table), 0);
+    }
+
+    fn hash4(a: u32, b: u32, c: u32, d: u32) u32 {
+        var h: u32 = a *% 0x9e3779b1;
+        h = (h ^ b) *% 0x85ebca77;
+        h = (h ^ c) *% 0xc2b2ae3d;
+        h = (h ^ d) *% 0x27d4eb2f;
+        return (h ^ (h >> 16)) & bucket_mask;
+    }
+
+    fn hash3(a: u32, b: u32, c: u32) u32 {
+        var h: u32 = 0x517cc1b7;
+        h = (h ^ a) *% 0x9e3779b1;
+        h = (h ^ b) *% 0x85ebca77;
+        h = (h ^ c) *% 0xc2b2ae3d;
+        return (h ^ (h >> 16)) & bucket_mask;
+    }
+
+    fn insertSlot(bucket: *[bucket_slots]u32, pos1: u32) void {
+        if (bucket[0] == pos1) return;
+        bucket[3] = bucket[2];
+        bucket[2] = bucket[1];
+        bucket[1] = bucket[0];
+        bucket[0] = pos1;
+    }
+
+    fn indexAt(self: *HistoryMatcher, idx: usize) void {
+        const toks = self.tokens.items;
+        const tok = toks[idx];
+        const pos1: u32 = @intCast(idx + 1);
+        if (idx >= 2) {
+            insertSlot(&self.table[hash3(toks[idx - 2], toks[idx - 1], tok)], pos1);
+        }
+        if (idx >= 3) {
+            insertSlot(&self.table[hash4(toks[idx - 3], toks[idx - 2], toks[idx - 1], tok)], pos1);
+        }
+    }
+
+    pub fn append(self: *HistoryMatcher, gpa: std.mem.Allocator, tok: u32) !void {
+        const idx = self.tokens.items.len;
+        try self.tokens.append(gpa, tok);
+        self.indexAt(idx);
+    }
+
+    pub fn appendSlice(self: *HistoryMatcher, gpa: std.mem.Allocator, slice: []const u32) !void {
+        try self.tokens.ensureUnusedCapacity(gpa, slice.len);
+        for (slice) |tok| {
+            const idx = self.tokens.items.len;
+            self.tokens.appendAssumeCapacity(tok);
+            self.indexAt(idx);
+        }
+    }
+
+    pub fn truncate(self: *HistoryMatcher, new_len: usize) void {
+        if (new_len >= self.tokens.items.len) return;
+        self.tokens.items.len = new_len;
+        @memset(std.mem.asBytes(self.table), 0);
+        for (0..new_len) |idx| self.indexAt(idx);
+    }
+
+    pub fn matchNgram(self: *const HistoryMatcher, anchor: u32, min_copy: u32, allow_3gram: bool, out: []u32) u32 {
+        if (out.len < min_copy or min_copy < 2) return 0;
+        const toks = self.tokens.items;
+        const len = toks.len;
+        if (len >= 3) {
+            const b4 = self.table[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+            for (b4) |pos1| {
+                if (pos1 == 0) continue;
+                const idx: usize = pos1 - 1;
+                if (idx >= 3 and idx + 1 < len and
+                    toks[idx] == anchor and toks[idx - 1] == toks[len - 1] and
+                    toks[idx - 2] == toks[len - 2] and toks[idx - 3] == toks[len - 3])
+                {
+                    const cand_len = @min(out.len, 1 + (len - (idx + 1)));
+                    if (cand_len >= min_copy) {
+                        out[0] = anchor;
+                        @memcpy(out[1..cand_len], toks[idx + 1 .. idx + cand_len]);
+                        return @intCast(cand_len);
+                    }
+                }
+            }
+        }
+        if (allow_3gram and len >= 2) {
+            const b3 = self.table[hash3(toks[len - 2], toks[len - 1], anchor)];
+            for (b3) |pos1| {
+                if (pos1 == 0) continue;
+                const idx: usize = pos1 - 1;
+                if (idx >= 2 and idx + 1 < len and
+                    toks[idx] == anchor and toks[idx - 1] == toks[len - 1] and
+                    toks[idx - 2] == toks[len - 2])
+                {
+                    const cand_len = @min(out.len, 1 + (len - (idx + 1)));
+                    if (cand_len >= min_copy) {
+                        out[0] = anchor;
+                        @memcpy(out[1..cand_len], toks[idx + 1 .. idx + cand_len]);
+                        return @intCast(cand_len);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    pub fn match(self: *const HistoryMatcher, anchor: u32, min_copy: u32, out: []u32) u32 {
+        return self.matchNgram(anchor, min_copy, true, out);
+    }
+};
+
 pub const QuantMode = enum(u32) {
     bf16 = 0,
     q8 = 1,
@@ -326,6 +459,7 @@ pub const Draft = struct {
     include_final_norm: bool,
     capture_stream_count: u32 = 1,
     num_capture: u32,
+    max_block: u32,
     capture_cap: u32,
     commit_chunk: u32,
     ring_cap: u32,
@@ -360,6 +494,7 @@ pub const Draft = struct {
     splitk_buf: metal.Buffer,
     att_partials: metal.Buffer,
     splitk_max_m: u32,
+    wide_gpu: bool = false,
     quant_mode: QuantMode = .bf16,
     q_buf: ?metal.Buffer = null,
     s_buf: ?metal.Buffer = null,
@@ -391,6 +526,8 @@ pub const Draft = struct {
     dcut_enabled: bool = false,
     dcut_r_min: u32 = 1,
     dcut: DCutState = .{},
+    history: HistoryMatcher,
+    history_copy: bool = false,
     ctx_pos: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, target: *exec.Engine, draft_dir: []const u8) !*Draft {
@@ -504,11 +641,26 @@ pub const Draft = struct {
             if (std.mem.eql(u8, target.program.meta.model_type, "qwen4_moe")) embed else return error.MissingWeight;
         if (embed.tensor.shape.len != 2 or embed.tensor.shape[1] != cfg.hidden_size or embed.tensor.shape[0] < valid_vocab) return error.DraftWeightShapeMismatch;
         if (unembed.tensor.shape.len != 2 or unembed.tensor.shape[1] != cfg.hidden_size or unembed.tensor.shape[0] < valid_vocab) return error.DraftWeightShapeMismatch;
+        var max_block: u32 = if (cfg.is_causal and target.knobs.dflash_max_block != 0)
+            target.knobs.dflash_max_block
+        else
+            cfg.block_size;
+        if (std.c.getenv("NANO_DFLASH_MAX_BLOCK")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+            if (s.len > 0) {
+                const v = std.fmt.parseInt(u32, s, 10) catch return error.InvalidDraftBlock;
+                if (v < 2 or v > 16) return error.InvalidDraftBlock;
+                max_block = if (cfg.is_causal) v else @min(v, cfg.block_size);
+            }
+        }
+        max_block = @min(@as(u32, 16), @max(@as(u32, 2), max_block));
+        if (!cfg.is_causal) max_block = cfg.block_size;
+
         if (embed.quant) |eq| {
             if (eq.bits != 4 and eq.bits != 8) return error.UnsupportedQuantizedDraftTargetHead;
         }
         if (unembed.quant) |uq| {
-            if (!(uq.bits == 4 and uq.group_size == 64 and cfg.hidden_size % 64 == 0 and cfg.block_size - 1 <= 8))
+            if (!(uq.bits == 4 and uq.group_size == 64 and cfg.hidden_size % 64 == 0 and max_block <= 16))
                 return error.UnsupportedQuantizedDraftTargetHead;
         }
         if (embed_norm) |en| if (en.tensor.shape.len != 1 or en.tensor.shape[0] != cfg.hidden_size) return error.DraftWeightShapeMismatch;
@@ -553,10 +705,10 @@ pub const Draft = struct {
             };
         }
 
-        const capture_cap = @max(cfg.block_size, @min(cfg.sliding_window - 1, target.context));
+        const capture_cap = @max(max_block, @min(cfg.sliding_window - 1, target.context));
         const commit_chunk = @min(@as(u32, 512), capture_cap);
-        const ring_cap = cfg.sliding_window + cfg.block_size;
-        const B = cfg.block_size;
+        const ring_cap = cfg.sliding_window + max_block;
+        const B = max_block;
         const P = B - 1;
         const shards: u32 = if (valid_vocab >= 131072 and cfg.selector_top_k <= 16) 128 else @max(@as(u32, 64), (valid_vocab + 24 * 256 - 1) / (24 * 256));
 
@@ -653,7 +805,7 @@ pub const Draft = struct {
         const splitk_max_m: u32 = @max(H, q_dim);
         const splitk_buf = try target.ctx.alloc(8 * @as(usize, B) * splitk_max_m);
         errdefer splitk_buf.deinit();
-        const att_partials = try target.ctx.alloc(32 * @as(usize, cfg.num_attention_heads) * 8 * 132);
+        const att_partials = try target.ctx.alloc(32 * @as(usize, cfg.num_attention_heads) * B * 132);
         errdefer att_partials.deinit();
 
         var d2_spin = target.knobs.d2_spin;
@@ -679,6 +831,16 @@ pub const Draft = struct {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t");
             if (s.len > 0) {
                 dcut_r_min = std.fmt.parseInt(u32, s, 10) catch return error.InvalidDraftBlock;
+            }
+        }
+
+        var history_copy = target.knobs.dflash_history_copy;
+        if (std.c.getenv("NANO_DFLASH_COPY")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
+                history_copy = true;
+            } else if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) {
+                history_copy = false;
             }
         }
 
@@ -780,6 +942,9 @@ pub const Draft = struct {
 
         try target.enableGdnTape();
 
+        var history = try HistoryMatcher.init(gpa);
+        errdefer history.deinit(gpa);
+
         const self = try gpa.create(Draft);
         self.* = .{
             .gpa = gpa,
@@ -790,6 +955,7 @@ pub const Draft = struct {
             .include_final_norm = include_final_norm,
             .capture_stream_count = capture_stream_count,
             .num_capture = num_capture,
+            .max_block = max_block,
             .capture_cap = capture_cap,
             .commit_chunk = commit_chunk,
             .ring_cap = ring_cap,
@@ -818,6 +984,7 @@ pub const Draft = struct {
             .splitk_buf = splitk_buf,
             .att_partials = att_partials,
             .splitk_max_m = splitk_max_m,
+            .wide_gpu = target.wide_gpu,
             .quant_mode = quant_mode,
             .q_buf = q_buf,
             .s_buf = s_buf,
@@ -845,11 +1012,14 @@ pub const Draft = struct {
             .d2_spin = d2_spin,
             .dcut_enabled = dcut_enabled,
             .dcut_r_min = dcut_r_min,
+            .history = history,
+            .history_copy = history_copy,
         };
         return self;
     }
 
     pub fn deinit(self: *Draft) void {
+        self.history.deinit(self.gpa);
         if (self.quant_layers) |ql| self.gpa.free(ql);
         if (self.s_buf) |sb| sb.deinit();
         if (self.q_buf) |qb| qb.deinit();
@@ -903,6 +1073,7 @@ pub const Draft = struct {
     pub fn reset(self: *Draft) void {
         self.ctx_pos = 0;
         self.dcut.reset();
+        self.history.clear();
     }
 
     pub fn saveCartridge(self: *const Draft, a: std.mem.Allocator, path: []const u8) !void {
@@ -959,6 +1130,7 @@ pub const Draft = struct {
         }
         self.ctx_pos = ctx_pos;
         self.dcut.reset();
+        self.history.clear();
     }
 
     pub fn makeCapture(self: *const Draft, row0: u32, rows: u32, dst_row0: u32) exec.Capture {
@@ -1011,7 +1183,7 @@ pub const Draft = struct {
             .flags = (if (round_in) gpu.flag_round_bf16 else 0) | (if (round_out) gpu.flag_round_out else 0),
         };
         if (w.quant) |q| {
-            if (rows <= 8 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+            if (rows <= 16 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                 p.s = q.scale_offset;
                 p.b = q.bias_offset;
                 p.sdtype = q.scale_dtype;
@@ -1020,56 +1192,81 @@ pub const Draft = struct {
                 p.group = q.group_size;
                 if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out and n % 128 == 0) {
                     const al16 = w.tensor.offset % 16 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0;
-                    if (al16 and rows >= 1 and rows <= 8) {
+                    if (!self.wide_gpu and al16 and rows >= 1 and rows <= 8) {
                         try gpu.dispatch(first_ctx, "mk_m1_df_linear_regmma_4s_nt4_k128_db_al16", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 127) / 128) * 128, 128);
                     } else {
-                        const kname: [:0]const u8 = if (al16) "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db_al16" else "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db";
+                        const kname: [:0]const u8 = if (rows > 8)
+                            (if (al16) "df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_al16" else "df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db")
+                        else if (al16)
+                            "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db_al16"
+                        else
+                            "df_mlx_q4_g64_regmma_half_4s_nt2_k128_db";
                         try gpu.dispatch(first_ctx, kname, &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
                     }
-                } else if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out) {
-                    try gpu.dispatch(first_ctx, "df_mlx_q4_g64_half_mma_4s_bn64_bk64_fast", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
                 } else {
-                    try gpu.dispatch(first_ctx, "df_mlx_q4_g64_half_mma_1s_bn16_bk32", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 32, 32);
+                    var r0: u32 = 0;
+                    while (r0 < rows) : (r0 += 8) {
+                        const cr = @min(@as(u32, 8), rows - r0);
+                        p.row0 = r0;
+                        p.rows = cr;
+                        var chunk_ctx = if (r0 == 0) first_ctx else ctx;
+                        if (r0 > 0) chunk_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                        if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out) {
+                            try gpu.dispatch(chunk_ctx, "df_mlx_q4_g64_half_mma_4s_bn64_bk64_fast", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
+                        } else {
+                            try gpu.dispatch(chunk_ctx, "df_mlx_q4_g64_half_mma_1s_bn16_bk32", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 32, 32);
+                        }
+                    }
                 }
                 return;
             }
             return error.UnsupportedQuantizedDraftLinear;
         }
-        if (rows <= 8) {
+        if (rows <= 16) {
             const w_rows: u32 = @intCast(w.tensor.shape[0]);
             const tile16 = inkling_plan.bf16_mma_tile_n16;
             const tile32 = inkling_plan.bf16_mma_tile_n32;
             const pad16_m: u32 = ((m + tile16 - 1) / tile16) * tile16;
             const pad32_m: u32 = ((m + tile32 - 1) / tile32) * tile32;
-            if (w.tensor.dtype == .bf16 and m <= 256 and n % 256 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "df_bf16_linear_splitk_rows_vec8", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
-            } else if (w.tensor.dtype == .bf16 and m <= 256 and n % 128 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "df_bf16_linear_splitk_rows", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
-            } else if (w.tensor.dtype == .bf16 and m >= 16384 and w_rows >= pad32_m and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "df_bf16_mma_m8n32_direct", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
-            } else if (w.tensor.dtype == .bf16 and m >= 512 and m <= 4096 and m % 8 == 0 and n >= 256 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m / 8) * 128, 128);
-            } else if (w.tensor.dtype == .bf16 and (m % 16 == 0 or w_rows >= pad16_m) and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0 and (m % 16 != 0 or (dst_off % 4 == 0 and dst_stride % 4 == 0))) {
-                const n_tiles: u32 = (m + 15) / 16;
-                const k_blocks: u32 = n / 64;
-                const desired: u32 = if (n_tiles >= 256 or (n_tiles >= 120 and n <= 2304)) 1 else (384 + n_tiles - 1) / n_tiles;
-                const max_by_k: u32 = @max(@as(u32, 1), k_blocks / 4);
-                const can_split = (m % 16 == 0) and (dst_off % 4 == 0) and (dst_stride % 4 == 0) and (m <= self.splitk_max_m);
-                const splits: u32 = if (can_split) @min(@as(u32, 8), @min(desired, max_by_k)) else 1;
-                p.taps = splits;
-                if (splits == 1) {
-                    try gpu.dispatch(first_ctx, "df_bf16_mma_m8n16_direct", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, n_tiles) * 64, 64);
+            var r0: u32 = 0;
+            while (r0 < rows) : (r0 += 8) {
+                const cr = @min(@as(u32, 8), rows - r0);
+                p.row0 = r0;
+                p.rows = cr;
+                var chunk_ctx = if (r0 == 0) first_ctx else ctx;
+                if (r0 > 0) chunk_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                if (w.tensor.dtype == .bf16 and m <= 256 and n % 256 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    try gpu.dispatch(chunk_ctx, "df_bf16_linear_splitk_rows_vec8", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
+                } else if (w.tensor.dtype == .bf16 and m <= 256 and n % 128 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    try gpu.dispatch(chunk_ctx, "df_bf16_linear_splitk_rows", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
+                } else if (w.tensor.dtype == .bf16 and m >= 16384 and w_rows >= pad32_m and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    try gpu.dispatch(chunk_ctx, "df_bf16_mma_m8n32_direct", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
+                } else if (w.tensor.dtype == .bf16 and m >= 512 and m <= 4096 and m % 8 == 0 and n >= 256 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    const kname: [:0]const u8 = if (self.wide_gpu) "mk_bf16_mma_m8n8_intg_splitk_sg" else "mk_bf16_mma_m8n8_intg_splitk";
+                    try gpu.dispatch(chunk_ctx, kname, &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m / 8) * 128, 128);
+                } else if (w.tensor.dtype == .bf16 and (m % 16 == 0 or w_rows >= pad16_m) and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0 and (m % 16 != 0 or (dst_off % 4 == 0 and dst_stride % 4 == 0))) {
+                    const n_tiles: u32 = (m + 15) / 16;
+                    const k_blocks: u32 = n / 64;
+                    const desired: u32 = if (n_tiles >= 256 or (n_tiles >= 120 and n <= 2304)) 1 else (384 + n_tiles - 1) / n_tiles;
+                    const max_by_k: u32 = @max(@as(u32, 1), k_blocks / 4);
+                    const can_split = (m % 16 == 0) and (dst_off % 4 == 0) and (dst_stride % 4 == 0) and (m <= self.splitk_max_m);
+                    const splits: u32 = if (can_split) @min(@as(u32, 8), @min(desired, max_by_k)) else 1;
+                    p.taps = splits;
+                    if (splits == 1) {
+                        try gpu.dispatch(chunk_ctx, "df_bf16_mma_m8n16_direct", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, n_tiles) * 64, 64);
+                    } else {
+                        const split_ctx = if (r0 == 0) first_ctx else barrier_ctx;
+                        try gpu.dispatch(split_ctx, "df_bf16_mma_m8n16_direct", &.{ src_buf, w.buffer, self.splitk_buf }, &p, @as(usize, splits) * n_tiles * 64, 64);
+                        try gpu.dispatch(barrier_ctx, "df_bf16_splitk_reduce", &.{ self.splitk_buf, dst_buf }, &p, @as(usize, cr) * (m / 4), 256);
+                    }
+                } else if (w.tensor.dtype == .bf16 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    try gpu.dispatch(chunk_ctx, "df_bf16_mma_m8n16", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 64, 64);
+                } else if (w.tensor.dtype == .bf16 and n % 128 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    try gpu.dispatch(chunk_ctx, "df_bf16_linear_2xR_vec", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 1) / 2) * 32, 128);
                 } else {
-                    try gpu.dispatch(first_ctx, "df_bf16_mma_m8n16_direct", &.{ src_buf, w.buffer, self.splitk_buf }, &p, @as(usize, splits) * n_tiles * 64, 64);
-                    try gpu.dispatch(barrier_ctx, "df_bf16_splitk_reduce", &.{ self.splitk_buf, dst_buf }, &p, @as(usize, rows) * (m / 4), 256);
+                    const threads = ((@as(usize, m) + 15) / 16) * 128;
+                    try gpu.dispatch(chunk_ctx, "df_bf16_linear", &.{ src_buf, w.buffer, dst_buf }, &p, threads, 128);
                 }
-            } else if (w.tensor.dtype == .bf16 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "df_bf16_mma_m8n16", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 64, 64);
-            } else if (w.tensor.dtype == .bf16 and n % 128 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
-                try gpu.dispatch(first_ctx, "df_bf16_linear_2xR_vec", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 1) / 2) * 32, 128);
-            } else {
-                const threads = ((@as(usize, m) + 15) / 16) * 128;
-                try gpu.dispatch(first_ctx, "df_bf16_linear", &.{ src_buf, w.buffer, dst_buf }, &p, threads, 128);
             }
             return;
         }
@@ -1207,7 +1404,7 @@ pub const Draft = struct {
                     const total_tiles: usize = 2 * @as(usize, kv_dim / 16);
                     try gpu.dispatch(ctx, if (lq.k_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                 } else {
-                    const can_multi_kv = chunk <= 8 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
+                    const can_multi_kv = chunk <= 16 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
                         lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
                         H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
                         lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
@@ -1220,7 +1417,14 @@ pub const Draft = struct {
                         mx.mat[0] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k_ctx, .ys = kv_dim };
                         mx.mat[1] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v_ctx, .ys = kv_dim };
                         const total_tiles: usize = 2 * @as(usize, kv_dim / 8);
-                        try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                        var r0: u32 = 0;
+                        while (r0 < chunk) : (r0 += 8) {
+                            mx.p.row0 = r0;
+                            mx.p.rows = @min(@as(u32, 8), chunk - r0);
+                            var cctx = ctx;
+                            if (r0 > 0) cctx.nano_dispatch_flags = gpu.d2_concurrent;
+                            try gpu.dispatch(cctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                        }
                     } else {
                         try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
                         try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
@@ -1316,7 +1520,7 @@ pub const Draft = struct {
     /// Propose `verify_size - 1` draft tokens after `anchor`; writes `[anchor, d0, ...]` to `out_block[0..verify_size]`,
     /// and optionally writes post-selector top-1 confidence for each proposed token to `out_confs[0..verify_size-1]`.
     pub fn propose(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, out_block: []u32, out_confs: ?[]f32) !void {
-        if (verify_size < 2 or verify_size > self.cfg.block_size or out_block.len < verify_size) return error.InvalidDraftBlock;
+        if (verify_size < 2 or verify_size > self.max_block or out_block.len < verify_size) return error.InvalidDraftBlock;
         const tok_words = self.arena.structs(u32);
         tok_words[self.off_tokens] = anchor;
         for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
@@ -1326,7 +1530,7 @@ pub const Draft = struct {
     }
 
     pub fn proposeCore(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, use_pipe_state: bool, min_ctx_pos: u32, want_confs: bool, done_slot: u32, done_val: u32) !void {
-        if (verify_size < 2 or verify_size > self.cfg.block_size) return error.InvalidDraftBlock;
+        if (verify_size < 2 or verify_size > self.max_block) return error.InvalidDraftBlock;
         if (use_pipe_state and !self.canPipeline()) return error.UnsupportedPipelineConfig;
         var mctx = ctx;
         const B = verify_size;
@@ -1410,7 +1614,7 @@ pub const Draft = struct {
                 const total_tiles: usize = @as(usize, q_dim / 16) + 2 * @as(usize, kv_dim / 16);
                 try gpu.dispatch(ctx, if (lq.q_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
             } else {
-                const can_multi_qkv = B <= 8 and
+                const can_multi_qkv = B <= 16 and
                     lw.q_proj.buffer.handle == lw.k_proj.buffer.handle and
                     lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
                     lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
@@ -1426,7 +1630,14 @@ pub const Draft = struct {
                     mx.mat[1] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k, .ys = kv_dim };
                     mx.mat[2] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v, .ys = kv_dim };
                     const total_tiles: usize = @as(usize, q_dim / 8) + 2 * @as(usize, kv_dim / 8);
-                    try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                    var r0: u32 = 0;
+                    while (r0 < B) : (r0 += 8) {
+                        mx.p.row0 = r0;
+                        mx.p.rows = @min(@as(u32, 8), B - r0);
+                        var qctx = ctx;
+                        if (r0 > 0) qctx.nano_dispatch_flags = gpu.d2_concurrent;
+                        try gpu.dispatch(qctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                    }
                 } else {
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.q_proj, self.arena, self.off_q, q_dim, B, q_dim, H, false, false, false);
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.k_proj, self.arena, self.off_k, kv_dim, B, kv_dim, H, false, false, false);
@@ -1513,7 +1724,7 @@ pub const Draft = struct {
             else
                 0;
             const span = (ctx_pos_eff - min_ctx_start) + B;
-            if ((can_gqa4 or can_gqa8) and B <= 8 and span >= 64) {
+            if ((can_gqa4 or can_gqa8) and B <= 16 and span >= 64) {
                 const num_tiles = (span + 15) / 16;
                 const max_stripes: u32 = if (Hkv <= 2) 32 else 16;
                 const stripes: u32 = if (use_pipe_state)
@@ -1521,6 +1732,7 @@ pub const Draft = struct {
                 else
                     @min(max_stripes, @max(@as(u32, 1), num_tiles));
                 att_p.taps = stripes;
+                att_p.pad_r = B;
                 const mma_tg: usize = if (can_gqa8) 256 else 128;
                 const kname = if (can_gqa8)
                     (if (use_pipe_state) "df_attention_gqa8_mma_keys_dyn" else "df_attention_gqa8_mma_keys")
@@ -1528,11 +1740,20 @@ pub const Draft = struct {
                     "df_attention_gqa4_mma_keys_dyn"
                 else
                     "df_attention_gqa4_mma_keys";
-                if (use_pipe_state) {
-                    try gpu.dispatch(ctx, kname, &.{ self.arena, k_ring, v_ring, self.att_partials, self.pipe_state }, &att_p, @as(usize, Hkv) * stripes * mma_tg, mma_tg);
-                } else {
-                    try gpu.dispatch(ctx, kname, &.{ self.arena, k_ring, v_ring, self.att_partials }, &att_p, @as(usize, Hkv) * stripes * mma_tg, mma_tg);
+                var r0: u32 = 0;
+                while (r0 < B) : (r0 += 8) {
+                    att_p.row0 = r0;
+                    att_p.rows = @min(@as(u32, 8), B - r0);
+                    var actx = ctx;
+                    if (r0 > 0) actx.nano_dispatch_flags = gpu.d2_concurrent;
+                    if (use_pipe_state) {
+                        try gpu.dispatch(actx, kname, &.{ self.arena, k_ring, v_ring, self.att_partials, self.pipe_state }, &att_p, @as(usize, Hkv) * stripes * mma_tg, mma_tg);
+                    } else {
+                        try gpu.dispatch(actx, kname, &.{ self.arena, k_ring, v_ring, self.att_partials }, &att_p, @as(usize, Hkv) * stripes * mma_tg, mma_tg);
+                    }
                 }
+                att_p.row0 = 0;
+                att_p.rows = B;
                 try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ self.arena, self.att_partials }, &att_p, @as(usize, B) * Hq * 32, 128);
             } else if (can_gqa8) {
                 if (use_pipe_state) {
@@ -1620,7 +1841,7 @@ pub const Draft = struct {
                 const gate_rows: u32 = @intCast(lw.gate_proj.tensor.shape[0]);
                 const up_rows: u32 = @intCast(lw.up_proj.tensor.shape[0]);
                 const pad16_I: u32 = ((I + 15) / 16) * 16;
-                const can_fused_glu = B <= 8 and
+                const can_fused_glu = B <= 16 and
                     lw.gate_proj.buffer.handle == lw.up_proj.buffer.handle and
                     lw.gate_proj.tensor.dtype == .bf16 and lw.up_proj.tensor.dtype == .bf16 and
                     (I % 16 == 0 or (gate_rows >= pad16_I and up_rows >= pad16_I)) and
@@ -1640,7 +1861,14 @@ pub const Draft = struct {
                         .n = H,
                         .m = I,
                     };
-                    try gpu.dispatch(ctx, "df_bf16_gate_up_swiglu_mma", &.{ self.arena, lw.gate_proj.buffer, self.arena }, &gu_p, ((@as(usize, I) + 15) / 16) * 64, 64);
+                    var r0: u32 = 0;
+                    while (r0 < B) : (r0 += 8) {
+                        gu_p.row0 = r0;
+                        gu_p.rows = @min(@as(u32, 8), B - r0);
+                        var gctx = ctx;
+                        if (r0 > 0) gctx.nano_dispatch_flags = gpu.d2_concurrent;
+                        try gpu.dispatch(gctx, "df_bf16_gate_up_swiglu_mma", &.{ self.arena, lw.gate_proj.buffer, self.arena }, &gu_p, ((@as(usize, I) + 15) / 16) * 64, 64);
+                    }
                 } else {
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.gate_proj, self.arena, self.off_gate, I, B, I, H, false, false, false);
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.up_proj, self.arena, self.off_up, I, B, I, H, false, false, false);
@@ -1781,6 +2009,12 @@ pub const Draft = struct {
             i += n;
         }
         if (vis) |vs| try vs.finish();
+        if (pos0 == 0) {
+            self.history.clear();
+        } else if (self.history.tokens.items.len > pos0) {
+            self.history.truncate(@intCast(pos0));
+        }
+        try self.history.appendSlice(self.gpa, prompt);
         return .{ .last_row = last_row, .dispatches = dispatches, .forwards = forwards };
     }
 
@@ -1844,24 +2078,24 @@ pub const Draft = struct {
         if (limit == 0) {
             return .{ .count = 0, .eos = false, .last_row = target.out_end -| 1, .next_token = first_token, .batches = 0, .proposed = 0, .accepted = 0, .dispatches = 0, .draft_seconds = 0, .verify_seconds = 0 };
         }
-        if (target.batch < self.cfg.block_size and !opts.commit_all) {
+        if (target.batch < self.max_block and !opts.commit_all) {
             // Fall through safely; `verify_size` clamps by `target.batch` below.
         }
         var block_buf: [16]u32 = undefined;
         var conf_buf: [16]f32 = undefined;
-        if (self.cfg.block_size > block_buf.len) return error.InvalidDraftBlock;
-        const block = block_buf[0..self.cfg.block_size];
-        var verify_cap: u32 = self.cfg.block_size;
+        if (self.max_block > block_buf.len) return error.InvalidDraftBlock;
+        const block = &block_buf;
+        var verify_cap: u32 = self.max_block;
         if (std.c.getenv("NANO_DFLASH_VERIFY_MAX")) |raw| {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t");
             if (s.len > 0) {
                 const v = std.fmt.parseInt(u32, s, 10) catch return error.InvalidDraftBlock;
-                if (v < 1 or v > self.cfg.block_size) return error.InvalidDraftBlock;
+                if (v < 1 or v > self.max_block) return error.InvalidDraftBlock;
                 verify_cap = v;
             }
         }
 
-        const done_slot: u32 = 2 * self.cfg.block_size;
+        const done_slot: u32 = 2 * self.max_block;
         const out_u32 = self.out_tokens.structs(u32);
         out_u32[done_slot] = 0;
         var pipe_gen: u32 = 1;
@@ -1875,6 +2109,9 @@ pub const Draft = struct {
         var pending_commit: u32 = 0;
         var prefetched = false;
         var prefetched_size: u32 = 0;
+        var copy_streak: u32 = 0;
+        var copy_cooldown: u32 = 0;
+        var copy_cand: [16]u32 = undefined;
         var last_draft_ms: f64 = 0;
         var batches: usize = 0;
         var proposed: usize = 0;
@@ -1908,6 +2145,7 @@ pub const Draft = struct {
             const avail_ctx = target.context -| target.position;
             if ((opts.stop_on_eos and isEos(target, anchor)) or remaining == 1 or avail_ctx == 0) {
                 try self.retirePendingPipe(target.ctx, &prev_pipe, &verify_seconds, &draft_seconds, &verify_gpu_seconds, &draft_gpu_seconds, &last_draft_ms);
+                try self.history.append(self.gpa, anchor);
                 const anchor_eos = opts.stop_on_eos and isEos(target, anchor);
                 out_tokens[count] = anchor;
                 count += 1;
@@ -1951,51 +2189,86 @@ pub const Draft = struct {
                 break;
             }
 
-            const max_block = @min(verify_cap, @min(self.cfg.block_size, target.batch));
+            const max_block = @min(verify_cap, @min(self.max_block, target.batch));
             const propose_size: u32 = @intCast(@min(max_block, @min(remaining, avail_ctx)));
+            const copy_cap: u32 = @intCast(@min(@as(usize, 16), @min(@as(usize, self.commit_chunk), @min(@as(usize, target.batch), @min(remaining, avail_ctx)))));
             var verify_size: u32 = propose_size;
             var draft_dt: f64 = 0;
 
-            if (prefetched) {
-                if (propose_size > prefetched_size or block[0] != anchor) return error.InvalidDraftBlock;
-                prefetched = false;
-            } else if (propose_size > 1) {
-                const td0 = try io.now();
-                const d0 = target.ctx.stats();
-                const fresh_cmd = (pending_commit == 0);
-                if (pending_commit > 0) {
-                    try self.commitContext(target.ctx, pending_commit, false);
-                    pending_commit = 0;
+            var used_copy = false;
+            if (self.history_copy and copy_cap >= 4) {
+                if (copy_cooldown > 0) {
+                    copy_cooldown -= 1;
+                } else if (prefetched) {
+                    // Draft-verified escalation: only override a free pipelined DFlash2 draft
+                    // when a 4-gram history match agrees with DFlash2's first 2 predicted tokens.
+                    if (propose_size >= 3 and copy_cap >= 6) {
+                        const copy_len = self.history.matchNgram(anchor, 6, false, copy_cand[0..copy_cap]);
+                        if (copy_len >= 6 and copy_cand[1] == block[1] and copy_cand[2] == block[2]) {
+                            @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
+                            verify_size = copy_len;
+                            used_copy = true;
+                            prefetched = false;
+                        }
+                    }
+                } else {
+                    // Not prefetched (start of decode or continuing a copy streak):
+                    // Start in fast M<=8 regime until a copy step proves a streak (acc >= 5), then escalate to 16.
+                    const cur_cap: u32 = if (copy_streak >= 1) copy_cap else @min(@as(u32, 8), copy_cap);
+                    const min_copy: u32 = 4;
+                    if (cur_cap >= min_copy) {
+                        const copy_len = self.history.matchNgram(anchor, min_copy, false, copy_cand[0..cur_cap]);
+                        if (copy_len >= min_copy) {
+                            @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
+                            verify_size = copy_len;
+                            used_copy = true;
+                        }
+                    }
                 }
-                const conf_slice: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. propose_size - 1] else null;
-                try self.propose(target.ctx, anchor, propose_size, fresh_cmd, block[0..propose_size], conf_slice);
-                draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
-                draft_dt = (try io.now()) - td0;
-                draft_seconds += draft_dt;
-                last_draft_ms = draft_dt * 1000.0;
-            } else {
-                const td0 = try io.now();
-                const d0 = target.ctx.stats();
-                if (pending_commit > 0) {
-                    try self.commitContext(target.ctx, pending_commit, true);
-                    draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
-                    pending_commit = 0;
-                }
-                block[0] = anchor;
-                draft_dt = (try io.now()) - td0;
-                draft_seconds += draft_dt;
             }
 
-            if (propose_size > 1) {
-                if (self.dcut_enabled) {
-                    verify_size = self.dcut.selectVerifyLen(conf_buf[0 .. propose_size - 1], propose_size, self.dcut_r_min);
+            if (!used_copy) {
+                if (prefetched) {
+                    if (propose_size > prefetched_size or block[0] != anchor) return error.InvalidDraftBlock;
+                    prefetched = false;
+                } else if (propose_size > 1) {
+                    const td0 = try io.now();
+                    const d0 = target.ctx.stats();
+                    const fresh_cmd = (pending_commit == 0);
+                    if (pending_commit > 0) {
+                        try self.commitContext(target.ctx, pending_commit, false);
+                        pending_commit = 0;
+                    }
+                    const conf_slice: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. propose_size - 1] else null;
+                    try self.propose(target.ctx, anchor, propose_size, fresh_cmd, block[0..propose_size], conf_slice);
+                    draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                    draft_dt = (try io.now()) - td0;
+                    draft_seconds += draft_dt;
+                    last_draft_ms = draft_dt * 1000.0;
+                } else {
+                    const td0 = try io.now();
+                    const d0 = target.ctx.stats();
+                    if (pending_commit > 0) {
+                        try self.commitContext(target.ctx, pending_commit, true);
+                        draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                        pending_commit = 0;
+                    }
+                    block[0] = anchor;
+                    draft_dt = (try io.now()) - td0;
+                    draft_seconds += draft_dt;
                 }
+            }
+
+            if (self.dcut_enabled and propose_size > 1 and !used_copy) {
+                verify_size = self.dcut.selectVerifyLen(conf_buf[0 .. propose_size - 1], propose_size, self.dcut_r_min);
+            }
+            if (verify_size > 1) {
                 proposed += verify_size - 1;
             }
             batches += 1;
 
             const pos_before = target.position;
-            const do_pipe = self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
+            const do_pipe = !used_copy and pending_commit == 0 and self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
 
             if (do_pipe) {
                 const old_ctx_pos = self.ctx_pos;
@@ -2084,9 +2357,10 @@ pub const Draft = struct {
                     last_draft_ms = d_ms;
                 }
                 accepted_total += acc;
-
+                copy_streak = 0;
                 out_tokens[count] = anchor;
                 count += 1;
+                try self.history.append(self.gpa, anchor);
                 if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
                 var kept: u32 = 1;
                 for (0..acc) |k| {
@@ -2094,6 +2368,7 @@ pub const Draft = struct {
                     out_tokens[count] = tok;
                     count += 1;
                     kept += 1;
+                    try self.history.append(self.gpa, tok);
                     const tok_eos = opts.stop_on_eos and isEos(target, tok);
                     if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
                     if (tok_eos) {
@@ -2128,9 +2403,17 @@ pub const Draft = struct {
                 anchor = bonus;
             } else {
                 try self.retirePendingPipe(target.ctx, &prev_pipe, &verify_seconds, &draft_seconds, &verify_gpu_seconds, &draft_gpu_seconds, &last_draft_ms);
+                if (pending_commit > 0 and pending_commit + verify_size > self.commit_chunk) {
+                    const td_fl = try io.now();
+                    const d0 = target.ctx.stats();
+                    try self.commitContext(target.ctx, pending_commit, true);
+                    draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                    pending_commit = 0;
+                    draft_seconds += (try io.now()) - td_fl;
+                }
                 const tv0 = try io.now();
                 {
-                    var cap = self.makeCapture(0, verify_size, 0);
+                    var cap = self.makeCapture(0, verify_size, pending_commit);
                     target.capture = &cap;
                     defer target.capture = null;
                     try target.forward(block[0..verify_size], 0);
@@ -2145,14 +2428,23 @@ pub const Draft = struct {
                     const expected = try target.next(acc);
                     if (block[1 + acc] != expected) break;
                 }
-                if (self.dcut_enabled and propose_size > 1) {
+                if (self.dcut_enabled and propose_size > 1 and !used_copy) {
                     self.dcut.observe(last_draft_ms, verify_size, verify_dt * 1000.0, conf_buf[0 .. propose_size - 1], acc, propose_size);
                 }
                 accepted_total += acc;
-
-                // Emit `anchor` + matched prefix up to EOS or `limit`.
+                if (used_copy) {
+                    if (acc >= 5) {
+                        copy_streak += 1;
+                    } else {
+                        copy_streak = 0;
+                        if (acc <= 2) copy_cooldown = 3;
+                    }
+                } else {
+                    copy_streak = 0;
+                }
                 out_tokens[count] = anchor;
                 count += 1;
+                try self.history.append(self.gpa, anchor);
                 if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
                 var kept: u32 = 1;
                 for (0..acc) |k| {
@@ -2160,6 +2452,7 @@ pub const Draft = struct {
                     out_tokens[count] = tok;
                     count += 1;
                     kept += 1;
+                    try self.history.append(self.gpa, tok);
                     const tok_eos = opts.stop_on_eos and isEos(target, tok);
                     if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
                     if (tok_eos) {
@@ -2172,7 +2465,7 @@ pub const Draft = struct {
                 next_token = bonus;
 
                 if (kept < verify_size) try target.rewind(pos_before + kept);
-                pending_commit = kept;
+                pending_commit += kept;
 
                 if (eos or count >= limit) {
                     if (opts.commit_all and pending_commit > 0) {
@@ -2208,3 +2501,52 @@ pub const Draft = struct {
         };
     }
 };
+
+test "dflash2 HistoryMatcher" {
+    const testing = std.testing;
+    var hm = try HistoryMatcher.init(testing.allocator);
+    defer hm.deinit(testing.allocator);
+
+    // Older 4-gram [10,20,30,40] -> [101..104] vs newer 3-gram-only [55,20,30,40] -> [201..204].
+    try hm.appendSlice(testing.allocator, &.{ 10, 20, 30, 40, 101, 102, 103, 104, 77, 55, 20, 30, 40, 201, 202, 203, 204, 10, 20, 30 });
+
+    var out: [8]u32 = .{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    // Unknown anchor miss leaves `out` untouched (preserves prefetched draft tokens).
+    try testing.expectEqual(@as(u32, 0), hm.match(999, 3, &out));
+    try testing.expectEqualSlices(u32, &.{ 9, 9, 9, 9, 9, 9, 9, 9 }, &out);
+
+    // 4-gram takes priority over the newer 3-gram-only [55,20,30,40] match.
+    const got4 = hm.match(40, 4, out[0..5]);
+    try testing.expectEqual(@as(u32, 5), got4);
+    try testing.expectEqualSlices(u32, &.{ 40, 101, 102, 103, 104 }, out[0..got4]);
+
+    // When two 4-grams match, newest occurrence wins; strict 4-gram mode agrees.
+    try hm.append(testing.allocator, 40);
+    try hm.appendSlice(testing.allocator, &.{ 301, 302, 303, 10, 20, 30 });
+    const got4_newest = hm.match(40, 4, out[0..4]);
+    try testing.expectEqual(@as(u32, 4), got4_newest);
+    try testing.expectEqualSlices(u32, &.{ 40, 301, 302, 303 }, out[0..got4_newest]);
+    try testing.expectEqual(@as(u32, 4), hm.matchNgram(40, 4, false, out[0..4]));
+
+    // min_copy gating leaves `out` untouched when available continuation is too short.
+    var guard_out: [4]u32 = .{ 7, 7, 7, 7 };
+    try testing.expectEqual(@as(u32, 0), hm.match(301, 4, &guard_out));
+    try testing.expectEqualSlices(u32, &.{ 7, 7, 7, 7 }, &guard_out);
+
+    // 3-gram fallback when only [20, 30, 40] matches (suffix [88, 20, 30]); strict 4-gram rejects it.
+    try hm.appendSlice(testing.allocator, &.{ 88, 20, 30 });
+    try testing.expectEqual(@as(u32, 0), hm.matchNgram(40, 3, false, out[0..4]));
+    const got3 = hm.match(40, 3, out[0..4]);
+    try testing.expectEqual(@as(u32, 4), got3);
+    try testing.expectEqualSlices(u32, &.{ 40, 301, 302, 303 }, out[0..got3]);
+
+    // `truncate` drops suffix entries cleanly without stale hits, and `clear` resets table.
+    hm.truncate(8); // back to [10, 20, 30, 40, 101, 102, 103, 104]
+    try hm.appendSlice(testing.allocator, &.{ 10, 20, 30 });
+    const got_trunc = hm.match(40, 3, out[0..5]);
+    try testing.expectEqual(@as(u32, 5), got_trunc);
+    try testing.expectEqualSlices(u32, &.{ 40, 101, 102, 103, 104 }, out[0..5]);
+
+    hm.clear();
+    try testing.expectEqual(@as(u32, 0), hm.match(40, 3, &out));
+}

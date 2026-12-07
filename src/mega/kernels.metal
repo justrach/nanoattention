@@ -151,6 +151,166 @@ kernel void mk_rmsnorm(device const uchar *w [[buffer(0)]], device float *arena 
 // are summed and prescaled, codes are masked in place, and the row accumulates
 // scale * dot + sum * bias; a final simd_sum reduces lanes. A SIMD group owns
 // R rows x TT tokens; neither tile changes any row's expression tree.
+
+// ---- M1 (Apple7) Wave 3 Fast Q4 Decode Helpers ----
+// Hardware-unaligned packed_uchar4 / packed_uchar2 (works at 262-289 GB/s for ALL rem=0..15!)
+// + IEEE-754 FP16 0x6400/0x5400 nibble decode with FP32 bias-folded accumulation (rel ~ 9.7e-6, zero overflow!).
+
+inline float m1_ld_pbf16(device const uchar *p) {
+    return as_type<float>(uint(as_type<ushort>(uchar2(*reinterpret_cast<const device packed_uchar2 *>(p)))) << 16u);
+}
+
+inline float m1_ld_bf16_al2(device const uchar *p) {
+    return as_type<float>(uint(*reinterpret_cast<const device ushort *>(p)) << 16u);
+}
+
+inline float2 m1_dot8_f32_raw(uint w, float2 x04, float2 x15, float2 x26, float2 x37, float2 acc) {
+    const uint wh = w >> 8u;
+    acc = fma(float2(as_type<half2>((w  & 0x000f000fu) | 0x64006400u) - 1024.0h), x04, acc);
+    acc = fma(float2(as_type<half2>((w  & 0x00f000f0u) | 0x54005400u) - 64.0h),   x15, acc);
+    acc = fma(float2(as_type<half2>((wh & 0x000f000fu) | 0x64006400u) - 1024.0h), x26, acc);
+    acc = fma(float2(as_type<half2>((wh & 0x00f000f0u) | 0x54005400u) - 64.0h),   x37, acc);
+    return acc;
+}
+
+inline float m1_dot32_u4_f32(uint4 cw,
+                             thread const float2 (&x04)[4], thread const float2 (&x15)[4],
+                             thread const float2 (&x26)[4], thread const float2 (&x37)[4],
+                             float bias_corr) {
+    float2 acc = float2(0.0f);
+    acc = m1_dot8_f32_raw(cw.x, x04[0], x15[0], x26[0], x37[0], acc);
+    acc = m1_dot8_f32_raw(cw.y, x04[1], x15[1], x26[1], x37[1], acc);
+    acc = m1_dot8_f32_raw(cw.z, x04[2], x15[2], x26[2], x37[2], acc);
+    acc = m1_dot8_f32_raw(cw.w, x04[3], x15[3], x26[3], x37[3], acc);
+    return (acc.x + acc.y) + bias_corr;
+}
+
+inline float2 m1_dot8_h2_raw(uint w, half2 x04, half2 x15, half2 x26, half2 x37, float2 acc) {
+    const uint wh = w >> 8u;
+    acc = fma(float2(as_type<half2>((w  & 0x000f000fu) | 0x64006400u)), float2(x04), acc);
+    acc = fma(float2(as_type<half2>((w  & 0x00f000f0u) | 0x54005400u)), float2(x15), acc);
+    acc = fma(float2(as_type<half2>((wh & 0x000f000fu) | 0x64006400u)), float2(x26), acc);
+    acc = fma(float2(as_type<half2>((wh & 0x00f000f0u) | 0x54005400u)), float2(x37), acc);
+    return acc;
+}
+
+inline void m1_load_x32_h2(const device float4 *xp,
+                           thread half2 (&x04)[4], thread half2 (&x15)[4],
+                           thread half2 (&x26)[4], thread half2 (&x37)[4],
+                           thread float &xsum, thread float &bias_corr) {
+    float xe = 0.0f, xo = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 a = xp[2u * i + 0u], b = xp[2u * i + 1u];
+        const half2 h04 = half2(a.x, b.x), h15 = half2(a.y, b.y);
+        const half2 h26 = half2(a.z, b.z), h37 = half2(a.w, b.w);
+        x04[i] = h04; x15[i] = h15; x26[i] = h26; x37[i] = h37;
+        const float2 f04 = float2(h04), f15 = float2(h15), f26 = float2(h26), f37 = float2(h37);
+        xe += (f04.x + f26.x) + (f04.y + f26.y);
+        xo += (f15.x + f37.x) + (f15.y + f37.y);
+    }
+    xsum = xe + xo;
+    bias_corr = -(1024.0f * xe + 64.0f * xo);
+}
+
+inline float m1_dot32_pu4_h2(const device packed_uchar4 *wp,
+                             thread const half2 (&x04)[4], thread const half2 (&x15)[4],
+                             thread const half2 (&x26)[4], thread const half2 (&x37)[4],
+                             float bias_corr) {
+    float2 acc = float2(0.0f);
+    acc = m1_dot8_h2_raw(as_type<uint>(uchar4(wp[0])), x04[0], x15[0], x26[0], x37[0], acc);
+    acc = m1_dot8_h2_raw(as_type<uint>(uchar4(wp[1])), x04[1], x15[1], x26[1], x37[1], acc);
+    acc = m1_dot8_h2_raw(as_type<uint>(uchar4(wp[2])), x04[2], x15[2], x26[2], x37[2], acc);
+    acc = m1_dot8_h2_raw(as_type<uint>(uchar4(wp[3])), x04[3], x15[3], x26[3], x37[3], acc);
+    return (acc.x + acc.y) + bias_corr;
+}
+
+inline void m1_load_x32_f2(const device float4 *xp,
+                           thread float2 (&x04)[4], thread float2 (&x15)[4],
+                           thread float2 (&x26)[4], thread float2 (&x37)[4],
+                           thread float &xsum, thread float &bias_corr) {
+    float xe = 0.0f, xo = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 a = xp[2u * i + 0u], b = xp[2u * i + 1u];
+        xe += (a.x + a.z) + (b.x + b.z);
+        xo += (a.y + a.w) + (b.y + b.w);
+        x04[i] = float2(a.x, b.x); x15[i] = float2(a.y, b.y);
+        x26[i] = float2(a.z, b.z); x37[i] = float2(a.w, b.w);
+    }
+    xsum = xe + xo;
+    bias_corr = 0.0f;
+}
+
+inline float m1_dot32_pu4_f32(const device packed_uchar4 *wp,
+                              thread const float2 (&x04)[4], thread const float2 (&x15)[4],
+                              thread const float2 (&x26)[4], thread const float2 (&x37)[4],
+                              float bias_corr) {
+    float2 acc = float2(0.0f);
+    acc = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[0])), x04[0], x15[0], x26[0], x37[0], acc);
+    acc = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[1])), x04[1], x15[1], x26[1], x37[1], acc);
+    acc = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[2])), x04[2], x15[2], x26[2], x37[2], acc);
+    acc = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[3])), x04[3], x15[3], x26[3], x37[3], acc);
+    return (acc.x + acc.y) + bias_corr;
+}
+
+inline float m1_dot32_u4_stream(uint4 cw, const device float4 *xp, thread float &xsum) {
+    float xe = 0.0f, xo = 0.0f;
+    float2 acc = float2(0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 a = xp[2u * i + 0u], b = xp[2u * i + 1u];
+        xe += (a.x + a.z) + (b.x + b.z);
+        xo += (a.y + a.w) + (b.y + b.w);
+        acc = m1_dot8_f32_raw(cw[i], float2(a.x, b.x), float2(a.y, b.y), float2(a.z, b.z), float2(a.w, b.w), acc);
+    }
+    xsum = xe + xo;
+    return (acc.x + acc.y);
+}
+
+inline float m1_dot32_pu4_stream(const device packed_uchar4 *wp, const device float4 *xp, thread float &xsum) {
+    float xe = 0.0f, xo = 0.0f;
+    float2 acc = float2(0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 a = xp[2u * i + 0u], b = xp[2u * i + 1u];
+        xe += (a.x + a.z) + (b.x + b.z);
+        xo += (a.y + a.w) + (b.y + b.w);
+        acc = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[i])),
+                              float2(a.x, b.x), float2(a.y, b.y), float2(a.z, b.z), float2(a.w, b.w), acc);
+    }
+    xsum = xe + xo;
+    return (acc.x + acc.y);
+}
+
+inline uint4 m1_ld_u4_pu4(device const uchar *ptr) {
+    const device packed_uchar4 *p4 = reinterpret_cast<const device packed_uchar4 *>(ptr);
+    return uint4(as_type<uint>(uchar4(p4[0])), as_type<uint>(uchar4(p4[1])),
+                 as_type<uint>(uchar4(p4[2])), as_type<uint>(uchar4(p4[3])));
+}
+
+inline uint2 m1_ld_u2_pu4(device const uchar *ptr) {
+    const device packed_uchar4 *p4 = reinterpret_cast<const device packed_uchar4 *>(ptr);
+    return uint2(as_type<uint>(uchar4(p4[0])), as_type<uint>(uchar4(p4[1])));
+}
+
+inline uint m1_ld_u1_pu4(device const uchar *ptr) {
+    return as_type<uint>(uchar4(*reinterpret_cast<const device packed_uchar4 *>(ptr)));
+}
+
+// Exact FP16 bit-cast dequantization of 8 Q4 nibbles ONCE into half4 w0, w1 (zero int-to-float!).
+inline void m1_dequant8_u32_h4(uint w, half sc_h, half bi_h, thread half4 &w0, thread half4 &w1) {
+    const uint lo = w & 0xffffu;
+    const uint hi = w >> 16u;
+    const half2 ev0 = fma(as_type<half2>((lo & 0x000fu) | ((lo & 0x0f00u) << 8u) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+    const half2 od0 = fma(as_type<half2>((lo & 0x00f0u) | ((lo & 0xf000u) << 8u) | 0x54005400u) - half2(64.0h), sc_h, bi_h);
+    w0 = half4(ev0.x, od0.x, ev0.y, od0.y);
+    const half2 ev1 = fma(as_type<half2>((hi & 0x000fu) | ((hi & 0x0f00u) << 8u) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+    const half2 od1 = fma(as_type<half2>((hi & 0x00f0u) | ((hi & 0xf000u) << 8u) | 0x54005400u) - half2(64.0h), sc_h, bi_h);
+    w1 = half4(ev1.x, od1.x, ev1.y, od1.y);
+}
+
+
 template <uint R, uint TT, uint K = 0>
 inline void mk_q4_tile(device const uchar *wb, device const uchar *sb, device const uchar *bb,
                        device float *arena, constant MK &p, uint simd, uint lane) {
@@ -213,7 +373,154 @@ kernel void mk_linear_q4_r##R##_t##TT(device const uchar *w [[buffer(0)]], devic
         uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
     mk_q4_tile<R, TT>(w, s, b, arena, p, i / 32, lane); \
 }
-MK_Q4(1, 1) MK_Q4(2, 1) MK_Q4(4, 1) MK_Q4(8, 1)
+MK_Q4(1, 1) MK_Q4(2, 1)
+
+template <uint R>
+[[clang::noinline]] static void m1_linear_tile_r_general(
+    device const uchar *w, device const uchar *s, device const uchar *b,
+    device float *arena, constant MK &p, uint simd, uint lane) {
+    mk_q4_tile<R, 1>(w, s, b, arena, p, simd, lane);
+}
+
+template <uint R>
+[[clang::noinline]] static void m1_linear_q4_small_r(
+    device const uchar *wb, device const uchar *sb, device const uchar *bb,
+    device float *arena, constant MK &p, uint simd, uint lane) {
+    const uint col0 = simd * R;
+    const device float *x_base = arena + p.x + ulong(p.row0) * p.xs;
+    device float *yp = arena + p.y + ulong(p.row0) * p.ys;
+    const bool full = (col0 + R <= p.m);
+    if (p.n == 512u) {
+        const device float4 *xp = reinterpret_cast<const device float4 *>(x_base + lane * 16u);
+        const float4 a0 = xp[0], b0 = xp[1], a1 = xp[2], b1 = xp[3];
+        const float xe = (a0.x + a0.z + b0.x + b0.z) + (a1.x + a1.z + b1.x + b1.z);
+        const float xo = (a0.y + a0.w + b0.y + b0.w) + (a1.y + a1.w + b1.y + b1.w);
+        const float xsum = xe + xo, bias_corr = 0.0f;
+        const float2 xa04 = float2(a0.x, b0.x), xa15 = float2(a0.y, b0.y), xa26 = float2(a0.z, b0.z), xa37 = float2(a0.w, b0.w);
+        const float2 xb04 = float2(a1.x, b1.x), xb15 = float2(a1.y, b1.y), xb26 = float2(a1.z, b1.z), xb37 = float2(a1.w, b1.w);
+        const uint gr_l = lane >> 2u;
+        float acc[R];
+        if (full) {
+            const device uchar *wp0 = wb + p.w + ulong(col0) * 256ul + ulong(lane) * 8ul;
+            const device uchar *sp0 = sb + p.s + (ulong(col0) * 8ul + gr_l) * 2ul;
+            const device uchar *bp0 = bb + p.b + (ulong(col0) * 8ul + gr_l) * 2ul;
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wp0 + ulong(r) * 256ul);
+                float2 d = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[0])), xa04, xa15, xa26, xa37, float2(0.0f));
+                d        = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[1])), xb04, xb15, xb26, xb37, d);
+                acc[r] = fma((d.x + d.y) + bias_corr, m1_ld_pbf16(sp0 + ulong(r) * 16ul), xsum * m1_ld_pbf16(bp0 + ulong(r) * 16ul));
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const uint col = min(col0 + r, p.m - 1u);
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wb + p.w + ulong(col) * 256ul + ulong(lane) * 8ul);
+                const ulong gr = ulong(col) * 8ul + gr_l;
+                float2 d = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[0])), xa04, xa15, xa26, xa37, float2(0.0f));
+                d        = m1_dot8_f32_raw(as_type<uint>(uchar4(wp[1])), xb04, xb15, xb26, xb37, d);
+                acc[r] = fma((d.x + d.y) + bias_corr, m1_ld_pbf16(sb + p.s + gr * 2ul), xsum * m1_ld_pbf16(bb + p.b + gr * 2ul));
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            const float s = simd_sum(acc[r]);
+            if (lane == 0u && col0 + r < p.m) yp[col0 + r] = s;
+        }
+        return;
+    }
+    if (p.n == 256u) {
+        const device float4 *xp = reinterpret_cast<const device float4 *>(x_base + lane * 8u);
+        const float4 a = xp[0], b = xp[1];
+        const float xe = (a.x + a.z) + (b.x + b.z), xo = (a.y + a.w) + (b.y + b.w);
+        const float xsum = xe + xo, bias_corr = 0.0f;
+        const float2 x04 = float2(a.x, b.x), x15 = float2(a.y, b.y), x26 = float2(a.z, b.z), x37 = float2(a.w, b.w);
+        const uint gr_l = lane >> 3u;
+        float acc[R];
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            const uint col = min(col0 + r, p.m - 1u);
+            const uint cw = as_type<uint>(uchar4(*reinterpret_cast<const device packed_uchar4 *>(wb + p.w + ulong(col) * 128ul + ulong(lane) * 4ul)));
+            const ulong gr = ulong(col) * 4ul + gr_l;
+            const float2 d = m1_dot8_f32_raw(cw, x04, x15, x26, x37, float2(0.0f));
+            acc[r] = fma((d.x + d.y) + bias_corr, m1_ld_pbf16(sb + p.s + gr * 2ul), xsum * m1_ld_pbf16(bb + p.b + gr * 2ul));
+        }
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            const float s = simd_sum(acc[r]);
+            if (lane == 0u && col0 + r < p.m) yp[col0 + r] = s;
+        }
+        return;
+    }
+    m1_linear_tile_r_general<R>(wb, sb, bb, arena, p, simd, lane);
+}
+
+template <uint R>
+inline void m1_linear_q4_fast_r(device const uchar *wb, device const uchar *sb, device const uchar *bb,
+                                device float *arena, constant MK &p, uint simd, uint lane) {
+    const bool fast = (p.rows == 1u) && (p.group == 64u) && (p.sdtype == 2u) && (p.bdtype == 2u) &&
+                      ((p.flags & (MK_ROUND_BF16 | MK_ROUND_OUT)) == 0u) && ((p.x & 3u) == 0u);
+    if (!fast) { m1_linear_tile_r_general<R>(wb, sb, bb, arena, p, simd, lane); return; }
+    const uint col0 = simd * R;
+    if (col0 >= p.m) return;
+    if (p.n < 1024u || (p.n % 1024u) != 0u) {
+        m1_linear_q4_small_r<R>(wb, sb, bb, arena, p, simd, lane);
+        return;
+    }
+    // Single clean unified K >= 1024 loop (handles K=2048 lm_head AND K=4096 out_proj/o_proj with minimal registers!)
+    const device float *x_base = arena + p.x + ulong(p.row0) * p.xs;
+    device float *yp = arena + p.y + ulong(p.row0) * p.ys;
+    const bool full = (col0 + R <= p.m);
+    const ulong row_wb = ulong(p.n >> 1u);
+    const ulong row_sb = ulong(p.n >> 5u); // (n/64)*2 bytes
+    const uint g_in = lane >> 1u;
+    float tot[R];
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) tot[r] = 0.0f;
+    for (uint k = 0u; k < p.n; k += 1024u) {
+        float2 x04[4], x15[4], x26[4], x37[4];
+        float xsum, bias_corr;
+        m1_load_x32_f2(reinterpret_cast<const device float4 *>(x_base + k + lane * 32u),
+                       x04, x15, x26, x37, xsum, bias_corr);
+        const ulong wk = ulong(k >> 1u) + ulong(lane) * 16ul;
+        const ulong sbk = ulong((k >> 6u) + g_in) * 2ul;
+        if (full) {
+            const device uchar *wp0 = wb + p.w + ulong(col0) * row_wb + wk;
+            const device uchar *sp0 = sb + p.s + ulong(col0) * row_sb + sbk;
+            const device uchar *bp0 = bb + p.b + ulong(col0) * row_sb + sbk;
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wp0 + ulong(r) * row_wb);
+                tot[r] = fma(m1_dot32_pu4_f32(wp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(sp0 + ulong(r) * row_sb), fma(xsum, m1_ld_pbf16(bp0 + ulong(r) * row_sb), tot[r]));
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const uint col = min(col0 + r, p.m - 1u);
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wb + p.w + ulong(col) * row_wb + wk);
+                const ulong sb_o = ulong(col) * row_sb + sbk;
+                tot[r] = fma(m1_dot32_pu4_f32(wp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(sb + p.s + sb_o), fma(xsum, m1_ld_pbf16(bb + p.b + sb_o), tot[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) {
+        const float s = simd_sum(tot[r]);
+        if (lane == 0u && col0 + r < p.m) yp[col0 + r] = s;
+    }
+}
+
+
+kernel void mk_linear_q4_r4_t1(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+        device const uchar *b [[buffer(2)]], device float *arena [[buffer(3)]], constant MK &p [[buffer(8)]],
+        uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_linear_q4_fast_r<4>(w, s, b, arena, p, i / 32, lane);
+}
+kernel void mk_linear_q4_r8_t1(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+        device const uchar *b [[buffer(2)]], device float *arena [[buffer(3)]], constant MK &p [[buffer(8)]],
+        uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_linear_q4_fast_r<8>(w, s, b, arena, p, i / 32, lane);
+}
 MK_Q4(1, 2) MK_Q4(2, 2) MK_Q4(4, 2) MK_Q4(8, 2)
 MK_Q4(1, 4) MK_Q4(2, 4) MK_Q4(4, 4) MK_Q4(8, 4)
 

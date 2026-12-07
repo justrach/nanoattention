@@ -74,10 +74,14 @@ pub const Knobs = struct {
     q4_verify_mma: bool = false,
     /// Spin-wait on Metal command buffer completion in DFlash 2 finishes.
     d2_spin: bool = false,
-    /// Enable AngelSpec D-cut adaptive verification depth truncation when drafting.
+    /// Enable adaptive verification depth truncation when drafting.
     dflash_dcut: bool = false,
     /// Draft-only GPU on-load quantization for DFlash2 (0 = bf16, 1 = q8, 2 = q4, 3 = q4 layers + q8 head).
     dflash_quant: u32 = 0,
+    /// Optional causal DFlash2 maximum speculative block width (0 = checkpoint default, up to 16).
+    dflash_max_block: u32 = 0,
+    /// Enable history n-gram suffix copy drafting alongside DFlash2 when beneficial.
+    dflash_history_copy: bool = false,
     /// Fold an in-place BF16 cast into its producer without changing arithmetic.
     fuse_bf16_cast: bool = false,
     /// Inkling's short convolutions step the ring slot from tap to tap
@@ -321,6 +325,7 @@ pub const Knobs = struct {
         if (self.decode_attention != 0 and self.decode_attention != 2 and self.decode_attention != 3) return error.InvalidDecodeAttention;
         if (self.decode_argmax > 1) return error.InvalidDecodeArgmax;
         if (self.dflash_quant > 3) return error.InvalidDflashQuant;
+        if (self.dflash_max_block != 0 and (self.dflash_max_block < 2 or self.dflash_max_block > 16)) return error.InvalidDraftBlock;
         if (self.lsa_budget < 4 or self.lsa_budget > 16384 or self.lsa_budget % 4 != 0) return error.InvalidLsaBudget;
         if (self.lsa_window > 65536 or self.lsa_window % 4 != 0) return error.InvalidLsaWindow;
         if (self.lsa_coarse_threshold != 0 and (self.lsa_coarse_threshold < 16 or self.lsa_coarse_threshold % 16 != 0)) return error.InvalidLsaCoarseThreshold;

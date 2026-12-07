@@ -98,7 +98,84 @@ kernel void mk_multi_q4_r##R##_t##TT(device const uchar *w [[buffer(0)]], device
         constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
     mk_multi_tile<R, TT>(w, arena, x, i / 32, lane); \
 }
-MK_MULTI(1, 1) MK_MULTI(2, 1) MK_MULTI(4, 1) MK_MULTI(8, 1)
+MK_MULTI(1, 1) MK_MULTI(2, 1)
+template <uint R>
+[[clang::noinline]] static void m1_multi_tile_r_general(
+    device const uchar *wb, device float *arena, constant MKX &x, uint simd, uint lane) {
+    mk_multi_tile<R, 1>(wb, arena, x, simd, lane);
+}
+
+template <uint R>
+inline void m1_multi_q4_fast_r(device const uchar *wb, device float *arena, constant MKX &x, uint simd, uint lane) {
+    constant MK &p = x.p;
+    if (p.rows != 1u || p.n != 2048u || p.group != 64u || ((p.flags & (MK_ROUND_BF16 | MK_ROUND_OUT)) != 0u) || ((p.x & 3u) != 0u)) {
+        m1_multi_tile_r_general<R>(wb, arena, x, simd, lane);
+        return;
+    }
+    uint which = 0u, local = simd;
+    for (; which < x.count; ++which) {
+        const uint tiles = (x.mat[which].m + R - 1u) / R;
+        if (local < tiles) break;
+        local -= tiles;
+    }
+    if (which >= x.count) return;
+    const ulong mw = x.mat[which].w, ms = x.mat[which].s, mb = x.mat[which].b;
+    const uint mm = x.mat[which].m, my = x.mat[which].y, mys = x.mat[which].ys;
+    if (x.mat[which].sdtype != 2u || x.mat[which].bdtype != 2u) {
+        m1_multi_tile_r_general<R>(wb, arena, x, simd, lane);
+        return;
+    }
+    const uint col0 = local * R;
+    const bool full = (col0 + R <= mm);
+    float tot[R];
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) tot[r] = 0.0f;
+    const uint g_in = lane >> 1u;
+    const device float *x_base = arena + p.x + ulong(p.row0) * p.xs;
+    #pragma unroll
+    for (uint kb = 0u; kb < 2u; ++kb) {
+        float2 x04[4], x15[4], x26[4], x37[4];
+        float xsum, bias_corr;
+        m1_load_x32_f2(reinterpret_cast<const device float4 *>(x_base + kb * 1024u + lane * 32u),
+                       x04, x15, x26, x37, xsum, bias_corr);
+        const ulong wk = ulong(kb) * 512ul + ulong(lane) * 16ul;
+        const ulong gk = ulong(kb * 16u + g_in);
+        if (full) {
+            const device uchar *wp0 = wb + mw + ulong(col0) * 1024ul + wk;
+            const device uchar *sp0 = wb + ms + (ulong(col0) * 32ul + gk) * 2ul;
+            const device uchar *bp0 = wb + mb + (ulong(col0) * 32ul + gk) * 2ul;
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wp0 + ulong(r) * 1024ul);
+                tot[r] = fma(m1_dot32_pu4_f32(wp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(sp0 + ulong(r) * 64ul), fma(xsum, m1_ld_pbf16(bp0 + ulong(r) * 64ul), tot[r]));
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const uint col = min(col0 + r, mm - 1u);
+                const device packed_uchar4 *wp = reinterpret_cast<const device packed_uchar4 *>(wb + mw + ulong(col) * 1024ul + wk);
+                const ulong gr = ulong(col) * 32ul + gk;
+                tot[r] = fma(m1_dot32_pu4_f32(wp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(wb + ms + gr * 2ul), fma(xsum, m1_ld_pbf16(wb + mb + gr * 2ul), tot[r]));
+            }
+        }
+    }
+    device float *yp = arena + my + ulong(p.row0) * mys;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) {
+        const float s = simd_sum(tot[r]);
+        if (lane == 0u && col0 + r < mm) yp[col0 + r] = s;
+    }
+}
+
+
+kernel void mk_multi_q4_r4_t1(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+        constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_multi_q4_fast_r<4>(w, arena, x, i / 32, lane);
+}
+kernel void mk_multi_q4_r8_t1(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+        constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_multi_q4_fast_r<8>(w, arena, x, i / 32, lane);
+}
 MK_MULTI(1, 2) MK_MULTI(2, 2) MK_MULTI(4, 2) MK_MULTI(8, 2)
 MK_MULTI(1, 4) MK_MULTI(2, 4) MK_MULTI(4, 4) MK_MULTI(8, 4)
 
@@ -157,7 +234,83 @@ kernel void mk_glu_q4_r##R##_t##TT(device const uchar *w [[buffer(0)]], device f
         constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
     mk_glu_tile<R, TT>(w, arena, x, i / 32, lane); \
 }
-MK_GLU(1, 1) MK_GLU(2, 1) MK_GLU(4, 1) MK_GLU(8, 1)
+MK_GLU(1, 1) MK_GLU(2, 1)
+template <uint R>
+[[clang::noinline]] static void m1_glu_tile_r_general(
+    device const uchar *wb, device float *arena, constant MKX &x, uint simd, uint lane) {
+    mk_glu_tile<R, 1>(wb, arena, x, simd, lane);
+}
+
+template <uint R>
+inline void m1_glu_q4_fast_r(device const uchar *wb, device float *arena, constant MKX &x, uint simd, uint lane) {
+    constant MK &p = x.p;
+    constant MKMat &m0 = x.mat[0];
+    constant MKMat &m1 = x.mat[1];
+    if (p.rows != 1u || p.n != 2048u || p.group != 64u || m0.sdtype != 2u || m0.bdtype != 2u ||
+        m1.sdtype != 2u || m1.bdtype != 2u || ((p.flags & (MK_ROUND_BF16 | MK_ROUND_OUT)) != 0u) || ((p.x & 3u) != 0u)) {
+        m1_glu_tile_r_general<R>(wb, arena, x, simd, lane);
+        return;
+    }
+    const uint col0 = simd * R;
+    if (col0 >= m0.m) return;
+    const bool full = (col0 + R <= m0.m);
+    float ga[R], ua[R];
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) { ga[r] = 0.0f; ua[r] = 0.0f; }
+    const uint g_in = lane >> 1u;
+    const device float *x_base = arena + p.x + ulong(p.row0) * p.xs;
+    #pragma unroll
+    for (uint kb = 0u; kb < 2u; ++kb) {
+        float2 x04[4], x15[4], x26[4], x37[4];
+        float xsum, bias_corr;
+        m1_load_x32_f2(reinterpret_cast<const device float4 *>(x_base + kb * 1024u + lane * 32u),
+                       x04, x15, x26, x37, xsum, bias_corr);
+        const ulong wk = ulong(kb) * 512ul + ulong(lane) * 16ul;
+        const ulong gk = ulong(kb * 16u + g_in);
+        if (full) {
+            const device uchar *gwp0 = wb + m0.w + ulong(col0) * 1024ul + wk;
+            const device uchar *uwp0 = wb + m1.w + ulong(col0) * 1024ul + wk;
+            const device uchar *gs0 = wb + m0.s + (ulong(col0) * 32ul + gk) * 2ul;
+            const device uchar *gb0 = wb + m0.b + (ulong(col0) * 32ul + gk) * 2ul;
+            const device uchar *us0 = wb + m1.s + (ulong(col0) * 32ul + gk) * 2ul;
+            const device uchar *ub0 = wb + m1.b + (ulong(col0) * 32ul + gk) * 2ul;
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const device packed_uchar4 *gwp = reinterpret_cast<const device packed_uchar4 *>(gwp0 + ulong(r) * 1024ul);
+                const device packed_uchar4 *uwp = reinterpret_cast<const device packed_uchar4 *>(uwp0 + ulong(r) * 1024ul);
+                ga[r] = fma(m1_dot32_pu4_f32(gwp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(gs0 + ulong(r) * 64ul), fma(xsum, m1_ld_pbf16(gb0 + ulong(r) * 64ul), ga[r]));
+                ua[r] = fma(m1_dot32_pu4_f32(uwp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(us0 + ulong(r) * 64ul), fma(xsum, m1_ld_pbf16(ub0 + ulong(r) * 64ul), ua[r]));
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const uint col = min(col0 + r, m0.m - 1u);
+                const ulong rw = ulong(col) * 1024ul + wk;
+                const ulong gr = ulong(col) * 32ul + gk;
+                const device packed_uchar4 *gwp = reinterpret_cast<const device packed_uchar4 *>(wb + m0.w + rw);
+                const device packed_uchar4 *uwp = reinterpret_cast<const device packed_uchar4 *>(wb + m1.w + rw);
+                ga[r] = fma(m1_dot32_pu4_f32(gwp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(wb + m0.s + gr * 2ul), fma(xsum, m1_ld_pbf16(wb + m0.b + gr * 2ul), ga[r]));
+                ua[r] = fma(m1_dot32_pu4_f32(uwp, x04, x15, x26, x37, bias_corr), m1_ld_pbf16(wb + m1.s + gr * 2ul), fma(xsum, m1_ld_pbf16(wb + m1.b + gr * 2ul), ua[r]));
+            }
+        }
+    }
+    device float *yp = arena + p.y + ulong(p.row0) * p.ys;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) {
+        const float va = mk_act(simd_sum(ga[r]), x.act_a);
+        const float vb = mk_act(simd_sum(ua[r]), x.act_b);
+        if (lane == 0u && col0 + r < m0.m) yp[col0 + r] = (x.kind == 0u) ? (va + vb) : (va * vb);
+    }
+}
+
+kernel void mk_glu_q4_r4_t1(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+        constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_glu_q4_fast_r<4>(w, arena, x, i / 32, lane);
+}
+kernel void mk_glu_q4_r8_t1(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+        constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    m1_glu_q4_fast_r<8>(w, arena, x, i / 32, lane);
+}
 MK_GLU(1, 2) MK_GLU(2, 2) MK_GLU(4, 2) MK_GLU(8, 2)
 MK_GLU(1, 4) MK_GLU(2, 4) MK_GLU(4, 4) MK_GLU(8, 4)
 

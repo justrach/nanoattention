@@ -79,6 +79,7 @@ const SaveEntry = struct {
 /// Atomically save all persistent `.sequence` and `.ring` states from `engine` to `path`.
 pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype: DType, meta_json: []const u8) !SaveSummary {
     try engine.d2Settle();
+    if (engine.gdn_tape_active) try engine.flushGdnTape();
     const pos = engine.position;
     const model_type = engine.program.meta.model_type;
     const elem_bytes = dtype.elemBytes();
@@ -93,12 +94,16 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
     for (engine.program.states, 0..) |s, id| {
         if (!s.persistent()) continue;
         const rows: u32 = switch (s.kind) {
-            .sequence => pos,
+            .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
             .ring => @min(pos, s.horizon),
             .recurrent => if (pos > 0) 1 else 0,
             else => unreachable,
         };
-        const first_pos: u32 = if (s.kind == .recurrent) 0 else pos - rows;
+        const first_pos: u32 = switch (s.kind) {
+            .sequence, .recurrent => 0,
+            .ring => pos - rows,
+            else => unreachable,
+        };
         const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
         try entries.append(a, .{
             .state_id = id,
@@ -165,7 +170,7 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
         if (e.rows > 0) {
             const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
             const floats = buf.floats();
-            const cap = e.s.capacity(engine.batch, engine.context);
+            const cap = engine.stateCapacity(@intCast(e.state_id));
             const width: usize = e.s.width;
             if (e.rows > cap) return error.CartridgeCapacityExceeded;
             if (dtype == .f32) {
@@ -291,11 +296,14 @@ pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadS
         seen[sid] = true;
 
         if (kind_raw != @backingInt(s.kind) or width != s.width or horizon != s.horizon) return error.CartridgeStateMismatch;
-        if (s.kind == .recurrent) {
-            const exp_rows: u32 = if (pos > 0) 1 else 0;
-            if (first_pos != 0 or rows != exp_rows) return error.InvalidCartridgeRange;
-        } else if (first_pos > pos or @as(u64, first_pos) + rows > pos) return error.InvalidCartridgeRange;
-        const cap = s.capacity(engine.batch, engine.context);
+        const max_rows: u32 = switch (s.kind) {
+            .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
+            .ring => pos,
+            .recurrent => if (pos > 0) 1 else 0,
+            else => unreachable,
+        };
+        if (first_pos > max_rows or @as(u64, first_pos) + rows > max_rows) return error.InvalidCartridgeRange;
+        const cap = if (s.kind == .sequence) s.capacity(engine.batch, engine.context) else engine.stateCapacity(@intCast(sid));
         if (rows > cap) return error.CartridgeCapacityExceeded;
         const expected_bytes: u64 = @as(u64, rows) * width * elem_bytes;
         if (data_bytes != expected_bytes) return error.CartridgeDataSizeMismatch;
@@ -316,13 +324,14 @@ pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadS
     }
 
     engine.reset();
+    try engine.ensureSequenceCapacity(pos);
     for (engine.caches) |c| if (c) |buf| @memset(buf.floats(), 0);
 
     for (entries) |e| {
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
         const dst = buf.floats();
-        const cap = e.s.capacity(engine.batch, engine.context);
+        const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
         const src_bytes = raw[e.data_offset..][0..e.data_bytes];
         if (dtype == .f32) {

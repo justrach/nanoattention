@@ -198,6 +198,7 @@ pub const Engine = struct {
     ctx: metal.Context,
     store: *const weights.Store,
     knobs: Knobs,
+    wide_gpu: bool = false,
     batch: u32,
     context: u32,
     /// All tokens/scratch states share one buffer; offsets in words.
@@ -205,6 +206,16 @@ pub const Engine = struct {
     offsets: []u32,
     /// Persistent states (sequence/ring), one buffer each.
     caches: []?metal.Buffer,
+    cache_caps: []u32,
+    compact_logits: bool = false,
+    logits_cap: u32 = 0,
+    logits_base_words: usize = 0,
+    lm_head_op: u32 = std.math.maxInt(u32),
+    argmax_op: ?u32 = null,
+    growable_seq: bool = false,
+    seq_cap: u32 = 0,
+    initial_seq_cap: u32 = 0,
+    seq_cap_align: u32 = 64,
     tables: metal.Buffer,
     table_offsets: []u32,
     bound: []weights.Weight,
@@ -362,7 +373,7 @@ pub const Engine = struct {
     mrope_pos_buf: ?metal.Buffer = null,
     mrope_after: ?[]u32 = null,
     mrope_cursor: u32 = 0,
-    const max_gdn_tape_rows: u32 = 8;
+    const max_gdn_tape_rows: u32 = 16;
     const LsaSlotKey = struct {
         row0: u32,
         rows: u32,
@@ -484,37 +495,6 @@ pub const Engine = struct {
         if (context == 0 or context > program.meta.max_context) return error.InvalidContextLength;
         const batch = @min(knobs.batch, context);
         const n = program.states.len;
-        const offsets = try gpa.alloc(u32, n);
-        errdefer gpa.free(offsets);
-        const caches = try gpa.alloc(?metal.Buffer, n);
-        @memset(caches, null);
-        errdefer {
-            for (caches) |c| if (c) |b| b.deinit();
-            gpa.free(caches);
-        }
-        var total: usize = 0;
-        const packed_scratch = knobs.scratch_reuse;
-        if (packed_scratch) total = try packScratch(gpa, program, batch, context, offsets);
-        for (program.states, 0..) |s, i| {
-            if (!packed_scratch) offsets[i] = 0;
-            switch (s.kind) {
-                .tokens, .scratch => if (!packed_scratch) {
-                    offsets[i] = std.math.cast(u32, total) orelse return error.ArenaTooLarge;
-                    total += @as(usize, s.capacity(batch, context)) * s.width;
-                    total = (total + 63) / 64 * 64;
-                },
-                .sequence, .ring, .recurrent => {
-                    const buf = try ctx.alloc(@as(usize, s.capacity(batch, context)) * s.width);
-                    @memset(buf.floats(), 0);
-                    caches[i] = buf;
-                },
-                .position => {},
-            }
-        }
-        if (total > std.math.maxInt(u32)) return error.ArenaTooLarge;
-        const arena = try ctx.alloc(@max(total, 1));
-        errdefer arena.deinit();
-        @memset(arena.floats(), 0);
         const table_offsets = try gpa.alloc(u32, program.tables.len);
         errdefer gpa.free(table_offsets);
         var table_words: usize = 0;
@@ -565,7 +545,14 @@ pub const Engine = struct {
             if (any_misaligned and total_bytes > 0 and total_bytes <= max_align_bytes) {
                 if (ctx.allocBytes(@intCast((total_bytes + 15) & ~@as(u64, 15))) catch null) |abuf| {
                     aligned_q4_buf = abuf;
-                    const dst_bytes = abuf.structs(u8);
+                    const Q4CopyOp = struct {
+                        src_buf: metal.Buffer,
+                        src_off: u64,
+                        dst_off: u64,
+                        bytes: u64,
+                    };
+                    var copy_ops: std.ArrayList(Q4CopyOp) = .empty;
+                    defer copy_ops.deinit(gpa);
                     var cursor: u64 = 0;
                     for (bound, 0..) |*w, i| {
                         if (!used_by_linear[i] or w.tensor.shape.len != 2) continue;
@@ -577,20 +564,17 @@ pub const Engine = struct {
                             const w_bytes = rows_u64 * (cols_u64 / 2);
                             const sb_bytes = rows_u64 * (cols_u64 / 64) * 2;
                             if (w.tensor.offset + w_bytes > w.buffer.len or q.scale_offset + sb_bytes > q.scales.len or q.bias_offset + sb_bytes > q.biases.len) continue;
-                            const src_w = w.buffer.structs(u8);
-                            const src_s = q.scales.structs(u8);
-                            const src_b = q.biases.structs(u8);
 
                             const w_dst_off = (cursor + 15) & ~@as(u64, 15);
-                            @memcpy(dst_bytes[@intCast(w_dst_off)..][0..@intCast(w_bytes)], src_w[@intCast(w.tensor.offset)..][0..@intCast(w_bytes)]);
+                            try copy_ops.append(gpa, .{ .src_buf = w.buffer, .src_off = w.tensor.offset, .dst_off = w_dst_off, .bytes = w_bytes });
                             cursor = w_dst_off + w_bytes;
 
                             const s_dst_off = (cursor + 15) & ~@as(u64, 15);
-                            @memcpy(dst_bytes[@intCast(s_dst_off)..][0..@intCast(sb_bytes)], src_s[@intCast(q.scale_offset)..][0..@intCast(sb_bytes)]);
+                            try copy_ops.append(gpa, .{ .src_buf = q.scales, .src_off = q.scale_offset, .dst_off = s_dst_off, .bytes = sb_bytes });
                             cursor = s_dst_off + sb_bytes;
 
                             const b_dst_off = (cursor + 15) & ~@as(u64, 15);
-                            @memcpy(dst_bytes[@intCast(b_dst_off)..][0..@intCast(sb_bytes)], src_b[@intCast(q.bias_offset)..][0..@intCast(sb_bytes)]);
+                            try copy_ops.append(gpa, .{ .src_buf = q.biases, .src_off = q.bias_offset, .dst_off = b_dst_off, .bytes = sb_bytes });
                             cursor = b_dst_off + sb_bytes;
 
                             w.buffer = abuf;
@@ -602,13 +586,31 @@ pub const Engine = struct {
                         } else if (w.tensor.dtype == .bf16) {
                             const w_bytes = rows_u64 * cols_u64 * 2;
                             if (w.tensor.offset + w_bytes > w.buffer.len) continue;
-                            const src_w = w.buffer.structs(u8);
                             const w_dst_off = (cursor + 15) & ~@as(u64, 15);
-                            @memcpy(dst_bytes[@intCast(w_dst_off)..][0..@intCast(w_bytes)], src_w[@intCast(w.tensor.offset)..][0..@intCast(w_bytes)]);
+                            try copy_ops.append(gpa, .{ .src_buf = w.buffer, .src_off = w.tensor.offset, .dst_off = w_dst_off, .bytes = w_bytes });
                             cursor = w_dst_off + w_bytes;
 
                             w.buffer = abuf;
                             w.tensor.offset = w_dst_off;
+                        }
+                    }
+                    var blit_ok = true;
+                    for (copy_ops.items) |cop| {
+                        ctx.blitCopy(cop.src_buf, @intCast(cop.src_off), abuf, @intCast(cop.dst_off), @intCast(cop.bytes)) catch {
+                            blit_ok = false;
+                            break;
+                        };
+                    }
+                    if (blit_ok) {
+                        ctx.finish() catch {
+                            blit_ok = false;
+                        };
+                    }
+                    if (!blit_ok) {
+                        const dst_bytes = abuf.structs(u8);
+                        for (copy_ops.items) |cop| {
+                            const src_bytes = cop.src_buf.structs(u8);
+                            @memcpy(dst_bytes[@intCast(cop.dst_off)..][0..@intCast(cop.bytes)], src_bytes[@intCast(cop.src_off)..][0..@intCast(cop.bytes)]);
                         }
                     }
                 }
@@ -784,6 +786,55 @@ pub const Engine = struct {
         }
         const independent_launches = if (knobs.concurrent_scratch) try plan.independentLaunches(gpa, steps, program, info) else null;
         errdefer if (independent_launches) |v| gpa.free(v);
+        const compact_plan = detectCompactLogits(program, steps, head_start);
+        const offsets = try gpa.alloc(u32, n);
+        errdefer gpa.free(offsets);
+        const caches = try gpa.alloc(?metal.Buffer, n);
+        @memset(caches, null);
+        errdefer {
+            for (caches) |c| if (c) |b| b.deinit();
+            gpa.free(caches);
+        }
+        const cache_caps = try gpa.alloc(u32, n);
+        errdefer gpa.free(cache_caps);
+        @memset(cache_caps, 0);
+        for (program.states, 0..) |s, i| switch (s.kind) {
+            .ring => cache_caps[i] = if (ringCanCompact(program, steps, @intCast(i)))
+                @min(s.horizon + 16, context)
+            else
+                s.capacity(batch, context),
+            .sequence, .recurrent => cache_caps[i] = s.capacity(batch, context),
+            else => {},
+        };
+        const compact_logits_state: ?ir.StateId = if (compact_plan != null) program.logits.state else null;
+        const logits_cap: u32 = if (compact_plan != null) @min(batch, 8) else 0;
+        var logits_base_words: usize = 0;
+        var total: usize = 0;
+        const packed_scratch = knobs.scratch_reuse;
+        if (packed_scratch) {
+            const res = try packScratchWithLogitsCap(gpa, program, batch, context, offsets, compact_logits_state, logits_cap);
+            total = res.total;
+            logits_base_words = res.logits_base;
+        } else {
+            for (program.states, 0..) |s, i| {
+                offsets[i] = 0;
+                if (s.kind == .tokens or s.kind == .scratch) {
+                    if (compact_logits_state != null and i == compact_logits_state.?) continue;
+                    offsets[i] = std.math.cast(u32, total) orelse return error.ArenaTooLarge;
+                    total += @as(usize, s.capacity(batch, context)) * s.width;
+                    total = (total + 63) / 64 * 64;
+                }
+            }
+            if (compact_logits_state) |lid| {
+                total = (total + 63) / 64 * 64;
+                logits_base_words = total;
+                offsets[lid] = std.math.cast(u32, total) orelse return error.ArenaTooLarge;
+                total += (@as(usize, logits_cap) * program.states[lid].width + 63) / 64 * 64;
+            }
+        }
+        if (total > std.math.maxInt(u32)) return error.ArenaTooLarge;
+        const arena = try ctx.alloc(@max(total, 1));
+        errdefer arena.deinit();
         // prefill objective (prefill search): room for the widest q4 linear input.
         var prep: ?metal.Buffer = null;
         var prep_xsum: u32 = 0;
@@ -829,7 +880,7 @@ pub const Engine = struct {
         const splitk_mma: ?metal.Buffer = if (knobs.bf16_verify_mma or knobs.q4_verify_mma) try ctx.alloc(8 * 8 * 4096) else null;
         errdefer if (splitk_mma) |b| b.deinit();
         // decode climb 2 (knob d2_gate): the packed token word needs vocab <= d2_max_vocab.
-        const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, batch, context)) try ctx.alloc(16) else null;
+        const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, cache_caps, context)) try ctx.alloc(16) else null;
         errdefer if (d2_gate_buf) |b| b.deinit();
         if (d2_gate_buf) |b| @memset(b.structs(u32), 0);
         const d2_logits: ?[]f32 = if (d2_gate_buf != null) try gpa.alloc(f32, program.logits.width) else null;
@@ -1210,6 +1261,34 @@ pub const Engine = struct {
                 }
             }
         }
+        var has_seq = false;
+        var seq_cap_align: u32 = 64;
+        for (program.states) |s| if (s.kind == .sequence) {
+            has_seq = true;
+            if (s.cap_div > 1) {
+                const g = gcdU32(seq_cap_align, s.cap_div);
+                const lcm: u64 = (@as(u64, seq_cap_align) / g) * s.cap_div;
+                if (lcm <= context) seq_cap_align = @intCast(lcm);
+            }
+        };
+        const base_seq_init = @max(@as(u32, 4096), batch);
+        const init_seq_cap: u32 = @min(context, ((base_seq_init + seq_cap_align - 1) / seq_cap_align) * seq_cap_align);
+        const growable_seq = has_seq and init_seq_cap < context and d2_gate_buf == null and scores == null and x2att == null and relative_half == null and lsa_layers == null;
+        const seq_cap: u32 = if (growable_seq) init_seq_cap else context;
+        const initial_seq_cap: u32 = seq_cap;
+        if (growable_seq) {
+            for (program.states, 0..) |s, i| if (s.kind == .sequence) {
+                cache_caps[i] = s.capacity(batch, seq_cap);
+            };
+        }
+        for (program.states, 0..) |s, i| switch (s.kind) {
+            .sequence, .ring, .recurrent => {
+                const buf = try ctx.alloc(@as(usize, cache_caps[i]) * s.width);
+                if (s.kind == .recurrent) @memset(buf.floats(), 0);
+                caches[i] = buf;
+            },
+            else => {},
+        };
         var ple_meta: ?metal.Buffer = null;
         var ple_meta_offsets: ?[]u32 = null;
         errdefer {
@@ -1270,7 +1349,7 @@ pub const Engine = struct {
             var max_blocks_any: usize = 0;
             var max_part_words: usize = 0;
             var qsa_sparse = false;
-            const qsa_rows = @min(batch, 8);
+            const qsa_rows = @min(batch, 16);
             for (program.ops) |op| switch (op) {
                 .qsa_attention => |a| {
                     max_q_dim = @max(max_q_dim, @as(usize, a.heads) * a.dim);
@@ -1363,11 +1442,22 @@ pub const Engine = struct {
             .ctx = ctx,
             .store = store,
             .knobs = knobs,
+            .wide_gpu = std.mem.indexOf(u8, ctx.deviceName(), "Ultra") != null,
             .batch = batch,
             .context = context,
             .arena = arena,
             .offsets = offsets,
             .caches = caches,
+            .cache_caps = cache_caps,
+            .compact_logits = compact_plan != null,
+            .logits_cap = logits_cap,
+            .logits_base_words = logits_base_words,
+            .lm_head_op = if (compact_plan) |cp| cp.lm_head_op else std.math.maxInt(u32),
+            .argmax_op = if (compact_plan) |cp| cp.argmax_op else null,
+            .growable_seq = growable_seq,
+            .seq_cap = seq_cap,
+            .initial_seq_cap = initial_seq_cap,
+            .seq_cap_align = seq_cap_align,
             .tables = tables,
             .table_offsets = table_offsets,
             .bound = bound,
@@ -1447,6 +1537,7 @@ pub const Engine = struct {
         self.tables.deinit();
         for (self.caches) |c| if (c) |b| b.deinit();
         self.gpa.free(self.caches);
+        self.gpa.free(self.cache_caps);
         self.gpa.free(self.offsets);
         self.gpa.free(self.table_offsets);
         self.gpa.free(self.bound);
@@ -1632,6 +1723,9 @@ pub const Engine = struct {
         }
         const rewound = self.position - new_position;
         if (rewound > self.batch) return error.InvalidRewindDistance;
+        for (self.program.states, 0..) |s, i| if (s.kind == .ring and self.caches[i] != null) {
+            if (self.cache_caps[i] < s.horizon + rewound) return error.InvalidRewindDistance;
+        };
         self.d2_last = null;
         self.prep_key = null;
         self.x2_key = null;
@@ -1670,6 +1764,80 @@ pub const Engine = struct {
         self.mrope_cursor = 0;
         if (self.lsa_scratch) |b| @memset(std.mem.sliceAsBytes(b.floats()), 0);
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        if (self.growable_seq and self.seq_cap > self.initial_seq_cap) {
+            if (self.gpa.alloc(?metal.Buffer, self.program.states.len) catch null) |new_bufs| {
+                defer self.gpa.free(new_bufs);
+                @memset(new_bufs, null);
+                var ok = true;
+                for (self.program.states, 0..) |s, i| if (s.kind == .sequence and self.caches[i] != null) {
+                    const cap_rows = s.capacity(self.batch, self.initial_seq_cap);
+                    new_bufs[i] = self.ctx.alloc(@as(usize, cap_rows) * s.width) catch {
+                        ok = false;
+                        break;
+                    };
+                };
+                if (ok) {
+                    for (self.program.states, 0..) |s, i| if (s.kind == .sequence) {
+                        if (new_bufs[i]) |nb| {
+                            if (self.caches[i]) |ob| ob.deinit();
+                            self.caches[i] = nb;
+                            self.cache_caps[i] = s.capacity(self.batch, self.initial_seq_cap);
+                        }
+                    };
+                    self.seq_cap = self.initial_seq_cap;
+                } else {
+                    for (new_bufs) |mb| if (mb) |b| b.deinit();
+                }
+            }
+        }
+    }
+
+    pub fn ensureSequenceCapacity(self: *Engine, needed: u32) !void {
+        if (!self.growable_seq or needed <= self.seq_cap) return;
+        if (needed > self.context) return error.ContextExhausted;
+        try self.d2Settle();
+        const aligned_needed = ((needed + self.seq_cap_align - 1) / self.seq_cap_align) * self.seq_cap_align;
+        var new_cap = @max(self.seq_cap, 1);
+        while (new_cap < aligned_needed and new_cap < self.context) {
+            new_cap = @min(self.context, new_cap * 2);
+        }
+        new_cap = @min(self.context, @max(new_cap, aligned_needed));
+        if (new_cap <= self.seq_cap) return;
+
+        const n = self.program.states.len;
+        const new_bufs = try self.gpa.alloc(?metal.Buffer, n);
+        defer self.gpa.free(new_bufs);
+        @memset(new_bufs, null);
+        errdefer for (new_bufs) |mb| if (mb) |b| b.deinit();
+
+        var need_finish = false;
+        for (self.program.states, 0..) |s, i| if (s.kind == .sequence and self.caches[i] != null) {
+            const cap_rows = s.capacity(self.batch, new_cap);
+            const buf = try self.ctx.alloc(@as(usize, cap_rows) * s.width);
+            new_bufs[i] = buf;
+            if (self.position > 0) {
+                const old_buf = self.caches[i].?;
+                const valid_rows = s.validRows(self.batch, self.seq_cap, self.position);
+                const copy_bytes = @as(usize, valid_rows) * s.width * 4;
+                if (copy_bytes > 0) {
+                    if (self.ctx.blitCopy(old_buf, 0, buf, 0, copy_bytes)) |_| {
+                        need_finish = true;
+                    } else |_| {
+                        @memcpy(buf.floats()[0 .. @as(usize, valid_rows) * s.width], old_buf.floats()[0 .. @as(usize, valid_rows) * s.width]);
+                    }
+                }
+            }
+        };
+        if (need_finish) try self.ctx.finish();
+
+        for (self.program.states, 0..) |s, i| if (s.kind == .sequence) {
+            if (new_bufs[i]) |nb| {
+                if (self.caches[i]) |ob| ob.deinit();
+                self.caches[i] = nb;
+                self.cache_caps[i] = s.capacity(self.batch, new_cap);
+            }
+        };
+        self.seq_cap = new_cap;
     }
 
     /// Rebuild derived BF16 mirrors and Q4 LSA pooled blocks after loading KV/ring states.
@@ -1685,7 +1853,7 @@ pub const Engine = struct {
                 const src_buf = self.caches[id] orelse return error.MissingBackingCache;
                 const src = src_buf.floats();
                 const dst = half_buf.structs(u16);
-                const cap = s.capacity(self.batch, self.context);
+                const cap = self.stateCapacity(@intCast(id));
                 const width: usize = s.width;
                 const n_pack: usize = if (s.kind == .sequence) @min(position, cap) else cap;
                 for (0..n_pack) |slot| {
@@ -1791,13 +1959,19 @@ pub const Engine = struct {
         return .{ .off = self.offsets[v.state] + v.col, .stride = s.width };
     }
 
+    pub fn stateCapacity(self: *const Engine, id: ir.StateId) u32 {
+        const s = self.program.states[id];
+        return if (s.persistent()) self.cache_caps[id] else s.capacity(self.batch, self.context);
+    }
+
     /// Bytes of persistent state: allocated, and holding information now.
     pub fn stateBytes(self: *const Engine, position: u32) struct { allocated: u64, valid: u64 } {
         var allocated: u64 = 0;
         var valid: u64 = 0;
-        for (self.program.states) |s| if (s.persistent()) {
-            allocated += @as(u64, s.capacity(self.batch, self.context)) * s.width * 4;
-            valid += @as(u64, s.validRows(self.batch, self.context, position)) * s.width * 4;
+        for (self.program.states, 0..) |s, id| if (s.persistent()) {
+            const cap = self.stateCapacity(@intCast(id));
+            allocated += @as(u64, cap) * s.width * 4;
+            valid += @as(u64, @min(s.validRows(self.batch, self.context, position), cap)) * s.width * 4;
         };
         return .{ .allocated = allocated, .valid = valid };
     }
@@ -1865,6 +2039,21 @@ pub const Engine = struct {
             try self.d2Release();
         }
         self.d2_last = null;
+        try self.ensureSequenceCapacity(self.position + T);
+        if (self.compact_logits) {
+            const out_rows: u32 = if (T > out_first) T - out_first else 0;
+            if (out_rows > self.logits_cap) {
+                const new_cap: u32 = @min(self.batch, @max(out_rows, @max(self.logits_cap, 1) * 2));
+                const lw = self.program.states[self.program.logits.state].width;
+                const new_total = self.logits_base_words + (@as(usize, new_cap) * lw + 63) / 64 * 64;
+                if (new_total > std.math.maxInt(u32)) return error.ArenaTooLarge;
+                try self.d2Settle();
+                const new_arena = try self.ctx.alloc(@max(new_total, 1));
+                self.arena.deinit();
+                self.arena = new_arena;
+                self.logits_cap = new_cap;
+            }
+        }
         const want_gdn_tape = self.gdn_tapes != null and self.gdn_tape_enabled and T >= 2 and T <= max_gdn_tape_rows and trace == null and self.tap == null;
         if (!want_gdn_tape and self.gdn_tape_active) {
             try self.flushGdnTape();
@@ -2002,8 +2191,8 @@ pub const Engine = struct {
             }
             {
                 const allow_concurrent = T == 1 or switch (step) {
-                    .op => |i| T <= 8 or (self.program.ops[i] != .linear or self.bound[self.program.ops[i].linear.w].quant == null),
-                    .glu, .projections => T <= 8,
+                    .op => |i| T <= 8 or (T <= 16 and self.knobs.q4_verify_mma) or (self.program.ops[i] != .linear or self.bound[self.program.ops[i].linear.w].quant == null),
+                    .glu, .projections => T <= 8 or (T <= 16 and self.knobs.q4_verify_mma),
                     .bf16_cast, .add_norm, .depth_norm, .controller_depth_norms, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => true,
                     .controller_merge, .bf16_projections, .inkling_conv => T <= 8,
                     else => false,
@@ -2130,7 +2319,7 @@ pub const Engine = struct {
                             const bv = self.words(g.b);
                             const zv = self.words(bin.b);
                             const ov = self.words(bin.out);
-                            const ring_cap = self.program.states[cv.src].capacity(self.batch, self.context);
+                            const ring_cap = self.stateCapacity(cv.src);
                             if (cv.taps == 4 and g.k_head_dim == 128 and g.v_head_dim == 128 and
                                 g.v_heads % g.k_heads == 0 and ring_cap >= 4 and
                                 2 * g.k_heads * 128 + g.v_heads * 128 == st.src.width and
@@ -2475,7 +2664,7 @@ pub const Engine = struct {
         const bias = self.words(a.bias);
         const sink = self.words(a.sink);
         const o = self.words(a.out);
-        const capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+        const capacity = self.stateCapacity(a.keys);
         const keys = self.caches[a.keys].?.floats();
         const values = self.caches[a.values].?.floats();
         const width = a.kv_heads * a.dim;
@@ -2537,7 +2726,8 @@ pub const Engine = struct {
         // Otherwise the last forward's buffer must have completed.
         if (gpu.pending(self.ctx) > @intFromBool(self.d2_ahead != null)) try gpu.drain(self.ctx, @intFromBool(self.d2_ahead != null));
         const w = self.words(self.program.logits);
-        return self.arena.floats()[w.off + row * w.stride ..][0..self.program.logits.width];
+        const slot = if (self.compact_logits) row - self.out_first else row;
+        return self.arena.floats()[w.off + slot * w.stride ..][0..self.program.logits.width];
     }
     /// Arena word layout `(off, stride)` for GPU argmax token ids per row.
     pub fn nextTokenView(self: *const Engine) struct { off: u32, stride: u32 } {
@@ -3056,9 +3246,17 @@ pub const Engine = struct {
                 quantParams(&p, w);
                 const x = self.words(l.x);
                 const o = self.words(l.out);
-                p.x = x.off;
+                const orig_row0 = row0;
+                const rebase_logits = self.compact_logits and l.out.state == self.program.logits.state and orig_row0 > 0;
+                if (rebase_logits) {
+                    p.row0 = 0;
+                    p.x = x.off + orig_row0 * x.stride;
+                    p.y = o.off;
+                } else {
+                    p.x = x.off;
+                    p.y = o.off;
+                }
                 p.xs = x.stride;
-                p.y = o.off;
                 p.ys = o.stride;
                 p.n = l.x.width;
                 p.m = l.out.width;
@@ -3066,7 +3264,7 @@ pub const Engine = struct {
                 if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and verifyQ4MmaWeight(w, p.n) and p.x % 4 == 0 and p.xs % 4 == 0) {
                     p.pad_k = 0;
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
-                    p.flags |= rows8PadFlag(self, l.x, row0, l.input_bf16);
+                    p.flags |= rows8PadFlag(self, l.x, orig_row0, l.input_bf16);
                     const fast_q4 = (p.flags & gpu.flag_rows8_pad) != 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.sdtype == 2 and p.bdtype == 2;
                     const stream_q4 = (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.sdtype == 2 and p.bdtype == 2;
                     const al16 = p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0;
@@ -3084,7 +3282,7 @@ pub const Engine = struct {
                     } else if (p.n >= 512 and p.n % 512 == 0 and p.m <= 512) {
                         try gpu.dispatch(self.ctx, "mk_q4_g64_verify_sk4_fast", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
                     } else if (p.n == 512 and p.m > 512) {
-                        if (stream_q4 and al16 and p.m % 4 == 0) {
+                        if (stream_q4 and al16 and p.m % 4 == 0 and (!self.wide_gpu or rows <= 4)) {
                             try gpu.dispatch(self.ctx, "mk_m1_linear_q4_k512_v8_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 64, 64);
                         } else if (stream_q4 and rows <= 4) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_stream_k512_r4_al16" else "mk_q4_g64_fp32_stream_k512_r4";
@@ -3097,9 +3295,9 @@ pub const Engine = struct {
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                         }
                     } else if (p.n >= 2048 and p.n % 512 == 0 and p.m > 512 and p.m <= 2048) {
-                        if (stream_q4 and al16 and rows >= 4 and rows <= 8 and p.n % 256 == 0) {
+                        if (!self.wide_gpu and stream_q4 and al16 and rows >= 4 and rows <= 8 and p.n % 256 == 0) {
                             try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_8s_nt1_k256_h2_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 63) / 64) * 256, 256);
-                        } else if (stream_q4 and rows >= 4 and rows <= 8 and p.n % 512 == 0) {
+                        } else if (!self.wide_gpu and stream_q4 and rows >= 4 and rows <= 8 and p.n % 512 == 0) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_regmma_sk8_nt1_k64_al16" else "mk_q4_g64_fp32_regmma_sk8_nt1_k64";
                             try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
                         } else if (stream_q4 and (rows == 2 or rows == 3) and p.n % 1024 == 0) {
@@ -3121,7 +3319,7 @@ pub const Engine = struct {
                             "mk_q4_g64_fp32_mma_intg_sk4_bn8";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
                     } else if (p.n % 64 == 0 and p.m >= 32768) {
-                        if (stream_q4 and al16 and p.n % 128 == 0) {
+                        if (!self.wide_gpu and stream_q4 and al16 and p.n % 128 == 0) {
                             try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_4s_nt4_k128_db_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 127) / 128) * 128, 128);
                         } else if (stream_q4 and p.n % 128 == 0) {
                             const k: [:0]const u8 = if (al16) "mk_q4_g64_fp32_regmma_4s_nt2_k128_db_al16" else "mk_q4_g64_fp32_regmma_4s_nt2_k128_db";
@@ -3142,6 +3340,30 @@ pub const Engine = struct {
                     } else {
                         const n_tiles: u32 = (p.m + 15) / 16;
                         try gpu.dispatch(self.ctx, "mk_mlx_q4_g64_s1_m8n16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, n_tiles) * 32, 32);
+                    }
+                    self.x2Written(l.out);
+                    self.prepWritten(l.out);
+                } else if (self.knobs.q4_verify_mma and rows >= 9 and rows <= 16 and verifyQ4MmaWeight(w, p.n) and
+                    !l.input_bf16 and (p.flags & gpu.flag_round_out) == 0 and
+                    p.sdtype == 2 and p.bdtype == 2 and p.x % 4 == 0 and p.xs % 4 == 0 and
+                    p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0 and
+                    ((p.n >= 2048 and p.n % 512 == 0 and p.m > 512 and p.m <= 2048) or
+                        (p.n == 512 and p.m > 512) or
+                        (p.m >= 32768 and p.n % 64 == 0)))
+                {
+                    p.pad_k = 0;
+                    if (p.m >= 32768 and p.n % 128 == 0) {
+                        try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 63) / 64) * 128, 128);
+                    } else if (p.m >= 32768 and p.n % 64 == 0) {
+                        try gpu.dispatch(self.ctx, "mk_m1_linear_regmma_4s_nt1_m16_k64_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 31) / 32) * 128, 128);
+                    } else if (p.n == 512 and p.m > 512 and rows16PadOk(self, l.x, orig_row0, l.input_bf16)) {
+                        try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_intg_sk4_bn8_m16_u4_fast_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
+                    } else if (p.n == 512 and p.m > 512) {
+                        try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_regmma_sk4_nt1_m16_k64_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
+                    } else if (p.n >= 2048 and p.n % 1024 == 0 and rows16PadOk(self, l.x, orig_row0, l.input_bf16)) {
+                        try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_intg_sk8_bn8_m16_u4_fast_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
+                    } else {
+                        try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_regmma_sk8_nt1_m16_k64_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
                     }
                     self.x2Written(l.out);
                     self.prepWritten(l.out);
@@ -3224,20 +3446,29 @@ pub const Engine = struct {
                     self.x2Written(l.out);
                     self.prepWritten(l.out);
                 } else if (rows > 1 and self.knobs.mlx_qmm2 and self.splitk != null and mlxApplies(w, p.n, p.m, rows) and mlx2Applies(&p, 64)) {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
                     try mlx2Linear(self.ctx, qb, self.arena, &p);
                     self.prepWritten(l.out);
                 } else if (rows > 1 and self.splitk != null and mlxApplies(w, p.n, p.m, rows)) {
                     // prefill-mlx (mlx-arith tier): MLX's arithmetic, not the reference's.
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
                     _ = try mlxLinear(self.ctx, qb, self.arena, self.splitk.?, &p);
                     self.prepWritten(l.out);
                 } else if (rows > 1 and self.x2prep != null and q4Fast(w, p.n) and exact2.applies(p.sdtype, p.bdtype)) {
                     // climb 2, exact prefill
-                    try self.x2Linear(l.x, qb, &p, row0, rows);
-                    self.x2Written(l.out);
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    if (rebase_logits) self.x2_key = null;
+                    try self.x2Linear(l.x, qb, &p, p.row0, rows);
+                    if (rebase_logits) self.x2_key = null else self.x2Written(l.out);
                     self.prepWritten(l.out);
                 } else if (rows > 1 and self.prep != null and q4Fast(w, p.n)) {
                     // prefill objective (prefill search)
-                    p.z = try self.prepare(l.x, row0, rows);
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    p.z = try self.prepare(l.x, orig_row0, rows);
                     const simds = ((@as(usize, p.m) + self.knobs.mm_rows - 1) / self.knobs.mm_rows) * ((@as(usize, rows) + self.knobs.mm_tokens - 1) / self.knobs.mm_tokens);
                     try gpu.dispatch(self.ctx, mmKernel("mk_mm_q4", self.knobs), &.{ qb[0], qb[1], qb[2], self.arena, self.prep.? }, &p, simds * 32, self.knobs.mm_group);
                     self.prepWritten(l.out);
@@ -3381,6 +3612,13 @@ pub const Engine = struct {
                         } else "mk_bf16_linear_4x4";
                         try gpu.dispatch(self.ctx, k, &.{ w.buffer, self.arena }, &p, @as(usize, p.m / 4) * tiles * 32, 128);
                     }
+                } else if (w.tensor.dtype == .bf16 and w.quant == null and rows >= 9 and rows <= 16 and
+                    !l.input_bf16 and (p.flags & gpu.flag_round_out) == 0 and
+                    p.m <= 512 and p.n >= 512 and p.n % 1024 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
+                {
+                    const al16_w = p.w % 16 == 0;
+                    const k: [:0]const u8 = if (al16_w) "mk_bf16_fp32_stream_sk4_r1_r16_al16" else "mk_bf16_fp32_stream_sk4_r1_r16";
+                    try gpu.dispatch(self.ctx, k, &.{ w.buffer, self.arena }, &p, @as(usize, p.m) * 128, 128);
                 } else if (rows >= 16 and w.tensor.dtype == .bf16 and w.quant == null and
                     p.m >= 16 and p.n % 32 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
                 {
@@ -3403,7 +3641,7 @@ pub const Engine = struct {
                     p.n >= 32 and p.n % 32 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
                 {
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
-                    p.flags |= rows8PadFlag(self, l.x, row0, l.input_bf16);
+                    p.flags |= rows8PadFlag(self, l.x, orig_row0, l.input_bf16);
                     if (rows == 1 and p.m <= 512 and p.n >= 512 and p.n % 256 == 0 and p.w % 16 == 0 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
                         try gpu.dispatch(self.ctx, "mk_m1_bf16_decode_r1_nb", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 1) / 2) * 64, 64);
                     } else if (rows == 1 and p.m <= 512 and p.n >= 512) {
@@ -3596,11 +3834,10 @@ pub const Engine = struct {
             },
             .store => |s| {
                 const x = self.words(s.src);
-                const d = self.program.states[s.dst];
                 p.x = x.off;
                 p.xs = x.stride;
                 p.n = s.src.width;
-                p.capacity = d.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(s.dst);
                 if (self.relative_half) |hs| if (hs[s.dst]) |half| {
                     if (self.knobs.store_pack_bf16) {
                         try gpu.dispatch(self.ctx, "mk_store_pack_bf16", &.{ self.arena, self.caches[s.dst].?, half }, &p, @as(usize, rows) * p.n, 256);
@@ -3618,21 +3855,19 @@ pub const Engine = struct {
             .conv => |c| {
                 const w = self.bound[c.weight];
                 const o = self.words(c.out);
-                const src = self.program.states[c.src];
                 p.w = w.tensor.offset;
                 p.dtype = @backingInt(w.tensor.dtype);
                 p.y = o.off;
                 p.ys = o.stride;
                 p.n = c.out.width;
                 p.taps = c.taps;
-                p.capacity = src.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(c.src);
                 try gpu.dispatch(self.ctx, "mk_conv", &.{ self.caches[c.src].?, w.buffer, self.arena }, &p, @as(usize, rows) * p.n, 256);
             },
             .inkling_short_conv => |c| {
                 const w = self.bound[c.weight];
                 const residual = self.words(c.residual);
                 const o = self.words(c.out);
-                const src = self.program.states[c.src];
                 p.w = w.tensor.offset;
                 p.dtype = @backingInt(w.tensor.dtype);
                 p.x = residual.off;
@@ -3641,7 +3876,7 @@ pub const Engine = struct {
                 p.zs = o.stride;
                 p.n = c.out.width;
                 p.taps = c.taps;
-                p.capacity = src.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(c.src);
                 p.scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.taps + 1)));
                 p.flags = if (c.round == .bf16) 1 else 0;
                 const kernel: [:0]const u8 = if (self.knobs.conv_ring and p.capacity >= p.taps) "mk_inkling_short_conv_ring" else "mk_inkling_short_conv";
@@ -3652,7 +3887,6 @@ pub const Engine = struct {
                 const dynamic = self.words(c.dynamic);
                 const residual = self.words(c.residual);
                 const o = self.words(c.out);
-                const src = self.program.states[c.src];
                 p.w = w.tensor.offset;
                 p.dtype = @backingInt(w.tensor.dtype);
                 p.x = dynamic.off;
@@ -3664,7 +3898,7 @@ pub const Engine = struct {
                 p.n = c.out.width;
                 p.heads = c.heads;
                 p.taps = c.taps;
-                p.capacity = src.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(c.src);
                 p.scale = 1.0 / @sqrt(@as(f32, @floatFromInt(2 * c.taps + 1)));
                 p.flags = if (c.round == .bf16) 1 else 0;
                 const kernel: [:0]const u8 = if (self.knobs.conv_ring and p.capacity >= p.taps) "mk_inkling_dynamic_conv_ring" else "mk_inkling_dynamic_conv";
@@ -3704,7 +3938,6 @@ pub const Engine = struct {
                 if (try encodeX2Attention(self, a, null, row0, rows)) return; // climb 2, exact prefill
                 const q = self.words(a.q);
                 const o = self.words(a.out);
-                const k = self.program.states[a.keys];
                 p.x = q.off;
                 p.xs = q.stride;
                 p.y = o.off;
@@ -3714,7 +3947,7 @@ pub const Engine = struct {
                 p.dim = a.dim;
                 p.window = a.window;
                 p.scale = a.scale;
-                p.capacity = k.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(a.keys);
                 try gpu.dispatch(self.ctx, "mk_attention", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
             },
             .relative_attention => |a| {
@@ -3722,7 +3955,6 @@ pub const Engine = struct {
                 const bias = self.words(a.bias);
                 const sink = self.words(a.sink);
                 const o = self.words(a.out);
-                const k = self.program.states[a.keys];
                 p.x = q.off;
                 p.xs = q.stride;
                 p.y = o.off;
@@ -3737,7 +3969,7 @@ pub const Engine = struct {
                 p.m = a.relative_extent;
                 p.window = a.window;
                 p.scale = a.scale;
-                p.capacity = k.capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(a.keys);
                 const end = self.position + row0 + rows;
                 const visible = if (p.window == 0) end else @min(end, p.window);
                 if (try self.encodeRelativeLsa(a, a.out, null, &p, row0, rows, visible)) return;
@@ -3915,9 +4147,10 @@ pub const Engine = struct {
                     const prev_idx: usize = curr_idx ^ 1;
                     p.taps = self.gdn_tape_step_fold;
                     p.capacity = self.gdn_tape_stride;
-                    if (g.k_head_dim == 128 and g.v_head_dim % 16 == 0 and rows <= 8 and p.x % 4 == 0 and p.xs % 4 == 0 and p.capacity % 4 == 0) {
+                    if (g.k_head_dim == 128 and g.v_head_dim % 16 == 0 and rows <= 16 and p.x % 4 == 0 and p.xs % 4 == 0 and p.capacity % 4 == 0) {
                         const v2_threads = @as(usize, g.v_heads) * (g.v_head_dim / 4) * 32;
-                        try gpu.dispatch(self.ctx, "mk_gdn_verify_tape_v2", &.{
+                        const kname: [:0]const u8 = if (rows <= 8) "mk_gdn_verify_tape_v2" else "mk_gdn_verify_tape_v2_r16";
+                        try gpu.dispatch(self.ctx, kname, &.{
                             a_log.buffer,
                             dt_bias.buffer,
                             self.arena,
@@ -3948,9 +4181,15 @@ pub const Engine = struct {
             .argmax => |m| {
                 const x = self.words(m.x);
                 const o = self.words(m.out);
-                p.x = x.off;
+                if (self.compact_logits and m.x.state == self.program.logits.state and row0 > 0) {
+                    p.row0 = 0;
+                    p.x = x.off;
+                    p.y = o.off + row0 * o.stride;
+                } else {
+                    p.x = x.off;
+                    p.y = o.off;
+                }
                 p.xs = x.stride;
-                p.y = o.off;
                 p.ys = o.stride;
                 p.n = m.x.width;
                 if (self.partials) |part| {
@@ -4053,7 +4292,7 @@ pub const Engine = struct {
                 p.m = h.heads_per_ngram;
                 p.heads = h.out.width;
                 p.dim = h.eos_token;
-                p.capacity = self.program.states[h.history].capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(h.history);
                 try gpu.dispatch(self.ctx, "mk_ple_hash", &.{ self.arena, self.caches[h.history].?, pbuf }, &p, rows, @min(rows, 256));
             },
             .ple_gather => |g| {
@@ -4088,7 +4327,7 @@ pub const Engine = struct {
                 const nc = self.bound[g.norm_conv];
                 const cw = self.bound[g.conv_weight];
                 const ring_buf = self.caches[g.conv_ring].?;
-                const cap = self.program.states[g.conv_ring].capacity(self.batch, self.context);
+                const cap = self.stateCapacity(g.conv_ring);
                 const H = g.value.width;
                 p.x = kv.off;
                 p.xs = kv.stride;
@@ -4140,7 +4379,7 @@ pub const Engine = struct {
                 {
                     const gu_ntiles = (self.moe_inter + 3) / 4;
                     const dn_ntiles = (self.moe_hidden + 7) / 8;
-                    const b4_regmma_tgs = (self.moe_inter + 31) / 32;
+                    const b4_regmma_tgs: u32 = if (self.wide_gpu) (0x8000_0000 | self.moe_inter) else (self.moe_inter + 31) / 32;
                     p.pad_r = gu_ntiles;
                     p.taps = dn_ntiles;
                     p.kind = b4_regmma_tgs;
@@ -4201,7 +4440,8 @@ pub const Engine = struct {
                     const gb = self.moe_group_buf.?;
                     const gu_ntiles = (inter + 3) / 4;
                     const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
-                    const b4_regmma_tgs = (inter + 31) / 32;
+                    const use_hi_gu = self.wide_gpu and e.x.width == 2048;
+                    const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | inter) else (inter + 31) / 32;
                     self.ctx.nano_dispatch_flags = null;
                     var gp: gpu.Params = .{ .rows = rows, .row0 = row0, .x = rv.off, .xs = rv.stride, .heads = e.top_k, .dim = e.experts, .pad_r = gu_ntiles, .taps = dn_ntiles, .kind = b4_regmma_tgs };
                     try gpu.dispatch(self.ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ self.arena, gb }, &gp, 256, 256);
@@ -4212,9 +4452,15 @@ pub const Engine = struct {
                         e.x.width % 32 == 0;
                     try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &bufs, &xp, gb, 0, 32);
                     self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &bufs, &xp, gb, 12, 128);
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &bufs, &xp, gb, 24, 128);
-                    try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_wb4_regmma_fp32", &bufs, &xp, gb, 112, 128);
+                    if (use_hi_gu) {
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb2_fp32", &bufs, &xp, gb, 12, 64);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb3_fp32", &bufs, &xp, gb, 24, 64);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb4_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb4_fp32", &bufs, &xp, gb, 36, 64);
+                    } else {
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &bufs, &xp, gb, 12, 128);
+                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &bufs, &xp, gb, 24, 128);
+                        try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_wb4_regmma_fp32", &bufs, &xp, gb, 112, 128);
+                    }
                     self.ctx.nano_dispatch_flags = null;
                     self.force_barrier = true;
                 } else if (prefill_ok and rows > 8 and rows <= self.moe_down_rows and e.experts <= 512 and e.top_k <= 256 and
@@ -4326,7 +4572,8 @@ pub const Engine = struct {
                     if (!round_in) {
                         const gu_ntiles = (inter + 3) / 4;
                         const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
-                        const b4_regmma_tgs = (inter + 31) / 32;
+                        const use_hi_gu = self.wide_gpu and e.x.width == 2048;
+                        const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | inter) else (inter + 31) / 32;
                         const saved_flags = self.ctx.nano_dispatch_flags;
                         self.ctx.nano_dispatch_flags = null;
                         const ready = if (self.moe_group_ready) |gr|
@@ -4347,9 +4594,15 @@ pub const Engine = struct {
                             e.x.width % 32 == 0;
                         try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &xp, gb, 0, 32);
                         self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &xp, gb, 12, 128);
-                        try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &xp, gb, 24, 128);
-                        try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_b4_regmma_fp32", &bufs, &xp, gb, 112, 128);
+                        if (use_hi_gu) {
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_b2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_b2_fp32", &bufs, &xp, gb, 12, 64);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_b3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_b3_fp32", &bufs, &xp, gb, 24, 64);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_hi_b4_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_hi_b4_fp32", &bufs, &xp, gb, 36, 64);
+                        } else {
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &xp, gb, 12, 128);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16" else "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &xp, gb, 24, 128);
+                            try gpu.dispatchIndirect(self.ctx, "mk_mlx_moe_gate_up_q4_b4_regmma_fp32", &bufs, &xp, gb, 112, 128);
+                        }
                         self.ctx.nano_dispatch_flags = null;
                     } else {
                         const gu_ntiles = (inter + 3) / 4;
@@ -4447,9 +4700,9 @@ pub const Engine = struct {
                         (@as(usize, e.out.width) * (k_dim / 2)) % 16 == 0;
                     try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32_al16" else "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32", &bufs, &p, gb, 48, 32);
                     self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s1_bn4_wb2_fp32_al16" else "mk_mlx_moe_down_q4_s1_bn4_wb2_fp32", &bufs, &p, gb, 60, 32);
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s1_bn4_wb3_fp32_al16" else "mk_mlx_moe_down_q4_s1_bn4_wb3_fp32", &bufs, &p, gb, 72, 32);
-                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s1_bn4_wb4_fp32_al16" else "mk_mlx_moe_down_q4_s1_bn4_wb4_fp32", &bufs, &p, gb, 84, 32);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_wb2_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_wb2_fp32", &bufs, &p, gb, 128, 128);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_wb3_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_wb3_fp32", &bufs, &p, gb, 140, 128);
+                    try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_wb4_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_wb4_fp32", &bufs, &p, gb, 152, 128);
                     self.ctx.nano_dispatch_flags = null;
                     if (self.moe_defer_reduce) {
                         self.moe_down_deferred = .{ .out_state = e.out.state, .out_off = ov.off, .out_stride = ov.stride, .row0 = row0, .rows = rows, .top_k = e.top_k, .width = e.out.width };
@@ -4638,9 +4891,9 @@ pub const Engine = struct {
         const ov = self.words(a.out);
         const q_dim = a.heads * a.dim;
         const kv_dim = a.kv_heads * a.dim;
-        const k_cap = self.program.states[a.k_cache].capacity(self.batch, self.context);
-        const rk_cap = self.program.states[a.idx_raw_k].capacity(self.batch, self.context);
-        const bk_cap = self.program.states[a.idx_block_k].capacity(self.batch, self.context);
+        const k_cap = self.stateCapacity(a.k_cache);
+        const rk_cap = self.stateCapacity(a.idx_raw_k);
+        const bk_cap = self.stateCapacity(a.idx_block_k);
         const qn = self.bound[a.q_norm];
         const kn = self.bound[a.k_norm];
         const iqn = self.bound[a.idx_q_norm];
@@ -4833,7 +5086,8 @@ pub const Engine = struct {
                     .dim = a.idx_dim,
                     .rot = a.rot,
                     .every = a.compress_ratio,
-                    .capacity = bk_cap,
+                    .capacity = rk_cap,
+                    .pad_k = bk_cap,
                     .eps = a.eps,
                     .flags = 1,
                 };
@@ -4860,13 +5114,13 @@ pub const Engine = struct {
         }
 
         if (!is_sparse) {
-            if (rows <= 8 and a.heads == 8 * a.kv_heads and a.dim == 256 and self.qsa_partials != null and
+            if (rows <= 16 and a.heads == 8 * a.kv_heads and a.dim == 256 and self.qsa_partials != null and
                 inv.off % 4 == 0 and inv.stride % 4 == 0 and ov.off % 4 == 0 and ov.stride % 4 == 0)
             {
                 const vis = self.position + row0 + rows;
                 const use_mma = vis >= 64;
                 const n_tiles = (vis + 31) / 32;
-                const target_s: u32 = if (rows <= 2) 32 else if (rows <= 4) 16 else 8;
+                const target_s: u32 = if (rows <= 2) 32 else if (rows <= 4) 16 else if (rows <= 8) 8 else 4;
                 const stripes: u32 = if (use_mma) @min(@as(u32, 32), @max(@as(u32, 1), @min(n_tiles, target_s))) else 8;
                 const kname: [:0]const u8 = if (use_mma) "mk_qsa_attn_dense_striped_mma" else "mk_qsa_attn_dense_striped";
                 var ap: gpu.Params = .{
@@ -4967,12 +5221,12 @@ pub const Engine = struct {
             try gpu.dispatch(self.ctx, "mk_qsa_topk_blocks", &.{ scores, sel }, &sp, @as(usize, cr) * 256, 256);
         }
 
-        if (rows <= 8 and a.heads == 8 * a.kv_heads and a.dim == 256 and self.qsa_partials != null and
+        if (rows <= 16 and a.heads == 8 * a.kv_heads and a.dim == 256 and self.qsa_partials != null and
             inv.off % 4 == 0 and inv.stride % 4 == 0 and ov.off % 4 == 0 and ov.stride % 4 == 0)
         {
             const use_mma = a.compress_ratio == 4;
             const n_tiles = (top_blocks + 7) / 8;
-            const target_s: u32 = if (rows <= 2) 32 else if (rows <= 4) 16 else 8;
+            const target_s: u32 = if (rows <= 2) 32 else if (rows <= 4) 16 else if (rows <= 8) 8 else 4;
             const vis = @min(kv_end, a.budget + a.compress_ratio);
             const stripes: u32 = if (use_mma)
                 @min(@as(u32, 32), @max(@as(u32, 1), @min(n_tiles, target_s)))
@@ -5414,6 +5668,13 @@ fn rows8PadFlag(self: *const Engine, view: ir.View, row0: u32, input_bf16: bool)
     return if (row0 + 8 <= s.capacity(self.batch, self.context)) gpu.flag_rows8_pad else 0;
 }
 
+fn rows16PadOk(self: *const Engine, view: ir.View, row0: u32, input_bf16: bool) bool {
+    if (input_bf16) return false;
+    const s = self.program.states[view.state];
+    if (s.kind != .scratch) return false;
+    return row0 + 16 <= s.capacity(self.batch, self.context);
+}
+
 fn staticFusedQ4(self: *const Engine, x: *const gpu.ParamsX) bool {
     if (!self.knobs.decode_q4_static or self.knobs.decode_rows != 2 or self.knobs.decode_tokens != 1 or
         x.p.rows != 1 or x.p.n != 2048 or x.p.group != 64) return false;
@@ -5476,7 +5737,6 @@ fn encodeGdnPrepConvSilu(self: *Engine, ops: []const ir.Op, i: u32, row0: u32, r
     const w = self.bound[cv.weight];
     const xv = self.words(st.src);
     const ov = self.words(act.out);
-    const src_st = self.program.states[cv.src];
     var p: gpu.Params = .{
         .rows = rows,
         .row0 = row0,
@@ -5489,7 +5749,7 @@ fn encodeGdnPrepConvSilu(self: *Engine, ops: []const ir.Op, i: u32, row0: u32, r
         .ys = ov.stride,
         .n = st.src.width,
         .taps = cv.taps,
-        .capacity = src_st.capacity(self.batch, self.context),
+        .capacity = self.stateCapacity(cv.src),
     };
     if (rows > 16 and cv.taps <= 8) {
         self.ctx.nano_dispatch_flags = null;
@@ -5555,7 +5815,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 mx.p.pad_k = lo.stride;
                 mx.p.n = r.experts;
                 mx.p.m = r.top_k;
-                const b4_regmma_tgs = (self.moe_inter + 31) / 32;
+                const b4_regmma_tgs: u32 = if (self.wide_gpu and l.x.width == 2048) (0x8000_0000 | self.moe_inter) else (self.moe_inter + 31) / 32;
                 mx.p.dim = l.x.width;
                 mx.p.pad_r = gu_ntiles;
                 mx.p.taps = dn_ntiles;
@@ -5611,8 +5871,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const av = self.words(g.a);
             const bv = self.words(g.b);
             const ov = self.words(g.out);
-            const ring_cap = self.program.states[cv.src].capacity(self.batch, self.context);
-            if (self.gdn_tape_step_active and row0 == 0 and rows <= 8 and cv.taps == 4 and
+            const ring_cap = self.stateCapacity(cv.src);
+            if (self.gdn_tape_step_active and row0 == 0 and rows <= 16 and cv.taps == 4 and
                 g.k_head_dim == 128 and g.v_head_dim % 16 == 0 and g.v_heads % g.k_heads == 0 and
                 ring_cap >= rows + 3 and xv.off % 4 == 0 and xv.stride % 4 == 0 and
                 2 * g.k_heads * 128 + g.v_heads * g.v_head_dim == st.src.width and
@@ -5648,7 +5908,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 mx.mat[0].sdtype = @backingInt(cw.tensor.dtype);
                 mx.mat[0].m = ring_cap;
                 mx.mat[0].y = st.src.width;
-                const kname: [:0]const u8 = if (rows <= 4) "mk_gdn_conv_verify_tape_r4" else "mk_gdn_conv_verify_tape_r8";
+                const kname: [:0]const u8 = if (rows <= 4) "mk_gdn_conv_verify_tape_r4" else if (rows <= 8) "mk_gdn_conv_verify_tape_r8" else "mk_gdn_conv_verify_tape_r16";
                 const vthreads = @as(usize, g.v_heads) * (g.v_head_dim / 4) * 32;
                 try gpu.dispatch(self.ctx, kname, &.{
                     a_log.buffer,
@@ -5699,7 +5959,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         .projections => |m| {
             const l0 = ops[m.first].linear;
             const xin = self.words(l0.x);
-            if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and xin.off % 4 == 0 and xin.stride % 4 == 0) {
+            if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 16 and xin.off % 4 == 0 and xin.stride % 4 == 0) {
                 const w0 = self.bound[l0.w];
                 const all_q4_g64 = verifyQ4MmaWeight(w0, l0.x.width) and blk: {
                     for (0..m.count) |k| {
@@ -5716,7 +5976,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     x.p.n = l0.x.width;
                     x.p.group = 64;
                     if (l0.input_bf16) x.p.flags |= gpu.flag_round_bf16;
-                    x.p.flags |= rows8PadFlag(self, l0.x, row0, l0.input_bf16);
+                    if (rows <= 8) x.p.flags |= rows8PadFlag(self, l0.x, row0, l0.input_bf16);
                     if (x.p.n % 64 == 0) {
                         var total_tiles: usize = 0;
                         var stream_tiles: usize = 0;
@@ -5729,29 +5989,52 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                             if (x.mat[k].w % 16 != 0 or x.mat[k].s % 2 != 0 or x.mat[k].b % 2 != 0) all_al16 = false;
                             total_tiles += (@as(usize, lk.out.width) + 15) / 16;
                             stream_tiles += (@as(usize, lk.out.width) + 3) / 4;
-                            self.x2Written(lk.out);
-                            self.prepWritten(lk.out);
                         }
-                        if (rows == 2 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 1024 == 0) {
-                            try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_multi_stream_r2", &.{ w0.buffer, self.arena }, &x, stream_tiles * 128, 128);
-                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
-                            var m1_t64: usize = 0;
-                            for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
-                            try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_8s_nt1_k256_h2_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 256, 256);
-                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 128 == 0) {
-                            var m1_t64: usize = 0;
-                            for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
-                            try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_4s_nt2_k128_db_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 128, 128);
-                        } else if (rows >= 3 and rows <= 8 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
-                            const kname: [:0]const u8 = if (all_al16) "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64_al16" else "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64";
-                            try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
-                        } else if (all_bf16_sb and (x.p.flags & gpu.flag_rows8_pad) != 0 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
-                            const kname: [:0]const u8 = if (all_al16) "mk_q4_g64_fp32_mma_multi_sk4_bn16_bk32_fast_al16" else "mk_q4_g64_fp32_mma_multi_sk4_bn16_bk32_fast";
-                            try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
+                        if (rows >= 9 and rows <= 16) {
+                            if (all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0) {
+                                var m1_t64: usize = 0;
+                                for (0..m.count) |k| {
+                                    const lk = ops[m.first + k].linear;
+                                    m1_t64 += (@as(usize, lk.out.width) + 63) / 64;
+                                    self.x2Written(lk.out);
+                                    self.prepWritten(lk.out);
+                                }
+                                if (x.p.n % 256 == 0 and rows16PadOk(self, l0.x, row0, l0.input_bf16)) {
+                                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_sk4_bn16_m16_bk32_fast_al16", &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
+                                } else {
+                                    const kname: [:0]const u8 = if (x.p.n % 128 == 0) "mk_m1_multi_q4_regmma_8s_nt1_m16_k128_al16" else "mk_m1_multi_q4_regmma_8s_nt1_m16_k64_al16";
+                                    try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, m1_t64 * 256, 256);
+                                }
+                                return;
+                            }
                         } else {
-                            try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_1s_bn16_bk32", &.{ w0.buffer, self.arena }, &x, total_tiles * 32, 32);
+                            for (0..m.count) |k| {
+                                const lk = ops[m.first + k].linear;
+                                self.x2Written(lk.out);
+                                self.prepWritten(lk.out);
+                            }
+                            if (rows == 2 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 1024 == 0) {
+                                try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_multi_stream_r2", &.{ w0.buffer, self.arena }, &x, stream_tiles * 128, 128);
+                            } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                                var m1_t64: usize = 0;
+                                for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
+                                try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_8s_nt1_k256_h2_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 256, 256);
+                            } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 128 == 0) {
+                                var m1_t64: usize = 0;
+                                for (0..m.count) |k| m1_t64 += (@as(usize, ops[m.first + k].linear.out.width) + 63) / 64;
+                                try gpu.dispatch(self.ctx, "mk_m1_multi_q4_regmma_4s_nt2_k128_db_al16", &.{ w0.buffer, self.arena }, &x, m1_t64 * 128, 128);
+                            } else if (rows >= 3 and rows <= 8 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                                const kname: [:0]const u8 = if (all_al16) "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64_al16" else "mk_q4_g64_fp32_regmma_multi_sk4_nt2_k64";
+                                try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
+                            } else if (all_bf16_sb and (x.p.flags & gpu.flag_rows8_pad) != 0 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
+                                const kname: [:0]const u8 = if (all_al16) "mk_q4_g64_fp32_mma_multi_sk4_bn16_bk32_fast_al16" else "mk_q4_g64_fp32_mma_multi_sk4_bn16_bk32_fast";
+                                try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, total_tiles * 128, 128);
+                            } else {
+                                try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_multi_1s_bn16_bk32", &.{ w0.buffer, self.arena }, &x, total_tiles * 32, 32);
+                            }
+                            return;
                         }
-                    } else {
+                    } else if (rows <= 8) {
                         var total_tiles: usize = 0;
                         for (0..m.count) |k| {
                             const lk = ops[m.first + k].linear;
@@ -5761,8 +6044,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                             self.prepWritten(lk.out);
                         }
                         try gpu.dispatch(self.ctx, "mk_mlx_q4_g64_multi_s1_m8n16", &.{ w0.buffer, self.arena }, &x, total_tiles * 32, 32);
+                        return;
                     }
-                    return;
                 }
             }
             if (rows > 8 and self.knobs.q4_verify_mma and xin.off % 2 == 0 and xin.stride % 2 == 0) {
@@ -5846,10 +6129,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     if (stream_glu and x.p.n == 2048 and l0.out.width <= 1024) {
                         const glu_al16 = x.mat[0].w % 16 == 0 and x.mat[0].s % 2 == 0 and x.mat[0].b % 2 == 0 and
                             x.mat[1].w % 16 == 0 and x.mat[1].s % 2 == 0 and x.mat[1].b % 2 == 0;
-                        if (glu_al16) {
+                        if (glu_al16 and (!self.wide_gpu or rows <= 4)) {
                             const k: [:0]const u8 = if (rows <= 4) "mk_m1_glu_q4_k2048_v4_al16" else "mk_m1_glu_q4_k2048_v8_al16";
                             const threads = @as(usize, l0.out.width) * 32;
                             try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, threads, @min(threads, 64));
+                        } else if (glu_al16) {
+                            const k: [:0]const u8 = if (rows <= 4) "mk_q4_g64_fp32_glu_stream_sk2_r4_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r8_al16";
+                            try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
                         } else {
                             const k: [:0]const u8 = if (rows <= 4) "mk_q4_g64_fp32_glu_stream_sk2_r4" else "mk_q4_g64_fp32_glu_stream_sk2_r8";
                             try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
@@ -5864,6 +6150,37 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 } else {
                     try gpu.dispatch(self.ctx, "mk_mlx_q4_g64_glu_verify_r1", &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 32, 128);
                 }
+                self.x2Written(b.out);
+                self.prepWritten(b.out);
+                return;
+            }
+            if (self.knobs.q4_verify_mma and rows >= 9 and rows <= 16 and gxin.off % 4 == 0 and gxin.stride % 4 == 0 and
+                !l0.input_bf16 and (p.flags & gpu.flag_round_out) == 0 and
+                b.kind == .mul and b.a_act == .silu and b.b_act == .identity and
+                l0.x.width == 2048 and l0.out.width <= 1024 and l0.out.width == l1.out.width and
+                verifyQ4MmaWeight(gw0, l0.x.width) and verifyQ4MmaWeight(gw1, l1.x.width) and
+                gw0.quant.?.scale_dtype == 2 and gw0.quant.?.bias_dtype == 2 and
+                gw1.quant.?.scale_dtype == 2 and gw1.quant.?.bias_dtype == 2 and
+                @intFromPtr(gw0.quant.?.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                @intFromPtr(gw0.quant.?.biases.handle) == @intFromPtr(gw0.buffer.handle) and
+                @intFromPtr(gw1.buffer.handle) == @intFromPtr(gw0.buffer.handle) and
+                @intFromPtr(gw1.quant.?.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                @intFromPtr(gw1.quant.?.biases.handle) == @intFromPtr(gw0.buffer.handle))
+            {
+                var x: gpu.ParamsX = .{ .p = p, .count = 2, .act_a = @backingInt(b.a_act), .act_b = @backingInt(b.b_act), .kind = @backingInt(b.kind) };
+                const o = self.words(b.out);
+                x.p.x = gxin.off;
+                x.p.xs = gxin.stride;
+                x.p.y = o.off;
+                x.p.ys = o.stride;
+                x.p.n = l0.x.width;
+                x.p.group = 64;
+                x.mat[0] = mat(self, gw0, l0.out);
+                x.mat[1] = mat(self, gw1, l1.out);
+                const glu_al16 = x.mat[0].w % 16 == 0 and x.mat[0].s % 2 == 0 and x.mat[0].b % 2 == 0 and
+                    x.mat[1].w % 16 == 0 and x.mat[1].s % 2 == 0 and x.mat[1].b % 2 == 0;
+                const k: [:0]const u8 = if (glu_al16) "mk_q4_g64_fp32_glu_stream_sk2_r16_al16" else "mk_q4_g64_fp32_glu_stream_sk2_r16";
+                try gpu.dispatch(self.ctx, k, &.{ gw0.buffer, self.arena }, &x, @as(usize, l0.out.width) * 64, 64);
                 self.x2Written(b.out);
                 self.prepWritten(b.out);
                 return;
@@ -5952,6 +6269,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             x.mat[1] = mat(self, self.bound[l1.w], l1.out);
             if (rows > 1 and self.prep != null) {
                 // prefill objective (prefill search)
+                self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = true;
                 x.p.z = try self.prepare(l0.x, row0, rows);
                 const k = self.knobs;
                 const wbuf = self.bound[l0.w].buffer;
@@ -6024,7 +6343,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.taps = cv.taps;
             p.w = w.tensor.offset;
             p.dtype = @backingInt(w.tensor.dtype);
-            p.capacity = self.program.states[cv.src].capacity(self.batch, self.context);
+            p.capacity = self.stateCapacity(cv.src);
             p.act_a = @as(u32, @backingInt(m0.a_act)) | @as(u32, @backingInt(m0.b_act)) << 2;
             p.act_b = @as(u32, @backingInt(m1.a_act)) | @as(u32, @backingInt(m1.b_act)) << 2;
             p.kind = @intFromBool(conv_left);
@@ -6110,9 +6429,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 const stream_q4 = (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.sdtype == 2 and p.bdtype == 2;
                 const al16 = p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0;
                 if (p.n == 8192) {
-                    if (stream_q4 and al16 and rows >= 5 and rows <= 8) {
+                    if (!self.wide_gpu and stream_q4 and al16 and rows >= 5 and rows <= 8) {
                         try gpu.dispatch(self.ctx, "mk_m1_hyper_down_gate_sk8_mma_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
-                    } else if (stream_q4 and al16 and p.m % 2 == 0) {
+                    } else if ((!self.wide_gpu or rows <= 4) and stream_q4 and al16 and p.m % 2 == 0) {
                         const k: [:0]const u8 = if (rows <= 4) "mk_m1_hyper_down_gate_v4_al16" else "mk_m1_hyper_down_gate_v8_al16";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
                     } else if (stream_q4 and rows <= 4) {
@@ -6128,6 +6447,21 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 } else {
                     const k = if (fast_q4 and p.n % 1024 == 0) "mk_q4_g64_fp32_mma_intg_sk8_bn8_u4_fast" else "mk_q4_g64_fp32_mma_intg_sk8_bn8";
                     try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
+                }
+            } else if (self.knobs.q4_verify_mma and rows >= 9 and rows <= 16 and verifyQ4MmaWeight(w, p.n) and
+                p.n == 8192 and !l.input_bf16 and (p.flags & gpu.flag_round_out) == 0 and
+                p.sdtype == 2 and p.bdtype == 2 and p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0 and
+                x.off % 4 == 0 and x.stride % 4 == 0)
+            {
+                if (rows16PadOk(self, l.x, row0, l.input_bf16)) {
+                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_mma_intg_sk16_bn8_m16_u4_fast_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 512, 512);
+                } else if (p.m % 2 == 0) {
+                    try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_stream_sk8_bn2_r16_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    try self.encode(ops[i], row0, rows);
+                    try self.encode(ops[i + 1], row0, rows);
                 }
             } else {
                 self.ctx.nano_dispatch_flags = null;
@@ -6189,6 +6523,12 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             {
                 if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
                 try gpu.dispatch(self.ctx, "mk_q4_g64_hyper_up_mix_mma", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 15) / 16) * 128, 128);
+            } else if (self.knobs.q4_verify_mma and rows >= 9 and rows <= 16 and verifyQ4MmaWeight(w, p.n) and
+                hm.streams == 4 and p.n == 256 and !l.input_bf16 and (p.flags & gpu.flag_round_out) == 0 and
+                p.sdtype == 2 and p.bdtype == 2 and p.w % 16 == 0 and p.s % 2 == 0 and p.b % 2 == 0 and
+                x.off % 4 == 0 and x.stride % 4 == 0)
+            {
+                try gpu.dispatch(self.ctx, "mk_q4_g64_hyper_up_mix_regmma_4s_nt1_m16_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 128, 128);
             } else {
                 self.ctx.nano_dispatch_flags = null;
                 self.force_barrier = true;
@@ -6345,7 +6685,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.dim = a.dim;
             p.window = a.window;
             p.scale = a.scale;
-            p.capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+            p.capacity = self.stateCapacity(a.keys);
             try gpu.dispatch(self.ctx, "mk_attention_gated", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
         },
         .attn_prep => |i| try encodeAttnPrep(self, i, row0, rows),
@@ -6732,8 +7072,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         },
         .inkling_conv => |i| {
             const c = ops[i + 1].inkling_short_conv;
-            const src_state = self.program.states[c.src];
-            const capacity = src_state.capacity(self.batch, self.context);
+            const capacity = self.stateCapacity(c.src);
             if (rows >= 1 and rows <= 8 and self.knobs.conv_ring and c.taps >= 1 and c.taps <= 8 and capacity >= c.taps + (if (rows > 1) rows else 0)) {
                 const w = self.bound[c.weight];
                 const residual = self.words(c.residual);
@@ -6778,7 +7117,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 p.m = a.relative_extent;
                 p.window = a.window;
                 p.scale = a.scale;
-                p.capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+                p.capacity = self.stateCapacity(a.keys);
                 if (self.lsaActive(a, row0, rows)) {
                     if (try self.encodeRelativeLsa(a, b.out, b.b, &p, row0, rows, visible)) return;
                     // Never fall through to dense encodeRelativeStriped when LSA is active.
@@ -6819,8 +7158,8 @@ fn encodeQkvrPrep(self: *Engine, comptime sconv: bool, comptime has_r: bool, i: 
     const heads = cl_q.x.width / dim;
     const kv_heads = st_k.src.width / dim;
     const wq = self.bound[cl_q.scale.?];
-    const keys_cap = self.program.states[st_k.dst].capacity(self.batch, self.context);
-    const vals_cap = self.program.states[st_v.dst].capacity(self.batch, self.context);
+    const keys_cap = self.stateCapacity(st_k.dst);
+    const vals_cap = self.stateCapacity(st_v.dst);
     var can_fuse = self.tap == null and self.relative_half != null and dim == 128 and
         wq.quant == null and wq.tensor.dtype.isFloat() and
         q.off % 4 == 0 and q.stride % 4 == 0;
@@ -6875,8 +7214,8 @@ fn encodeQkvrPrep(self: *Engine, comptime sconv: bool, comptime has_r: bool, i: 
         if (sconv) {
             const c_k = ops[i + 1].inkling_short_conv;
             const c_v = ops[i + 3].inkling_short_conv;
-            const k_ring_cap = self.program.states[c_k.src].capacity(self.batch, self.context);
-            const v_ring_cap = self.program.states[c_v.src].capacity(self.batch, self.context);
+            const k_ring_cap = self.stateCapacity(c_k.src);
+            const v_ring_cap = self.stateCapacity(c_v.src);
             const kin = self.words(c_k.residual);
             const vin = self.words(c_v.residual);
             const wk = self.bound[c_k.weight];
@@ -7043,7 +7382,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
     const G = a.heads / a.kv_heads;
     if (!pow2upto8(E) or !pow2upto8(G)) return false;
     const k = self.program.states[a.keys];
-    const capacity = k.capacity(self.batch, self.context);
+    const capacity = self.stateCapacity(a.keys);
     const position = self.position + row0;
     const start: u32 = if (a.window != 0 and position + 1 > a.window) position + 1 - a.window else 0;
     const span = position - start + 1;
@@ -7097,7 +7436,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
 fn encodeX2Attention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
     const bufs = self.x2att orelse return false;
     if (rows < 2 or !exact2.attentionApplies(a.heads, a.kv_heads, a.dim)) return false;
-    const capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+    const capacity = self.stateCapacity(a.keys);
     const span = if (a.window != 0) @min(a.window, capacity) else capacity;
     if (span > self.x2att_stride or a.heads * self.x2att_stride * @as(usize, self.x2att_rows) > bufs[0].floats().len) return false;
     const q = self.words(a.q);
@@ -7145,7 +7484,7 @@ fn encodeAttnPrep(self: *Engine, i: u32, row0: u32, rows: u32) !void {
     p.dtype = @backingInt(wq.tensor.dtype);
     p.s = wk.tensor.offset;
     p.sdtype = @backingInt(wk.tensor.dtype);
-    p.capacity = self.program.states[s1.dst].capacity(self.batch, self.context);
+    p.capacity = self.stateCapacity(s1.dst);
     if (r1.fast_trig) p.flags |= gpu.flag_fast_trig;
     const tg = gpu.normThreads(r1.dim);
     const units = @as(usize, r1.heads) + 2 * @as(usize, r2.heads);
@@ -7276,11 +7615,22 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
 /// row that a recomputation of that token still reads: every ring that wraps
 /// keeps at least one row beyond its horizon plus the current row (capacity >=
 /// horizon + 2, i.e. batch >= 2). Otherwise the engine decodes ungated.
-fn d2GateSafe(p: *const ir.Program, batch: u32, context: u32) bool {
-    for (p.states) |st| switch (st.kind) {
+fn gcdU32(a_in: u32, b_in: u32) u32 {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn d2GateSafe(p: *const ir.Program, cache_caps: []const u32, context: u32) bool {
+    for (p.states, 0..) |st, i| switch (st.kind) {
         .recurrent => return false,
         .ring => {
-            const cap = st.capacity(batch, context);
+            const cap = cache_caps[i];
             if (cap < context and cap < st.horizon + 2) return false;
         },
         else => {},
@@ -7365,7 +7715,126 @@ fn d2EncodeEmbed(self: *Engine, e: @FieldType(ir.Op, "embed"), gen: u32) !void {
 /// ordered before the next writer. The token ids, the logits and the argmax are
 /// read by the host after the forward and keep their own words. Offsets stay
 /// multiples of 64 words, as the unpacked layout's are.
+fn ringCanCompact(program: *const ir.Program, steps: []const plan.Step, ring_id: ir.StateId) bool {
+    var used_by_gdn = false;
+    for (steps) |step| switch (step) {
+        .gdn_prep_conv_silu, .gdn_conv_delta => |first_idx| {
+            const cv = program.ops[first_idx + 1].conv;
+            if (cv.src == ring_id) {
+                if (cv.taps > 8) return false;
+                used_by_gdn = true;
+            }
+            if (step == .gdn_conv_delta and program.ops[first_idx + 3].gated_delta_net.state == ring_id) return false;
+        },
+        else => {
+            const first_idx = step.first();
+            for (program.ops[first_idx..][0..step.len()]) |op| switch (op) {
+                .store => |st| if (st.dst == ring_id) return false,
+                .conv => |c| if (c.src == ring_id) return false,
+                .inkling_short_conv => |c| if (c.src == ring_id) return false,
+                .inkling_dynamic_conv => |c| if (c.src == ring_id) return false,
+                .attention => |a| if (a.keys == ring_id or a.values == ring_id) return false,
+                .relative_attention => |a| if (a.keys == ring_id or a.values == ring_id) return false,
+                .ple_gate_conv => |p| if (p.conv_ring == ring_id) return false,
+                .qsa_attention => |a| if (a.k_cache == ring_id or a.v_cache == ring_id or a.idx_raw_k == ring_id or a.idx_block_k == ring_id) return false,
+                .ple_hash => |h| if (h.history == ring_id) return false,
+                .gated_delta_net => |g| if (g.state == ring_id) return false,
+                else => {},
+            };
+        },
+    };
+    return used_by_gdn;
+}
+
+const CompactLogitsPlan = struct {
+    lm_head_op: u32,
+    argmax_op: ?u32,
+};
+
+fn detectCompactLogits(program: *const ir.Program, steps: []const plan.Step, effective_head_start: u32) ?CompactLogitsPlan {
+    const logits_id = program.logits.state;
+    const next_id = program.next.state;
+    if (logits_id == next_id) return null;
+    if (program.logits.col != 0 or program.next.col != 0) return null;
+    const logits_state = program.states[logits_id];
+    const next_state = program.states[next_id];
+    if (logits_state.kind != .scratch or logits_state.rows != 0) return null;
+    if (next_state.kind != .scratch) return null;
+
+    for (program.traces) |t| {
+        if (t.view.state == logits_id or t.view.state == next_id) return null;
+    }
+    if (program.embed_hook) |eh| {
+        if (eh.view.state == logits_id or eh.view.state == next_id) return null;
+    }
+    if (program.draft_final_norm) |dfn| {
+        if (dfn.view.state == logits_id or dfn.view.state == next_id) return null;
+    }
+
+    const min_head = @max(program.head_start, effective_head_start);
+    var lm_head_op: ?u32 = null;
+    var argmax_op: ?u32 = null;
+    for (program.ops, 0..) |op, idx| {
+        const op_i: u32 = @intCast(idx);
+        var reads: [3]?ir.View = undefined;
+        var write: ?ir.View = null;
+        plan.access(op, &reads, &write);
+        for (reads) |mr| if (mr) |r| {
+            if (r.state == next_id) return null;
+            if (r.state == logits_id) {
+                if (op != .argmax or argmax_op != null or op_i < min_head) return null;
+                if (op.argmax.x.width != program.logits.width) return null;
+                argmax_op = op_i;
+            }
+        };
+        if (write) |w| {
+            if (w.state == logits_id) {
+                if (op != .linear or lm_head_op != null or op_i < min_head) return null;
+                if (op.linear.out.width != logits_state.width or op.linear.out.col != 0) return null;
+                if (op.linear.x.state == logits_id or op.linear.x.state == next_id) return null;
+                lm_head_op = op_i;
+            } else if (w.state == next_id) {
+                if (op != .argmax or argmax_op != op_i) return null;
+            }
+        }
+    }
+
+    const lm_idx = lm_head_op orelse return null;
+    if (argmax_op) |am_idx| {
+        if (am_idx <= lm_idx) return null;
+    }
+    for (program.traces) |t| if (t.after_op >= lm_idx) return null;
+    if (program.draft_final_norm) |dfn| if (dfn.after_op >= lm_idx) return null;
+
+    var lm_unfused = false;
+    var am_unfused = argmax_op == null;
+    for (steps) |s| switch (s) {
+        .op => |i| {
+            if (i == lm_idx) lm_unfused = true;
+            if (argmax_op) |am_idx| {
+                if (i == am_idx) am_unfused = true;
+            }
+        },
+        else => {},
+    };
+    if (!lm_unfused or !am_unfused) return null;
+    return .{ .lm_head_op = lm_idx, .argmax_op = argmax_op };
+}
+
 pub fn packScratch(gpa: std.mem.Allocator, program: *const ir.Program, batch: u32, context: u32, offsets: []u32) !usize {
+    const res = try packScratchWithLogitsCap(gpa, program, batch, context, offsets, null, 0);
+    return res.total;
+}
+
+pub fn packScratchWithLogitsCap(
+    gpa: std.mem.Allocator,
+    program: *const ir.Program,
+    batch: u32,
+    context: u32,
+    offsets: []u32,
+    compact_logits_state: ?ir.StateId,
+    logits_cap: u32,
+) !struct { total: usize, logits_base: usize } {
     const reuse_margin: u32 = 40;
     const never: u32 = std.math.maxInt(u32);
     const n = program.states.len;
@@ -7396,6 +7865,7 @@ pub fn packScratch(gpa: std.mem.Allocator, program: *const ir.Program, batch: u3
     for (program.states, 0..) |s, i| {
         offsets[i] = 0;
         if (s.kind == .tokens or s.kind == .scratch) {
+            if (compact_logits_state != null and i == compact_logits_state.?) continue;
             if (first[i] == never) { // touched by no op: its own words from op 0
                 first[i] = 0;
                 last[i] = never;
@@ -7446,8 +7916,16 @@ pub fn packScratch(gpa: std.mem.Allocator, program: *const ir.Program, batch: u3
         offsets[id] = std.math.cast(u32, off) orelse return error.ArenaTooLarge;
         if (last[id] != never) try live.append(gpa, .{ .off = off, .len = need, .free_from = last[id] +| (reuse_margin + 1) });
     }
+    var logits_base: usize = 0;
+    if (compact_logits_state) |lid| {
+        const ls = program.states[lid];
+        total = (total + 63) / 64 * 64;
+        logits_base = total;
+        offsets[lid] = std.math.cast(u32, total) orelse return error.ArenaTooLarge;
+        total += (@as(usize, logits_cap) * ls.width + 63) / 64 * 64;
+    }
     if (total > std.math.maxInt(u32)) return error.ArenaTooLarge;
-    return total;
+    return .{ .total = total, .logits_base = logits_base };
 }
 
 test "packed scratch: states share words only when their lifetimes are a margin apart" {
@@ -7782,7 +8260,7 @@ fn encodeMlxAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@
     p.dim = a.dim;
     p.window = a.window;
     p.scale = a.scale;
-    p.capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+    p.capacity = self.stateCapacity(a.keys);
     // c2-prefill-mlx (knob mlx_attention2): the same arithmetic, rescheduled.
     if (self.knobs.mlx_attention2 and mlx2AttentionApplies(&p)) {
         try mlx2Attention(self.ctx, self.arena, self.caches[a.keys].?, self.caches[a.values].?, &p, gate != null);

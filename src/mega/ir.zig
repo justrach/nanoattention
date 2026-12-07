@@ -33,6 +33,8 @@ pub const State = struct {
     horizon: u32 = 0,
     /// Scratch only: rows to allocate when not every batch row needs one (0 = batch).
     rows: u32 = 0,
+    /// Sequence only: row divisor when state stores one entry per N positions (e.g. compressed block keys).
+    cap_div: u32 = 1,
 
     pub fn persistent(self: State) bool {
         return self.kind == .sequence or self.kind == .ring or self.kind == .recurrent;
@@ -42,7 +44,7 @@ pub const State = struct {
         return switch (self.kind) {
             .tokens => batch,
             .scratch => if (self.rows != 0) @min(self.rows, batch) else batch,
-            .sequence => context,
+            .sequence => if (self.cap_div > 1) @max(@as(u32, 1), (context + self.cap_div - 1) / self.cap_div) else context,
             .ring => @min(self.horizon + batch, context),
             .recurrent => 1,
             .position => 1,
@@ -51,7 +53,8 @@ pub const State = struct {
     /// Rows that hold information after `position` tokens: the snapshot extent.
     pub fn validRows(self: State, batch: u32, context: u32, position: u32) u32 {
         return switch (self.kind) {
-            .sequence, .ring => @min(position, self.capacity(batch, context)),
+            .sequence => @min(if (self.cap_div > 1) position / self.cap_div else position, self.capacity(batch, context)),
+            .ring => @min(position, self.capacity(batch, context)),
             .recurrent => if (position > 0) 1 else 0,
             .position => 1,
             else => 0,
@@ -293,7 +296,8 @@ pub const Program = struct {
     pub fn validate(self: *const Program) !void {
         var positions: u32 = 0;
         for (self.states) |s| {
-            if (s.width == 0) return error.InvalidStateWidth;
+            if (s.width == 0 or s.cap_div == 0) return error.InvalidStateWidth;
+            if (s.kind != .sequence and s.cap_div != 1) return error.InvalidCacheKind;
             if (s.kind == .ring and s.horizon == 0) return error.InvalidRingHorizon;
             if (s.kind == .position) positions += 1;
         }
@@ -670,7 +674,9 @@ pub const Program = struct {
                 const vc = try self.checkCache(a.v_cache);
                 const rk = try self.checkCache(a.idx_raw_k);
                 const bk = try self.checkCache(a.idx_block_k);
-                if (kc.kind != .sequence or vc.kind != .sequence or rk.kind != .sequence or bk.kind != .sequence) return error.InvalidCacheKind;
+                if (kc.kind != .sequence or vc.kind != .sequence or bk.kind != .sequence) return error.InvalidCacheKind;
+                if (rk.kind != .sequence and !(rk.kind == .ring and rk.horizon >= a.compress_ratio - 1)) return error.InvalidCacheKind;
+                if (bk.cap_div != 1 and bk.cap_div != a.compress_ratio) return error.ShapeMismatch;
                 if (kc.width != kv_dim or vc.width != kv_dim or rk.width != a.idx_dim or bk.width != a.idx_dim) return error.ShapeMismatch;
                 const qn = try self.weight(a.q_norm);
                 const kn = try self.weight(a.k_norm);
@@ -826,6 +832,10 @@ test "state capacities and snapshot extents by kind" {
     const seq: State = .{ .name = "s", .kind = .sequence, .width = 4 };
     try std.testing.expectEqual(@as(u32, 100), seq.capacity(8, 100));
     try std.testing.expectEqual(@as(u32, 37), seq.validRows(8, 100, 37));
+    const blk_seq: State = .{ .name = "b", .kind = .sequence, .width = 4, .cap_div = 4 };
+    try std.testing.expectEqual(@as(u32, 25), blk_seq.capacity(8, 100));
+    try std.testing.expectEqual(@as(u32, 26), blk_seq.capacity(8, 101));
+    try std.testing.expectEqual(@as(u32, 9), blk_seq.validRows(8, 100, 37));
     const scratch: State = .{ .name = "x", .kind = .scratch, .width = 4, .rows = 1 };
     try std.testing.expectEqual(@as(u32, 1), scratch.capacity(8, 100));
     try std.testing.expectEqual(@as(u32, 0), scratch.validRows(8, 100, 50));

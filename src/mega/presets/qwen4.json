@@ -8,6 +8,8 @@
  "q4_verify_mma": true,
  "dflash_quant": 0,
  "dflash_dcut": true,
+ "dflash_max_block": 8,
+ "dflash_history_copy": true,
  "fuse_projections": true,
  "fuse_glu": true,
  "fuse_conv": true,

@@ -11302,7 +11302,7 @@ test "Wave 8: 4-bucket concurrent indirect MoE, hoisted streaming linears, draft
 
             const gu_ntiles = (inter_g + 3) / 4;
             const dn_ntiles_uni = (H_out + 7) / 8;
-            const dn_ntiles_b4 = (H_out + 15) / 16;
+            const dn_ntiles_b4 = (H_out + 7) / 8;
 
             var shx_ref: gpu.ParamsX = .{
                 .p = .{ .rows = rows, .x = lg_off, .xs = E, .y = rt_off, .ys = 2 * m_top, .z = x_off, .zs = H_in, .every = sc_ref, .pad_k = 1, .n = E, .m = m_top, .dim = H_in, .pad_r = gu_ntiles, .taps = dn_ntiles_uni },
@@ -11314,6 +11314,7 @@ test "Wave 8: 4-bucket concurrent indirect MoE, hoisted streaming linears, draft
             var shx_b4 = shx_ref;
             shx_b4.p.every = sc_b4;
             shx_b4.p.taps = dn_ntiles_b4;
+            shx_b4.p.kind = (inter_g + 31) / 32;
             try gpu.dispatch(ctx, "mk_qwen4_sh_scalar_route_tasks_b4", &.{ ush.buf, ush.buf, ush.buf, ab, gb_b4 }, &shx_b4, 256, 256);
 
             var gux_ref: gpu.ParamsX = .{
@@ -11328,11 +11329,11 @@ test "Wave 8: 4-bucket concurrent indirect MoE, hoisted streaming linears, draft
             gux_b4.p.y = gu_b4;
             const gu_bufs = [_]metal.Buffer{ ug.buf, ug.buf, ug.buf, uu.buf, uu.buf, uu.buf, ab, gb_b4 };
             var cctx = ctx;
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b1_fp32", &gu_bufs, &gux_b4, gb_b4, 0, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &gu_bufs, &gux_b4, gb_b4, 0, 32);
             cctx.nano_dispatch_flags = gpu.d2_concurrent;
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b2_fp32", &gu_bufs, &gux_b4, gb_b4, 12, 128);
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b3_fp32", &gu_bufs, &gux_b4, gb_b4, 24, 128);
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b4_fp32", &gu_bufs, &gux_b4, gb_b4, 36, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &gu_bufs, &gux_b4, gb_b4, 12, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &gu_bufs, &gux_b4, gb_b4, 24, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &gu_bufs, &gux_b4, gb_b4, 36, 128);
 
             const dn_ref_p: gpu.Params = .{
                 .w = ud.w, .s = ud.s, .b = ud.b,
@@ -11347,11 +11348,11 @@ test "Wave 8: 4-bucket concurrent indirect MoE, hoisted streaming linears, draft
             dn_b4_p.x = gu_b4;
             dn_b4_p.y = dn_b4;
             const dn_bufs = [_]metal.Buffer{ ud.buf, ud.buf, ud.buf, ab, gb_b4, tmp_b4 };
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_b1_fp32", &dn_bufs, &dn_b4_p, gb_b4, 48, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b1_fp32", &dn_bufs, &dn_b4_p, gb_b4, 48, 64);
             cctx.nano_dispatch_flags = gpu.d2_concurrent;
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_b2_fp32", &dn_bufs, &dn_b4_p, gb_b4, 60, 128);
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_b3_fp32", &dn_bufs, &dn_b4_p, gb_b4, 72, 128);
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_b4_fp32", &dn_bufs, &dn_b4_p, gb_b4, 84, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &dn_bufs, &dn_b4_p, gb_b4, 60, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &dn_bufs, &dn_b4_p, gb_b4, 72, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &dn_bufs, &dn_b4_p, gb_b4, 84, 128);
             try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_b4, ab }, &dn_b4_p, red_threads, @min(red_threads, 256));
             try ctx.finish();
 
@@ -12077,7 +12078,7 @@ test "Wave 9: register-direct MMA, BN=2 streaming, MoE b4 regmma, and vec4 GDN c
 
             const gu_ntiles = (inter_g + 3) / 4;
             var shx: gpu.ParamsX = .{
-                .p = .{ .rows = rows, .x = lg_off, .xs = E, .y = rt_off, .ys = 2 * m_top, .z = x_off, .zs = H_in, .every = sc_off, .pad_k = 1, .n = E, .m = m_top, .dim = H_in, .pad_r = gu_ntiles, .taps = 1 },
+                .p = .{ .rows = rows, .x = lg_off, .xs = E, .y = rt_off, .ys = 2 * m_top, .z = x_off, .zs = H_in, .every = sc_off, .pad_k = 1, .n = E, .m = m_top, .dim = H_in, .pad_r = gu_ntiles, .taps = 1, .kind = (inter_g + 31) / 32 },
                 .count = 1,
             };
             shx.mat[0] = .{ .w = psh.w, .s = psh.s, .b = psh.b, .m = 1, .sdtype = 2, .bdtype = 2 };
@@ -12096,10 +12097,10 @@ test "Wave 9: register-direct MMA, BN=2 streaming, MoE b4 regmma, and vec4 GDN c
             gux_b4.p.y = gu_b4;
             const gu_bufs = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb_b4 };
             var cctx = ctx;
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b1_fp32", &gu_bufs, &gux_b4, gb_b4, 0, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &gu_bufs, &gux_b4, gb_b4, 0, 32);
             cctx.nano_dispatch_flags = gpu.d2_concurrent;
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b2_fp32", &gu_bufs, &gux_b4, gb_b4, 12, 128);
-            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b3_fp32", &gu_bufs, &gux_b4, gb_b4, 24, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &gu_bufs, &gux_b4, gb_b4, 12, 128);
+            try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &gu_bufs, &gux_b4, gb_b4, 24, 128);
             try gpu.dispatchIndirect(cctx, "mk_mlx_moe_gate_up_q4_b4_regmma_fp32", &gu_bufs, &gux_b4, gb_b4, 112, 128);
             try ctx.finish();
 
@@ -12551,10 +12552,10 @@ test "Wave 10: striped MMA QSA, aligned bf16 scales, packed bucket4 scan, and 1-
 
         const gbu = gb.structs(u32);
         for (0..4) |b| {
-            try testing.expectEqual(gu_ntiles, gbu[b * 3 + 0]);
+            try testing.expectEqual(if (b == 0) gu_ntiles else (gu_ntiles + 3) >> 2, gbu[b * 3 + 0]);
             try testing.expectEqual(exp_b_tot[b], gbu[b * 3 + 1]);
             try testing.expectEqual(@as(u32, 1), gbu[b * 3 + 2]);
-            try testing.expectEqual(dn_ntiles, gbu[12 + b * 3 + 0]);
+            try testing.expectEqual(if (b == 0) dn_ntiles else (dn_ntiles + 7) >> 3, gbu[12 + b * 3 + 0]);
             try testing.expectEqual(exp_b_tot[b], gbu[12 + b * 3 + 1]);
             try testing.expectEqual(@as(u32, 1), gbu[12 + b * 3 + 2]);
             try testing.expectEqual(exp_b_tot[b], gbu[24 + b]);
@@ -13144,8 +13145,8 @@ test "Wave 12 MoE decode and prefill kernels match references" {
 
             var gp_ref: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = 1 };
             var gp_new = gp_ref;
-            gp_new.pad_r = inter;
-            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb_ref }, &gp_ref, 256, 256);
+            gp_new.kind = (inter + 31) / 32;
+            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks", &.{ ab, gb_ref }, &gp_ref, 256, 256);
             try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb_new }, &gp_new, 256, 256);
 
             var gux_ref: gpu.ParamsX = .{
@@ -13154,19 +13155,15 @@ test "Wave 12 MoE decode and prefill kernels match references" {
             };
             gux_ref.mat[0] = .{ .w = pg.w, .s = pg.s, .b = pg.b, .m = inter, .sdtype = 2, .bdtype = 2 };
             gux_ref.mat[1] = .{ .w = pu.w, .s = pu.s, .b = pu.b, .m = inter, .sdtype = 2, .bdtype = 2 };
-            const gu_bufs_ref = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb_ref };
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_b1_fp32", &gu_bufs_ref, &gux_ref, gb_ref, 0, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_b2_fp32", &gu_bufs_ref, &gux_ref, gb_ref, 12, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_b3_fp32", &gu_bufs_ref, &gux_ref, gb_ref, 24, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_b4_fp32", &gu_bufs_ref, &gux_ref, gb_ref, 36, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_unified_fp32", &.{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb_ref }, &gux_ref, gb_ref, 0, 128);
 
             var gux_new = gux_ref;
             gux_new.p.y = y_new;
             const gu_bufs_new = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb_new };
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &gu_bufs_new, &gux_new, gb_new, 0, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &gu_bufs_new, &gux_new, gb_new, 12, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &gu_bufs_new, &gux_new, gb_new, 24, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &gu_bufs_new, &gux_new, gb_new, 36, 64);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &gu_bufs_new, &gux_new, gb_new, 0, 32);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &gu_bufs_new, &gux_new, gb_new, 12, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &gu_bufs_new, &gux_new, gb_new, 24, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &gu_bufs_new, &gux_new, gb_new, 36, 128);
             try ctx.finish();
 
             const gb_u = gb_new.structs(u32);
@@ -13212,6 +13209,7 @@ test "Wave 12 MoE decode and prefill kernels match references" {
             const ab = try ctx.alloc(r_off + rows * rs);
             const gb_ref = try ctx.alloc(4096);
             const gb_new = try ctx.alloc(4096);
+            const gb_wide = try ctx.alloc(6400);
             const tmp_ref = try ctx.alloc(rows * top_k * m);
             const tmp_s2 = try ctx.alloc(rows * top_k * m);
             const tmp_s1 = try ctx.alloc(rows * top_k * m);
@@ -13219,6 +13217,7 @@ test "Wave 12 MoE decode and prefill kernels match references" {
                 ab.deinit();
                 gb_ref.deinit();
                 gb_new.deinit();
+                gb_wide.deinit();
                 tmp_ref.deinit();
                 tmp_s2.deinit();
                 tmp_s1.deinit();
@@ -13234,33 +13233,29 @@ test "Wave 12 MoE decode and prefill kernels match references" {
                 }
             }
 
-            var gp_ref: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = 1, .taps = (m + 15) / 16 };
-            var gp_new = gp_ref;
-            gp_new.taps = (m + 7) / 8;
-            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb_ref }, &gp_ref, 256, 256);
-            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb_new }, &gp_new, 256, 256);
+            const gp_ref: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = 1, .taps = (m + 7) / 8 };
+            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks", &.{ ab, gb_ref }, &gp_ref, 256, 256);
+            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb_new }, &gp_ref, 256, 256);
+            try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ ab, gb_wide }, &gp_ref, 256, 256);
 
             const dp: gpu.Params = .{
                 .w = pd.w, .s = pd.s, .b = pd.b, .rows = rows, .x = x_off, .xs = xs, .z = r_off, .zs = rs,
                 .n = n, .m = m, .heads = top_k, .dim = E, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2,
             };
             const bufs_ref = [_]metal.Buffer{ pd.buf, pd.buf, pd.buf, ab, gb_ref, tmp_ref };
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_b1_fp32", &bufs_ref, &dp, gb_ref, 48, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_b2_fp32", &bufs_ref, &dp, gb_ref, 60, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_b3_fp32", &bufs_ref, &dp, gb_ref, 72, 128);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_b4_fp32", &bufs_ref, &dp, gb_ref, 84, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_unified_fp32", &bufs_ref, &dp, gb_ref, 12, 128);
 
             const bufs_s2 = [_]metal.Buffer{ pd.buf, pd.buf, pd.buf, ab, gb_new, tmp_s2 };
             try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b1_fp32", &bufs_s2, &dp, gb_new, 48, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs_s2, &dp, gb_new, 60, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs_s2, &dp, gb_new, 72, 64);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs_s2, &dp, gb_new, 84, 64);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs_s2, &dp, gb_new, 60, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs_s2, &dp, gb_new, 72, 128);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs_s2, &dp, gb_new, 84, 128);
 
-            const bufs_s1 = [_]metal.Buffer{ pd.buf, pd.buf, pd.buf, ab, gb_new, tmp_s1 };
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_b1_fp32", &bufs_s1, &dp, gb_new, 48, 32);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_b2_fp32", &bufs_s1, &dp, gb_new, 60, 32);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_b3_fp32", &bufs_s1, &dp, gb_new, 72, 32);
-            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_b4_fp32", &bufs_s1, &dp, gb_new, 84, 32);
+            const bufs_s1 = [_]metal.Buffer{ pd.buf, pd.buf, pd.buf, ab, gb_wide, tmp_s1 };
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32", &bufs_s1, &dp, gb_wide, 48, 32);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_wb2_fp32", &bufs_s1, &dp, gb_wide, 60, 32);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_wb3_fp32", &bufs_s1, &dp, gb_wide, 72, 32);
+            try gpu.dispatchIndirect(ctx, "mk_mlx_moe_down_q4_s1_bn4_wb4_fp32", &bufs_s1, &dp, gb_wide, 84, 32);
             try ctx.finish();
 
             const rf = tmp_ref.floats();
@@ -13565,7 +13560,7 @@ test "Wave 13 wide streaming MoE matches references" {
             }
         }
 
-        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = inter, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
+        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
         try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ ab, gb }, &gp, 256, 256);
 
         var gux_ref: gpu.ParamsX = .{
@@ -13580,16 +13575,16 @@ test "Wave 13 wide streaming MoE matches references" {
         var gux_new = gux_ref;
         gux_new.p.y = gu_new;
         const gu_wbufs = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb };
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_new, gb, 0, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &gu_wbufs, &gux_new, gb, 12, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &gu_wbufs, &gux_new, gb, 24, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb4_fp32", &gu_wbufs, &gux_new, gb, 36, 64);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_new, gb, 0, 32);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &gu_wbufs, &gux_new, gb, 12, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &gu_wbufs, &gux_new, gb, 24, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb4_fp32", &gu_wbufs, &gux_new, gb, 36, 128);
 
         var gux_reg = gux_ref;
         gux_reg.p.y = gu_reg;
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_reg, gb, 0, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &gu_wbufs, &gux_reg, gb, 12, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &gu_wbufs, &gux_reg, gb, 24, 64);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_reg, gb, 0, 32);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", &gu_wbufs, &gux_reg, gb, 12, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", &gu_wbufs, &gux_reg, gb, 24, 128);
         try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_wb4_regmma_fp32", &gu_wbufs, &gux_reg, gb, 112, 128);
 
         const dp_ref: gpu.Params = .{
@@ -13679,7 +13674,7 @@ test "Wave 13 wide streaming MoE matches references" {
             }
         }
 
-        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = inter, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
+        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
         try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ ab, gb }, &gp, 256, 256);
 
         var gux_ref: gpu.ParamsX = .{
@@ -13694,7 +13689,7 @@ test "Wave 13 wide streaming MoE matches references" {
         var gux_new = gux_ref;
         gux_new.p.y = gu_new;
         const gu_wbufs = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb };
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_new, gb, 0, 64);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", &gu_wbufs, &gux_new, gb, 0, 32);
         try ctx.finish();
 
         const gbu = gb.structs(u32);
@@ -14075,7 +14070,7 @@ test "Wave 14 2-SIMD MoE down, 4-SIMD QSA sparse, 4dv GDN, and b4 regmma match r
         }
         @memset(gb.structs(u32), 0);
 
-        const gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = inter, .taps = 1, .kind = 16 };
+        const gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = 1, .kind = 16 };
         try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb }, &gp, 256, 256);
 
         var gux_ref: gpu.ParamsX = .{
@@ -14085,16 +14080,16 @@ test "Wave 14 2-SIMD MoE down, 4-SIMD QSA sparse, 4dv GDN, and b4 regmma match r
         gux_ref.mat[0] = .{ .w = pg.w, .s = pg.s, .b = pg.b, .m = inter, .sdtype = 2, .bdtype = 2 };
         gux_ref.mat[1] = .{ .w = pu.w, .s = pu.s, .b = pu.b, .m = inter, .sdtype = 2, .bdtype = 2 };
         const bufs = [_]metal.Buffer{ pg.buf, pg.buf, pg.buf, pu.buf, pu.buf, pu.buf, ab, gb };
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &gux_ref, gb, 0, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &gux_ref, gb, 12, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &gux_ref, gb, 24, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &bufs, &gux_ref, gb, 36, 64);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &gux_ref, gb, 0, 32);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &gux_ref, gb, 12, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &gux_ref, gb, 24, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32", &bufs, &gux_ref, gb, 36, 128);
 
         var gux_reg = gux_ref;
         gux_reg.p.y = gu_reg;
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &gux_reg, gb, 0, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &gux_reg, gb, 12, 64);
-        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &gux_reg, gb, 24, 64);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", &bufs, &gux_reg, gb, 0, 32);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", &bufs, &gux_reg, gb, 12, 128);
+        try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", &bufs, &gux_reg, gb, 24, 128);
         try gpu.dispatchIndirect(ctx, "mk_mlx_moe_gate_up_q4_b4_regmma_fp32", &bufs, &gux_reg, gb, 112, 128);
         try ctx.finish();
 
@@ -15729,7 +15724,7 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
                 af[r_off + r * rs + top_k + s] = 0.25;
             }
         }
-        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = inter, .taps = (hidden + 7) / 8 };
+        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
         try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4", &.{ ab, gb }, &gp, 256, 256);
 
         var gux_ref: gpu.ParamsX = .{
@@ -15744,8 +15739,9 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
         const gu_ref_k = [_][:0]const u8{ "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32" };
         const gu_al_k = [_][:0]const u8{ "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_b4_fp32_al16" };
         for (0..4) |bi| {
-            try gpu.dispatchIndirect(ctx, gu_ref_k[bi], &gu_bufs, &gux_ref, gb, bi * 12, 64);
-            try gpu.dispatchIndirect(ctx, gu_al_k[bi], &gu_bufs, &gux_al, gb, bi * 12, 64);
+            const tg_gu: usize = if (bi == 0) 32 else 128;
+            try gpu.dispatchIndirect(ctx, gu_ref_k[bi], &gu_bufs, &gux_ref, gb, bi * 12, tg_gu);
+            try gpu.dispatchIndirect(ctx, gu_al_k[bi], &gu_bufs, &gux_al, gb, bi * 12, tg_gu);
         }
 
         const dp: gpu.Params = .{
@@ -15757,8 +15753,9 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
         const dn_ref_k = [_][:0]const u8{ "mk_mlx_moe_down_q4_s2_bn2_b1_fp32", "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", "mk_mlx_moe_down_q4_s2_bn2_b4_fp32" };
         const dn_al_k = [_][:0]const u8{ "mk_mlx_moe_down_q4_s2_bn2_b1_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" };
         for (0..4) |bi| {
-            try gpu.dispatchIndirect(ctx, dn_ref_k[bi], &dn_ref_bufs, &dp, gb, 48 + bi * 12, 64);
-            try gpu.dispatchIndirect(ctx, dn_al_k[bi], &dn_al_bufs, &dp, gb, 48 + bi * 12, 64);
+            const tg_dn: usize = if (bi == 0) 64 else 128;
+            try gpu.dispatchIndirect(ctx, dn_ref_k[bi], &dn_ref_bufs, &dp, gb, 48 + bi * 12, tg_dn);
+            try gpu.dispatchIndirect(ctx, dn_al_k[bi], &dn_al_bufs, &dp, gb, 48 + bi * 12, tg_dn);
         }
         try ctx.finish();
         for (0..4) |bi| try testing.expect(gb.structs(u32)[24 + bi] > 0);
@@ -15846,7 +15843,7 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
                 af[r_off + r * rs + top_k + s] = 0.25;
             }
         }
-        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = inter, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
+        var gp: gpu.Params = .{ .rows = rows, .x = r_off, .xs = rs, .heads = top_k, .dim = E, .pad_r = (inter + 3) / 4, .taps = (hidden + 7) / 8, .kind = (inter + 31) / 32 };
         try gpu.dispatch(ctx, "mk_mlx_moe_group_routes_tasks_b4_wide", &.{ ab, gb }, &gp, 256, 256);
 
         var gux_ref: gpu.ParamsX = .{
@@ -15861,8 +15858,9 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
         const gu_ref_k = [_][:0]const u8{ "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_wb4_fp32" };
         const gu_al_k = [_][:0]const u8{ "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_wb4_fp32_al16" };
         for (0..4) |bi| {
-            try gpu.dispatchIndirect(ctx, gu_ref_k[bi], &gu_bufs, &gux_ref, gb, bi * 12, 64);
-            try gpu.dispatchIndirect(ctx, gu_al_k[bi], &gu_bufs, &gux_al, gb, bi * 12, 64);
+            const tg_gu: usize = if (bi == 0) 32 else 128;
+            try gpu.dispatchIndirect(ctx, gu_ref_k[bi], &gu_bufs, &gux_ref, gb, bi * 12, tg_gu);
+            try gpu.dispatchIndirect(ctx, gu_al_k[bi], &gu_bufs, &gux_al, gb, bi * 12, tg_gu);
         }
 
         const dp: gpu.Params = .{
@@ -16145,7 +16143,7 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
         const red_threads: usize = @as(usize, rows) * (hidden / 4);
         try gpu.dispatch(ctx, "mk_mlx_moe_down_q4_prefill_sorted64_fp32", &.{ pd.buf, pd.buf, pd.buf, ab, gb64, tmp_ref }, &dn_ref_p, max_tiles64 * ((hidden + 15) / 16) * 64, 64);
         try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_ref, ab }, &dn_ref_p, red_threads, @min(red_threads, 256));
-        try gpu.dispatch(ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ pd.buf, pd.buf, pd.buf, ab, gb64, tmp_new }, &dn_new_p, max_tiles64 * ((hidden + 31) / 32) * 64, 64);
+        try gpu.dispatch(ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ pd.buf, pd.buf, pd.buf, ab, gb64, tmp_new }, &dn_new_p, max_tiles64 * ((hidden + 31) / 32) * 128, 128);
         try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_new, ab }, &dn_new_p, red_threads, @min(red_threads, 256));
         try ctx.finish();
 
@@ -16163,4 +16161,1349 @@ test "qwen4 wave18 prefill mma, al16 decode/moe, and blit" {
         }
     }
 }
+
+extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
+extern "c" fn rmdir([*:0]const u8) c_int;
+extern "c" fn unlink([*:0]const u8) c_int;
+
+fn appendTestSafetensorsEntry(
+    a: std.mem.Allocator,
+    hdr: *std.ArrayList(u8),
+    data: *std.ArrayList(u8),
+    first: *bool,
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    raw_bytes: []const u8,
+) !void {
+    const off = data.items.len;
+    try data.appendSlice(a, raw_bytes);
+    try hdr.appendSlice(a, try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (first.*) "" else ",", name, dtype }));
+    first.* = false;
+    for (shape, 0..) |dim, j| try hdr.appendSlice(a, try std.fmt.allocPrint(a, "{s}{d}", .{ if (j == 0) "" else ",", dim }));
+    try hdr.appendSlice(a, try std.fmt.allocPrint(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, data.items.len }));
+}
+
+fn writeProgramTestWeights(a: std.mem.Allocator, p: *const @import("ir.zig").Program, path: []const u8) !void {
+    const io_mod = @import("io.zig");
+    var hdr: std.ArrayList(u8) = .empty;
+    var data: std.ArrayList(u8) = .empty;
+    try hdr.append(a, '{');
+    var first = true;
+    for (p.weights, 0..) |w, i| {
+        const is_3d_q4 = w.shape.len == 3 and w.shape[2] >= 64 and w.shape[2] % 64 == 0 and std.mem.endsWith(u8, w.name, ".weight");
+        if (is_3d_q4) {
+            const e = w.shape[0];
+            const m = w.shape[1];
+            const n = w.shape[2];
+            const rows_total = e * m;
+            const words_per_row = n / 8;
+            const groups = n / 64;
+            const w_bytes = try a.alloc(u8, rows_total * words_per_row * 4);
+            const s_bytes = try a.alloc(u8, rows_total * groups * 2);
+            const b_bytes = try a.alloc(u8, rows_total * groups * 2);
+            for (0..rows_total) |r| {
+                for (0..words_per_row) |w_i| {
+                    var word: u32 = 0;
+                    for (0..8) |nib| {
+                        const col = w_i * 8 + nib;
+                        const code: u32 = @intCast((r * 5 + col * 3 + i + 1) % 16);
+                        word |= code << @intCast(nib * 4);
+                    }
+                    std.mem.writeInt(u32, w_bytes[(r * words_per_row + w_i) * 4 ..][0..4], word, .little);
+                }
+                for (0..groups) |g| {
+                    const sc: f32 = 0.015625;
+                    const bi: f32 = -0.125;
+                    std.mem.writeInt(u16, s_bytes[(r * groups + g) * 2 ..][0..2], bf16(sc), .little);
+                    std.mem.writeInt(u16, b_bytes[(r * groups + g) * 2 ..][0..2], bf16(bi), .little);
+                }
+            }
+            const prefix = w.name[0 .. w.name.len - ".weight".len];
+            try appendTestSafetensorsEntry(a, &hdr, &data, &first, w.name, "U32", &.{ e, m, words_per_row }, w_bytes);
+            try appendTestSafetensorsEntry(a, &hdr, &data, &first, try std.fmt.allocPrint(a, "{s}.scales", .{prefix}), "BF16", &.{ e, m, groups }, s_bytes);
+            try appendTestSafetensorsEntry(a, &hdr, &data, &first, try std.fmt.allocPrint(a, "{s}.biases", .{prefix}), "BF16", &.{ e, m, groups }, b_bytes);
+            continue;
+        }
+        var count: usize = 1;
+        for (w.shape) |dim| count *= dim;
+        const buf = try a.alloc(u8, count * 2);
+        const unit_weight = std.mem.endsWith(u8, w.name, "norm.weight");
+        for (0..count) |j| {
+            const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128.0;
+            const v: f32 = if (unit_weight) 1.0 + varied else varied;
+            std.mem.writeInt(u16, buf[j * 2 ..][0..2], bf16(v), .little);
+        }
+        try appendTestSafetensorsEntry(a, &hdr, &data, &first, w.name, "BF16", w.shape, buf);
+    }
+    try hdr.append(a, '}');
+    while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+    var prefix: [8]u8 = undefined;
+    std.mem.writeInt(u64, &prefix, hdr.items.len, .little);
+    try io_mod.writeFile(a, path, try std.mem.concat(a, u8, &.{ &prefix, hdr.items, data.items }));
+}
+
+fn buildCompactLogitsTestProgram(gpa: std.mem.Allocator, add_trace: bool) !@import("ir.zig").Program {
+    const ir = @import("ir.zig");
+    var b = ir.Builder.init(gpa);
+    errdefer b.deinit();
+
+    const emb_w = try b.weight("emb.weight", &.{ 32, 64 });
+    const q_w = try b.weight("q.weight", &.{ 64, 64 });
+    const k_w = try b.weight("k.weight", &.{ 64, 64 });
+    const v_w = try b.weight("v.weight", &.{ 64, 64 });
+    const lm_w = try b.weight("lm.weight", &.{ 32, 64 });
+
+    const tok = try b.state(.{ .name = "tok", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "pos", .kind = .position, .width = 1 });
+    const h = try b.state(.{ .name = "h", .kind = .scratch, .width = 64 });
+    const q = try b.state(.{ .name = "q", .kind = .scratch, .width = 64 });
+    const k = try b.state(.{ .name = "k", .kind = .scratch, .width = 64 });
+    const v = try b.state(.{ .name = "v", .kind = .scratch, .width = 64 });
+    const att = try b.state(.{ .name = "att", .kind = .scratch, .width = 64 });
+    const kc = try b.state(.{ .name = "kc", .kind = .sequence, .width = 64 });
+    const vc = try b.state(.{ .name = "vc", .kind = .sequence, .width = 64 });
+    const logits_st = try b.state(.{ .name = "logits", .kind = .scratch, .width = 32 });
+    const next_st = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+
+    try b.op(.{ .embed = .{ .tokens = b.view(tok), .table = emb_w, .out = b.view(h) } });
+    try b.op(.{ .linear = .{ .w = q_w, .x = b.view(h), .out = b.view(q) } });
+    try b.op(.{ .linear = .{ .w = k_w, .x = b.view(h), .out = b.view(k) } });
+    try b.op(.{ .linear = .{ .w = v_w, .x = b.view(h), .out = b.view(v) } });
+    try b.op(.{ .store = .{ .src = b.view(k), .dst = kc } });
+    try b.op(.{ .store = .{ .src = b.view(v), .dst = vc } });
+    try b.op(.{ .attention = .{ .q = b.view(q), .keys = kc, .values = vc, .out = b.view(att), .heads = 2, .kv_heads = 2, .dim = 32, .window = 0, .scale = 0.1767767 } });
+
+    const head_start = b.mark();
+    try b.op(.{ .linear = .{ .w = lm_w, .x = b.view(att), .out = b.view(logits_st) } });
+    try b.op(.{ .argmax = .{ .x = b.view(logits_st), .out = b.view(next_st) } });
+    if (add_trace) try b.trace(b.view(logits_st));
+
+    return b.finish(.{ .model_type = "tiny_compact", .vocab = 32, .eos = &.{0}, .max_context = 64 }, head_start, b.view(tok), b.view(logits_st), b.view(next_st));
+}
+
+test "compact logits parity and lazy growth across out_first and prefill" {
+    const gpa = testing.allocator;
+    const exec = @import("exec.zig");
+    const weights = @import("weights");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var p_cmp = try buildCompactLogitsTestProgram(gpa, false);
+    defer p_cmp.deinit();
+    var p_ref = try buildCompactLogitsTestProgram(gpa, true);
+    defer p_ref.deinit();
+
+    var tmp = "/tmp/nano-cmplog-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmp) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir);
+    const wpath = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
+    defer _ = unlink(wpath);
+    try writeProgramTestWeights(a, &p_cmp, wpath);
+
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var store = try weights.Store.init(a, ctx, dir, 0);
+    defer store.deinit();
+
+    var eng = try exec.Engine.init(gpa, &p_cmp, ctx, &store, .{ .batch = 16, .scratch_reuse = true, .head_trim = true }, 64);
+    defer eng.deinit();
+    var ref = try exec.Engine.init(gpa, &p_ref, ctx, &store, .{ .batch = 16, .scratch_reuse = true, .head_trim = true }, 64);
+    defer ref.deinit();
+    var seq = try exec.Engine.init(gpa, &p_cmp, ctx, &store, .{ .batch = 1, .scratch_reuse = false }, 64);
+    defer seq.deinit();
+
+    try testing.expect(eng.compact_logits);
+    try testing.expect(!ref.compact_logits);
+    try testing.expectEqual(@as(u32, 8), eng.logits_cap);
+
+    const tokens = [_]u32{
+        1,  5,  17, 3,  9,  24, 11, 2,  14, 7,  29, 8,  4,
+        19, 6,  22, 13, 1,  27, 10, 15, 30, 12, 18, 21,
+        2,  16, 25, 0,  28, 7,  20, 4,  23, 11, 6,  31,
+    };
+
+    // 1. (T=1, out_first=0) -> stays compact at cap=8
+    try eng.forward(tokens[0..1], 0);
+    try ref.forward(tokens[0..1], 0);
+    try seq.forward(tokens[0..1], 0);
+    try testing.expectEqual(@as(u32, 8), eng.logits_cap);
+    try testing.expectEqualSlices(f32, try ref.logits(0), try eng.logits(0));
+    try testing.expectEqual(try ref.next(0), try eng.next(0));
+    try testing.expectEqual(try seq.next(0), try eng.next(0));
+
+    // 2. (T=12, out_first=11) -> 1 output row, tests row0 rebase without growing
+    try eng.forward(tokens[1..13], 11);
+    try ref.forward(tokens[1..13], 11);
+    for (1..13) |idx| try seq.forward(tokens[idx .. idx + 1], 0);
+    try testing.expectEqual(@as(u32, 8), eng.logits_cap);
+    try testing.expectEqualSlices(f32, try ref.logits(11), try eng.logits(11));
+    try testing.expectEqual(try ref.next(11), try eng.next(11));
+    for (try seq.logits(0), try eng.logits(11)) |sv, ev| try close(sv, ev, 1e-4);
+
+    // 3. (T=12, out_first=8) -> 4 output rows, tests row0 rebase without growing
+    try eng.forward(tokens[13..25], 8);
+    try ref.forward(tokens[13..25], 8);
+    for (13..25) |idx| {
+        try seq.forward(tokens[idx .. idx + 1], 0);
+        if (idx - 13 >= 8) {
+            const row: u32 = @intCast(idx - 13);
+            try testing.expectEqualSlices(f32, try ref.logits(row), try eng.logits(row));
+            try testing.expectEqual(try ref.next(row), try eng.next(row));
+            for (try seq.logits(0), try eng.logits(row)) |sv, ev| try close(sv, ev, 1e-4);
+        }
+    }
+    try testing.expectEqual(@as(u32, 8), eng.logits_cap);
+
+    // 4. (T=12, out_first=0) -> triggers lazy growth 8 -> >=12, parity on all 12 rows
+    try eng.forward(tokens[25..37], 0);
+    try ref.forward(tokens[25..37], 0);
+    try testing.expect(eng.logits_cap >= 12);
+    for (25..37) |idx| {
+        const row: u32 = @intCast(idx - 25);
+        try seq.forward(tokens[idx .. idx + 1], 0);
+        try testing.expectEqualSlices(f32, try ref.logits(row), try eng.logits(row));
+        try testing.expectEqual(try ref.next(row), try eng.next(row));
+        for (try seq.logits(0), try eng.logits(row)) |sv, ev| try close(sv, ev, 1e-4);
+    }
+}
+
+test "compact GDN conv ring, QSA idx_raw_k/idx_blk_k cap_div, growable sequence cache, cartridge, rewind, and reset shrink" {
+    const gpa = testing.allocator;
+    const ir = @import("ir.zig");
+    const qwen4_moe = @import("qwen4_moe.zig");
+    const exec = @import("exec.zig");
+    const kv_cartridge = @import("kv_cartridge.zig");
+    const weights = @import("weights");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "hidden_size": 64,
+        \\  "num_hidden_layers": 2,
+        \\  "layer_types": ["linear_attention", "full_attention"],
+        \\  "num_attention_heads": 2,
+        \\  "num_key_value_heads": 1,
+        \\  "head_dim": 32,
+        \\  "partial_rotary_factor": 0.25,
+        \\  "linear_conv_kernel_dim": 4,
+        \\  "linear_key_head_dim": 128,
+        \\  "linear_value_head_dim": 128,
+        \\  "linear_num_key_heads": 1,
+        \\  "linear_num_value_heads": 1,
+        \\  "output_gate_type": "sigmoid",
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 16,
+        \\  "indexer_n_heads": 2,
+        \\  "indexer_kv_heads": 1,
+        \\  "indexer_head_dim": 32,
+        \\  "indexer_budget": 64,
+        \\  "indexer_compress_ratio": 4,
+        \\  "num_experts": 4,
+        \\  "num_experts_per_tok": 2,
+        \\  "moe_intermediate_size": 64,
+        \\  "shared_expert_intermediate_size": 64,
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 2,
+        \\  "ngram_vocab_size_base": 64,
+        \\  "ple_embed_dim": 16,
+        \\  "ple_layer_ids": [],
+        \\  "ple_conv_kernel_size": 4,
+        \\  "vocab_size": 64,
+        \\  "eos_token_id": 0,
+        \\  "max_position_embeddings": 8192
+        \\}
+    ;
+    const ckpt: qwen4_moe.Checkpoint = .{
+        .context = undefined,
+        .has = struct {
+            fn f(_: *const anyopaque, _: []const u8) bool {
+                return true;
+            }
+        }.f,
+    };
+    var p = try qwen4_moe.build(gpa, cfg_json, ckpt);
+    defer p.deinit();
+
+    var conv_id: ?ir.StateId = null;
+    var rk_id: ?ir.StateId = null;
+    var bk_id: ?ir.StateId = null;
+    var k_id: ?ir.StateId = null;
+    for (p.states, 0..) |s, idx| {
+        const sid: ir.StateId = @intCast(idx);
+        if (std.mem.startsWith(u8, s.name, "conv")) conv_id = sid;
+        if (std.mem.startsWith(u8, s.name, "idx_raw_k")) rk_id = sid;
+        if (std.mem.startsWith(u8, s.name, "idx_blk_k")) bk_id = sid;
+        if (std.mem.eql(u8, s.name, "k1")) k_id = sid;
+    }
+    try testing.expect(conv_id != null and rk_id != null and bk_id != null and k_id != null);
+    try testing.expectEqual(ir.StateKind.ring, p.states[rk_id.?].kind);
+    try testing.expectEqual(@as(u32, 3), p.states[rk_id.?].horizon);
+    try testing.expectEqual(@as(u32, 4), p.states[bk_id.?].cap_div);
+
+    var tmp = "/tmp/nano-q4grow-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmp) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir);
+    const wpath = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
+    defer _ = unlink(wpath);
+    const nkv_path = try std.fmt.allocPrintSentinel(a, "{s}/state.nkv", .{dir}, 0);
+    defer _ = unlink(nkv_path);
+    try writeProgramTestWeights(a, &p, wpath);
+
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var store = try weights.Store.init(a, ctx, dir, 64);
+    defer store.deinit();
+
+    const Knobs = @import("knobs.zig").Knobs;
+    const eng_knobs: Knobs = .{
+        .batch = 32,
+        .scratch_reuse = true,
+        .head_trim = true,
+        .fuse_projections = true,
+        .fuse_glu = true,
+        .fuse_conv = true,
+        .fuse_gate = true,
+        .d2_gate = false,
+    };
+    var ref_knobs = eng_knobs;
+    ref_knobs.fuse_conv = false;
+
+    var eng = try exec.Engine.init(gpa, &p, ctx, &store, eng_knobs, 4224);
+    defer eng.deinit();
+    var ref = try exec.Engine.init(gpa, &p, ctx, &store, ref_knobs, 4224);
+    defer ref.deinit();
+    try ref.ensureSequenceCapacity(4224);
+
+    try testing.expect(eng.growable_seq);
+    try testing.expectEqual(@as(u32, 4096), eng.seq_cap);
+    try testing.expectEqual(@as(u32, 19), eng.stateCapacity(conv_id.?));
+    try testing.expectEqual(@as(u32, 1024), eng.stateCapacity(bk_id.?));
+    try testing.expectEqual(@as(u32, 4096), eng.stateCapacity(k_id.?));
+    try testing.expectEqual(@as(u32, 35), ref.stateCapacity(conv_id.?));
+    try testing.expectEqual(@as(u32, 4224), ref.stateCapacity(k_id.?));
+    try testing.expectEqual(@as(u32, 1056), ref.stateCapacity(bk_id.?));
+
+    const total_toks: usize = 4128;
+    const all_toks = try a.alloc(u32, total_toks);
+    for (all_toks, 0..) |*t, idx| t.* = @intCast((idx * 13 + 7) % 64);
+
+    // Cross 4096 boundary in 32-token chunks.
+    var pos: usize = 0;
+    while (pos < 4096) : (pos += 32) {
+        try eng.forward(all_toks[pos .. pos + 32], 32);
+        try ref.forward(all_toks[pos .. pos + 32], 32);
+    }
+    try testing.expectEqual(@as(u32, 4096), eng.seq_cap);
+
+    try eng.forward(all_toks[4096..4128], 31);
+    try ref.forward(all_toks[4096..4128], 31);
+    try testing.expectEqual(@as(u32, 4224), eng.seq_cap);
+    try testing.expectEqual(@as(u32, 4224), eng.stateCapacity(k_id.?));
+    try testing.expectEqual(@as(u32, 1056), eng.stateCapacity(bk_id.?));
+
+    const eng_l = try eng.logits(31);
+    const ref_l = try ref.logits(31);
+    for (ref_l, eng_l) |rv, ev| {
+        try testing.expect(std.math.isFinite(ev));
+        try testing.expectApproxEqAbs(rv, ev, 1e-4);
+    }
+    try testing.expectEqual(try ref.next(31), try eng.next(31));
+
+    // Cartridge save + load into fresh growable engine on compacted ring + cap_div + grown sequence.
+    _ = try kv_cartridge.save(&eng, a, nkv_path, .f32, "{}");
+    var eng2 = try exec.Engine.init(gpa, &p, ctx, &store, eng_knobs, 4224);
+    defer eng2.deinit();
+    try testing.expectEqual(@as(u32, 4096), eng2.seq_cap);
+    const loaded = try kv_cartridge.load(&eng2, a, nkv_path);
+    try testing.expectEqual(@as(u32, 4128), loaded.position);
+    try testing.expectEqual(@as(u32, 4224), eng2.seq_cap);
+
+    const extra_tok = [_]u32{ 21, 9, 44, 3 };
+    try eng.forward(extra_tok[0..1], 0);
+    try eng2.forward(extra_tok[0..1], 0);
+    try testing.expectEqualSlices(f32, try eng.logits(0), try eng2.logits(0));
+
+    // Speculative draft batch on compacted conv ring (cap=19 >= 8+3) via GDN tape, rewind 4 tokens, and verify parity.
+    try ref.forward(extra_tok[0..1], 0);
+    try eng.enableGdnTape();
+    const draft_block = [_]u32{ 5, 19, 27, 41, 12, 6, 33, 2 };
+    try eng.forward(&draft_block, 0);
+    try ref.forward(draft_block[0..4], 3);
+    try eng.rewind(4129 + 4);
+    try eng.forward(&.{17}, 0);
+    try ref.forward(&.{17}, 0);
+    for (try ref.logits(0), try eng.logits(0)) |rv, ev| {
+        try testing.expect(std.math.isFinite(ev));
+        try testing.expectApproxEqAbs(rv, ev, 1e-4);
+    }
+    try testing.expectEqual(try ref.next(0), try eng.next(0));
+
+    // Reset shrinks growable sequence buffers back to initial_seq_cap.
+    eng.reset();
+    try testing.expectEqual(@as(u32, 4096), eng.seq_cap);
+    try testing.expectEqual(@as(u32, 4096), eng.stateCapacity(k_id.?));
+    try testing.expectEqual(@as(u32, 1024), eng.stateCapacity(bk_id.?));
+}
+
+test "unaligned sorted64 MoE prefill kernels match aligned bit-for-bit across odd and even offsets" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    const PackOffset = struct {
+        buf: metal.Buffer,
+        w: u64,
+        s: u64,
+        b: u64,
+        fn init(c: metal.Context, q: Quant, m_total: usize, k_dim: usize, ow: u64, os: u64, ob: u64) !@This() {
+            const w_bytes = m_total * (k_dim / 2);
+            const sb_bytes = m_total * (k_dim / 64) * 2;
+            const w_off = ow;
+            const s_off = ((w_off + w_bytes + 15) & ~@as(u64, 15)) + os;
+            const b_off = ((s_off + sb_bytes + 15) & ~@as(u64, 15)) + ob;
+            const total: usize = @intCast(((b_off + sb_bytes + 15) & ~@as(u64, 15)));
+            const buf = try c.allocBytes(total);
+            const dst = buf.structs(u8);
+            @memset(dst, 0xA5);
+            @memcpy(dst[@intCast(w_off)..][0..w_bytes], q.w.structs(u8)[0..w_bytes]);
+            @memcpy(dst[@intCast(s_off)..][0..sb_bytes], q.s.structs(u8)[0..sb_bytes]);
+            @memcpy(dst[@intCast(b_off)..][0..sb_bytes], q.b.structs(u8)[0..sb_bytes]);
+            return .{ .buf = buf, .w = w_off, .s = s_off, .b = b_off };
+        }
+    };
+
+    var prng = rng(9911);
+    const rand = prng.random();
+    const rows: u32 = 135;
+    const k_in: u32 = 256;
+    const inter: u32 = 128;
+    const hidden: u32 = 132;
+    const E: u32 = 4;
+    const top_k: u32 = 2;
+    const n_pairs: usize = @as(usize, rows) * top_k;
+    const max_tiles64: usize = @min(n_pairs, n_pairs / 64 + E);
+
+    const qg64 = try quantize(ctx, a, &prng, @as(usize, E) * inter, k_in, 64);
+    const qu64 = try quantize(ctx, a, &prng, @as(usize, E) * inter, k_in, 64);
+    const qd = try quantize(ctx, a, &prng, @as(usize, E) * hidden, inter, 64);
+    defer for ([_]Quant{ qg64, qu64, qd }) |q| {
+        a.free(q.dense);
+        q.w.deinit();
+        q.s.deinit();
+        q.b.deinit();
+    };
+
+    const pg_al = try PackOffset.init(ctx, qg64, @as(usize, E) * inter, k_in, 0, 0, 0);
+    const pu_al = try PackOffset.init(ctx, qu64, @as(usize, E) * inter, k_in, 0, 0, 0);
+    const pd_al = try PackOffset.init(ctx, qd, @as(usize, E) * hidden, inter, 0, 0, 0);
+    defer for ([_]PackOffset{ pg_al, pu_al, pd_al }) |pk| pk.buf.deinit();
+
+    const x_off: u32 = 0;
+    const r_off: u32 = rows * k_in;
+    const gu_ref_off: u32 = r_off + rows * (2 * top_k);
+    const gu_u_off: u32 = gu_ref_off + rows * (top_k * inter);
+    const dn_ref_off: u32 = gu_u_off + rows * (top_k * inter);
+    const dn_u_off: u32 = dn_ref_off + rows * hidden;
+    const ab = try ctx.alloc(dn_u_off + rows * hidden);
+    const gb64 = try ctx.alloc(1 + 3 * max_tiles64 + n_pairs + 16);
+    const x_sorted = try ctx.alloc(n_pairs * k_in);
+    const tmp_ref = try ctx.alloc(n_pairs * hidden);
+    const tmp_u = try ctx.alloc(n_pairs * hidden);
+    defer for ([_]metal.Buffer{ ab, gb64, x_sorted, tmp_ref, tmp_u }) |b| b.deinit();
+
+    const af = ab.floats();
+    const au = ab.structs(u32);
+    @memset(af, 0);
+    for (0..rows * k_in) |i| af[x_off + i] = rand.floatNorm(f32) * 0.2;
+    for (0..rows) |r| {
+        const e0: u32 = if (r < 70) 0 else @intCast((r * 3) % E);
+        const e1: u32 = (e0 + 1 + @as(u32, @intCast(r % (E - 1)))) % E;
+        au[r_off + r * 4 + 0] = e0;
+        au[r_off + r * 4 + 1] = e1;
+        af[r_off + r * 4 + 2] = 0.2 + 0.1 * rand.float(f32);
+        af[r_off + r * 4 + 3] = 0.15 + 0.1 * rand.float(f32);
+    }
+
+    const grp64: gpu.Params = .{ .rows = rows, .x = r_off, .xs = 4, .heads = top_k, .dim = E, .pad_k = @intCast(max_tiles64) };
+    try gpu.dispatch(ctx, "mk_mlx_moe_group_prefill64", &.{ ab, gb64 }, &grp64, 256, 256);
+    const gx64: gpu.Params = .{ .rows = rows, .x = x_off, .xs = k_in, .n = k_in, .heads = top_k, .pad_k = @intCast(max_tiles64) };
+    try gpu.dispatch(ctx, "mk_mlx_moe_gather_x", &.{ ab, gb64, x_sorted }, &gx64, n_pairs * (k_in / 4), @min(n_pairs * (k_in / 4), 256));
+
+    var gu_ref_p: gpu.ParamsX = .{
+        .p = .{ .rows = rows, .x = x_off, .xs = k_in, .y = gu_ref_off, .ys = top_k * inter, .z = r_off, .zs = 4, .n = k_in, .m = inter, .heads = top_k, .dim = E, .bits = 4, .group = 64, .pad_k = @intCast(max_tiles64) },
+    };
+    gu_ref_p.mat[0] = .{ .w = pg_al.w, .s = pg_al.s, .b = pg_al.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+    gu_ref_p.mat[1] = .{ .w = pu_al.w, .s = pu_al.s, .b = pu_al.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+    try gpu.dispatch(ctx, "mk_mlx_moe_gate_up_q4_prefill_sorted64_f16f32", &.{ pg_al.buf, pu_al.buf, x_sorted, gb64, ab }, &gu_ref_p, max_tiles64 * ((inter + 15) / 16) * 128, 128);
+
+    const dn_ref_p: gpu.Params = .{
+        .w = pd_al.w, .s = pd_al.s, .b = pd_al.b, .rows = rows, .x = gu_ref_off, .xs = top_k * inter,
+        .y = dn_ref_off, .ys = hidden, .z = r_off, .zs = 4, .n = inter, .m = hidden,
+        .heads = top_k, .dim = E, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2, .pad_k = @intCast(max_tiles64),
+    };
+    const red_threads: usize = @as(usize, rows) * (hidden / 4);
+    try gpu.dispatch(ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ pd_al.buf, pd_al.buf, pd_al.buf, ab, gb64, tmp_ref }, &dn_ref_p, max_tiles64 * ((hidden + 31) / 32) * 128, 128);
+    try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_ref, ab }, &dn_ref_p, red_threads, @min(red_threads, 256));
+    try ctx.finish();
+
+    const mis_tuples = [_][3]u64{
+        .{ 1, 1, 1 },
+        .{ 6, 6, 6 },
+        .{ 13, 14, 15 },
+        .{ 14, 15, 13 },
+        .{ 15, 13, 6 },
+    };
+    for (mis_tuples) |mt| {
+        const pg_u = try PackOffset.init(ctx, qg64, @as(usize, E) * inter, k_in, mt[0], mt[1], mt[2]);
+        const pu_u = try PackOffset.init(ctx, qu64, @as(usize, E) * inter, k_in, mt[2], mt[0], mt[1]);
+        const pd_u = try PackOffset.init(ctx, qd, @as(usize, E) * hidden, inter, mt[1], mt[2], mt[0]);
+        defer for ([_]PackOffset{ pg_u, pu_u, pd_u }) |pk| pk.buf.deinit();
+
+        @memset(af[gu_u_off..][0 .. n_pairs * inter], 0);
+        @memset(af[dn_u_off..][0 .. @as(usize, rows) * hidden], 0);
+
+        var gu_u_p = gu_ref_p;
+        gu_u_p.p.y = gu_u_off;
+        gu_u_p.mat[0] = .{ .w = pg_u.w, .s = pg_u.s, .b = pg_u.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+        gu_u_p.mat[1] = .{ .w = pu_u.w, .s = pu_u.s, .b = pu_u.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+        try gpu.dispatch(ctx, "mk_mlx_moe_gate_up_q4_prefill_sorted64_f16f32", &.{ pg_u.buf, pu_u.buf, x_sorted, gb64, ab }, &gu_u_p, max_tiles64 * ((inter + 15) / 16) * 128, 128);
+
+        var dn_u_p = dn_ref_p;
+        dn_u_p.w = pd_u.w;
+        dn_u_p.s = pd_u.s;
+        dn_u_p.b = pd_u.b;
+        dn_u_p.x = gu_u_off;
+        dn_u_p.y = dn_u_off;
+        try gpu.dispatch(ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ pd_u.buf, pd_u.buf, pd_u.buf, ab, gb64, tmp_u }, &dn_u_p, max_tiles64 * ((hidden + 31) / 32) * 128, 128);
+        try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_u, ab }, &dn_u_p, red_threads, @min(red_threads, 256));
+        try ctx.finish();
+
+        try testing.expectEqualSlices(f32, af[gu_ref_off..][0 .. n_pairs * inter], af[gu_u_off..][0 .. n_pairs * inter]);
+        try testing.expectEqualSlices(f32, af[dn_ref_off..][0 .. @as(usize, rows) * hidden], af[dn_u_off..][0 .. @as(usize, rows) * hidden]);
+    }
+}
+
+test "Climb 2A and 2B M3 Ultra & m16 verify kernels" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    const PackOffset = struct {
+        buf: metal.Buffer,
+        w: u64,
+        s: u64,
+        b: u64,
+        fn init(c: metal.Context, q: Quant, m_total: usize, k_dim: usize, ow: u64, os: u64, ob: u64) !@This() {
+            const w_bytes = m_total * (k_dim / 2);
+            const sb_bytes = m_total * (k_dim / 64) * 2;
+            const w_off = ow;
+            const s_off = ((w_off + w_bytes + 15) & ~@as(u64, 15)) + os;
+            const b_off = ((s_off + sb_bytes + 15) & ~@as(u64, 15)) + ob;
+            const total: usize = @intCast(((b_off + sb_bytes + 15) & ~@as(u64, 15)));
+            const buf = try c.allocBytes(total);
+            const dst = buf.structs(u8);
+            @memset(dst, 0xA5);
+            @memcpy(dst[@intCast(w_off)..][0..w_bytes], q.w.structs(u8)[0..w_bytes]);
+            @memcpy(dst[@intCast(s_off)..][0..sb_bytes], q.s.structs(u8)[0..sb_bytes]);
+            @memcpy(dst[@intCast(b_off)..][0..sb_bytes], q.b.structs(u8)[0..sb_bytes]);
+            return .{ .buf = buf, .w = w_off, .s = s_off, .b = b_off };
+        }
+    };
+
+    var prng = rng(22026);
+    const rand = prng.random();
+
+    // 1. Climb 2A MoE: hi_b2..b4 / hi_wb2..wb4 (both al16 and unaligned), p.kind=0x80000000|inter vs non-hi,
+    //    and zero-spill mk_mlx_moe_down_q4_s1_bn4_wb1..4_fp32[_al16].
+    {
+        const k_in: u32 = 2048;
+        const inter: u32 = 128;
+        const dn_k: u32 = 512;
+        const hidden: u32 = 96;
+        const E: u32 = 16;
+        const top_k: u32 = 4;
+
+        const qg = try quantize(ctx, a, &prng, @as(usize, E) * inter, k_in, 64);
+        const qu = try quantize(ctx, a, &prng, @as(usize, E) * inter, k_in, 64);
+        const qd = try quantize(ctx, a, &prng, @as(usize, E) * hidden, dn_k, 64);
+        defer for ([_]Quant{ qg, qu, qd }) |q| {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        };
+
+        const pg_al = try PackOffset.init(ctx, qg, @as(usize, E) * inter, k_in, 0, 0, 0);
+        const pu_al = try PackOffset.init(ctx, qu, @as(usize, E) * inter, k_in, 0, 0, 0);
+        const pg_un = try PackOffset.init(ctx, qg, @as(usize, E) * inter, k_in, 8, 2, 2);
+        const pu_un = try PackOffset.init(ctx, qu, @as(usize, E) * inter, k_in, 4, 2, 2);
+        const pd_al = try PackOffset.init(ctx, qd, @as(usize, E) * hidden, dn_k, 0, 0, 0);
+        const pd_un = try PackOffset.init(ctx, qd, @as(usize, E) * hidden, dn_k, 8, 2, 2);
+        defer for ([_]PackOffset{ pg_al, pu_al, pg_un, pu_un, pd_al, pd_un }) |pk| pk.buf.deinit();
+
+        for ([_]struct { rows: u32, wide: bool }{
+            .{ .rows = 8, .wide = false },
+            .{ .rows = 13, .wide = true },
+        }) |mc| {
+            const rows = mc.rows;
+            const x_off: u32 = 0;
+            const r_off: u32 = rows * k_in;
+            const gu_ref_off: u32 = r_off + rows * (2 * top_k);
+            const gu_nonhi_off: u32 = gu_ref_off + rows * (top_k * inter);
+            const gu_hi_al_off: u32 = gu_nonhi_off + rows * (top_k * inter);
+            const gu_hi_un_off: u32 = gu_hi_al_off + rows * (top_k * inter);
+            const x_dn_off: u32 = gu_hi_un_off + rows * (top_k * inter);
+            const dn_ref_off: u32 = x_dn_off + rows * (top_k * dn_k);
+            const dn_al_off: u32 = dn_ref_off + rows * hidden;
+            const dn_un_off: u32 = dn_al_off + rows * hidden;
+
+            const ab = try ctx.alloc(dn_un_off + rows * hidden);
+            const gb_nonhi = try ctx.alloc(6400);
+            const gb_hi = try ctx.alloc(6400);
+            const tmp_al = try ctx.alloc(@as(usize, rows) * top_k * hidden);
+            const tmp_un = try ctx.alloc(@as(usize, rows) * top_k * hidden);
+            defer for ([_]metal.Buffer{ ab, gb_nonhi, gb_hi, tmp_al, tmp_un }) |b| b.deinit();
+
+            const af = ab.floats();
+            const au = ab.structs(u32);
+            @memset(af, 0);
+            for (0..@as(usize, rows) * k_in) |i| af[x_off + i] = rand.floatNorm(f32) * 0.15;
+            for (0..@as(usize, rows) * top_k * dn_k) |i| af[x_dn_off + i] = rand.floatNorm(f32) * 0.2;
+            // Construct routes that populate bucket 1 (unique experts), bucket 2 (cnt=2), bucket 3 (cnt=3),
+            // and bucket 4 (cnt>=4 on expert 0, including multi-chunk >=5 when rows=13).
+            for (0..rows) |r| {
+                const e0: u32 = if (r < 6) 0 else 5; // cnt >= 6 -> b4
+                const e1: u32 = if (r < 3) 1 else if (r < 5) 2 else @intCast(6 + (r % 3)); // cnt=3 on 1, cnt=2 on 2
+                const e2: u32 = @intCast(9 + (r % 3));
+                const e3: u32 = @intCast(12 + (r % 4));
+                au[r_off + r * 2 * top_k + 0] = e0;
+                au[r_off + r * 2 * top_k + 1] = e1;
+                au[r_off + r * 2 * top_k + 2] = e2;
+                au[r_off + r * 2 * top_k + 3] = e3;
+                for (0..top_k) |s| af[r_off + r * 2 * top_k + top_k + s] = 0.25 + 0.05 * @as(f32, @floatFromInt(s));
+            }
+
+            const gu_ntiles = (inter + 3) / 4;
+            const dn_ntiles = (hidden + 7) / 8;
+            const builder: [:0]const u8 = if (mc.wide) "mk_mlx_moe_group_routes_tasks_b4_wide" else "mk_mlx_moe_group_routes_tasks_b4";
+            var gp_nonhi: gpu.Params = .{
+                .rows = rows, .x = r_off, .xs = 2 * top_k, .heads = top_k, .dim = E,
+                .pad_r = gu_ntiles, .taps = dn_ntiles, .kind = (inter + 31) / 32,
+            };
+            try gpu.dispatch(ctx, builder, &.{ ab, gb_nonhi }, &gp_nonhi, 256, 256);
+            var gp_hi = gp_nonhi;
+            gp_hi.kind = 0x8000_0000 | inter;
+            try gpu.dispatch(ctx, builder, &.{ ab, gb_hi }, &gp_hi, 256, 256);
+
+            var gux_ref: gpu.ParamsX = .{
+                .p = .{ .rows = rows, .x = x_off, .xs = k_in, .y = gu_ref_off, .ys = top_k * inter, .z = r_off, .zs = 2 * top_k, .n = k_in, .m = inter, .heads = top_k, .dim = E, .bits = 4, .group = 64 },
+                .count = 2,
+            };
+            gux_ref.mat[0] = .{ .w = pg_al.w, .s = pg_al.s, .b = pg_al.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+            gux_ref.mat[1] = .{ .w = pu_al.w, .s = pu_al.s, .b = pu_al.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+            try gpu.dispatch(ctx, "mk_mlx_moe_gate_up_q4", &.{ pg_al.buf, pg_al.buf, pg_al.buf, pu_al.buf, pu_al.buf, pu_al.buf, ab }, &gux_ref, @as(usize, rows) * top_k * ((inter + 1) / 2) * 32, 128);
+
+            var gux_nonhi = gux_ref;
+            gux_nonhi.p.y = gu_nonhi_off;
+            const gu_bufs_al = [_]metal.Buffer{ pg_al.buf, pg_al.buf, pg_al.buf, pu_al.buf, pu_al.buf, pu_al.buf, ab, gb_nonhi };
+            const nonhi_k: [4][:0]const u8 = if (mc.wide)
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_wb2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_wb3_fp32_al16", "mk_mlx_moe_gate_up_q4_wb4_regmma_fp32" }
+            else
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_b2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_b3_fp32_al16", "mk_mlx_moe_gate_up_q4_b4_regmma_fp32" };
+            try gpu.dispatchIndirect(ctx, nonhi_k[0], &gu_bufs_al, &gux_nonhi, gb_nonhi, 0, 32);
+            try gpu.dispatchIndirect(ctx, nonhi_k[1], &gu_bufs_al, &gux_nonhi, gb_nonhi, 12, 128);
+            try gpu.dispatchIndirect(ctx, nonhi_k[2], &gu_bufs_al, &gux_nonhi, gb_nonhi, 24, 128);
+            try gpu.dispatchIndirect(ctx, nonhi_k[3], &gu_bufs_al, &gux_nonhi, gb_nonhi, 112, 128);
+
+            var gux_hi_al = gux_ref;
+            gux_hi_al.p.y = gu_hi_al_off;
+            const hi_bufs_al = [_]metal.Buffer{ pg_al.buf, pg_al.buf, pg_al.buf, pu_al.buf, pu_al.buf, pu_al.buf, ab, gb_hi };
+            const hi_al_k: [4][:0]const u8 = if (mc.wide)
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb3_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb4_fp32_al16" }
+            else
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b2_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b3_fp32_al16", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b4_fp32_al16" };
+            try gpu.dispatchIndirect(ctx, hi_al_k[0], &hi_bufs_al, &gux_hi_al, gb_hi, 0, 32);
+            try gpu.dispatchIndirect(ctx, hi_al_k[1], &hi_bufs_al, &gux_hi_al, gb_hi, 12, 64);
+            try gpu.dispatchIndirect(ctx, hi_al_k[2], &hi_bufs_al, &gux_hi_al, gb_hi, 24, 64);
+            try gpu.dispatchIndirect(ctx, hi_al_k[3], &hi_bufs_al, &gux_hi_al, gb_hi, 36, 64);
+
+            var gux_hi_un = gux_ref;
+            gux_hi_un.p.y = gu_hi_un_off;
+            gux_hi_un.mat[0] = .{ .w = pg_un.w, .s = pg_un.s, .b = pg_un.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+            gux_hi_un.mat[1] = .{ .w = pu_un.w, .s = pu_un.s, .b = pu_un.b, .m = inter, .sdtype = 2, .bdtype = 2 };
+            const hi_bufs_un = [_]metal.Buffer{ pg_un.buf, pg_un.buf, pg_un.buf, pu_un.buf, pu_un.buf, pu_un.buf, ab, gb_hi };
+            const hi_un_k: [4][:0]const u8 = if (mc.wide)
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_wb1_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb2_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb3_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_wb4_fp32" }
+            else
+                .{ "mk_mlx_moe_gate_up_q4_sk2_64_b1_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b2_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b3_fp32", "mk_mlx_moe_gate_up_q4_sk2_64_hi_b4_fp32" };
+            try gpu.dispatchIndirect(ctx, hi_un_k[0], &hi_bufs_un, &gux_hi_un, gb_hi, 0, 32);
+            try gpu.dispatchIndirect(ctx, hi_un_k[1], &hi_bufs_un, &gux_hi_un, gb_hi, 12, 64);
+            try gpu.dispatchIndirect(ctx, hi_un_k[2], &hi_bufs_un, &gux_hi_un, gb_hi, 24, 64);
+            try gpu.dispatchIndirect(ctx, hi_un_k[3], &hi_bufs_un, &gux_hi_un, gb_hi, 36, 64);
+
+            // MoE down: zero-spill mk_mlx_moe_down_q4_s1_bn4_wb1..4_fp32[_al16] (wide) & s2_bn2_b1..4 (narrow) vs mk_mlx_moe_down_q4
+            const dp_ref: gpu.Params = .{
+                .w = pd_al.w, .s = pd_al.s, .b = pd_al.b, .rows = rows, .x = x_dn_off, .xs = top_k * dn_k,
+                .y = dn_ref_off, .ys = hidden, .z = r_off, .zs = 2 * top_k, .n = dn_k, .m = hidden,
+                .heads = top_k, .dim = E, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2,
+            };
+            try gpu.dispatch(ctx, "mk_mlx_moe_down_q4", &.{ pd_al.buf, pd_al.buf, pd_al.buf, ab }, &dp_ref, @as(usize, rows) * ((hidden + 1) / 2) * 256, 256);
+
+            const dn_al_k: [4][:0]const u8 = if (mc.wide)
+                .{ "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32_al16", "mk_mlx_moe_down_q4_s1_bn4_wb2_fp32_al16", "mk_mlx_moe_down_q4_s1_bn4_wb3_fp32_al16", "mk_mlx_moe_down_q4_s1_bn4_wb4_fp32_al16" }
+            else
+                .{ "mk_mlx_moe_down_q4_s2_bn2_b1_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" };
+            const dn_un_k: [4][:0]const u8 = if (mc.wide)
+                .{ "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32", "mk_mlx_moe_down_q4_s1_bn4_wb2_fp32", "mk_mlx_moe_down_q4_s1_bn4_wb3_fp32", "mk_mlx_moe_down_q4_s1_bn4_wb4_fp32" }
+            else
+                .{ "mk_mlx_moe_down_q4_s2_bn2_b1_fp32", "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", "mk_mlx_moe_down_q4_s2_bn2_b4_fp32" };
+            const dn_tgs: [4]usize = if (mc.wide) .{ 32, 32, 32, 32 } else .{ 64, 128, 128, 128 };
+
+            var dp_al = dp_ref;
+            dp_al.y = dn_al_off;
+            const dn_bufs_al = [_]metal.Buffer{ pd_al.buf, pd_al.buf, pd_al.buf, ab, gb_hi, tmp_al };
+            for (dn_al_k, dn_tgs, 0..) |kn, tg_n, bi| {
+                try gpu.dispatchIndirect(ctx, kn, &dn_bufs_al, &dp_al, gb_hi, 48 + bi * 12, tg_n);
+            }
+            const red_threads: usize = @as(usize, rows) * (hidden / 4);
+            try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_al, ab }, &dp_al, red_threads, @min(red_threads, 256));
+
+            var dp_un = dp_ref;
+            dp_un.w = pd_un.w;
+            dp_un.s = pd_un.s;
+            dp_un.b = pd_un.b;
+            dp_un.y = dn_un_off;
+            const dn_bufs_un = [_]metal.Buffer{ pd_un.buf, pd_un.buf, pd_un.buf, ab, gb_hi, tmp_un };
+            for (dn_un_k, dn_tgs, 0..) |kn, tg_n, bi| {
+                try gpu.dispatchIndirect(ctx, kn, &dn_bufs_un, &dp_un, gb_hi, 48 + bi * 12, tg_n);
+            }
+            try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_un, ab }, &dp_un, red_threads, @min(red_threads, 256));
+
+            try ctx.finish();
+
+            const gb_nonhi_u = gb_nonhi.structs(u32);
+            const gb_hi_u = gb_hi.structs(u32);
+            for (0..4) |bi| try testing.expect(gb_hi_u[24 + bi] > 0);
+            try testing.expectEqual((gu_ntiles + 3) / 4, gb_nonhi_u[3]);
+            try testing.expectEqual((inter + 31) / 32, gb_nonhi_u[28]);
+            try testing.expectEqual(inter, gb_hi_u[3]);
+
+            for (0..@as(usize, rows) * top_k * inter) |i| {
+                const rv = af[gu_ref_off + i];
+                try close(rv, af[gu_nonhi_off + i], 1.0e-4);
+                try close(rv, af[gu_hi_al_off + i], 1.0e-4);
+                try close(rv, af[gu_hi_un_off + i], 1.0e-4);
+            }
+            for (0..@as(usize, rows) * hidden) |i| {
+                const rv = af[dn_ref_off + i];
+                try close(rv, af[dn_al_off + i], 1.0e-4);
+                try close(rv, af[dn_un_off + i], 1.0e-4);
+            }
+
+            if (mc.wide) {
+                try testing.expectEqual((dn_ntiles + 7) / 8, gb_hi_u[32]);
+                const s2_al_k: [4][:0]const u8 = .{ "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_wb2_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_wb3_fp32_al16", "mk_mlx_moe_down_q4_s2_bn2_wb4_fp32_al16" };
+                const s2_un_k: [4][:0]const u8 = .{ "mk_mlx_moe_down_q4_s1_bn4_wb1_fp32", "mk_mlx_moe_down_q4_s2_bn2_wb2_fp32", "mk_mlx_moe_down_q4_s2_bn2_wb3_fp32", "mk_mlx_moe_down_q4_s2_bn2_wb4_fp32" };
+                const s2_offs: [4]usize = .{ 48, 128, 140, 152 };
+                const s2_tgs: [4]usize = .{ 32, 128, 128, 128 };
+                @memset(tmp_al.floats(), 0);
+                @memset(tmp_un.floats(), 0);
+                @memset(af[dn_al_off..][0 .. @as(usize, rows) * hidden], 0);
+                @memset(af[dn_un_off..][0 .. @as(usize, rows) * hidden], 0);
+                for (s2_al_k, s2_offs, s2_tgs) |kn, off_b, tg_n| {
+                    try gpu.dispatchIndirect(ctx, kn, &dn_bufs_al, &dp_al, gb_hi, off_b, tg_n);
+                }
+                try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_al, ab }, &dp_al, red_threads, @min(red_threads, 256));
+                for (s2_un_k, s2_offs, s2_tgs) |kn, off_b, tg_n| {
+                    try gpu.dispatchIndirect(ctx, kn, &dn_bufs_un, &dp_un, gb_hi, off_b, tg_n);
+                }
+                try gpu.dispatch(ctx, "mk_mlx_moe_reduce_slots", &.{ tmp_un, ab }, &dp_un, red_threads, @min(red_threads, 256));
+                try ctx.finish();
+                for (0..@as(usize, rows) * hidden) |i| {
+                    const rv = af[dn_ref_off + i];
+                    try close(rv, af[dn_al_off + i], 1.0e-4);
+                    try close(rv, af[dn_un_off + i], 1.0e-4);
+                }
+            }
+        }
+    }
+
+    // 2. Climb 2A Draft: mk_bf16_mma_m8n8_intg_splitk_sg vs mk_bf16_mma_m8n8_intg_splitk & CPU ref.
+    {
+        for ([_]struct { m: u32, n: u32, rows: u32, round_out: bool }{
+            .{ .m = 128, .n = 320, .rows = 8, .round_out = false },
+            .{ .m = 128, .n = 256, .rows = 5, .round_out = true },
+        }) |tc| {
+            const xs: u32 = tc.n + 4;
+            const ys: u32 = tc.m + 4;
+            const x_buf = try ctx.alloc(tc.rows * xs);
+            const w_buf = try ctx.allocBytes(@as(usize, tc.m) * tc.n * 2);
+            const y_ref = try ctx.alloc(tc.rows * ys);
+            const y_sg = try ctx.alloc(tc.rows * ys);
+            defer for ([_]metal.Buffer{ x_buf, w_buf, y_ref, y_sg }) |b| b.deinit();
+
+            const xf = x_buf.floats();
+            const wu = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(w_buf.floats()));
+            for (0..tc.rows) |r| for (0..tc.n) |c| {
+                xf[r * xs + c] = rand.floatNorm(f32) * 0.15;
+            };
+            for (0..@as(usize, tc.m) * tc.n) |i| wu[i] = bf16(rand.floatNorm(f32) * 0.2);
+
+            const flags: u32 = if (tc.round_out) gpu.flag_round_out else 0;
+            const p: gpu.Params = .{
+                .w = 0, .dtype = 2, .rows = tc.rows, .row0 = 0, .x = 0, .xs = xs, .y = 0, .ys = ys,
+                .n = tc.n, .m = tc.m, .flags = flags,
+            };
+            try gpu.dispatch(ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ x_buf, w_buf, y_ref }, &p, @as(usize, tc.m / 8) * 128, 128);
+            try gpu.dispatch(ctx, "mk_bf16_mma_m8n8_intg_splitk_sg", &.{ x_buf, w_buf, y_sg }, &p, @as(usize, tc.m / 8) * 128, 128);
+            try ctx.finish();
+
+            const rf = y_ref.floats();
+            const sf = y_sg.floats();
+            for (0..tc.rows) |r| for (0..tc.m) |c| {
+                var cpu_sum: f64 = 0;
+                for (0..tc.n) |kk| {
+                    cpu_sum += @as(f64, fromBf16(bf16(xf[r * xs + kk]))) * @as(f64, fromBf16(wu[c * tc.n + kk]));
+                }
+                if (tc.round_out) cpu_sum = fromBf16(bf16(@floatCast(cpu_sum)));
+                try close(rf[r * ys + c], sf[r * ys + c], 1.0e-4);
+                try close(cpu_sum, sf[r * ys + c], if (tc.round_out) 1.0e-3 else 1.0e-4);
+            };
+        }
+    }
+
+    // 3. Climb 2B M=9..16 verify kernels across rows = { 9, 13, 16 }.
+    const rows_list = [_]u32{ 9, 13, 16 };
+
+    // 3a. mk_bf16_fp32_stream_sk4_r1_r16[_al16] (n=2048, m=256)
+    {
+        const n: u32 = 2048;
+        const m: u32 = 256;
+        const w_bytes = @as(usize, m) * n * 2;
+        const w_un_off: usize = ((w_bytes + 15) & ~@as(usize, 15)) + 2;
+        const w_buf = try ctx.allocBytes(w_un_off + w_bytes + 16);
+        defer w_buf.deinit();
+        const w_all = w_buf.structs(u8);
+        @memset(w_all, 0);
+        const w_al_u16 = std.mem.bytesAsSlice(u16, w_all[0..w_bytes]);
+        const w_un_u16 = std.mem.bytesAsSlice(u16, w_all[w_un_off .. w_un_off + w_bytes]);
+        for (0..@as(usize, m) * n) |i| {
+            const v = bf16(rand.floatNorm(f32) * 0.1);
+            w_al_u16[i] = v;
+        }
+        @memcpy(w_un_u16, w_al_u16);
+
+        const xs: u32 = n + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(16 * xs + 2 * 16 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.1;
+            };
+            const y_al: u32 = 16 * xs;
+            const y_un: u32 = y_al + 16 * ys;
+            const p_al: gpu.Params = .{ .w = 0, .dtype = 2, .rows = rows, .x = 0, .xs = xs, .y = y_al, .ys = ys, .n = n, .m = m };
+            var p_un = p_al;
+            p_un.w = w_un_off;
+            p_un.y = y_un;
+            try gpu.dispatch(ctx, "mk_bf16_fp32_stream_sk4_r1_r16_al16", &.{ w_buf, ab }, &p_al, @as(usize, m) * 128, 128);
+            try gpu.dispatch(ctx, "mk_bf16_fp32_stream_sk4_r1_r16", &.{ w_buf, ab }, &p_un, @as(usize, m) * 128, 128);
+            try ctx.finish();
+            for (0..rows) |r| for (0..m) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * @as(f64, fromBf16(w_al_u16[c * n + kk]));
+                try close(cpu, af[y_al + r * ys + c], 1.0e-4);
+                try close(cpu, af[y_un + r * ys + c], 1.0e-4);
+            };
+        }
+    }
+
+    // 3b. mk_q4_g64_fp32_glu_stream_sk2_r16[_al16] (n=2048, m=512)
+    {
+        const gn: u32 = 2048;
+        const gm: u32 = 512;
+        const qg = try quantize(ctx, a, &prng, gm, gn, 64);
+        const qu = try quantize(ctx, a, &prng, gm, gn, 64);
+        defer for ([_]Quant{ qg, qu }) |q| {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        };
+        const w_bytes = @as(usize, gm) * (gn / 2);
+        const sb_bytes = @as(usize, gm) * (gn / 64) * 2;
+        const ab_comb_al = try ctx.allocBytes(2 * (w_bytes + sb_bytes * 2) + 256);
+        const ab_comb_un = try ctx.allocBytes(2 * (w_bytes + sb_bytes * 2) + 256);
+        defer {
+            ab_comb_al.deinit();
+            ab_comb_un.deinit();
+        }
+        const packDual = struct {
+            fn f(buf: metal.Buffer, q0: Quant, q1: Quant, wb: usize, sb: usize, pad0: u64, sp: u64) [2]PackOffset {
+                const dst = buf.structs(u8);
+                @memset(dst, 0xA5);
+                var off = pad0;
+                var res: [2]PackOffset = undefined;
+                for ([_]Quant{ q0, q1 }, 0..) |q, idx| {
+                    const wo = off;
+                    const so = ((wo + wb + 15) & ~@as(u64, 15)) + sp;
+                    const bo = ((so + sb + 15) & ~@as(u64, 15)) + sp;
+                    @memcpy(dst[@intCast(wo)..][0..wb], q.w.structs(u8)[0..wb]);
+                    @memcpy(dst[@intCast(so)..][0..sb], q.s.structs(u8)[0..sb]);
+                    @memcpy(dst[@intCast(bo)..][0..sb], q.b.structs(u8)[0..sb]);
+                    res[idx] = .{ .buf = buf, .w = wo, .s = so, .b = bo };
+                    off = ((bo + sb + 15) & ~@as(u64, 15)) + pad0;
+                }
+                return res;
+            }
+        }.f;
+        const m_al = packDual(ab_comb_al, qg, qu, w_bytes, sb_bytes, 0, 0);
+        const m_un = packDual(ab_comb_un, qg, qu, w_bytes, sb_bytes, 8, 2);
+
+        const xs: u32 = gn + 4;
+        const ys: u32 = gm + 4;
+        const ab = try ctx.alloc(16 * xs + 2 * 16 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            for (0..rows) |r| for (0..gn) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.1;
+            };
+            const y_al: u32 = 16 * xs;
+            const y_un: u32 = y_al + 16 * ys;
+            var gx_al: gpu.ParamsX = .{
+                .p = .{ .rows = rows, .x = 0, .xs = xs, .y = y_al, .ys = ys, .n = gn, .group = 64 },
+                .count = 2, .act_a = 1, .act_b = 0, .kind = 1,
+            };
+            gx_al.mat[0] = .{ .w = m_al[0].w, .s = m_al[0].s, .b = m_al[0].b, .m = gm, .sdtype = 2, .bdtype = 2 };
+            gx_al.mat[1] = .{ .w = m_al[1].w, .s = m_al[1].s, .b = m_al[1].b, .m = gm, .sdtype = 2, .bdtype = 2 };
+            var gx_un = gx_al;
+            gx_un.p.y = y_un;
+            gx_un.mat[0] = .{ .w = m_un[0].w, .s = m_un[0].s, .b = m_un[0].b, .m = gm, .sdtype = 2, .bdtype = 2 };
+            gx_un.mat[1] = .{ .w = m_un[1].w, .s = m_un[1].s, .b = m_un[1].b, .m = gm, .sdtype = 2, .bdtype = 2 };
+
+            try gpu.dispatch(ctx, "mk_q4_g64_fp32_glu_stream_sk2_r16_al16", &.{ ab_comb_al, ab }, &gx_al, @as(usize, gm) * 64, 64);
+            try gpu.dispatch(ctx, "mk_q4_g64_fp32_glu_stream_sk2_r16", &.{ ab_comb_un, ab }, &gx_un, @as(usize, gm) * 64, 64);
+            try ctx.finish();
+
+            for (0..rows) |r| for (0..gm) |c| {
+                var dg: f64 = 0;
+                var du: f64 = 0;
+                for (0..gn) |kk| {
+                    const xv: f64 = af[r * xs + kk];
+                    dg += xv * qg.dense[c * gn + kk];
+                    du += xv * qu.dense[c * gn + kk];
+                }
+                const cpu = (dg / (1.0 + @exp(-dg))) * du;
+                try close(cpu, af[y_al + r * ys + c], 1.0e-4);
+                try close(cpu, af[y_un + r * ys + c], 1.0e-4);
+            };
+        }
+    }
+
+    // 3c. mk_q4_g64_fp32_stream_sk8_bn2_r16_al16 (n=8192, m=64, pad_k=0 and pad_k=32)
+    {
+        const n: u32 = 8192;
+        const m: u32 = 64;
+        const q = try quantize(ctx, a, &prng, m, n, 64);
+        defer {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        }
+        const pk = try PackOffset.init(ctx, q, m, n, 0, 0, 0);
+        defer pk.buf.deinit();
+        const xs: u32 = n + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(16 * xs + 16 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.08;
+            };
+            const y_off: u32 = 16 * xs;
+            for ([_]struct { pad_k: u32, heads: u32 }{ .{ .pad_k = 0, .heads = 0 }, .{ .pad_k = 32, .heads = 4 } }) |ep| {
+                const p: gpu.Params = .{
+                    .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .y = y_off, .ys = ys,
+                    .n = n, .m = m, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2, .pad_k = ep.pad_k, .heads = ep.heads,
+                };
+                try gpu.dispatch(ctx, "mk_q4_g64_fp32_stream_sk8_bn2_r16_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p, (@as(usize, m) / 2) * 256, 256);
+                try ctx.finish();
+                for (0..rows) |r| for (0..m) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * q.dense[c * n + kk];
+                    if (ep.pad_k != 0) {
+                        const g = cpu / @as(f64, @floatFromInt(ep.heads));
+                        const sig = 1.0 / (1.0 + @exp(-g));
+                        cpu = if (c < ep.pad_k) g * sig else 2.0 * sig;
+                    }
+                    try close(cpu, af[y_off + r * ys + c], 1.0e-4);
+                };
+            }
+        }
+    }
+
+    // 3d. mk_q4_g64_hyper_up_mix_regmma_4s_nt1_m16_al16 (n=256, m=64, heads=4)
+    {
+        const n: u32 = 256;
+        const m: u32 = 64;
+        const hm_s: u32 = 4;
+        const q = try quantize(ctx, a, &prng, hm_s * m, n, 64);
+        defer {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        }
+        const pk = try PackOffset.init(ctx, q, hm_s * m, n, 0, 0, 0);
+        defer pk.buf.deinit();
+        const xs: u32 = n + 4;
+        const zs: u32 = hm_s * m + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(16 * xs + 16 * zs + 16 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            const z_off = 16 * xs;
+            const y_off = z_off + 16 * zs;
+            for (0..rows) |r| {
+                for (0..n) |c| af[r * xs + c] = rand.floatNorm(f32) * 0.15;
+                for (0..hm_s * m) |c| af[z_off + r * zs + c] = rand.floatNorm(f32) * 0.5;
+            }
+            const p: gpu.Params = .{
+                .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .z = z_off, .zs = zs, .y = y_off, .ys = ys,
+                .n = n, .m = m, .heads = hm_s, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2,
+            };
+            try gpu.dispatch(ctx, "mk_q4_g64_hyper_up_mix_regmma_4s_nt1_m16_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p, ((@as(usize, m) + 7) / 8) * 128, 128);
+            try ctx.finish();
+            for (0..rows) |r| for (0..m) |c| {
+                var cpu: f64 = 0;
+                for (0..hm_s) |s_idx| {
+                    var dot: f64 = 0;
+                    const row_w = s_idx * m + c;
+                    for (0..n) |kk| dot += @as(f64, af[r * xs + kk]) * q.dense[row_w * n + kk];
+                    const sig = 1.0 / (1.0 + @exp(-dot));
+                    cpu += @as(f64, af[z_off + r * zs + row_w]) * sig;
+                }
+                cpu *= 0.25;
+                try close(cpu, af[y_off + r * ys + c], 1.0e-4);
+            };
+        }
+    }
+
+    // 3e. mk_m1_multi_q4_regmma_8s_nt1_m16_k64_al16 (n=256, m={96, 64, 32})
+    {
+        const n: u32 = 256;
+        const ms = [_]u32{ 96, 64, 32 };
+        const q0 = try quantize(ctx, a, &prng, ms[0], n, 64);
+        const q1 = try quantize(ctx, a, &prng, ms[1], n, 64);
+        const q2 = try quantize(ctx, a, &prng, ms[2], n, 64);
+        defer for ([_]Quant{ q0, q1, q2 }) |q| {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        };
+        var tot_bytes: usize = 0;
+        for (ms) |mm| tot_bytes += ((mm * (n / 2) + 15) & ~@as(usize, 15)) + 2 * ((mm * (n / 64) * 2 + 15) & ~@as(usize, 15));
+        const pbuf = try ctx.allocBytes(tot_bytes + 64);
+        defer pbuf.deinit();
+        const pd = pbuf.structs(u8);
+        @memset(pd, 0xA5);
+        var mats: [3]PackOffset = undefined;
+        var cur_off: u64 = 0;
+        for ([_]Quant{ q0, q1, q2 }, ms, 0..) |q, mm, idx| {
+            const wb = @as(usize, mm) * (n / 2);
+            const sb = @as(usize, mm) * (n / 64) * 2;
+            const wo = cur_off;
+            const so = (wo + wb + 15) & ~@as(u64, 15);
+            const bo = (so + sb + 15) & ~@as(u64, 15);
+            @memcpy(pd[@intCast(wo)..][0..wb], q.w.structs(u8)[0..wb]);
+            @memcpy(pd[@intCast(so)..][0..sb], q.s.structs(u8)[0..sb]);
+            @memcpy(pd[@intCast(bo)..][0..sb], q.b.structs(u8)[0..sb]);
+            mats[idx] = .{ .buf = pbuf, .w = wo, .s = so, .b = bo };
+            cur_off = (bo + sb + 15) & ~@as(u64, 15);
+        }
+        const xs: u32 = n + 4;
+        const ys0: u32 = ms[0] + 4;
+        const ys1: u32 = ms[1] + 4;
+        const ys2: u32 = ms[2] + 4;
+        const y_off0 = 16 * xs;
+        const y_off1 = y_off0 + 16 * ys0;
+        const y_off2 = y_off1 + 16 * ys1;
+        const ab = try ctx.alloc(y_off2 + 16 * ys2);
+        defer ab.deinit();
+        const af = ab.floats();
+        var m1_t64: usize = 0;
+        var mma16_tiles: usize = 0;
+        for (ms) |mm| {
+            m1_t64 += (@as(usize, mm) + 63) / 64;
+            mma16_tiles += (@as(usize, mm) + 15) / 16;
+        }
+        const qs = [_]Quant{ q0, q1, q2 };
+        const y_offs = [_]u32{ y_off0, y_off1, y_off2 };
+        const y_strides = [_]u32{ ys0, ys1, ys2 };
+
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.15;
+            };
+            var mx: gpu.ParamsX = .{
+                .p = .{ .rows = rows, .x = 0, .xs = xs, .n = n, .bits = 4, .group = 64 },
+                .count = 3,
+            };
+            for (0..3) |mi| {
+                mx.mat[mi] = .{ .w = mats[mi].w, .s = mats[mi].s, .b = mats[mi].b, .y = y_offs[mi], .ys = y_strides[mi], .m = ms[mi], .sdtype = 2, .bdtype = 2 };
+            }
+            try gpu.dispatch(ctx, "mk_m1_multi_q4_regmma_8s_nt1_m16_k64_al16", &.{ pbuf, ab }, &mx, m1_t64 * 256, 256);
+            try ctx.finish();
+            for (0..3) |mi| for (0..rows) |r| for (0..ms[mi]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * qs[mi].dense[c * n + kk];
+                try close(cpu, af[y_offs[mi] + r * y_strides[mi] + c], 1.0e-4);
+            };
+            @memset(af[y_off0..], 0);
+            try gpu.dispatch(ctx, "mk_m1_multi_q4_regmma_8s_nt1_m16_k128_al16", &.{ pbuf, ab }, &mx, m1_t64 * 256, 256);
+            try ctx.finish();
+            for (0..3) |mi| for (0..rows) |r| for (0..ms[mi]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * qs[mi].dense[c * n + kk];
+                try close(cpu, af[y_offs[mi] + r * y_strides[mi] + c], 1.0e-4);
+            };
+            @memset(af[rows * xs .. 16 * xs], std.math.nan(f32));
+            @memset(af[y_off0..], 0);
+            try gpu.dispatch(ctx, "mk_q4_g64_fp32_mma_multi_sk4_bn16_m16_bk32_fast_al16", &.{ pbuf, ab }, &mx, mma16_tiles * 128, 128);
+            try ctx.finish();
+            for (0..3) |mi| for (0..rows) |r| for (0..ms[mi]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * qs[mi].dense[c * n + kk];
+                try close(cpu, af[y_offs[mi] + r * y_strides[mi] + c], 1.0e-3);
+            };
+        }
+    }
+
+    // 3f. mk_q4_g64_fp32_regmma_sk8/sk4_nt1_m16_k64_al16 & mma_intg_sk8/sk4_bn8_m16_u4_fast_al16 (NaN poison in rows..15)
+    {
+        const m: u32 = 64;
+        for ([_]struct { n: u32, name: [:0]const u8, u4: [:0]const u8, tg: usize }{
+            .{ .n = 2048, .name = "mk_q4_g64_fp32_regmma_sk8_nt1_m16_k64_al16", .u4 = "mk_q4_g64_fp32_mma_intg_sk8_bn8_m16_u4_fast_al16", .tg = 256 },
+            .{ .n = 512, .name = "mk_q4_g64_fp32_regmma_sk4_nt1_m16_k64_al16", .u4 = "mk_q4_g64_fp32_mma_intg_sk4_bn8_m16_u4_fast_al16", .tg = 128 },
+        }) |tc| {
+            const q = try quantize(ctx, a, &prng, m, tc.n, 64);
+            defer {
+                a.free(q.dense);
+                q.w.deinit();
+                q.s.deinit();
+                q.b.deinit();
+            }
+            const pk = try PackOffset.init(ctx, q, m, tc.n, 0, 0, 0);
+            defer pk.buf.deinit();
+            const xs: u32 = tc.n + 4;
+            const ys: u32 = m + 4;
+            const ab = try ctx.alloc(16 * xs + 2 * 16 * ys);
+            defer ab.deinit();
+            const af = ab.floats();
+            for (rows_list) |rows| {
+                @memset(af, 0);
+                @memset(af[0 .. 16 * xs], std.math.nan(f32));
+                for (0..rows) |r| for (0..tc.n) |c| {
+                    af[r * xs + c] = rand.floatNorm(f32) * 0.1;
+                };
+                const y_off = 16 * xs;
+                const y_u4 = y_off + 16 * ys;
+                const p: gpu.Params = .{
+                    .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .y = y_off, .ys = ys,
+                    .n = tc.n, .m = m, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2,
+                };
+                var p_u4 = p;
+                p_u4.y = y_u4;
+                try gpu.dispatch(ctx, tc.name, &.{ pk.buf, pk.buf, pk.buf, ab }, &p, ((@as(usize, m) + 7) / 8) * tc.tg, tc.tg);
+                try gpu.dispatch(ctx, tc.u4, &.{ pk.buf, pk.buf, pk.buf, ab }, &p_u4, ((@as(usize, m) + 7) / 8) * tc.tg, tc.tg);
+                try ctx.finish();
+                for (0..rows) |r| for (0..m) |c| {
+                    var cpu: f64 = 0;
+                    for (0..tc.n) |kk| cpu += @as(f64, af[r * xs + kk]) * q.dense[c * tc.n + kk];
+                    try close(cpu, af[y_off + r * ys + c], 1.0e-4);
+                    try close(cpu, af[y_u4 + r * ys + c], 1.0e-4);
+                };
+            }
+        }
+    }
+
+    // 3g. mk_m1_linear_regmma_4s_nt1_m16_k64_al16, regmma_4s_nt2_m16_k128_db_al16, & df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16 (n=256, m=96)
+    {
+        const n: u32 = 256;
+        const m: u32 = 96;
+        const q = try quantize(ctx, a, &prng, m, n, 64);
+        defer {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        }
+        const pk = try PackOffset.init(ctx, q, m, n, 0, 0, 0);
+        defer pk.buf.deinit();
+        const xs: u32 = n + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(16 * xs + 2 * 16 * ys);
+        const df_dst = try ctx.alloc(16 * ys);
+        defer {
+            ab.deinit();
+            df_dst.deinit();
+        }
+        const af = ab.floats();
+        for (rows_list) |rows| {
+            @memset(af, 0);
+            @memset(df_dst.floats(), 0);
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.1;
+            };
+            const y_off = 16 * xs;
+            const y_nt2 = y_off + 16 * ys;
+            const p_fp32: gpu.Params = .{
+                .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .y = y_off, .ys = ys,
+                .n = n, .m = m, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2,
+            };
+            var p_nt2 = p_fp32;
+            p_nt2.y = y_nt2;
+            var p_df = p_fp32;
+            p_df.y = 0;
+            try gpu.dispatch(ctx, "mk_m1_linear_regmma_4s_nt1_m16_k64_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_fp32, ((@as(usize, m) + 31) / 32) * 128, 128);
+            try gpu.dispatch(ctx, "mk_q4_g64_fp32_regmma_4s_nt2_m16_k128_db_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_nt2, ((@as(usize, m) + 63) / 64) * 128, 128);
+            try gpu.dispatch(ctx, "df_mlx_q4_g64_regmma_half_4s_nt1_m16_k128_db_al16", &.{ ab, pk.buf, pk.buf, pk.buf, df_dst }, &p_df, ((@as(usize, m) + 31) / 32) * 128, 128);
+            try ctx.finish();
+            for (0..rows) |r| for (0..m) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * q.dense[c * n + kk];
+                try close(cpu, af[y_off + r * ys + c], 1.0e-4);
+                try close(cpu, af[y_nt2 + r * ys + c], 1.0e-4);
+                try close(cpu, df_dst.floats()[r * ys + c], 1.0e-3);
+            };
+        }
+    }
+
+    // 3h. mk_q4_g64_fp32_mma_intg_sk16_bn8_m16_u4_fast_al16 (n=8192, m=260, pad_k=0 and pad_k=256, NaN poison in rows..15)
+    {
+        const n: u32 = 8192;
+        const m: u32 = 260;
+        const q = try quantize(ctx, a, &prng, m, n, 64);
+        defer {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        }
+        const pk = try PackOffset.init(ctx, q, m, n, 0, 0, 0);
+        defer pk.buf.deinit();
+        const xs: u32 = n + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(16 * xs + 2 * 16 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for ([_]u32{ 9, 13, 16 }) |rows| {
+            @memset(af, 0);
+            @memset(af[0 .. 16 * xs], std.math.nan(f32));
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.08;
+            };
+            const y_ref: u32 = 16 * xs;
+            const y_new: u32 = y_ref + 16 * ys;
+            for ([_]struct { pad_k: u32, heads: u32 }{ .{ .pad_k = 0, .heads = 0 }, .{ .pad_k = 256, .heads = 4 } }) |ep| {
+                var p_ref: gpu.Params = .{
+                    .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .y = y_ref, .ys = ys,
+                    .n = n, .m = m, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2, .pad_k = ep.pad_k, .heads = ep.heads,
+                };
+                var p_new = p_ref;
+                p_new.y = y_new;
+                try gpu.dispatch(ctx, "mk_q4_g64_fp32_stream_sk8_bn2_r16_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_ref, (@as(usize, m) / 2) * 256, 256);
+                try gpu.dispatch(ctx, "mk_q4_g64_fp32_mma_intg_sk16_bn8_m16_u4_fast_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_new, ((@as(usize, m) + 7) / 8) * 512, 512);
+                try ctx.finish();
+                for (0..rows) |r| for (0..m) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * q.dense[c * n + kk];
+                    if (ep.pad_k != 0) {
+                        const g = cpu / @as(f64, @floatFromInt(ep.heads));
+                        const sig = 1.0 / (1.0 + @exp(-g));
+                        cpu = if (c < ep.pad_k) g * sig else 2.0 * sig;
+                    }
+                    try close(cpu, af[y_ref + r * ys + c], 1.0e-3);
+                    try close(cpu, af[y_new + r * ys + c], 1.0e-3);
+                    try close(af[y_ref + r * ys + c], af[y_new + r * ys + c], 1.0e-3);
+                };
+            }
+        }
+    }
+
+    // 3i. mk_q4_g64_fp32_mma_intg_sk16_bn8_u4_fast_al16 (n=8192, m=260, rows={5,8}, pad_k={0,256}, NaN poison in rows..7)
+    {
+        const n: u32 = 8192;
+        const m: u32 = 260;
+        const q = try quantize(ctx, a, &prng, m, n, 64);
+        defer {
+            a.free(q.dense);
+            q.w.deinit();
+            q.s.deinit();
+            q.b.deinit();
+        }
+        const pk = try PackOffset.init(ctx, q, m, n, 0, 0, 0);
+        defer pk.buf.deinit();
+        const xs: u32 = n + 4;
+        const ys: u32 = m + 4;
+        const ab = try ctx.alloc(8 * xs + 2 * 8 * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for ([_]u32{ 5, 8 }) |rows| {
+            @memset(af, 0);
+            @memset(af[0 .. 8 * xs], std.math.nan(f32));
+            for (0..rows) |r| for (0..n) |c| {
+                af[r * xs + c] = rand.floatNorm(f32) * 0.08;
+            };
+            const y_ref: u32 = 8 * xs;
+            const y_new: u32 = y_ref + 8 * ys;
+            for ([_]struct { pad_k: u32, heads: u32 }{ .{ .pad_k = 0, .heads = 0 }, .{ .pad_k = 256, .heads = 4 } }) |ep| {
+                var p_ref: gpu.Params = .{
+                    .w = pk.w, .s = pk.s, .b = pk.b, .rows = rows, .x = 0, .xs = xs, .y = y_ref, .ys = ys,
+                    .n = n, .m = m, .bits = 4, .group = 64, .sdtype = 2, .bdtype = 2, .pad_k = ep.pad_k, .heads = ep.heads,
+                };
+                var p_new = p_ref;
+                p_new.y = y_new;
+                try gpu.dispatch(ctx, "mk_q4_g64_fp32_stream_sk4_bn2_r8_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_ref, ((@as(usize, m) + 1) / 2) * 128, 128);
+                try gpu.dispatch(ctx, "mk_q4_g64_fp32_mma_intg_sk16_bn8_u4_fast_al16", &.{ pk.buf, pk.buf, pk.buf, ab }, &p_new, ((@as(usize, m) + 7) / 8) * 512, 512);
+                try ctx.finish();
+                for (0..rows) |r| for (0..m) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[r * xs + kk]) * q.dense[c * n + kk];
+                    if (ep.pad_k != 0) {
+                        const g = cpu / @as(f64, @floatFromInt(ep.heads));
+                        const sig = 1.0 / (1.0 + @exp(-g));
+                        cpu = if (c < ep.pad_k) g * sig else 2.0 * sig;
+                    }
+                    try close(cpu, af[y_ref + r * ys + c], 1.0e-3);
+                    try close(cpu, af[y_new + r * ys + c], 1.0e-3);
+                    try close(af[y_ref + r * ys + c], af[y_new + r * ys + c], 1.0e-3);
+                };
+            }
+        }
+    }
+}
+
 

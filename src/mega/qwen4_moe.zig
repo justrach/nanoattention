@@ -589,8 +589,8 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
 
                 const k_cache = try b.state(.{ .name = try b.print("k{d}", .{layer}), .kind = .sequence, .width = kv_dim });
                 const v_cache = try b.state(.{ .name = try b.print("v{d}", .{layer}), .kind = .sequence, .width = kv_dim });
-                const raw_k_cache = try b.state(.{ .name = try b.print("idx_raw_k{d}", .{layer}), .kind = .sequence, .width = c.indexer_head_dim });
-                const blk_k_cache = try b.state(.{ .name = try b.print("idx_blk_k{d}", .{layer}), .kind = .sequence, .width = c.indexer_head_dim });
+                const raw_k_cache = try b.state(.{ .name = try b.print("idx_raw_k{d}", .{layer}), .kind = .ring, .width = c.indexer_head_dim, .horizon = c.indexer_compress_ratio - 1 });
+                const blk_k_cache = try b.state(.{ .name = try b.print("idx_blk_k{d}", .{layer}), .kind = .sequence, .width = c.indexer_head_dim, .cap_div = c.indexer_compress_ratio });
 
                 try b.op(.{ .qsa_attention = .{
                     .in = b.view(qsa_in),
