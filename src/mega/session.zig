@@ -7,9 +7,28 @@ const dflash2 = @import("dflash2.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
+const sample_mod = @import("sample.zig");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
+
+/// Soft-cancellation flag set by SIGUSR1 so an adapter can stop an in-flight decode
+/// (client abort or stop-sequence match) without killing the session process or losing
+/// loaded weights / GPU pipelines.
+var cancel_requested = std.atomic.Value(bool).init(false);
+
+fn onCancel(_: std.posix.SIG) callconv(.c) void {
+    cancel_requested.store(true, .seq_cst);
+}
+
+fn catchCancel() void {
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onCancel },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(.USR1, &act, null);
+}
 
 pub const max_line_bytes = 64 * 1024 * 1024;
 
@@ -25,12 +44,23 @@ pub const Request = struct {
     kv_in: ?[]const u8 = null,
     kv_out: ?[]const u8 = null,
     kv_dtype: ?[]const u8 = null,
+    temperature: f32 = 0,
+    top_p: f32 = 1,
+    top_k: u32 = 0,
+    min_p: f32 = 0,
+    presence_penalty: f32 = 0,
+    frequency_penalty: f32 = 0,
+    repetition_penalty: f32 = 1,
+    seed: ?u64 = null,
+    max_thinking_tokens: u32 = 0,
+    think_end_token: u32 = 0,
 };
 
 pub const Response = struct {
     id: u32,
     tokens: []const u32,
     eos: bool,
+    cancelled: bool = false,
     cache_before: u32,
     cache_after: u32,
     prefill_tokens: usize,
@@ -93,6 +123,19 @@ fn jsonString(value: std.json.Value) ![]const u8 {
         else => error.InvalidRequestString,
     };
 }
+fn jsonF32(value: std.json.Value) !f32 {
+    return switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| @floatCast(f),
+        else => error.InvalidRequestNumber,
+    };
+}
+fn jsonU64(value: std.json.Value) !u64 {
+    return switch (value) {
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidRequestInteger,
+        else => error.InvalidRequestInteger,
+    };
+}
 
 /// Rejects coercions, duplicate and unknown fields, and missing tokens.
 pub fn parse(a: Allocator, line: []const u8) !Request {
@@ -109,7 +152,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -143,6 +186,16 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .kv_in = if (object.get("kv_in")) |v| try jsonString(v) else null,
         .kv_out = if (object.get("kv_out")) |v| try jsonString(v) else null,
         .kv_dtype = if (object.get("kv_dtype")) |v| try jsonString(v) else null,
+        .temperature = if (object.get("temperature")) |v| try jsonF32(v) else 0,
+        .top_p = if (object.get("top_p")) |v| try jsonF32(v) else 1,
+        .top_k = if (object.get("top_k")) |v| try jsonU32(v) else 0,
+        .min_p = if (object.get("min_p")) |v| try jsonF32(v) else 0,
+        .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
+        .frequency_penalty = if (object.get("frequency_penalty")) |v| try jsonF32(v) else 0,
+        .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
+        .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
+        .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
+        .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
     };
 }
 
@@ -186,6 +239,7 @@ pub fn expandImagePlaceholders(a: Allocator, tokens: []const u32, counts: []cons
 }
 
 fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+    cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -308,8 +362,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var spec_accepted: usize = 0;
     const StreamEmitter = struct {
         id: u32,
+        emit_deltas: bool,
         fn onToken(ctx: *anyopaque, tok: u32, is_eos: bool) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.emit_deltas) return;
             var buf: [96]u8 = undefined;
             const out_line = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"delta\":{d},\"eos\":{s}}}\n", .{
                 self.id,
@@ -318,34 +374,122 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
             });
             try io.out(out_line);
         }
-    };
-    var emitter = StreamEmitter{ .id = request.id };
-    if (draft) |d| {
-        if (request.max_tokens > 0) {
-            const first_tok = try engine.next(row);
-            const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
-            const res = try d.decodeGreedy(engine, first_tok, generated, .{ .stop_on_eos = true, .commit_all = true, .stream = stream_hook });
-            count = res.count;
-            eos = res.eos;
-            row = res.last_row;
-            spec_batches = res.batches;
-            spec_proposed = res.proposed;
-            spec_accepted = res.accepted;
-            dispatches += res.dispatches;
+        fn shouldStop(_: *anyopaque) bool {
+            return cancel_requested.load(.seq_cst);
         }
-    } else {
-        while (count < request.max_tokens) {
-            const token = try engine.next(row);
-            const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
-            if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
-            try engine.forward(&.{token}, 0);
-            dispatches += engine.last.dispatches;
-            row = 0;
-            generated[count] = token;
-            count += 1;
-            if (is_eos) {
-                eos = true;
-                break;
+    };
+    const sample_seed: u64 = request.seed orelse (@as(u64, @bitCast(try io.now())) ^ (@as(u64, request.id) *% 0x9e3779b97f4a7c15));
+    const sample_params: sample_mod.Params = .{
+        .temperature = request.temperature,
+        .top_p = request.top_p,
+        .top_k = request.top_k,
+        .min_p = request.min_p,
+        .presence_penalty = request.presence_penalty,
+        .frequency_penalty = request.frequency_penalty,
+        .repetition_penalty = request.repetition_penalty,
+        .seed = sample_seed,
+    };
+    try sample_params.validate();
+    var sampler_val: ?sample_mod.Sampler = if (!sample_params.greedy() and request.max_tokens > 0)
+        try sample_mod.Sampler.init(gpa, sample_params, engine.program.meta.vocab)
+    else
+        null;
+    defer if (sampler_val) |*s| s.deinit(gpa);
+    if (sampler_val) |*s| s.observe(prompt_tokens);
+
+    var emitter = StreamEmitter{ .id = request.id, .emit_deltas = request.stream };
+    const stream_hook: dflash2.StreamHook = .{
+        .ctx = @ptrCast(&emitter),
+        .on_token = StreamEmitter.onToken,
+        .should_stop = StreamEmitter.shouldStop,
+    };
+    const use_think_cap = request.max_thinking_tokens > 0 and request.think_end_token > 0 and request.think_end_token < engine.program.meta.vocab and request.max_tokens > 0;
+    var cancelled = cancel_requested.load(.seq_cst);
+
+    // Two-phase decode when `max_thinking_tokens` is set:
+    // Phase 0: decode up to `max_thinking_tokens` stopping early on `think_end_token` (or EOS).
+    //          If the budget is exhausted without emitting `think_end_token`, inject `think_end_token`.
+    // Phase 1: continue decoding the final answer for the remaining `max_tokens - count` budget.
+    const phases: usize = if (use_think_cap) 2 else 1;
+    var phase: usize = 0;
+    while (phase < phases and !eos and !cancelled and count < request.max_tokens) : (phase += 1) {
+        const is_think_phase = use_think_cap and phase == 0;
+        const phase_end: usize = if (is_think_phase)
+            @min(@as(usize, request.max_tokens), @as(usize, request.max_thinking_tokens))
+        else
+            request.max_tokens;
+        const stop_tok: ?u32 = if (is_think_phase) request.think_end_token else null;
+
+        if (count < phase_end) {
+            if (draft) |d| {
+                const first_tok = if (sampler_val) |*s|
+                    try s.sample(gpa, try engine.logits(row))
+                else
+                    try engine.next(row);
+                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                    .stop_on_eos = true,
+                    .commit_all = true,
+                    .stream = stream_hook,
+                    .stop_token = stop_tok,
+                    .sampler = if (sampler_val) |*s| s else null,
+                    .sampler_gpa = gpa,
+                });
+                count += res.count;
+                eos = res.eos;
+                if (res.interrupted) cancelled = true;
+                row = res.last_row;
+                spec_batches += res.batches;
+                spec_proposed += res.proposed;
+                spec_accepted += res.accepted;
+                dispatches += res.dispatches;
+            } else {
+                while (count < phase_end) {
+                    if (cancel_requested.load(.seq_cst)) {
+                        cancelled = true;
+                        break;
+                    }
+                    const token = if (sampler_val) |*s|
+                        try s.sample(gpa, try engine.logits(row))
+                    else
+                        try engine.next(row);
+                    if (sampler_val) |*s| s.observeGenerated(&.{token});
+                    const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
+                    if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
+                    try engine.forward(&.{token}, 0);
+                    dispatches += engine.last.dispatches;
+                    row = 0;
+                    generated[count] = token;
+                    count += 1;
+                    if (is_eos) {
+                        eos = true;
+                        break;
+                    }
+                    if (stop_tok != null and token == stop_tok.?) break;
+                }
+            }
+        }
+        if (!cancelled and cancel_requested.load(.seq_cst)) cancelled = true;
+
+        // If Phase 0 exhausted `max_thinking_tokens` without closing `</think>`, inject `think_end_token` now.
+        if (is_think_phase and !eos and !cancelled and count < request.max_tokens) {
+            const closed_think = (count > 0 and generated[count - 1] == request.think_end_token);
+            if (!closed_think) {
+                const end_tok = request.think_end_token;
+                if (sampler_val) |*s| s.observeGenerated(&.{end_tok});
+                if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), end_tok, false);
+                if (draft) |d| {
+                    var cap = d.makeCapture(0, 1, 0);
+                    engine.capture = &cap;
+                    defer engine.capture = null;
+                    try engine.forward(&.{end_tok}, 0);
+                    try d.commitContext(engine.ctx, 1, true);
+                } else {
+                    try engine.forward(&.{end_tok}, 0);
+                }
+                dispatches += engine.last.dispatches;
+                row = 0;
+                generated[count] = end_tok;
+                count += 1;
             }
         }
     }
@@ -367,6 +511,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .id = request.id,
         .tokens = generated[0..count],
         .eos = eos,
+        .cancelled = cancelled,
         .cache_before = preflight.cache_before,
         .cache_after = engine.position,
         .prefill_tokens = prompt_tokens.len,
@@ -406,13 +551,17 @@ pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draf
 }
 
 fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+    catchCancel();
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
     var chunk: [65536]u8 = undefined;
     while (true) {
         const n = read(0, &chunk, chunk.len);
-        if (n < 0) return error.InputFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.InputFailed;
+        }
         if (n == 0) {
             if (line_buf.items.len > 0) {
                 try handle(engine, gpa, line_buf.items, draft, vision);

@@ -947,6 +947,7 @@ def render_markdown(report: dict) -> str:
         f"| Branch / Commit | `{hw['git_branch']}` @ `{hw['git_head']}` |",
         f"| Power | {hw['power']} |",
         f"| Swap | {hw['swap']} |",
+        f"| Fork Knobs | {hw.get('fork_knobs_mode', 'default')} |",
         "",
     ]
 
@@ -1040,12 +1041,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, required=True, help="Path to Qwen4-35B-A3B-4bit checkpoint directory")
     parser.add_argument("--draft", type=Path, default=None, help="Path to Qwen4-35B-A3B-Dflash2 directory (optional)")
-    parser.add_argument("--knobs", type=Path, default=ROOT / "tools/m1_max_dflash_knobs.json", help="Fork knobs JSON")
+    parser.add_argument("--knobs", type=Path, default=None, help="Fork knobs JSON (default: auto-select m1_max_dflash_knobs.json on <=40 GPU cores, built-in qwen4 on >40 cores)")
+    parser.add_argument("--no-knobs", action="store_true", help="Opt out of m1_max_dflash_knobs.json and use built-in qwen4 preset + uncapped DFlash2")
     parser.add_argument("--zig", type=str, default=None, help="Path to zig binary (default: zig on PATH)")
     parser.add_argument("--fork-bin", type=Path, default=None, help="Prebuilt fork `nano` binary (skips build)")
     parser.add_argument("--stock-bin", type=Path, default=None, help="Prebuilt stock `nano` binary for A/B comparison")
     parser.add_argument("--compare-ref", type=str, default=None, help="Git ref (e.g. upstream/main) to build & compare A/B")
-    parser.add_argument("--caps", type=str, default="4,6,8", help="Comma-separated DFlash2 verify caps to sweep")
+    parser.add_argument("--caps", type=str, default=None, help="Comma-separated DFlash2 verify caps to sweep (default: 4,6,8 with M1 knobs; uncapped without knobs)")
     parser.add_argument("--context-lengths", type=str, default="1024,4096,8192,16384,32768", help="Comma-separated lengths for 1K->32K scaling sweep")
     parser.add_argument("--repeats", type=int, default=2, help="Measured repeats per workload (after 1 warmup)")
     parser.add_argument("--context", type=int, default=9216, help="Session/bench context length for workload suite")
@@ -1057,12 +1059,13 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write REPORT.md and results.json")
     args = parser.parse_args()
 
+    if args.knobs is not None and args.no_knobs:
+        parser.error("--knobs and --no-knobs are mutually exclusive")
+
     if args.quick:
         args.repeats = 1
-        args.caps = "8"
         args.context_lengths = "1024,4096"
 
-    caps = [int(x.strip()) for x in args.caps.split(",") if x.strip()]
     ctx_lengths = [int(x.strip()) for x in args.context_lengths.split(",") if x.strip()]
     out_dir = args.out_dir or (Path.cwd() / f"bench-qwen4-{time.strftime('%Y%m%d-%H%M%S')}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1073,7 +1076,39 @@ def main() -> None:
 
     try:
         hw = collect_hardware_info()
+        gpu_cores_num = int(hw["gpu_cores"]) if str(hw.get("gpu_cores", "")).isdigit() else None
+        use_m1_knobs = False
+        if args.no_knobs:
+            fork_raw_knobs = None
+            fork_session_knobs = Path("qwen4")
+            hw["fork_knobs_mode"] = "built-in `qwen4` (`--no-knobs`)"
+        elif args.knobs is not None:
+            fork_raw_knobs = args.knobs
+            fork_session_knobs = args.knobs
+            use_m1_knobs = True
+            hw["fork_knobs_mode"] = f"`{args.knobs.name}` (explicit `--knobs`)"
+        elif gpu_cores_num is not None and gpu_cores_num > 40:
+            fork_raw_knobs = None
+            fork_session_knobs = Path("qwen4")
+            hw["fork_knobs_mode"] = f"built-in `qwen4` (auto: {gpu_cores_num} GPU cores > 40)"
+        else:
+            default_knobs = ROOT / "tools/m1_max_dflash_knobs.json"
+            fork_raw_knobs = default_knobs
+            fork_session_knobs = default_knobs
+            use_m1_knobs = True
+            cores_desc = f"{gpu_cores_num} GPU cores <= 40" if gpu_cores_num is not None else "GPU cores unknown"
+            hw["fork_knobs_mode"] = f"`m1_max_dflash_knobs.json` (auto: {cores_desc})"
+
+        if args.caps is not None:
+            caps: list[int | None] = [int(x.strip()) for x in args.caps.split(",") if x.strip()]
+        elif use_m1_knobs:
+            caps = [8] if args.quick else [4, 6, 8]
+        else:
+            # Built-in qwen4 preset on >40-core Ultra or --no-knobs: test uncapped default DFlash2
+            caps = [None]
+
         print(f"[hw] {hw['chip']} | GPU={hw['gpu_cores']} | RAM={hw['ram_gib']} | macOS {hw['macos_version']} | git {hw['git_head']}", flush=True)
+        print(f"[knobs] {hw['fork_knobs_mode']} | caps={caps}", flush=True)
 
         zig_bin = None
         fork_bin = args.fork_bin
@@ -1101,7 +1136,7 @@ def main() -> None:
             for pr, dec in cases:
                 ctx = max(args.context, pr + dec + 512)
                 print(f"[raw-bench fork] {pr}+{dec} ...", flush=True)
-                row = run_raw_bench(fork_bin, args.model, args.knobs, True, pr, dec, ctx, args.repeats)
+                row = run_raw_bench(fork_bin, args.model, fork_raw_knobs, True, pr, dec, ctx, args.repeats)
                 print(f"  -> pf={row['pf_tps']} tok/s, dec={row['dec_tps']} tok/s, disp={row['dispatches_per_tok']}", flush=True)
                 fork_rows.append(row)
             report["raw_bench"]["fork"] = fork_rows
@@ -1126,14 +1161,16 @@ def main() -> None:
 
             print("[context-sweep] fork_raw ...", flush=True)
             f_ctx_raw, f_ctx_toks = run_workload_suite(
-                "fork_raw", fork_bin, args.model, None, args.knobs, True, sweep_prompts, None, None, sweep_ctx, args.repeats, None
+                "fork_raw", fork_bin, args.model, None, fork_session_knobs, True, sweep_prompts, None, None, sweep_ctx, args.repeats, None
             )
             report["context_sweep"].append(f_ctx_raw)
             if args.draft is not None:
-                top_cap = max(caps)
-                print(f"[context-sweep] fork_dflash_v{top_cap} ...", flush=True)
+                top_cap = None if any(c is None for c in caps) else max(c for c in caps if c is not None)
+                ctx_lbl = "fork_dflash" if top_cap is None else f"fork_dflash_v{top_cap}"
+                ctx_dcut = True if top_cap is not None else None
+                print(f"[context-sweep] {ctx_lbl} ...", flush=True)
                 f_ctx_df, _ = run_workload_suite(
-                    f"fork_dflash_v{top_cap}", fork_bin, args.model, args.draft, args.knobs, True, sweep_prompts, top_cap, True, sweep_ctx, args.repeats, f_ctx_toks
+                    ctx_lbl, fork_bin, args.model, args.draft, fork_session_knobs, True, sweep_prompts, top_cap, ctx_dcut, sweep_ctx, args.repeats, f_ctx_toks
                 )
                 report["context_sweep"].append(f_ctx_df)
             if stock_bin is not None:
@@ -1156,17 +1193,18 @@ def main() -> None:
 
         print("[suite] fork_raw ...", flush=True)
         fork_raw_sum, fork_raw_toks = run_workload_suite(
-            "fork_raw", fork_bin, args.model, None, args.knobs, True, workloads, None, None, args.context, args.repeats, None
+            "fork_raw", fork_bin, args.model, None, fork_session_knobs, True, workloads, None, None, args.context, args.repeats, None
         )
         print(f"  -> gm={fork_raw_sum['geomean_dec']} pi3={fork_raw_sum.get('pi3_geomean')}", flush=True)
         report["workloads"].append(fork_raw_sum)
 
         if args.draft is not None:
             for cap in caps:
-                lbl = f"fork_dflash_v{cap}"
+                lbl = "fork_dflash" if cap is None else f"fork_dflash_v{cap}"
+                dcut_val = True if cap is not None else None
                 print(f"[suite] {lbl} ...", flush=True)
                 df_sum, _ = run_workload_suite(
-                    lbl, fork_bin, args.model, args.draft, args.knobs, True, workloads, cap, True, args.context, args.repeats, fork_raw_toks
+                    lbl, fork_bin, args.model, args.draft, fork_session_knobs, True, workloads, cap, dcut_val, args.context, args.repeats, fork_raw_toks
                 )
                 print(
                     f"  -> gm={df_sum['geomean_dec']} pi3={df_sum.get('pi3_geomean')} "
@@ -1194,14 +1232,14 @@ def main() -> None:
 
         # 3. M=2/4/6/8 vs M=1 FP32 verify logit audit
         print("[logits] M=2/4/6/8 vs M=1 ...", flush=True)
-        report["verify_logits"] = run_verify_logit_check(fork_bin, args.model, args.knobs, workloads["coding_2k"][0], True)
+        report["verify_logits"] = run_verify_logit_check(fork_bin, args.model, fork_session_knobs, workloads["coding_2k"][0], True)
         print("  ->", {k: v["max_abs"] for k, v in report["verify_logits"].items()}, flush=True)
 
         # 4. Wave 21 KV + GDN + DFlash2 cartridge swap test
         if not args.skip_cartridge:
             print("[cartridge] save-only flush + clobber + reload ...", flush=True)
             report["cartridge"] = run_cartridge_check(
-                fork_bin, args.model, args.draft, args.knobs, workloads["coding_2k"][0], workloads["pi_game"][0]
+                fork_bin, args.model, args.draft, fork_session_knobs, workloads["coding_2k"][0], workloads["pi_game"][0]
             )
             print("  ->", report["cartridge"], flush=True)
 

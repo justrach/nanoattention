@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -333,6 +335,223 @@ class Qwen4AdapterTests(unittest.TestCase):
             cmd = qwen4_adapter.native_command(root / "nano", ckpt, 32768, draft=draft)
             self.assertIn("--draft", cmd)
             self.assertTrue(any(p.endswith("qwen4.json") for p in cmd))
+
+    def test_remaining_context_clamping_and_overflow(self):
+        tok = Qwen4CharTokenizer()
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 160, [3], 1 << 20, 64, 10,
+            worker_factory=FakeQwen4Worker, reasoning_effort="off", warm_tokens=0,
+        )
+        # Prompt is 133 chars -> remaining is 27 (< requested 64): should clamp instead of 400.
+        plan = backend.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "a" * 20}], "max_tokens": 64})
+        self.assertEqual(plan["budget"], 160 - len(plan["ids"]))
+        self.assertGreater(plan["budget"], 0)
+        # Prompt >= context (160) -> 400 context_length_exceeded.
+        with self.assertRaises(base.AdapterError) as ctx:
+            backend.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "a" * 60}], "max_tokens": 16})
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn("context_length_exceeded", str(ctx.exception))
+
+    def test_openai_sampling_stop_and_nullable_fields(self):
+        FakeQwen4Worker.instances = []
+        tok = Qwen4CharTokenizer()
+        reply = tok.encode("hello world END trailing") + [3]
+        FakeQwen4Worker.replies = [reply, list(reply)]
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [3], 1 << 20, 256, 10,
+            worker_factory=FakeQwen4Worker, reasoning_effort="off", warm_tokens=0,
+        )
+        payload = {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "frequency_penalty": 0.5,
+            "presence_penalty": 0.2,
+            "stop": ["END", "STOP"],
+            "stream_options": None,
+            "response_format": None,
+            "tool_choice": None,
+            "parallel_tool_calls": None,
+            "n": None,
+            "max_completion_tokens": None,
+        }
+        res = backend.complete(payload)
+        self.assertEqual(res["choices"][0]["message"]["content"], "hello world ")
+        self.assertEqual(res["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(res["nanoattention"]["sampling"], "sampled")
+        sent = FakeQwen4Worker.instances[0].requests[0]
+        self.assertEqual(sent["frequency_penalty"], 0.5)
+        self.assertEqual(sent["presence_penalty"], 0.2)
+        # Stop-truncated turns must not poison splice records.
+        self.assertEqual(backend.records, [])
+
+        # Verify streaming splitter also holds back & trims at stop sequence.
+        splitter = qwen4_adapter.IncrementalQwen4Splitter(tok, False, stop_sequences=("END",))
+        emitted = []
+        for t in reply[:-1]:
+            for field, text in splitter.feed_token(t, False):
+                emitted.append((field, text))
+        self.assertEqual("".join(t for _, t in emitted), "hello world ")
+
+    def test_persistent_records_across_restart(self):
+        class TokWithEos(Qwen4CharTokenizer):
+            def encode(self, text, add_special_tokens=False):
+                out, i, marker = [], 0, "<|im_end|>"
+                while i < len(text):
+                    if text.startswith(marker, i):
+                        out.append(248046)
+                        i += len(marker)
+                    else:
+                        out.append(ord(text[i]))
+                        i += 1
+                return out
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return "".join("<|im_end|>" if t == 248046 else chr(t) for t in ids)
+
+        class Worker248(FakeQwen4Worker):
+            def request(self, payload):
+                resp = super().request(payload)
+                if payload["id"] != 0:
+                    resp["eos"] = bool(resp["tokens"] and resp["tokens"][-1] == 248046)
+                return resp
+
+        tok = TokWithEos()
+        with tempfile.TemporaryDirectory() as tmp:
+            cc1 = qwen4_adapter.CartridgeCache(tmp, 1024 * 1024, "ckpt-1", 4096, False)
+            FakeQwen4Worker.instances = []
+            FakeQwen4Worker.replies = [tok.encode("reply<|im_end|>")]
+            b1 = qwen4_adapter.Qwen4Backend(
+                tok, ["nano"], 4096, [248046], 1 << 20, 256, 10,
+                worker_factory=Worker248, reasoning_effort="off", warm_tokens=0, cartridge_cache=cc1,
+            )
+            b1.complete({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(len(b1.records), 1)
+            self.assertTrue((Path(tmp) / "records.json").is_file())
+
+            # Simulate restart with a brand new backend pointing at the same cache_dir.
+            cc2 = qwen4_adapter.CartridgeCache(tmp, 1024 * 1024, "ckpt-1", 4096, False)
+            b2 = qwen4_adapter.Qwen4Backend(
+                tok, ["nano"], 4096, [248046], 1 << 20, 256, 10,
+                worker_factory=Worker248, reasoning_effort="off", warm_tokens=0, cartridge_cache=cc2,
+            )
+            self.assertEqual(len(b2.records), 1)
+            self.assertEqual(b2.records[0]["token_ids"], tok.encode("reply<|im_end|>"))
+
+    def test_fifo_queue_order_and_disconnect(self):
+        tok = Qwen4CharTokenizer()
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [3], 1 << 20, 256, 5,
+            worker_factory=FakeQwen4Worker, reasoning_effort="off", warm_tokens=0,
+        )
+        t0 = backend.acquire_turn()
+        order = []
+        ready1 = threading.Event()
+        ready2 = threading.Event()
+
+        def waiter(name, ready_ev):
+            ready_ev.set()
+            t = backend.acquire_turn(timeout=5)
+            order.append(name)
+            backend.release_turn(t)
+
+        th1 = threading.Thread(target=waiter, args=("first", ready1))
+        th2 = threading.Thread(target=waiter, args=("second", ready2))
+        th1.start()
+        ready1.wait(timeout=2)
+        time.sleep(0.05)
+        th2.start()
+        ready2.wait(timeout=2)
+        time.sleep(0.05)
+
+        # Disconnected waiter drops out without starving first/second.
+        with self.assertRaises(ConnectionResetError):
+            backend.acquire_turn(timeout=5, is_disconnected=lambda: True)
+
+        backend.release_turn(t0)
+        th1.join(timeout=3)
+        th2.join(timeout=3)
+        self.assertEqual(order, ["first", "second"])
+
+    def test_soft_cancel_and_stop_early_cancel_keep_worker_alive(self):
+        class StreamingCancelWorker(FakeQwen4Worker):
+            def __init__(self, command, timeout=0):
+                super().__init__(command, timeout)
+                self.cancel_calls = 0
+
+            def cancel(self):
+                self.cancel_calls += 1
+                return True
+
+            def request_stream(self, payload, on_delta=None):
+                self.requests.append(payload)
+                full_reply = type(self).replies.pop(0)
+                before = 0 if payload["reset"] else self.position
+                emitted = []
+                cancelled = False
+                for tok in full_reply:
+                    if self.cancel_calls > 0:
+                        cancelled = True
+                        break
+                    emitted.append(tok)
+                    if on_delta is not None:
+                        on_delta(tok, tok == 3)
+                self.position = before + len(payload["tokens"]) + len(emitted)
+                return dict(
+                    id=payload["id"],
+                    tokens=emitted,
+                    eos=bool(emitted and emitted[-1] == 3),
+                    cancelled=cancelled,
+                    cache_before=before,
+                    cache_after=self.position,
+                    prefill_tokens=len(payload["tokens"]),
+                    decode_forward_tokens=len(emitted),
+                    reused_prefix_tokens=before,
+                    prefill_seconds=0.05,
+                    decode_seconds=0.05,
+                    kv_allocated_bytes=1024,
+                    kv_valid_bytes=512,
+                    kv_storage="fp32",
+                )
+
+        tok = Qwen4CharTokenizer()
+        # 1) Non-streaming stop sequence triggers worker.cancel() early without restarting worker.
+        FakeQwen4Worker.instances = []
+        long_tail = tok.encode("hello END" + "x" * 200) + [3]
+        StreamingCancelWorker.replies = [long_tail, tok.encode("abcdef") + [3]]
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [3], 1 << 20, 256, 10,
+            worker_factory=StreamingCancelWorker, reasoning_effort="off", warm_tokens=0,
+        )
+        res = backend.complete({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END"],
+        })
+        w = FakeQwen4Worker.instances[0]
+        self.assertEqual(res["choices"][0]["message"]["content"], "hello ")
+        self.assertEqual(res["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(w.cancel_calls, 1)
+        self.assertEqual(backend.worker_starts, 1)
+        self.assertLess(len(backend.cached_ids), len(tok.encode(tok.apply_chat_template([{"role": "user", "content": "hi"}], False, True, [], "off"))) + 20)
+
+        # 2) Client soft_cancel stops mid-stream and keeps the exact same worker alive.
+        w.cancel_calls = 0
+        plan = backend.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "hi2"}]})
+        seen_chunks = []
+
+        def on_ev(ev):
+            seen_chunks.append(ev)
+            if len(seen_chunks) == 3:
+                backend.soft_cancel(plan)
+
+        out = backend.execute_stream(plan, on_ev)
+        self.assertIsNone(out)
+        self.assertEqual(w.cancel_calls, 1)
+        self.assertIs(backend.worker, w)
+        self.assertEqual(backend.worker_starts, 1)
+        self.assertEqual(backend.failures, 0)
+        self.assertFalse(backend.needs_reset)
 
 
 if __name__ == "__main__":

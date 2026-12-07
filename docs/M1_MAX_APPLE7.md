@@ -16,7 +16,7 @@ This produces `zig-out/bin/nano`.
 
 ```bash
 NANO_ALIGN_MOE=0 NANO_DFLASH_VERIFY_MAX=8 \
-python3 tools/qwen4_adapter_stream.py \
+python3 tools/qwen4_adapter.py \
   ~/models/qwen4-35b-a3b-4bit \
   --binary ./zig-out/bin/nano \
   --knobs tools/m1_max_dflash_knobs.json \

@@ -62,7 +62,7 @@ Every optimization wave had to clear **four gates** before being committed:
 - **Fixed M1/M2 Metal compiler phi-bfloat abort:** Replaced ternary `row_ok ? bfloat(ptr[...]) : bfloat(0.0f)` with `bfloat(select(0.0f, safe_ptr[...], row_ok))` so DFlash2 compiled and ran on Apple7 (matching upstream's later `096d678` fix).
 - **Raw `M=1` decode overhaul (`35.2 → 76.7 tok/s`):** Branchless `al16` loads, fused `sh_scalar+route`, fused `moe_down+shared`, and 3-way fused GDN `conv+delta+norm_gate` cutting dispatches/token from `763 → 583`.
 - **DFlash2 `M=2..8` verify overhaul:** Zero-array `hyper_down_gate` (**5.4× / 3.3×** faster), zero-splitK half-MMA `multi_q4`, `NT=4` `lm_head`, 8 KB TG-mem half-MMA `linear_k4096`, and zero-barrier MoE `gate_up` `b1..b4` with FP32 accumulators.
-- **Live SSE streaming:** Added incremental `{"id", "delta", "eos"}` emission in `session.zig` and `tools/qwen4_adapter_stream.py` with `TCP_NODELAY` (upstream previously buffered the entire response before streaming).
+- **Live SSE streaming:** Added incremental `{"id", "delta", "eos"}` emission in `session.zig` and `tools/qwen4_adapter.py` with `TCP_NODELAY` (upstream previously buffered the entire response before streaming).
 
 ### Wave 17 — Eliminating Register Spills in Verify & Draft (`26d8b93`)
 - **MoE `gate_up` & `down` verify (`b2/b3/b4`):** Replaced spilling `rl[]` local arrays with `simdgroup_half8x8` regmma (4 KB half `As`, FP32 accumulators): `b4` dropped `127.0 → 56.6 µs` (**2.25×**), `b2` `105.5 → 88.8 µs`, `b3` `76.1 → 57.3 µs`; MoE `down` dropped out of the top-12 entirely (`~-2.3 ms/step` at `M=8`).
@@ -94,7 +94,7 @@ Every optimization wave had to clear **four gates** before being committed:
 ### Wave 21 — Bit-Exact Multi-Session KV + GDN + DFlash2 Cartridge Cache (`7957de5`, `068052b`)
 - Added `.recurrent` state serialization in `kv_cartridge.zig` (30 GDN layers = 60 MiB), atomic `NANODF01` `.df2` sidecar in `dflash2.zig` (5 draft layers = 10.04 MiB), and zero-token save-only flush in `session.zig`.
 - Verified **`max_abs = 0.00e+00`** bit-exact logits, **`64/64`** exact tokens, and identical DFlash2 trajectory (`55/56`, `8` batches) after clobbering GPU state and reloading (`30.2 ms` flush, `~174 ms` reload at 1,800 tokens).
-- Wired LRU disk/RAM cartridge caching + lazy session-swap flushing + automatic shared system-prompt checkpointing into `tools/qwen4_adapter_stream.py`:
+- Wired LRU disk/RAM cartridge caching + lazy session-swap flushing + automatic shared system-prompt checkpointing into `tools/qwen4_adapter.py`:
   - Interleaved 4K sessions switched in **`0.30–0.34 s` TTFT** (`41–51 ms` flush, `0.14 s` reload) vs `~6.8 s` cold Wave 20 / `~24.2 s` stock.
   - Brand-new sessions sharing a 2.5K system prompt got an immediate Turn-1 cartridge hit (`reused=2,484`, cutting prefill time in half).
 

@@ -1739,3 +1739,76 @@ test "fast vision kernels (flash64, mma_h64x64+layerscale, mma32, layernorm_1024
         }
     }
 }
+
+test "mk_vis_attention_flash64 divergent per-simd rescale matches reference" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var prng = std.Random.DefaultPrng.init(20261207);
+    const rnd = prng.random();
+
+    const S: u32 = 96;
+    const heads: u32 = 4;
+    const hd: u32 = 64;
+    const D: u32 = heads * hd;
+
+    const q = try ctx.alloc(S * D);
+    defer q.deinit();
+    const k = try ctx.alloc(S * D);
+    defer k.deinit();
+    const v = try ctx.alloc(S * D);
+    defer v.deinit();
+    const out_ref = try ctx.alloc(S * D);
+    defer out_ref.deinit();
+    const out_flash = try ctx.alloc(S * D);
+    defer out_flash.deinit();
+    const out_flash2 = try ctx.alloc(S * D);
+    defer out_flash2.deinit();
+
+    const qf = q.floats();
+    const kf = k.floats();
+    for (0..S) |r| {
+        const simd = (r % 32) / 8;
+        const rescale_simd = (simd == 0 or simd == 2);
+        const k_blk = r / 32;
+        for (0..heads) |h| {
+            const base = r * D + h * hd;
+            qf[base + 0] = if (rescale_simd) 0.5 else 5.0;
+            qf[base + 1] = if (rescale_simd) 2.0 else -2.0;
+            qf[base + 2] = if (rescale_simd) 4.0 else -2.0;
+            kf[base + 0] = if (k_blk == 0) 6.0 else 0.0;
+            kf[base + 1] = if (k_blk == 1) 6.0 else 0.0;
+            kf[base + 2] = if (k_blk == 2) 6.0 else 0.0;
+            for (3..hd) |d| {
+                qf[base + d] = 0.2 * rnd.floatNorm(f32);
+                kf[base + d] = 0.2 * rnd.floatNorm(f32);
+            }
+        }
+    }
+    for (v.floats()) |*x| x.* = 0.5 * rnd.floatNorm(f32);
+    @memset(out_ref.floats(), 0);
+    @memset(out_flash.floats(), 0);
+    @memset(out_flash2.floats(), 0);
+
+    var ap: gpu.Params = .{
+        .rows = S,
+        .xs = D,
+        .ys = D,
+        .zs = D,
+        .window = D,
+        .heads = heads,
+        .dim = hd,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+    };
+    const q_blocks: usize = (S + 31) / 32;
+    try gpu.dispatch(ctx, "mk_vis_attention", &.{ q, k, v, out_ref }, &ap, S * heads * 32, 128);
+    try gpu.dispatch(ctx, "mk_vis_attention_flash64", &.{ q, k, v, out_flash }, &ap, q_blocks * heads * 128, 128);
+    try gpu.dispatch(ctx, "mk_vis_attention_flash64", &.{ q, k, v, out_flash2 }, &ap, q_blocks * heads * 128, 128);
+    try ctx.finish();
+
+    for (out_ref.floats(), out_flash.floats()) |ev, av| {
+        try std.testing.expect(std.math.isFinite(av));
+        try std.testing.expectApproxEqAbs(ev, av, 1e-3);
+    }
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(out_flash.floats()), std.mem.sliceAsBytes(out_flash2.floats()));
+}
