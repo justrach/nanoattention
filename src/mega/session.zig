@@ -33,6 +33,8 @@ pub const Request = struct {
     presence_penalty: f32 = 0,
     repetition_penalty: f32 = 1,
     seed: ?u64 = null,
+    max_thinking_tokens: u32 = 0,
+    think_end_token: u32 = 0,
 };
 
 pub const Response = struct {
@@ -130,7 +132,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -171,6 +173,8 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
         .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
+        .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
+        .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
     };
 }
 
@@ -366,45 +370,87 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     if (sampler_val) |*s| s.observe(prompt_tokens);
 
     var emitter = StreamEmitter{ .id = request.id };
-    if (draft) |d| {
-        if (request.max_tokens > 0) {
-            const first_tok = if (sampler_val) |*s|
-                try s.sample(gpa, try engine.logits(row))
-            else
-                try engine.next(row);
-            const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
-            const res = try d.decodeGreedy(engine, first_tok, generated, .{
-                .stop_on_eos = true,
-                .commit_all = true,
-                .stream = stream_hook,
-                .sampler = if (sampler_val) |*s| s else null,
-                .sampler_gpa = gpa,
-            });
-            count = res.count;
-            eos = res.eos;
-            row = res.last_row;
-            spec_batches = res.batches;
-            spec_proposed = res.proposed;
-            spec_accepted = res.accepted;
-            dispatches += res.dispatches;
+    const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
+    const use_think_cap = request.max_thinking_tokens > 0 and request.think_end_token > 0 and request.think_end_token < engine.program.meta.vocab and request.max_tokens > 0;
+
+    // Two-phase decode when `max_thinking_tokens` is set:
+    // Phase 0: decode up to `max_thinking_tokens` stopping early on `think_end_token` (or EOS).
+    //          If the budget is exhausted without emitting `think_end_token`, inject `think_end_token`.
+    // Phase 1: continue decoding the final answer for the remaining `max_tokens - count` budget.
+    const phases: usize = if (use_think_cap) 2 else 1;
+    var phase: usize = 0;
+    while (phase < phases and !eos and count < request.max_tokens) : (phase += 1) {
+        const is_think_phase = use_think_cap and phase == 0;
+        const phase_end: usize = if (is_think_phase)
+            @min(@as(usize, request.max_tokens), @as(usize, request.max_thinking_tokens))
+        else
+            request.max_tokens;
+        const stop_tok: ?u32 = if (is_think_phase) request.think_end_token else null;
+
+        if (count < phase_end) {
+            if (draft) |d| {
+                const first_tok = if (sampler_val) |*s|
+                    try s.sample(gpa, try engine.logits(row))
+                else
+                    try engine.next(row);
+                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                    .stop_on_eos = true,
+                    .commit_all = true,
+                    .stream = stream_hook,
+                    .stop_token = stop_tok,
+                    .sampler = if (sampler_val) |*s| s else null,
+                    .sampler_gpa = gpa,
+                });
+                count += res.count;
+                eos = res.eos;
+                row = res.last_row;
+                spec_batches += res.batches;
+                spec_proposed += res.proposed;
+                spec_accepted += res.accepted;
+                dispatches += res.dispatches;
+            } else {
+                while (count < phase_end) {
+                    const token = if (sampler_val) |*s|
+                        try s.sample(gpa, try engine.logits(row))
+                    else
+                        try engine.next(row);
+                    if (sampler_val) |*s| s.observeGenerated(&.{token});
+                    const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
+                    if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
+                    try engine.forward(&.{token}, 0);
+                    dispatches += engine.last.dispatches;
+                    row = 0;
+                    generated[count] = token;
+                    count += 1;
+                    if (is_eos) {
+                        eos = true;
+                        break;
+                    }
+                    if (stop_tok != null and token == stop_tok.?) break;
+                }
+            }
         }
-    } else {
-        while (count < request.max_tokens) {
-            const token = if (sampler_val) |*s|
-                try s.sample(gpa, try engine.logits(row))
-            else
-                try engine.next(row);
-            if (sampler_val) |*s| s.observeGenerated(&.{token});
-            const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
-            if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
-            try engine.forward(&.{token}, 0);
-            dispatches += engine.last.dispatches;
-            row = 0;
-            generated[count] = token;
-            count += 1;
-            if (is_eos) {
-                eos = true;
-                break;
+
+        // If Phase 0 exhausted `max_thinking_tokens` without closing `</think>`, inject `think_end_token` now.
+        if (is_think_phase and !eos and count < request.max_tokens) {
+            const closed_think = (count > 0 and generated[count - 1] == request.think_end_token);
+            if (!closed_think) {
+                const end_tok = request.think_end_token;
+                if (sampler_val) |*s| s.observeGenerated(&.{end_tok});
+                if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), end_tok, false);
+                if (draft) |d| {
+                    var cap = d.makeCapture(0, 1, 0);
+                    engine.capture = &cap;
+                    defer engine.capture = null;
+                    try engine.forward(&.{end_tok}, 0);
+                    try d.commitContext(engine.ctx, 1, true);
+                } else {
+                    try engine.forward(&.{end_tok}, 0);
+                }
+                dispatches += engine.last.dispatches;
+                row = 0;
+                generated[count] = end_tok;
+                count += 1;
             }
         }
     }

@@ -174,6 +174,8 @@ pub const DecodeOptions = struct {
     stop_on_eos: bool = true,
     commit_all: bool = false,
     stream: ?StreamHook = null,
+    /// Optional token id (e.g. `</think>`) that ends this decode phase once emitted (without setting `eos`).
+    stop_token: ?u32 = null,
     /// Optional host sampler for lossless speculative sampling (temperature/top_p/top_k/min_p/penalties).
     sampler: ?*sample_mod.Sampler = null,
     sampler_gpa: ?std.mem.Allocator = null,
@@ -1910,7 +1912,8 @@ pub const Draft = struct {
             }
             const remaining = limit - count;
             const avail_ctx = target.context -| target.position;
-            if ((opts.stop_on_eos and isEos(target, anchor)) or remaining == 1 or avail_ctx == 0) {
+            const anchor_is_stop = (opts.stop_token != null and anchor == opts.stop_token.?);
+            if ((opts.stop_on_eos and isEos(target, anchor)) or anchor_is_stop or remaining == 1 or avail_ctx == 0) {
                 try self.retirePendingPipe(target.ctx, &prev_pipe, &verify_seconds, &draft_seconds, &verify_gpu_seconds, &draft_gpu_seconds, &last_draft_ms);
                 const anchor_eos = opts.stop_on_eos and isEos(target, anchor);
                 out_tokens[count] = anchor;
@@ -1999,7 +2002,7 @@ pub const Draft = struct {
             batches += 1;
 
             const pos_before = target.position;
-            const do_pipe = (opts.sampler == null) and self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
+            const do_pipe = (opts.sampler == null) and (opts.stop_token == null) and self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
 
             if (do_pipe) {
                 const old_ctx_pos = self.ctx_pos;
@@ -2156,7 +2159,8 @@ pub const Draft = struct {
                             break;
                         }
                         smp.observeGenerated(&.{drawn});
-                        if (opts.stop_on_eos and isEos(target, drawn)) {
+                        const drawn_stop = (opts.stop_on_eos and isEos(target, drawn)) or (opts.stop_token != null and drawn == opts.stop_token.?);
+                        if (drawn_stop) {
                             acc += 1;
                             break;
                         }
@@ -2165,6 +2169,11 @@ pub const Draft = struct {
                     while (acc + 1 < verify_size) : (acc += 1) {
                         const expected = try target.next(acc);
                         if (block[1 + acc] != expected) break;
+                        const exp_stop = (opts.stop_on_eos and isEos(target, expected)) or (opts.stop_token != null and expected == opts.stop_token.?);
+                        if (exp_stop) {
+                            acc += 1;
+                            break;
+                        }
                     }
                 }
                 if (self.dcut_enabled and propose_size > 1) {
@@ -2172,26 +2181,28 @@ pub const Draft = struct {
                 }
                 accepted_total += acc;
 
-                // Emit `anchor` + matched prefix up to EOS or `limit`.
+                // Emit `anchor` + matched prefix up to EOS, `stop_token`, or `limit`.
                 out_tokens[count] = anchor;
                 count += 1;
                 if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
                 var kept: u32 = 1;
+                var stopped_on_tok = false;
                 for (0..acc) |k| {
                     const tok = block[1 + k];
                     out_tokens[count] = tok;
                     count += 1;
                     kept += 1;
                     const tok_eos = opts.stop_on_eos and isEos(target, tok);
+                    const tok_stop = tok_eos or (opts.stop_token != null and tok == opts.stop_token.?);
                     if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
-                    if (tok_eos) {
-                        eos = true;
+                    if (tok_stop) {
+                        if (tok_eos) eos = true else stopped_on_tok = true;
                         break;
                     }
                 }
                 last_row = kept - 1;
                 const bonus: u32 = if (opts.sampler) |smp| blk: {
-                    if (eos or count >= limit) break :blk try target.next(last_row);
+                    if (eos or stopped_on_tok or count >= limit) break :blk try target.next(last_row);
                     if (rejected_bonus) |rb| break :blk rb;
                     const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
                     break :blk try smp.sample(s_gpa, try target.logits(last_row));
@@ -2201,7 +2212,7 @@ pub const Draft = struct {
                 if (kept < verify_size) try target.rewind(pos_before + kept);
                 pending_commit = kept;
 
-                if (eos or count >= limit) {
+                if (eos or stopped_on_tok or count >= limit) {
                     if (opts.commit_all and pending_commit > 0) {
                         const td1 = try io.now();
                         const d0 = target.ctx.stats();
