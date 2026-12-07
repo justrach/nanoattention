@@ -6441,7 +6441,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 if (p.n == 8192) {
                     if (!self.wide_gpu and stream_q4 and al16 and rows >= 5 and rows <= 8) {
                         try gpu.dispatch(self.ctx, "mk_m1_hyper_down_gate_sk8_mma_al16", &.{ qb[0], qb[1], qb[2], self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
-                    } else if ((!self.wide_gpu or rows <= 4) and stream_q4 and al16 and p.m % 2 == 0) {
+                    } else if (stream_q4 and al16 and p.m % 2 == 0) {
                         const k: [:0]const u8 = if (rows <= 4) "mk_m1_hyper_down_gate_v4_al16" else "mk_m1_hyper_down_gate_v8_al16";
                         try gpu.dispatch(self.ctx, k, &.{ qb[0], qb[1], qb[2], self.arena }, &p, (@as(usize, p.m) / 2) * 256, 256);
                     } else if (stream_q4 and rows <= 4) {

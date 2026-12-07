@@ -400,6 +400,9 @@ pub const HistoryMatcher = struct {
         const len = toks.len;
         if (len >= 3) {
             const b4 = self.table4[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+            var best_back: usize = 0;
+            var best_len: usize = 0;
+            var best_idx: usize = 0;
             for (b4) |pos1| {
                 if (pos1 == 0) continue;
                 const idx: usize = pos1 - 1;
@@ -409,11 +412,21 @@ pub const HistoryMatcher = struct {
                 {
                     const cand_len = @min(out.len, 1 + (len - (idx + 1)));
                     if (cand_len >= min_copy) {
-                        out[0] = anchor;
-                        @memcpy(out[1..cand_len], toks[idx + 1 .. idx + cand_len]);
-                        return @intCast(cand_len);
+                        const max_back = @min(@as(usize, 32), @min(idx + 1, len + 1));
+                        var back: usize = 4;
+                        while (back < max_back and toks[idx - back] == toks[len - back]) : (back += 1) {}
+                        if (back > best_back) {
+                            best_back = back;
+                            best_len = cand_len;
+                            best_idx = idx;
+                        }
                     }
                 }
+            }
+            if (best_len >= min_copy) {
+                out[0] = anchor;
+                @memcpy(out[1..best_len], toks[best_idx + 1 .. best_idx + best_len]);
+                return @intCast(best_len);
             }
         }
         if (allow_3gram and len >= 2) {
@@ -435,6 +448,58 @@ pub const HistoryMatcher = struct {
             }
         }
         return 0;
+    }
+
+    pub fn matchLongNgram(
+        self: *const HistoryMatcher,
+        anchor: u32,
+        min_ngram: u32,
+        draft: []const u32,
+        min_agree: u32,
+        min_copy: u32,
+        out: []u32,
+    ) u32 {
+        if (out.len < min_copy or min_copy < 2 or min_ngram < 4 or draft.len < min_agree) return 0;
+        const toks = self.tokens.items;
+        const len = toks.len;
+        if (len + 1 < min_ngram) return 0;
+        const b4 = self.table4[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+        var best_back: usize = 0;
+        var best_agree: u32 = 0;
+        var best_len: usize = 0;
+        var best_idx: usize = 0;
+        for (b4) |pos1| {
+            if (pos1 == 0) continue;
+            const idx: usize = pos1 - 1;
+            if (idx + 1 < min_ngram or idx + 1 >= len) continue;
+            if (toks[idx] != anchor or toks[idx - 1] != toks[len - 1] or
+                toks[idx - 2] != toks[len - 2] or toks[idx - 3] != toks[len - 3]) continue;
+            const cand_len = @min(out.len, 1 + (len - (idx + 1)));
+            if (cand_len < min_copy) continue;
+            const max_back = @min(@as(usize, 32), @min(idx + 1, len + 1));
+            var back: usize = 4;
+            while (back < max_back and toks[idx - back] == toks[len - back]) : (back += 1) {}
+            if (back < min_ngram) continue;
+            var agree: u32 = 0;
+            while (agree < draft.len and 1 + @as(usize, agree) < cand_len and
+                toks[idx + 1 + agree] == draft[agree])
+            {
+                agree += 1;
+            }
+            if (agree < min_agree) continue;
+            const better = (back > best_back) or
+                (back == best_back and (agree > best_agree or (agree == best_agree and cand_len > best_len)));
+            if (better) {
+                best_back = back;
+                best_agree = agree;
+                best_len = cand_len;
+                best_idx = idx;
+            }
+        }
+        if (best_len == 0) return 0;
+        out[0] = anchor;
+        @memcpy(out[1..best_len], toks[best_idx + 1 .. best_idx + best_len]);
+        return @intCast(best_len);
     }
 
     pub fn matchDraftVerified(
@@ -888,7 +953,7 @@ pub const Draft = struct {
                 dcut_enabled = false;
             }
         }
-        var dcut_r_min: u32 = 1;
+        var dcut_r_min: u32 = 2;
         if (std.c.getenv("NANO_DFLASH_DCUT_RMIN")) |raw| {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t");
             if (s.len > 0) {
@@ -2263,13 +2328,33 @@ pub const Draft = struct {
                 if (copy_cooldown > 0) {
                     copy_cooldown -= 1;
                 } else if (prefetched) {
-                    // Draft-verified escalation: override a free pipelined DFlash2 draft only when
-                    // DCut selects the full draft block and history agrees across all drafted tokens.
-                    if (propose_size >= 6 and copy_cap >= 12) {
+                    // Tier 1: long exact verbatim n-gram match bypasses strict DCut horizon & 7/7 draft agreement
+                    // so echoed signatures/docstrings/boilerplate copy immediately up to copy_cap.
+                    if (copy_cap >= 10) {
+                        const copy_len = self.history.matchLongNgram(anchor, 6, block[1..propose_size], 2, 10, copy_cand[0..copy_cap]);
+                        if (copy_len >= 10) {
+                            @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
+                            verify_size = copy_len;
+                            used_copy = true;
+                            prefetched = false;
+                        }
+                    }
+                    // Tier 1b: 4-gram anchor with 3-token draft agreement up to copy_cap.
+                    if (!used_copy and copy_cap >= 10) {
+                        const copy_len = self.history.matchLongNgram(anchor, 4, block[1..propose_size], 3, 10, copy_cand[0..copy_cap]);
+                        if (copy_len >= 10) {
+                            @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
+                            verify_size = copy_len;
+                            used_copy = true;
+                            prefetched = false;
+                        }
+                    }
+                    // Tier 2: shorter 4-gram draft-verified escalation when DCut selects full block and history agrees across all drafted tokens.
+                    if (!used_copy and propose_size >= 6 and copy_cap >= 12) {
                         const dcut_horizon_ok = !self.dcut_enabled or
                             self.dcut.selectVerifyLen(conf_buf[0 .. propose_size - 1], propose_size, self.dcut_r_min) == propose_size;
                         if (dcut_horizon_ok) {
-                            const min_agree: u32 = propose_size - 1; // 7/7 for M=8
+                            const min_agree: u32 = @min(@as(u32, 7), propose_size - 1);
                             const copy_len = self.history.matchDraftVerified(anchor, block[1..propose_size], min_agree, 12, copy_cand[0..copy_cap]);
                             if (copy_len >= 12) {
                                 @memcpy(block[0..copy_len], copy_cand[0..copy_len]);
@@ -2280,7 +2365,7 @@ pub const Draft = struct {
                         }
                     }
                 } else if (copy_streak >= 1) {
-                    const min_copy: u32 = 4;
+                    const min_copy: u32 = 8;
                     if (copy_cap >= min_copy) {
                         const copy_len = self.history.matchNgram(anchor, min_copy, false, copy_cand[0..copy_cap]);
                         if (copy_len >= min_copy) {
@@ -2522,7 +2607,7 @@ pub const Draft = struct {
                 }
                 accepted_total += acc;
                 if (used_copy) {
-                    if (acc >= 5) {
+                    if (acc >= 4) {
                         copy_streak += 1;
                     } else {
                         copy_streak = 0;
@@ -2678,6 +2763,54 @@ test "dflash2 HistoryMatcher matchDraftVerified" {
     defer small_hm.deinit(testing.allocator);
     try small_hm.appendSlice(testing.allocator, &.{ 10, 20, 30, 40, 501, 502, 503, 504, 505, 10, 20, 30 });
     try testing.expectEqual(@as(u32, 0), small_hm.matchDraftVerified(40, &draft, 4, 10, &out));
+}
+
+test "dflash2 HistoryMatcher matchLongNgram" {
+    const testing = std.testing;
+    var hm = try HistoryMatcher.init(testing.allocator);
+    defer hm.deinit(testing.allocator);
+
+    // Older 8-gram [2,3,4,10,20,30,40] + anchor 50 -> [601..610]
+    // vs newer 4-gram-only [99,10,20,30,40] + anchor 50 -> [701..710], ending on 7-token suffix [2,3,4,10,20,30,40].
+    try hm.appendSlice(testing.allocator, &.{
+        1, 2, 3, 4, 10, 20, 30, 40, 50, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610,
+        88,
+        99, 10, 20, 30, 40, 50, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710,
+        1, 2, 3, 4, 10, 20, 30, 40,
+    });
+
+    var out: [16]u32 = @splat(123);
+    const draft_agree1 = [_]u32{ 601, 888, 887, 886, 885 };
+    // Rejects min_ngram=10 (max backward match is 9 tokens [1..40,50]); leaves out untouched.
+    try testing.expectEqual(@as(u32, 0), hm.matchLongNgram(50, 10, &draft_agree1, 1, 10, &out));
+    try testing.expectEqual(@as(u32, 123), out[0]);
+
+    // Accepts min_ngram=6 with min_agree=1 and picks older 9-gram match over newer 5-gram collision.
+    const expected_prefix = [_]u32{ 50, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 88, 99, 10, 20, 30 };
+    const got6 = hm.matchLongNgram(50, 6, &draft_agree1, 1, 10, &out);
+    try testing.expectEqual(@as(u32, 16), got6);
+    try testing.expectEqualSlices(u32, &expected_prefix, out[0..got6]);
+
+    // Supports min_agree=0 even when draft disagrees on draft[0].
+    const draft_disagree = [_]u32{ 999, 888, 887 };
+    try testing.expectEqual(@as(u32, 0), hm.matchLongNgram(50, 8, &draft_disagree, 1, 10, &out));
+    const got8 = hm.matchLongNgram(50, 8, &draft_disagree, 0, 10, &out);
+    try testing.expectEqual(@as(u32, 16), got8);
+
+    // Enforces min_copy gate both when out.len < min_copy and when continuation < min_copy.
+    try testing.expectEqual(@as(u32, 0), hm.matchLongNgram(50, 6, &draft_agree1, 1, 12, out[0..11]));
+    var short_hm = try HistoryMatcher.init(testing.allocator);
+    defer short_hm.deinit(testing.allocator);
+    try short_hm.appendSlice(testing.allocator, &.{
+        1, 2, 3, 4, 10, 20, 30, 40, 50, 601, 602, 603, 604, 605,
+        1, 2, 3, 4, 10, 20, 30, 40,
+    });
+    try testing.expectEqual(@as(u32, 0), short_hm.matchLongNgram(50, 6, &draft_agree1, 1, 16, &out));
+
+    // Verify matchNgram picks longest backward match over a newer shorter 4-gram collision,
+    // while breaking equal backward-match ties in favor of the newest occurrence.
+    try testing.expectEqual(@as(u32, 16), hm.matchNgram(50, 4, false, &out));
+    try testing.expectEqualSlices(u32, &expected_prefix, out[0..16]);
 }
 
 test "dflash2 DCutState calibrated ratios and M=9 boundary" {
