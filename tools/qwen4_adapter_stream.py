@@ -906,6 +906,7 @@ def main():
     parser.add_argument("--draft", type=Path)
     parser.add_argument("--no-draft", action="store_true")
     parser.add_argument("--reasoning-effort", choices=qa.EFFORTS, default=qa.DEFAULT_EFFORT)
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--max-tokens", type=int, default=8192)
@@ -959,7 +960,7 @@ def main():
         reasoning_effort=args.reasoning_effort, record=args.record,
         cartridge_cache=cartridge_cache,
     )
-    server = StreamingQwen4AdapterServer(("127.0.0.1", args.port), backend, os.environ.get("NANOATTENTION_API_KEY", "local"))
+    server = StreamingQwen4AdapterServer((args.host, args.port), backend, os.environ.get("NANOATTENTION_API_KEY", "local"))
     stopped = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *unused: stopped.set())
@@ -968,7 +969,7 @@ def main():
     print(json.dumps(dict(
         event="ready",
         streaming=True,
-        host="127.0.0.1",
+        host=args.host,
         port=server.server_port,
         model=base.MODEL_ID,
         context_length=args.context,
