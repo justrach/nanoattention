@@ -12,6 +12,7 @@ Extends `tools/qwen4_adapter.py` with live streaming and lossless multi-session 
 - Enables `TCP_NODELAY` on client sockets for zero-Nagle SSE latency over SSH tunnels.
 """
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -302,6 +303,7 @@ class CartridgeCache:
                                 path=path,
                                 size=sz,
                                 last_used=float(item.get("last_used", 0.0)),
+                                pinned=bool(item.get("pinned", False)),
                             )
                             valid_paths.add(path.name)
                             valid_paths.add(path.name + ".df2")
@@ -327,7 +329,7 @@ class CartridgeCache:
             has_draft=self.has_draft,
             dtype=self.dtype,
             entries={
-                k: dict(tokens=v["tokens"], last_used=v["last_used"], size=v["size"])
+                k: dict(tokens=v["tokens"], last_used=v["last_used"], size=v["size"], pinned=bool(v.get("pinned", False)))
                 for k, v in self.entries.items()
             },
         )
@@ -346,16 +348,18 @@ class CartridgeCache:
         k = self.key_for(tokens)
         return k, self.cache_dir / f"{k}.nkv"
 
-    def register(self, tokens, path, keep=None):
+    def register(self, tokens, path, keep=None, pinned=False):
         if not self.enabled or not self._files_valid(path):
             return
         k = self.key_for(tokens)
+        prev_pinned = bool(self.entries.get(k, {}).get("pinned", False))
         self.entries[k] = dict(
             key=k,
             tokens=list(tokens),
             path=Path(path),
             size=self._entry_bytes(path),
             last_used=time.time(),
+            pinned=bool(pinned or prev_pinned),
         )
         keep_keys = {k}
         if keep:
@@ -395,7 +399,7 @@ class CartridgeCache:
             return
         victims = sorted(
             (e for k, e in self.entries.items() if k not in keep),
-            key=lambda e: e["last_used"],
+            key=lambda e: (1 if e.get("pinned") else 0, e["last_used"]),
         )
         for v in victims:
             if total <= self.max_bytes:
@@ -517,9 +521,79 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
         sanitized["frequency_penalty"] = 0
         for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body"):
             sanitized.pop(k, None)
-        plan = super().prepare(sanitized)
-        plan["payload"] = payload
-        plan["sampling"] = self._extract_sampling(payload, plan["effort"])
+        if self.closed:
+            raise AdapterError("adapter is closed", 503)
+        messages, tools, budget, effort = qa.validate_qwen4_options(sanitized, self.maximum, self.reasoning_effort)
+        reordered = qa.reorder_tool_messages(messages)
+        rendered = copy.deepcopy(reordered)
+        splices = {}
+        for record in self.records:
+            index = record["index"]
+            if index >= len(reordered) or base.fingerprint(reordered[:index]) != record["prefix"]:
+                continue
+            current = reordered[index]
+            if base.assistant_signature(current) != record["signature"]:
+                continue
+            if "reasoning_content" in current and current["reasoning_content"] != record["reasoning"]:
+                continue
+            rendered[index] = dict(role="assistant", content=qa.SENTINEL.format(index))
+            tok_ids = record.get("token_ids")
+            if tok_ids is None:
+                tok_ids = list(self.tokenizer.encode(record["raw"], add_special_tokens=False))
+            splices[index] = (tok_ids, record["thinking_prefilled"])
+
+        text = self.tokenizer.apply_chat_template(
+            rendered, tokenize=False, tools=tools, add_generation_prompt=True, reasoning_effort=effort
+        )
+        # Splice exact generated token IDs directly around sentinels so non-canonical BPE splits
+        # under stochastic sampling (temperature > 0) never break prefix cache hits.
+        located = []
+        for index, (tok_ids, thinking_prefilled) in splices.items():
+            wrapper = qa.WRAPPER.format(qa.SENTINEL.format(index))
+            if text.count(wrapper) != 1:
+                raise AdapterError("recorded model turn did not render as expected", 500)
+            located.append((text.index(wrapper), wrapper, tok_ids, thinking_prefilled))
+        located.sort(key=lambda item: item[0])
+
+        ids = []
+        cursor = 0
+        for pos, wrapper, tok_ids, thinking_prefilled in located:
+            open_prefix = "<|im_start|>assistant\n<think>" if thinking_prefilled else "<|im_start|>assistant\n<think></think>"
+            ids.extend(self.tokenizer.encode(text[cursor:pos] + open_prefix, add_special_tokens=False))
+            ids.extend(tok_ids)
+            # Keep the trailing "\n" of wrapper for the next turn boundary (matches upstream open_prefix + raw + "\n").
+            cursor = pos + len(wrapper) - 1
+        if cursor < len(text):
+            ids.extend(self.tokenizer.encode(text[cursor:], add_special_tokens=False))
+
+        if not ids or any(type(token) is not int or not 0 <= token < self.vocab_size for token in ids):
+            raise AdapterError("invalid template token IDs", 500)
+        if len(ids) + budget > self.context:
+            raise AdapterError("prompt plus reserved committed output exceeds context")
+        hit = (
+            not self.needs_reset
+            and len(ids) >= len(self.cached_ids)
+            and ids[:len(self.cached_ids)] == self.cached_ids
+        )
+        reused = len(self.cached_ids) if hit else 0
+        suffix = ids[reused:]
+        if not suffix:
+            raise AdapterError("request has no new template suffix")
+        plan = dict(
+            payload=payload,
+            messages=messages,
+            reordered_messages=reordered,
+            tools=tools,
+            budget=budget,
+            ids=ids,
+            suffix=suffix,
+            reused=reused,
+            reset=not hit,
+            epoch=self.epoch,
+            effort=effort,
+            thinking_prefilled=(effort != "off"),
+            sampling=self._extract_sampling(payload, effort),
+        )
         plan["cache_source"] = "gpu" if not plan["reset"] else "cold"
         plan["kv_in"] = None
         plan["kv_in_key"] = None
@@ -638,7 +712,7 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
                 prefill_seconds += response["prefill_seconds"]
                 decode_seconds += response["decode_seconds"]
             if seg_kv_out is not None and cc is not None:
-                cc.register(plan["ids"][:save_plen], seg_kv_out)
+                cc.register(plan["ids"][:save_plen], seg_kv_out, pinned=True)
                 print(json.dumps(dict(
                     event="kv_cache_sys_checkpoint",
                     key=seg_key,
@@ -692,16 +766,13 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
             normalized = base.normalize_messages(
                 plan["reordered_messages"] + [message, dict(role="user", content="")]
             )[-2]
-            if (
-                response["eos"]
-                and raw.endswith(IM_END)
-                and list(self.tokenizer.encode(raw, add_special_tokens=False)) == generated
-            ):
+            if response["eos"] and raw.endswith(IM_END):
                 self.records.append(dict(
                     index=len(plan["reordered_messages"]),
                     prefix=base.fingerprint(plan["reordered_messages"]),
                     signature=base.assistant_signature(normalized),
                     raw=raw,
+                    token_ids=list(generated),
                     reasoning=parsed["reasoning_content"],
                     effort=plan["effort"],
                     thinking_prefilled=plan["thinking_prefilled"],
@@ -799,16 +870,13 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
             normalized = base.normalize_messages(
                 plan["reordered_messages"] + [message, dict(role="user", content="")]
             )[-2]
-            if (
-                response["eos"]
-                and raw.endswith(IM_END)
-                and list(self.tokenizer.encode(raw, add_special_tokens=False)) == generated
-            ):
+            if response["eos"] and raw.endswith(IM_END):
                 self.records.append(dict(
                     index=len(plan["reordered_messages"]),
                     prefix=base.fingerprint(plan["reordered_messages"]),
                     signature=base.assistant_signature(normalized),
                     raw=raw,
+                    token_ids=list(generated),
                     reasoning=parsed["reasoning_content"],
                     effort=plan["effort"],
                     thinking_prefilled=plan["thinking_prefilled"],
