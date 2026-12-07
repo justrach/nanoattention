@@ -236,7 +236,9 @@ def validate_qwen4_options(payload, maximum, default_effort=DEFAULT_EFFORT):
     forwarded["frequency_penalty"] = 0
     for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body") + THINKING_BUDGET_FIELDS:
         forwarded.pop(k, None)
-    messages, tools, budget = base.validate_options(forwarded, maximum)
+    requested_budget = forwarded.get("max_completion_tokens", forwarded.get("max_tokens"))
+    effective_cap = maximum if type(requested_budget) is not int or requested_budget <= 0 else max(maximum, requested_budget)
+    messages, tools, budget = base.validate_options(forwarded, effective_cap)
     return messages, tools, budget, effort
 
 
