@@ -3,15 +3,19 @@
 
 Supports Qwen4's chat template (`reasoning_effort` default `"low"`, `"off"`,
 `"high"`, `"xhigh"`), live token-by-token SSE streaming when `"stream": true`,
-full sampling (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
-`repetition_penalty`, `seed`) plus optional `max_thinking_tokens` / `thinking_token_budget` enforcement, native
+full OpenAI sampling (`temperature`, `top_p`, `top_k`, `min_p`,
+`presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`)
+plus optional `max_thinking_tokens` / `thinking_token_budget` enforcement,
+vLLM-style remaining-context budget clamping, FIFO request queuing, native
 `<tool_call><function=...>` and JSON fallback parsing via
 `tools/qwen4_tool_protocol.py`, text-only tool-result reordering mirroring
-`chat_template.jinja`, exact token-ID splicing for multi-turn KV/GDN/DFlash2
-prefix cache reuse (safe under `temperature > 0` non-canonical BPE splits), and
-optional LRU disk/RAM KV+GDN+DFlash2 cartridge caching (`--cache-dir`).
+`chat_template.jinja`, persistent exact token-ID splicing for multi-turn
+KV/GDN/DFlash2 prefix cache reuse (safe under `temperature > 0` non-canonical
+BPE splits), and optional LRU disk/RAM KV+GDN+DFlash2 cartridge caching
+(`--cache-dir`).
 """
 import argparse
+import collections
 import copy
 import hashlib
 import hmac
@@ -20,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import select
 import signal
 import socket
 import struct
@@ -44,6 +49,8 @@ import qwen4_tool_protocol
 MODEL_ALIASES = frozenset({"flint", "qwen4", "qwen4-35b-a3b"})
 EFFORTS = ("xhigh", "high", "low", "off")
 DEFAULT_EFFORT = "low"
+MAX_BODY = 32 * 1024 * 1024
+MAX_QUEUE = 64
 WARM_TOKENS = 64
 KEEPALIVE_SECONDS = 2
 SENTINEL = "\x00recorded-{}\x00"
@@ -151,12 +158,31 @@ THINKING_BUDGET_FIELDS = (
 )
 
 
+def extract_stop_sequences(payload):
+    """Extract and validate OpenAI `stop` sequences (string or list of up to 16 strings)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
+    raw = payload["stop"] if "stop" in payload else extra.get("stop")
+    if raw is None or raw == "" or raw == []:
+        return ()
+    if isinstance(raw, str):
+        return (raw,)
+    if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+        raise AdapterError("stop must be a string or array of strings")
+    stops = []
+    for s in raw:
+        if s and s not in stops:
+            stops.append(s)
+    if len(stops) > 16:
+        raise AdapterError("at most 16 stop sequences are supported")
+    return tuple(stops)
+
+
 def extract_sampling_options(payload, effort=None):
     """Extract caller-supplied OpenAI/Qwen4 sampling & thinking-budget options.
 
     Omitted parameters default to pure deterministic greedy (`temperature=0`,
-    `top_p=1`, `top_k=0`, `min_p=0`, `presence_penalty=0`, `repetition_penalty=1`)
-    so callers control sampling explicitly from the outside.
+    `top_p=1`, `top_k=0`, `min_p=0`, `presence_penalty=0`, `frequency_penalty=0`,
+    `repetition_penalty=1`) so callers control sampling explicitly from the outside.
     """
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
 
@@ -167,9 +193,17 @@ def extract_sampling_options(payload, effort=None):
             return extra[name]
         return None
 
-    defaults = dict(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
+    defaults = dict(
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        min_p=0.0,
+        presence_penalty=0.0,
+        frequency_penalty=0.0,
+        repetition_penalty=1.0,
+    )
     out = {}
-    for name in ("temperature", "top_p", "min_p", "presence_penalty", "repetition_penalty"):
+    for name in ("temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"):
         val = get_opt(name)
         if val is None:
             out[name] = defaults[name]
@@ -229,6 +263,31 @@ def validate_qwen4_options(payload, maximum, default_effort=DEFAULT_EFFORT):
     forwarded = dict(payload)
     forwarded["model"] = base.MODEL_ID
     forwarded.pop("reasoning_effort", None)
+    # Validate stop sequences here and strip before forwarding to upstream strict validator.
+    extract_stop_sequences(payload)
+    forwarded.pop("stop", None)
+    # OpenAI SDKs often send optional fields explicitly as null; normalize them before forwarding.
+    for nullable in (
+        "stream_options",
+        "max_tokens",
+        "max_completion_tokens",
+        "response_format",
+        "tool_choice",
+        "parallel_tool_calls",
+        "n",
+    ):
+        if nullable in forwarded and forwarded[nullable] is None:
+            forwarded.pop(nullable)
+    if isinstance(forwarded.get("messages"), list):
+        cleaned_msgs = []
+        for msg in forwarded["messages"]:
+            if isinstance(msg, dict) and "reasoning_content" in msg and msg["reasoning_content"] is None:
+                mcopy = dict(msg)
+                mcopy.pop("reasoning_content", None)
+                cleaned_msgs.append(mcopy)
+            else:
+                cleaned_msgs.append(msg)
+        forwarded["messages"] = cleaned_msgs
     # Sampling parameters are validated by extract_sampling_options and executed natively by nano session.
     forwarded["temperature"] = 0
     forwarded["top_p"] = 1
@@ -257,9 +316,10 @@ def _holdback_len(buf, tags):
 class IncrementalQwen4Splitter:
     """Splits streamed decoded text into live `reasoning_content` and `content` deltas."""
 
-    def __init__(self, tokenizer, thinking_prefilled):
+    def __init__(self, tokenizer, thinking_prefilled, stop_sequences=()):
         self.tokenizer = tokenizer
         self.thinking_prefilled = thinking_prefilled
+        self.stop_sequences = tuple(stop_sequences or ())
         self.mode = "think" if thinking_prefilled else "content"
         self.leading_checked = False
         self.pending_tokens = []
@@ -330,7 +390,7 @@ class IncrementalQwen4Splitter:
                 break
 
             else:  # self.mode == "content"
-                tags = (TOOL_OPEN, THINK_OPEN, IM_END, ENDOFTEXT)
+                tags = (TOOL_OPEN, THINK_OPEN, IM_END, ENDOFTEXT) + self.stop_sequences
                 idx = -1
                 hit = None
                 for tag in tags:
@@ -605,7 +665,7 @@ class CartridgeCache:
 class Qwen4Backend(base.Backend):
     def __init__(self, tokenizer, command, context, eos, vocab_size, maximum=4096,
                  timeout=900, worker_factory=StreamingNativeSession, reasoning_effort=DEFAULT_EFFORT,
-                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None):
+                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE):
         super().__init__(tokenizer, command, context, eos, vocab_size, maximum, timeout, worker_factory)
         if reasoning_effort not in EFFORTS:
             raise AdapterError("unsupported default reasoning_effort")
@@ -613,12 +673,105 @@ class Qwen4Backend(base.Backend):
         self.record = record
         self.warm_tokens = warm_tokens
         self.cartridge_cache = cartridge_cache
+        self.max_queue = max(1, int(max_queue))
+        self._queue_cond = threading.Condition()
+        self._waiters = collections.deque()
+        self._holder = None
+        self._load_records()
+
+    def _records_path(self):
+        cc = self.cartridge_cache
+        if cc is None or not cc.enabled:
+            return None
+        return cc.cache_dir / "records.json"
+
+    def _load_records(self):
+        path = self._records_path()
+        if path is None or not path.is_file():
+            return
+        cc = self.cartridge_cache
+        try:
+            raw = json.loads(path.read_text())
+            if raw.get("checkpoint") != cc.checkpoint_id:
+                return
+            items = raw.get("records")
+            if not isinstance(items, list):
+                return
+            loaded = []
+            for rec in items[-1024:]:
+                if (
+                    isinstance(rec, dict)
+                    and type(rec.get("index")) is int
+                    and isinstance(rec.get("prefix"), str)
+                    and isinstance(rec.get("signature"), dict)
+                    and isinstance(rec.get("raw"), str)
+                    and isinstance(rec.get("thinking_prefilled"), bool)
+                ):
+                    loaded.append(rec)
+            self.records = loaded
+        except Exception:
+            self.records = []
+
+    def _save_records(self):
+        path = self._records_path()
+        if path is None:
+            return
+        cc = self.cartridge_cache
+        try:
+            payload = dict(checkpoint=cc.checkpoint_id, records=self.records[-1024:])
+            tmp = cc.cache_dir / "records.json.tmp"
+            tmp.write_text(json.dumps(payload, separators=(",", ":")))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def acquire_turn(self, timeout=None, is_disconnected=None):
+        """Acquire exclusive backend execution slot in strict FIFO order."""
+        ticket = object()
+        wait_timeout = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait_timeout
+        with self._queue_cond:
+            if self.closed:
+                raise AdapterError("adapter is closed", 503)
+            if self._holder is not None and len(self._waiters) >= self.max_queue:
+                raise AdapterError("request queue is full", 429)
+            self._waiters.append(ticket)
+            try:
+                while self._holder is not None or self._waiters[0] is not ticket:
+                    if self.closed:
+                        raise AdapterError("adapter is closed", 503)
+                    if is_disconnected is not None and is_disconnected():
+                        raise ConnectionResetError("client disconnected while queued")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AdapterError("timed out waiting in request queue", 503)
+                    self._queue_cond.wait(timeout=min(0.5, remaining))
+                self._waiters.popleft()
+                self._holder = ticket
+                return ticket
+            except BaseException:
+                try:
+                    self._waiters.remove(ticket)
+                except ValueError:
+                    pass
+                self._queue_cond.notify_all()
+                raise
+
+    def release_turn(self, ticket):
+        with self._queue_cond:
+            if self._holder is ticket:
+                self._holder = None
+                self._queue_cond.notify_all()
 
     def close(self):
+        with self._queue_cond:
+            self.closed = True
+            self._queue_cond.notify_all()
         try:
             self._flush_live_cartridge()
         except Exception:
             pass
+        self._save_records()
         super().close()
 
     def _warm(self):
@@ -667,6 +820,7 @@ class Qwen4Backend(base.Backend):
             raise AdapterError("adapter is closed", 503)
         messages, tools, budget, effort = validate_qwen4_options(payload, self.maximum, self.reasoning_effort)
         sampling = extract_sampling_options(payload, effort)
+        stop_seqs = extract_stop_sequences(payload)
         reordered = reorder_tool_messages(messages)
         rendered = copy.deepcopy(reordered)
         splices = {}
@@ -708,8 +862,15 @@ class Qwen4Backend(base.Backend):
 
         if not ids or any(type(token) is not int or not 0 <= token < self.vocab_size for token in ids):
             raise AdapterError("invalid template token IDs", 500)
-        if len(ids) + budget > self.context:
-            raise AdapterError("prompt plus reserved committed output exceeds context")
+        remaining = self.context - len(ids)
+        if remaining <= 0:
+            raise AdapterError(
+                f"This model's maximum context length is {self.context} tokens. "
+                f"However, your messages resulted in {len(ids)} tokens (context_length_exceeded).",
+                400,
+            )
+        if budget > remaining:
+            budget = remaining
         hit = (
             not self.needs_reset
             and len(ids) >= len(self.cached_ids)
@@ -733,6 +894,7 @@ class Qwen4Backend(base.Backend):
             effort=effort,
             thinking_prefilled=(effort != "off"),
             sampling=sampling,
+            stop=stop_seqs,
             cache_source="gpu" if hit else "cold",
             kv_in=None,
             kv_in_key=None,
@@ -843,6 +1005,8 @@ class Qwen4Backend(base.Backend):
                         req["min_p"] = smp["min_p"]
                     if smp.get("presence_penalty", 0) != 0:
                         req["presence_penalty"] = smp["presence_penalty"]
+                    if smp.get("frequency_penalty", 0) != 0:
+                        req["frequency_penalty"] = smp["frequency_penalty"]
                     if smp.get("repetition_penalty", 1) != 1:
                         req["repetition_penalty"] = smp["repetition_penalty"]
                     if "seed" in smp:
@@ -900,7 +1064,20 @@ class Qwen4Backend(base.Backend):
         parsed = qwen4_tool_protocol.parse_completion(
             text, plan["tools"], stopped=response["eos"], thinking_prefilled=plan["thinking_prefilled"]
         )
-        if response["eos"] and plan["payload"].get("tool_choice") == "required" and not parsed["tool_calls"]:
+        stopped_by_seq = False
+        stop_seqs = plan.get("stop") or ()
+        if stop_seqs and parsed["content"]:
+            earliest = -1
+            for seq in stop_seqs:
+                pos = parsed["content"].find(seq)
+                if pos >= 0 and (earliest < 0 or pos < earliest):
+                    earliest = pos
+            if earliest >= 0:
+                parsed["content"] = parsed["content"][:earliest]
+                parsed["tool_calls"] = []
+                parsed["finish_reason"] = "stop"
+                stopped_by_seq = True
+        if response["eos"] and not stopped_by_seq and plan["payload"].get("tool_choice") == "required" and not parsed["tool_calls"]:
             raise AdapterError("model did not produce the required function call", 502)
         if plan["payload"].get("parallel_tool_calls") is False and len(parsed["tool_calls"]) > 1:
             raise AdapterError("model produced multiple calls when disabled", 502)
@@ -914,7 +1091,7 @@ class Qwen4Backend(base.Backend):
         normalized = base.normalize_messages(
             plan["reordered_messages"] + [message, dict(role="user", content="")]
         )[-2]
-        if response["eos"] and raw.endswith(IM_END):
+        if response["eos"] and not stopped_by_seq and raw.endswith(IM_END):
             self.records.append(dict(
                 index=len(plan["reordered_messages"]),
                 prefix=base.fingerprint(plan["reordered_messages"]),
@@ -926,10 +1103,12 @@ class Qwen4Backend(base.Backend):
                 thinking_prefilled=plan["thinking_prefilled"],
             ))
             self.records = self.records[-1024:]
+            self._save_records()
         smp = plan.get("sampling") or {}
         sampling_label = "greedy" if (
             smp.get("temperature", 0) == 0
             and smp.get("presence_penalty", 0) == 0
+            and smp.get("frequency_penalty", 0) == 0
             and smp.get("repetition_penalty", 1) == 1
         ) else "sampled"
         result = dict(
@@ -1039,7 +1218,9 @@ class Qwen4Backend(base.Backend):
                 on_event(("chunk", dict(chunk_base, choices=[dict(index=0, delta=delta, finish_reason=finish)])))
 
             emit_chunk(dict(role="assistant"))
-            splitter = IncrementalQwen4Splitter(self.tokenizer, plan["thinking_prefilled"])
+            splitter = IncrementalQwen4Splitter(
+                self.tokenizer, plan["thinking_prefilled"], stop_sequences=plan.get("stop", ())
+            )
 
             def on_delta(tok, is_eos):
                 if plan["epoch"] != self.epoch or self.closed:
@@ -1070,7 +1251,7 @@ class Qwen4Backend(base.Backend):
                 emit_chunk(dict(tool_calls=[dict(call, index=index)]))
 
             emit_chunk({}, finish=parsed["finish_reason"])
-            if plan["payload"].get("stream_options", {}).get("include_usage", False):
+            if (plan["payload"].get("stream_options") or {}).get("include_usage", False):
                 on_event(("chunk", dict(chunk_base, choices=[], usage=result["usage"])))
             on_event(("done", result))
             return result
@@ -1103,9 +1284,21 @@ class Qwen4Handler(Handler):
             return
         super().do_GET()
 
+    def _client_disconnected(self):
+        try:
+            readable, _, errored = select.select([self.connection], [], [self.connection], 0)
+            if errored:
+                return True
+            if readable:
+                data = self.connection.recv(1, socket.MSG_PEEK)
+                return data == b""
+            return False
+        except OSError:
+            return True
+
     def do_POST(self):
         backend = self.server.backend
-        acquired, started, worker = False, False, None
+        ticket, started, worker = None, False, None
         try:
             if self.path != "/v1/chat/completions":
                 raise AdapterError("unknown endpoint", 404)
@@ -1128,9 +1321,7 @@ class Qwen4Handler(Handler):
                 payload = json.loads(data, parse_constant=invalid_constant)
             except (ValueError, UnicodeError):
                 raise AdapterError("invalid JSON request")
-            if not backend.gate.acquire(blocking=False):
-                raise AdapterError("one native sequence is already running", 429)
-            acquired = True
+            ticket = backend.acquire_turn(is_disconnected=self._client_disconnected)
             plan = backend.prepare(payload)
             if not payload.get("stream", False):
                 result = backend.execute(plan)
@@ -1171,7 +1362,7 @@ class Qwen4Handler(Handler):
                     self.wfile.flush()
                     break
         except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
-            if acquired:
+            if ticket is not None:
                 backend.abort()
         except Exception as error:
             if started:
@@ -1179,20 +1370,23 @@ class Qwen4Handler(Handler):
             else:
                 status = error.status if isinstance(error, AdapterError) else 502
                 message = str(error) if isinstance(error, AdapterError) else "native inference or tool protocol failed"
-                self.json_response(status, dict(error=dict(message=message, type="invalid_request_error" if status < 500 else "server_error")))
+                err_body = dict(message=message, type="invalid_request_error" if status < 500 else "server_error")
+                if status == 400 and "context_length_exceeded" in message:
+                    err_body["code"] = "context_length_exceeded"
+                self.json_response(status, dict(error=err_body))
         finally:
             if worker is not None and worker.is_alive():
                 backend.abort()
                 worker.join(timeout=10)
-            if acquired:
-                backend.gate.release()
+            if ticket is not None:
+                backend.release_turn(ticket)
             self.close_connection = True
 
 
 class Qwen4AdapterServer(AdapterServer):
     allow_reuse_address = True
 
-    def __init__(self, address, backend, api_key, max_body=base.MAX_BODY):
+    def __init__(self, address, backend, api_key, max_body=MAX_BODY):
         self.backend, self.api_key, self.max_body = backend, api_key, max_body
         super(AdapterServer, self).__init__(address, Qwen4Handler)
 
@@ -1277,6 +1471,7 @@ def main():
         cache_dir=str(args.cache_dir) if cartridge_cache and cartridge_cache.enabled else None,
         cache_max_gb=args.cache_max_gb if cartridge_cache and cartridge_cache.enabled else 0,
         cache_entries=len(cartridge_cache.entries) if cartridge_cache and cartridge_cache.enabled else 0,
+        cached_records=len(backend.records),
     )), flush=True)
     try:
         stopped.wait()

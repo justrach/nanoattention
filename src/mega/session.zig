@@ -31,6 +31,7 @@ pub const Request = struct {
     top_k: u32 = 0,
     min_p: f32 = 0,
     presence_penalty: f32 = 0,
+    frequency_penalty: f32 = 0,
     repetition_penalty: f32 = 1,
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
@@ -132,7 +133,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -171,6 +172,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .top_k = if (object.get("top_k")) |v| try jsonU32(v) else 0,
         .min_p = if (object.get("min_p")) |v| try jsonF32(v) else 0,
         .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
+        .frequency_penalty = if (object.get("frequency_penalty")) |v| try jsonF32(v) else 0,
         .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
@@ -358,6 +360,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .top_k = request.top_k,
         .min_p = request.min_p,
         .presence_penalty = request.presence_penalty,
+        .frequency_penalty = request.frequency_penalty,
         .repetition_penalty = request.repetition_penalty,
         .seed = sample_seed,
     };

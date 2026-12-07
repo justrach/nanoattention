@@ -17,12 +17,14 @@ pub const Params = struct {
     min_p: f32 = 0,
     /// 0 = off. OpenAI-style flat subtraction from logits of tokens generated in this turn.
     presence_penalty: f32 = 0,
+    /// 0 = off. OpenAI-style count-scaled subtraction (`frequency_penalty * gen_count[id]`).
+    frequency_penalty: f32 = 0,
     /// 1 = off. Logits of seen tokens: positive divided by it, negative multiplied.
     repetition_penalty: f32 = 1,
     seed: u64 = 0,
 
     pub fn greedy(self: Params) bool {
-        return self.temperature == 0 and self.repetition_penalty == 1 and self.presence_penalty == 0;
+        return self.temperature == 0 and self.repetition_penalty == 1 and self.presence_penalty == 0 and self.frequency_penalty == 0;
     }
 
     pub fn validate(self: Params) !void {
@@ -30,6 +32,7 @@ pub const Params = struct {
         if (!(self.top_p > 0 and self.top_p <= 1)) return error.InvalidTopP;
         if (!(self.min_p >= 0 and self.min_p <= 1) or !std.math.isFinite(self.min_p)) return error.InvalidMinP;
         if (!std.math.isFinite(self.presence_penalty)) return error.InvalidPresencePenalty;
+        if (!std.math.isFinite(self.frequency_penalty)) return error.InvalidFrequencyPenalty;
         if (!(self.repetition_penalty > 0) or !std.math.isFinite(self.repetition_penalty)) return error.InvalidRepetitionPenalty;
     }
 
@@ -66,6 +69,7 @@ pub const Sampler = struct {
     rng: std.Random.DefaultPrng,
     seen: std.DynamicBitSetUnmanaged,
     gen_seen: std.DynamicBitSetUnmanaged,
+    gen_counts: []u16,
     scratch: []f32,
     candidates: std.ArrayList(Candidate) = .empty,
 
@@ -75,12 +79,16 @@ pub const Sampler = struct {
         errdefer gpa.free(scratch);
         var seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, vocab);
         errdefer seen.deinit(gpa);
-        const gen_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, vocab);
-        return .{ .params = params, .rng = .init(params.seed), .seen = seen, .gen_seen = gen_seen, .scratch = scratch };
+        var gen_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, vocab);
+        errdefer gen_seen.deinit(gpa);
+        const gen_counts = try gpa.alloc(u16, vocab);
+        @memset(gen_counts, 0);
+        return .{ .params = params, .rng = .init(params.seed), .seen = seen, .gen_seen = gen_seen, .gen_counts = gen_counts, .scratch = scratch };
     }
     pub fn deinit(self: *Sampler, gpa: Allocator) void {
         self.seen.deinit(gpa);
         self.gen_seen.deinit(gpa);
+        gpa.free(self.gen_counts);
         gpa.free(self.scratch);
         self.candidates.deinit(gpa);
     }
@@ -88,16 +96,18 @@ pub const Sampler = struct {
     pub fn observe(self: *Sampler, ids: []const u32) void {
         for (ids) |id| if (id < self.seen.bit_length) self.seen.set(id);
     }
-    /// Tokens generated in the current completion turn (updates both repetition_penalty and presence_penalty).
+    /// Tokens generated in the current completion turn (updates repetition, presence, and frequency penalties).
     pub fn observeGenerated(self: *Sampler, ids: []const u32) void {
         for (ids) |id| if (id < self.seen.bit_length) {
             self.seen.set(id);
             self.gen_seen.set(id);
+            self.gen_counts[id] +|= 1;
         };
     }
     pub fn reset(self: *Sampler) void {
         self.seen.unsetAll();
         self.gen_seen.unsetAll();
+        @memset(self.gen_counts, 0);
     }
 
     pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
@@ -112,11 +122,12 @@ pub const Sampler = struct {
                 x[id] = if (x[id] < 0) x[id] * p.repetition_penalty else x[id] / p.repetition_penalty;
             }
         }
-        if (p.presence_penalty != 0) {
+        if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
             var it = self.gen_seen.iterator(.{});
             while (it.next()) |id| {
                 if (id >= x.len) break;
-                x[id] -= p.presence_penalty;
+                if (p.presence_penalty != 0) x[id] -= p.presence_penalty;
+                if (p.frequency_penalty != 0) x[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
             }
         }
         if (p.temperature == 0) return argmax(x);
