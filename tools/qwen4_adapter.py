@@ -53,6 +53,7 @@ MAX_BODY = 32 * 1024 * 1024
 MAX_QUEUE = 64
 WARM_TOKENS = 64
 KEEPALIVE_SECONDS = 2
+SOFT_CANCEL_GRACE_SECONDS = 5.0
 SENTINEL = "\x00recorded-{}\x00"
 WRAPPER = "<|im_start|>assistant\n<think></think>{}<|im_end|>\n"
 
@@ -321,6 +322,7 @@ class IncrementalQwen4Splitter:
         self.thinking_prefilled = thinking_prefilled
         self.stop_sequences = tuple(stop_sequences or ())
         self.mode = "think" if thinking_prefilled else "content"
+        self.stopped_by_sequence = False
         self.leading_checked = False
         self.pending_tokens = []
         self.buf = ""
@@ -412,6 +414,8 @@ class IncrementalQwen4Splitter:
                         self.mode = "think"
                         self.leading_checked = True
                         continue
+                    if hit in self.stop_sequences:
+                        self.stopped_by_sequence = True
                     self.mode = "done"
                     self.buf = ""
                     break
@@ -433,7 +437,17 @@ class IncrementalQwen4Splitter:
 
 
 class StreamingNativeSession(NativeSession):
-    """NativeSession supporting incremental `{"id", "delta", "eos"}` lines before final response."""
+    """NativeSession supporting incremental `{"id", "delta", "eos"}` lines and SIGUSR1 soft-cancel."""
+
+    def cancel(self):
+        proc = self.process
+        if proc is not None and proc.poll() is None and hasattr(signal, "SIGUSR1"):
+            try:
+                os.kill(proc.pid, signal.SIGUSR1)
+                return True
+            except OSError:
+                return False
+        return False
 
     def request_stream(self, payload, on_delta=None):
         if self.process is None or self.process.poll() is not None:
@@ -763,6 +777,15 @@ class Qwen4Backend(base.Backend):
                 self._holder = None
                 self._queue_cond.notify_all()
 
+    def soft_cancel(self, plan):
+        """Request clean in-flight decode stop via SIGUSR1 without killing the worker."""
+        if plan is not None:
+            plan["cancelled"] = True
+        worker = self.worker
+        if worker is not None and hasattr(worker, "cancel"):
+            return worker.cancel()
+        return False
+
     def close(self):
         with self._queue_cond:
             self.closed = True
@@ -961,6 +984,7 @@ class Qwen4Backend(base.Backend):
 
         prefill_seconds, decode_seconds = 0.0, 0.0
         before = plan["reused"]
+        committed = list(plan["ids"][:before])
         suffix = plan["suffix"]
         response = None
         generated = []
@@ -976,10 +1000,16 @@ class Qwen4Backend(base.Backend):
 
         kv_in_path = plan.get("kv_in")
         can_stream = on_delta is not None and hasattr(self.worker, "request_stream")
+        stopped_early = False
         for seg_tokens, seg_reset, seg_decode, seg_kv_out, seg_key in segments:
+            if stopped_early:
+                break
             for start in range(0, len(seg_tokens), base.NATIVE_CHUNK):
                 if plan["epoch"] != self.epoch or self.closed:
                     raise AdapterError("request cancelled", 499)
+                if plan.get("cancelled"):
+                    stopped_early = True
+                    break
                 chunk = seg_tokens[start:start + base.NATIVE_CHUNK]
                 seg_final = start + len(chunk) == len(seg_tokens)
                 do_decode = seg_decode and seg_final
@@ -1029,10 +1059,16 @@ class Qwen4Backend(base.Backend):
                 else:
                     response = self.worker.request(req)
                 generated = self._check_native(response, req, before)
+                committed.extend(chunk)
+                committed.extend(generated)
+                plan["committed_ids"] = committed
                 before = response["cache_after"]
                 prefill_seconds += response["prefill_seconds"]
                 decode_seconds += response["decode_seconds"]
-            if seg_kv_out is not None and cc is not None:
+                if plan.get("cancelled"):
+                    stopped_early = True
+                    break
+            if not stopped_early and seg_kv_out is not None and cc is not None:
                 cc.register(plan["ids"][:save_plen], seg_kv_out, pinned=True)
                 print(json.dumps(dict(
                     event="kv_cache_sys_checkpoint",
@@ -1041,7 +1077,7 @@ class Qwen4Backend(base.Backend):
                     entries=len(cc.entries),
                 )), flush=True)
 
-        if plan.get("kv_in_key") is not None:
+        if not stopped_early and plan.get("kv_in_key") is not None:
             print(json.dumps(dict(
                 event="kv_cache_hit",
                 key=plan["kv_in_key"],
@@ -1183,7 +1219,37 @@ class Qwen4Backend(base.Backend):
                 self.worker = self.worker_factory(self.command, timeout=self.timeout).__enter__()
                 self.worker_starts += 1
                 self._warm()
-            response, generated, prefill_seconds, decode_seconds, flush_seconds = self._run_native_chunks(plan)
+            on_delta = None
+            if plan.get("stop") and hasattr(self.worker, "request_stream"):
+                splitter = IncrementalQwen4Splitter(
+                    self.tokenizer, plan["thinking_prefilled"], stop_sequences=plan["stop"]
+                )
+                stop_cancelled = [False]
+
+                def _watch_stop(tok, is_eos):
+                    if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
+                        return
+                    splitter.feed_token(tok, is_eos)
+                    if splitter.stopped_by_sequence and not stop_cancelled[0]:
+                        stop_cancelled[0] = True
+                        if hasattr(self.worker, "cancel"):
+                            self.worker.cancel()
+
+                on_delta = _watch_stop
+            response, generated, prefill_seconds, decode_seconds, flush_seconds = self._run_native_chunks(
+                plan, on_delta=on_delta
+            )
+            if plan.get("cancelled"):
+                if "committed_ids" in plan:
+                    self.cached_ids = plan["committed_ids"]
+                    self.needs_reset = False
+                print(json.dumps(dict(
+                    event="request_cancelled",
+                    generated_tokens=len(generated),
+                    cache_after=len(self.cached_ids),
+                    worker_alive=True,
+                )), flush=True)
+                return None
             if plan["epoch"] != self.epoch or self.closed:
                 raise AdapterError("request cancelled", 499)
             request_id = "chatcmpl-" + uuid.uuid4().hex
@@ -1221,16 +1287,32 @@ class Qwen4Backend(base.Backend):
             splitter = IncrementalQwen4Splitter(
                 self.tokenizer, plan["thinking_prefilled"], stop_sequences=plan.get("stop", ())
             )
+            stop_cancelled = [False]
 
             def on_delta(tok, is_eos):
-                if plan["epoch"] != self.epoch or self.closed:
+                if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
                     return
                 for field, text in splitter.feed_token(tok, is_eos):
                     emit_chunk({field: text})
+                if splitter.stopped_by_sequence and not stop_cancelled[0]:
+                    stop_cancelled[0] = True
+                    if hasattr(self.worker, "cancel"):
+                        self.worker.cancel()
 
             response, generated, prefill_seconds, decode_seconds, flush_seconds = self._run_native_chunks(
                 plan, on_delta=on_delta
             )
+            if plan.get("cancelled"):
+                if "committed_ids" in plan:
+                    self.cached_ids = plan["committed_ids"]
+                    self.needs_reset = False
+                print(json.dumps(dict(
+                    event="request_cancelled",
+                    generated_tokens=len(generated),
+                    cache_after=len(self.cached_ids),
+                    worker_alive=True,
+                )), flush=True)
+                return None
             if plan["epoch"] != self.epoch or self.closed:
                 raise AdapterError("request cancelled", 499)
 
@@ -1298,7 +1380,7 @@ class Qwen4Handler(Handler):
 
     def do_POST(self):
         backend = self.server.backend
-        ticket, started, worker = None, False, None
+        ticket, plan, started, worker = None, None, False, None
         try:
             if self.path != "/v1/chat/completions":
                 raise AdapterError("unknown endpoint", 404)
@@ -1324,8 +1406,27 @@ class Qwen4Handler(Handler):
             ticket = backend.acquire_turn(is_disconnected=self._client_disconnected)
             plan = backend.prepare(payload)
             if not payload.get("stream", False):
-                result = backend.execute(plan)
-                self.json_response(200, result)
+                result_box = queue.Queue(maxsize=1)
+
+                def run_sync():
+                    try:
+                        result_box.put((True, backend.execute(plan)))
+                    except BaseException as err:
+                        result_box.put((False, err))
+
+                worker = threading.Thread(target=run_sync, daemon=True)
+                worker.start()
+                while True:
+                    try:
+                        ok, item = result_box.get(timeout=0.5)
+                        break
+                    except queue.Empty:
+                        if self._client_disconnected():
+                            raise ConnectionResetError("client disconnected")
+                if not ok:
+                    raise item
+                if item is not None:
+                    self.json_response(200, item)
                 return
 
             self.send_response(200)
@@ -1341,13 +1442,20 @@ class Qwen4Handler(Handler):
             )
             worker.start()
 
+            last_keepalive = time.monotonic()
             while True:
                 try:
-                    kind, item = event_queue.get(timeout=KEEPALIVE_SECONDS)
+                    kind, item = event_queue.get(timeout=0.5)
                 except queue.Empty:
-                    self.wfile.write(b": native inference in progress\n\n")
-                    self.wfile.flush()
+                    if self._client_disconnected():
+                        raise ConnectionResetError("client disconnected")
+                    now = time.monotonic()
+                    if now - last_keepalive >= KEEPALIVE_SECONDS:
+                        self.wfile.write(b": native inference in progress\n\n")
+                        self.wfile.flush()
+                        last_keepalive = now
                     continue
+                last_keepalive = time.monotonic()
                 if kind == "chunk":
                     self.wfile.write(("data: " + json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n\n").encode())
                     self.wfile.flush()
@@ -1362,11 +1470,14 @@ class Qwen4Handler(Handler):
                     self.wfile.flush()
                     break
         except (BrokenPipeError, ConnectionError, TimeoutError, OSError):
-            if ticket is not None:
-                backend.abort()
+            if worker is not None and worker.is_alive() and plan is not None:
+                backend.soft_cancel(plan)
         except Exception as error:
             if started:
-                backend.abort()
+                if worker is not None and worker.is_alive() and plan is not None:
+                    backend.soft_cancel(plan)
+                else:
+                    backend.abort()
             else:
                 status = error.status if isinstance(error, AdapterError) else 502
                 message = str(error) if isinstance(error, AdapterError) else "native inference or tool protocol failed"
@@ -1376,8 +1487,12 @@ class Qwen4Handler(Handler):
                 self.json_response(status, dict(error=err_body))
         finally:
             if worker is not None and worker.is_alive():
-                backend.abort()
-                worker.join(timeout=10)
+                if plan is not None and not plan.get("cancelled"):
+                    backend.soft_cancel(plan)
+                worker.join(timeout=SOFT_CANCEL_GRACE_SECONDS)
+                if worker.is_alive():
+                    backend.abort()
+                    worker.join(timeout=10)
             if ticket is not None:
                 backend.release_turn(ticket)
             self.close_connection = True

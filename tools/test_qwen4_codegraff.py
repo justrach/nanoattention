@@ -473,6 +473,86 @@ class Qwen4AdapterTests(unittest.TestCase):
         th2.join(timeout=3)
         self.assertEqual(order, ["first", "second"])
 
+    def test_soft_cancel_and_stop_early_cancel_keep_worker_alive(self):
+        class StreamingCancelWorker(FakeQwen4Worker):
+            def __init__(self, command, timeout=0):
+                super().__init__(command, timeout)
+                self.cancel_calls = 0
+
+            def cancel(self):
+                self.cancel_calls += 1
+                return True
+
+            def request_stream(self, payload, on_delta=None):
+                self.requests.append(payload)
+                full_reply = type(self).replies.pop(0)
+                before = 0 if payload["reset"] else self.position
+                emitted = []
+                cancelled = False
+                for tok in full_reply:
+                    if self.cancel_calls > 0:
+                        cancelled = True
+                        break
+                    emitted.append(tok)
+                    if on_delta is not None:
+                        on_delta(tok, tok == 3)
+                self.position = before + len(payload["tokens"]) + len(emitted)
+                return dict(
+                    id=payload["id"],
+                    tokens=emitted,
+                    eos=bool(emitted and emitted[-1] == 3),
+                    cancelled=cancelled,
+                    cache_before=before,
+                    cache_after=self.position,
+                    prefill_tokens=len(payload["tokens"]),
+                    decode_forward_tokens=len(emitted),
+                    reused_prefix_tokens=before,
+                    prefill_seconds=0.05,
+                    decode_seconds=0.05,
+                    kv_allocated_bytes=1024,
+                    kv_valid_bytes=512,
+                    kv_storage="fp32",
+                )
+
+        tok = Qwen4CharTokenizer()
+        # 1) Non-streaming stop sequence triggers worker.cancel() early without restarting worker.
+        FakeQwen4Worker.instances = []
+        long_tail = tok.encode("hello END" + "x" * 200) + [3]
+        StreamingCancelWorker.replies = [long_tail, tok.encode("abcdef") + [3]]
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [3], 1 << 20, 256, 10,
+            worker_factory=StreamingCancelWorker, reasoning_effort="off", warm_tokens=0,
+        )
+        res = backend.complete({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["END"],
+        })
+        w = FakeQwen4Worker.instances[0]
+        self.assertEqual(res["choices"][0]["message"]["content"], "hello ")
+        self.assertEqual(res["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(w.cancel_calls, 1)
+        self.assertEqual(backend.worker_starts, 1)
+        self.assertLess(len(backend.cached_ids), len(tok.encode(tok.apply_chat_template([{"role": "user", "content": "hi"}], False, True, [], "off"))) + 20)
+
+        # 2) Client soft_cancel stops mid-stream and keeps the exact same worker alive.
+        w.cancel_calls = 0
+        plan = backend.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "hi2"}]})
+        seen_chunks = []
+
+        def on_ev(ev):
+            seen_chunks.append(ev)
+            if len(seen_chunks) == 3:
+                backend.soft_cancel(plan)
+
+        out = backend.execute_stream(plan, on_ev)
+        self.assertIsNone(out)
+        self.assertEqual(w.cancel_calls, 1)
+        self.assertIs(backend.worker, w)
+        self.assertEqual(backend.worker_starts, 1)
+        self.assertEqual(backend.failures, 0)
+        self.assertFalse(backend.needs_reset)
+
 
 if __name__ == "__main__":
     unittest.main()

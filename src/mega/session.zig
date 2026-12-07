@@ -12,6 +12,24 @@ const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
 
+/// Soft-cancellation flag set by SIGUSR1 so an adapter can stop an in-flight decode
+/// (client abort or stop-sequence match) without killing the session process or losing
+/// loaded weights / GPU pipelines.
+var cancel_requested = std.atomic.Value(bool).init(false);
+
+fn onCancel(_: std.posix.SIG) callconv(.c) void {
+    cancel_requested.store(true, .seq_cst);
+}
+
+fn catchCancel() void {
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onCancel },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(.USR1, &act, null);
+}
+
 pub const max_line_bytes = 64 * 1024 * 1024;
 
 pub const Request = struct {
@@ -42,6 +60,7 @@ pub const Response = struct {
     id: u32,
     tokens: []const u32,
     eos: bool,
+    cancelled: bool = false,
     cache_before: u32,
     cache_after: u32,
     prefill_tokens: usize,
@@ -220,6 +239,7 @@ pub fn expandImagePlaceholders(a: Allocator, tokens: []const u32, counts: []cons
 }
 
 fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+    cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -342,8 +362,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var spec_accepted: usize = 0;
     const StreamEmitter = struct {
         id: u32,
+        emit_deltas: bool,
         fn onToken(ctx: *anyopaque, tok: u32, is_eos: bool) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.emit_deltas) return;
             var buf: [96]u8 = undefined;
             const out_line = try std.fmt.bufPrint(&buf, "{{\"id\":{d},\"delta\":{d},\"eos\":{s}}}\n", .{
                 self.id,
@@ -351,6 +373,9 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 if (is_eos) "true" else "false",
             });
             try io.out(out_line);
+        }
+        fn shouldStop(_: *anyopaque) bool {
+            return cancel_requested.load(.seq_cst);
         }
     };
     const sample_seed: u64 = request.seed orelse (@as(u64, @bitCast(try io.now())) ^ (@as(u64, request.id) *% 0x9e3779b97f4a7c15));
@@ -372,9 +397,14 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     defer if (sampler_val) |*s| s.deinit(gpa);
     if (sampler_val) |*s| s.observe(prompt_tokens);
 
-    var emitter = StreamEmitter{ .id = request.id };
-    const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
+    var emitter = StreamEmitter{ .id = request.id, .emit_deltas = request.stream };
+    const stream_hook: dflash2.StreamHook = .{
+        .ctx = @ptrCast(&emitter),
+        .on_token = StreamEmitter.onToken,
+        .should_stop = StreamEmitter.shouldStop,
+    };
     const use_think_cap = request.max_thinking_tokens > 0 and request.think_end_token > 0 and request.think_end_token < engine.program.meta.vocab and request.max_tokens > 0;
+    var cancelled = cancel_requested.load(.seq_cst);
 
     // Two-phase decode when `max_thinking_tokens` is set:
     // Phase 0: decode up to `max_thinking_tokens` stopping early on `think_end_token` (or EOS).
@@ -382,7 +412,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     // Phase 1: continue decoding the final answer for the remaining `max_tokens - count` budget.
     const phases: usize = if (use_think_cap) 2 else 1;
     var phase: usize = 0;
-    while (phase < phases and !eos and count < request.max_tokens) : (phase += 1) {
+    while (phase < phases and !eos and !cancelled and count < request.max_tokens) : (phase += 1) {
         const is_think_phase = use_think_cap and phase == 0;
         const phase_end: usize = if (is_think_phase)
             @min(@as(usize, request.max_tokens), @as(usize, request.max_thinking_tokens))
@@ -406,6 +436,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 });
                 count += res.count;
                 eos = res.eos;
+                if (res.interrupted) cancelled = true;
                 row = res.last_row;
                 spec_batches += res.batches;
                 spec_proposed += res.proposed;
@@ -413,6 +444,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 dispatches += res.dispatches;
             } else {
                 while (count < phase_end) {
+                    if (cancel_requested.load(.seq_cst)) {
+                        cancelled = true;
+                        break;
+                    }
                     const token = if (sampler_val) |*s|
                         try s.sample(gpa, try engine.logits(row))
                     else
@@ -433,9 +468,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 }
             }
         }
+        if (!cancelled and cancel_requested.load(.seq_cst)) cancelled = true;
 
         // If Phase 0 exhausted `max_thinking_tokens` without closing `</think>`, inject `think_end_token` now.
-        if (is_think_phase and !eos and count < request.max_tokens) {
+        if (is_think_phase and !eos and !cancelled and count < request.max_tokens) {
             const closed_think = (count > 0 and generated[count - 1] == request.think_end_token);
             if (!closed_think) {
                 const end_tok = request.think_end_token;
@@ -475,6 +511,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .id = request.id,
         .tokens = generated[0..count],
         .eos = eos,
+        .cancelled = cancelled,
         .cache_before = preflight.cache_before,
         .cache_after = engine.position,
         .prefill_tokens = prompt_tokens.len,
@@ -514,13 +551,17 @@ pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draf
 }
 
 fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+    catchCancel();
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
     var chunk: [65536]u8 = undefined;
     while (true) {
         const n = read(0, &chunk, chunk.len);
-        if (n < 0) return error.InputFailed;
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.InputFailed;
+        }
         if (n == 0) {
             if (line_buf.items.len > 0) {
                 try handle(engine, gpa, line_buf.items, draft, vision);
