@@ -27,7 +27,13 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+for _cand in (
+    Path(__file__).resolve().parent,
+    Path(__file__).resolve().parents[2] / "source-m1/tools",
+    Path(__file__).resolve().parents[2] / "source/tools",
+):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
 
 import codegraff_adapter as base
 from codegraff_adapter import AdapterError, AdapterServer
@@ -447,8 +453,73 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
             return 0
         return sys_end
 
+    @staticmethod
+    def _extract_sampling(payload, effort):
+        extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
+        def get_opt(name):
+            if name in payload and payload[name] is not None:
+                return payload[name]
+            if name in extra and extra[name] is not None:
+                return extra[name]
+            return None
+
+        # Qwen4 recommended defaults: Thinking vs Non-thinking mode
+        if effort == "off":
+            defaults = dict(temperature=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0)
+        else:
+            defaults = dict(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
+
+        out = {}
+        for name in ("temperature", "top_p", "min_p", "presence_penalty", "repetition_penalty"):
+            val = get_opt(name)
+            if val is None:
+                out[name] = defaults[name]
+            else:
+                if type(val) not in (int, float) or not math.isfinite(val):
+                    raise AdapterError(f"invalid {name}")
+                out[name] = float(val)
+        tk = get_opt("top_k")
+        if tk is None:
+            out["top_k"] = defaults["top_k"]
+        else:
+            if type(tk) is not int or tk < 0:
+                raise AdapterError("invalid top_k")
+            out["top_k"] = tk
+        sd = get_opt("seed")
+        if sd is not None:
+            if type(sd) is not int or sd < 0:
+                raise AdapterError("invalid seed")
+            out["seed"] = sd
+
+        if out["temperature"] < 0:
+            raise AdapterError("temperature must be >= 0")
+        if not (0 < out["top_p"] <= 1.0):
+            raise AdapterError("top_p must be in (0, 1]")
+        if not (0 <= out["min_p"] <= 1.0):
+            raise AdapterError("min_p must be in [0, 1]")
+        if out["repetition_penalty"] <= 0:
+            raise AdapterError("repetition_penalty must be > 0")
+        return out
+
     def prepare(self, payload):
-        plan = super().prepare(payload)
+        if not isinstance(payload, dict):
+            raise AdapterError("request body must be a JSON object")
+        sanitized = dict(payload)
+        req_model = payload.get("model")
+        if req_model in ("qwen4-35b-a3b-nonthinking", "qwen4-nonthinking"):
+            sanitized["model"] = "qwen4-35b-a3b"
+            if sanitized.get("reasoning_effort") is None:
+                sanitized["reasoning_effort"] = "off"
+        # Neutralize sampling fields before upstream greedy-only validator runs
+        sanitized["temperature"] = 0
+        sanitized["top_p"] = 1
+        sanitized["presence_penalty"] = 0
+        sanitized["frequency_penalty"] = 0
+        for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body"):
+            sanitized.pop(k, None)
+        plan = super().prepare(sanitized)
+        plan["payload"] = payload
+        plan["sampling"] = self._extract_sampling(payload, plan["effort"])
         plan["cache_source"] = "gpu" if not plan["reset"] else "cold"
         plan["kv_in"] = None
         plan["kv_in_key"] = None
@@ -549,6 +620,8 @@ class StreamingQwen4Backend(qa.Qwen4Backend):
                     return_logits=False,
                     stream=do_decode and plan["budget"] > 0 and on_delta is not None,
                 )
+                if do_decode and plan["budget"] > 0 and plan.get("sampling"):
+                    req.update(plan["sampling"])
                 if kv_in_path is not None:
                     req["kv_in"] = kv_in_path
                     req["reset"] = False

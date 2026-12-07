@@ -7,6 +7,7 @@ const exec = @import("exec.zig");
 const inkling_plan = @import("inkling_plan.zig");
 const loader = @import("loader.zig");
 const io = @import("io.zig");
+const sample_mod = @import("sample.zig");
 const weights = @import("weights");
 const metal = weights.metal;
 
@@ -173,6 +174,9 @@ pub const DecodeOptions = struct {
     stop_on_eos: bool = true,
     commit_all: bool = false,
     stream: ?StreamHook = null,
+    /// Optional host sampler for lossless speculative sampling (temperature/top_p/top_k/min_p/penalties).
+    sampler: ?*sample_mod.Sampler = null,
+    sampler_gpa: ?std.mem.Allocator = null,
 };
 
 pub const DecodeResult = struct {
@@ -1995,7 +1999,7 @@ pub const Draft = struct {
             batches += 1;
 
             const pos_before = target.position;
-            const do_pipe = self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
+            const do_pipe = (opts.sampler == null) and self.canPipeline() and target.tap == null and (propose_size > 1) and (verify_size >= 2) and (remaining >= verify_size + 2) and (avail_ctx >= verify_size + max_block);
 
             if (do_pipe) {
                 const old_ctx_pos = self.ctx_pos;
@@ -2141,9 +2145,27 @@ pub const Draft = struct {
                 verify_seconds += verify_dt;
 
                 var acc: u32 = 0;
-                while (acc + 1 < verify_size) : (acc += 1) {
-                    const expected = try target.next(acc);
-                    if (block[1 + acc] != expected) break;
+                var rejected_bonus: ?u32 = null;
+                if (opts.sampler) |smp| {
+                    const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
+                    smp.observeGenerated(&.{anchor});
+                    while (acc + 1 < verify_size) : (acc += 1) {
+                        const drawn = try smp.sample(s_gpa, try target.logits(acc));
+                        if (block[1 + acc] != drawn) {
+                            rejected_bonus = drawn;
+                            break;
+                        }
+                        smp.observeGenerated(&.{drawn});
+                        if (opts.stop_on_eos and isEos(target, drawn)) {
+                            acc += 1;
+                            break;
+                        }
+                    }
+                } else {
+                    while (acc + 1 < verify_size) : (acc += 1) {
+                        const expected = try target.next(acc);
+                        if (block[1 + acc] != expected) break;
+                    }
                 }
                 if (self.dcut_enabled and propose_size > 1) {
                     self.dcut.observe(last_draft_ms, verify_size, verify_dt * 1000.0, conf_buf[0 .. propose_size - 1], acc, propose_size);
@@ -2168,7 +2190,12 @@ pub const Draft = struct {
                     }
                 }
                 last_row = kept - 1;
-                const bonus = try target.next(last_row);
+                const bonus: u32 = if (opts.sampler) |smp| blk: {
+                    if (eos or count >= limit) break :blk try target.next(last_row);
+                    if (rejected_bonus) |rb| break :blk rb;
+                    const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
+                    break :blk try smp.sample(s_gpa, try target.logits(last_row));
+                } else try target.next(last_row);
                 next_token = bonus;
 
                 if (kept < verify_size) try target.rewind(pos_before + kept);

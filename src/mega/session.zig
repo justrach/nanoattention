@@ -7,6 +7,7 @@ const dflash2 = @import("dflash2.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
+const sample_mod = @import("sample.zig");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -25,6 +26,13 @@ pub const Request = struct {
     kv_in: ?[]const u8 = null,
     kv_out: ?[]const u8 = null,
     kv_dtype: ?[]const u8 = null,
+    temperature: f32 = 0,
+    top_p: f32 = 1,
+    top_k: u32 = 0,
+    min_p: f32 = 0,
+    presence_penalty: f32 = 0,
+    repetition_penalty: f32 = 1,
+    seed: ?u64 = null,
 };
 
 pub const Response = struct {
@@ -93,6 +101,19 @@ fn jsonString(value: std.json.Value) ![]const u8 {
         else => error.InvalidRequestString,
     };
 }
+fn jsonF32(value: std.json.Value) !f32 {
+    return switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| @floatCast(f),
+        else => error.InvalidRequestNumber,
+    };
+}
+fn jsonU64(value: std.json.Value) !u64 {
+    return switch (value) {
+        .integer => |n| std.math.cast(u64, n) orelse error.InvalidRequestInteger,
+        else => error.InvalidRequestInteger,
+    };
+}
 
 /// Rejects coercions, duplicate and unknown fields, and missing tokens.
 pub fn parse(a: Allocator, line: []const u8) !Request {
@@ -109,7 +130,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "seed" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -143,6 +164,13 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .kv_in = if (object.get("kv_in")) |v| try jsonString(v) else null,
         .kv_out = if (object.get("kv_out")) |v| try jsonString(v) else null,
         .kv_dtype = if (object.get("kv_dtype")) |v| try jsonString(v) else null,
+        .temperature = if (object.get("temperature")) |v| try jsonF32(v) else 0,
+        .top_p = if (object.get("top_p")) |v| try jsonF32(v) else 1,
+        .top_k = if (object.get("top_k")) |v| try jsonU32(v) else 0,
+        .min_p = if (object.get("min_p")) |v| try jsonF32(v) else 0,
+        .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
+        .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
+        .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
     };
 }
 
@@ -319,12 +347,39 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
             try io.out(out_line);
         }
     };
+    const sample_seed: u64 = request.seed orelse (@as(u64, @bitCast(try io.now())) ^ (@as(u64, request.id) *% 0x9e3779b97f4a7c15));
+    const sample_params: sample_mod.Params = .{
+        .temperature = request.temperature,
+        .top_p = request.top_p,
+        .top_k = request.top_k,
+        .min_p = request.min_p,
+        .presence_penalty = request.presence_penalty,
+        .repetition_penalty = request.repetition_penalty,
+        .seed = sample_seed,
+    };
+    try sample_params.validate();
+    var sampler_val: ?sample_mod.Sampler = if (!sample_params.greedy() and request.max_tokens > 0)
+        try sample_mod.Sampler.init(gpa, sample_params, engine.program.meta.vocab)
+    else
+        null;
+    defer if (sampler_val) |*s| s.deinit(gpa);
+    if (sampler_val) |*s| s.observe(prompt_tokens);
+
     var emitter = StreamEmitter{ .id = request.id };
     if (draft) |d| {
         if (request.max_tokens > 0) {
-            const first_tok = try engine.next(row);
+            const first_tok = if (sampler_val) |*s|
+                try s.sample(gpa, try engine.logits(row))
+            else
+                try engine.next(row);
             const stream_hook: ?dflash2.StreamHook = if (request.stream) .{ .ctx = @ptrCast(&emitter), .on_token = StreamEmitter.onToken } else null;
-            const res = try d.decodeGreedy(engine, first_tok, generated, .{ .stop_on_eos = true, .commit_all = true, .stream = stream_hook });
+            const res = try d.decodeGreedy(engine, first_tok, generated, .{
+                .stop_on_eos = true,
+                .commit_all = true,
+                .stream = stream_hook,
+                .sampler = if (sampler_val) |*s| s else null,
+                .sampler_gpa = gpa,
+            });
             count = res.count;
             eos = res.eos;
             row = res.last_row;
@@ -335,7 +390,11 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         }
     } else {
         while (count < request.max_tokens) {
-            const token = try engine.next(row);
+            const token = if (sampler_val) |*s|
+                try s.sample(gpa, try engine.logits(row))
+            else
+                try engine.next(row);
+            if (sampler_val) |*s| s.observeGenerated(&.{token});
             const is_eos = std.mem.indexOfScalar(u32, engine.program.meta.eos, token) != null;
             if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), token, is_eos);
             try engine.forward(&.{token}, 0);
