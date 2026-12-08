@@ -511,13 +511,19 @@ class CartridgeCache:
     def _index_path(self):
         return self.cache_dir / "index.json"
 
-    def _files_valid(self, path):
+    def _files_valid(self, path, entry=None):
         p = Path(path)
-        if not p.is_file():
-            return False
-        if self.has_draft and not Path(str(p) + ".df2").is_file():
-            return False
-        return True
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        if on_disk:
+            if entry is not None and entry.get("pending"):
+                entry["pending"] = False
+                entry["size"] = self._entry_bytes(p)
+            return True
+        if entry is not None and entry.get("pending"):
+            # Async background writer in `nano session` holds this cartridge in RAM for instant
+            # read-back until `rename(tmp, final)` completes on disk.
+            return True
+        return False
 
     def _entry_bytes(self, path):
         total = 0
@@ -609,24 +615,30 @@ class CartridgeCache:
             return False
         k = self.key_for(tokens)
         e = self.entries.get(k)
-        return e is not None and e["tokens"] == tokens and self._files_valid(e["path"])
+        return e is not None and e["tokens"] == tokens and self._files_valid(e["path"], e)
 
     def path_for(self, tokens):
         k = self.key_for(tokens)
         return k, self.cache_dir / f"{k}.nkv"
 
-    def register(self, tokens, path, keep=None, pinned=False):
-        if not self.enabled or not self._files_valid(path):
+    def register(self, tokens, path, keep=None, pinned=False, size_hint=0, pending=False):
+        if not self.enabled:
+            return
+        p = Path(path)
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        if not on_disk and not pending:
             return
         k = self.key_for(tokens)
         prev_pinned = bool(self.entries.get(k, {}).get("pinned", False))
+        sz = self._entry_bytes(p) if on_disk else max(0, int(size_hint))
         self.entries[k] = dict(
             key=k,
             tokens=list(tokens),
-            path=Path(path),
-            size=self._entry_bytes(path),
+            path=p,
+            size=sz,
             last_used=time.time(),
             pinned=bool(pinned or prev_pinned),
+            pending=(not on_disk and bool(pending)),
         )
         keep_keys = {k}
         if keep:
@@ -651,7 +663,7 @@ class CartridgeCache:
             if n <= best_len or n >= len(ids):
                 continue
             if ids[:n] == e["tokens"]:
-                if self._files_valid(e["path"]):
+                if self._files_valid(e["path"], e):
                     best = e
                     best_len = n
                 else:
@@ -665,7 +677,7 @@ class CartridgeCache:
         if total <= self.max_bytes:
             return
         victims = sorted(
-            (e for k, e in self.entries.items() if k not in keep),
+            (e for k, e in self.entries.items() if k not in keep and not e.get("pending")),
             key=lambda e: (1 if e.get("pinned") else 0, e["last_used"]),
         )
         for v in victims:
@@ -679,7 +691,8 @@ class CartridgeCache:
 class Qwen4Backend(base.Backend):
     def __init__(self, tokenizer, command, context, eos, vocab_size, maximum=4096,
                  timeout=900, worker_factory=StreamingNativeSession, reasoning_effort=DEFAULT_EFFORT,
-                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE):
+                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE,
+                 checkpoint_interval=8192):
         super().__init__(tokenizer, command, context, eos, vocab_size, maximum, timeout, worker_factory)
         if reasoning_effort not in EFFORTS:
             raise AdapterError("unsupported default reasoning_effort")
@@ -687,6 +700,8 @@ class Qwen4Backend(base.Backend):
         self.record = record
         self.warm_tokens = warm_tokens
         self.cartridge_cache = cartridge_cache
+        self.checkpoint_interval = max(0, int(checkpoint_interval))
+        self.last_checkpoint_tokens = 0
         self.max_queue = max(1, int(max_queue))
         self._queue_cond = threading.Condition()
         self._waiters = collections.deque()
@@ -792,7 +807,7 @@ class Qwen4Backend(base.Backend):
             self.closed = True
             self._queue_cond.notify_all()
         try:
-            self._flush_live_cartridge()
+            self._flush_live_cartridge(async_save=False)
         except Exception:
             pass
         self._save_records()
@@ -947,7 +962,7 @@ class Qwen4Backend(base.Backend):
                 plan["save_prefix_len"] = self._find_system_prefix_len(plan)
         return plan
 
-    def _flush_live_cartridge(self, keep_key=None):
+    def _flush_live_cartridge(self, keep_key=None, async_save=True, event_name="kv_cache_flush"):
         cc = self.cartridge_cache
         if cc is None or not cc.enabled or self.worker is None or self.needs_reset:
             return 0.0
@@ -964,20 +979,52 @@ class Qwen4Backend(base.Backend):
             return_logits=False,
             kv_out=str(path),
             kv_dtype=cc.dtype,
+            kv_async=bool(async_save),
         )
         resp = self.worker.request(req)
         if not isinstance(resp, dict) or resp.get("cache_after") != len(self.cached_ids):
             raise AdapterError("native cartridge flush failed", 502)
-        cc.register(self.cached_ids, path, keep={keep_key} if keep_key else None)
+        cc.register(
+            self.cached_ids,
+            path,
+            keep={keep_key} if keep_key else None,
+            size_hint=int(resp.get("kv_out_bytes") or 0),
+            pending=bool(async_save),
+        )
+        self.last_checkpoint_tokens = len(self.cached_ids)
         dt = time.perf_counter() - t0
         print(json.dumps(dict(
-            event="kv_cache_flush",
+            event=event_name,
             key=key,
             tokens=len(self.cached_ids),
             seconds=round(dt, 4),
+            async_write=bool(async_save),
             entries=len(cc.entries),
         )), flush=True)
         return dt
+
+    def _maybe_periodic_checkpoint(self):
+        cc = self.cartridge_cache
+        if (
+            cc is None
+            or not cc.enabled
+            or self.checkpoint_interval <= 0
+            or self.worker is None
+            or self.needs_reset
+            or self.closed
+        ):
+            return
+        if len(self.cached_ids) < max(cc.min_tokens, self.checkpoint_interval):
+            return
+        if len(self.cached_ids) - self.last_checkpoint_tokens < self.checkpoint_interval:
+            return
+        if cc.has_exact(self.cached_ids):
+            self.last_checkpoint_tokens = len(self.cached_ids)
+            return
+        try:
+            self._flush_live_cartridge(async_save=True, event_name="kv_cache_periodic_checkpoint")
+        except Exception:
+            pass
 
     def _run_native_chunks(self, plan, on_delta=None):
         cc = self.cartridge_cache
@@ -1001,6 +1048,8 @@ class Qwen4Backend(base.Backend):
         else:
             segments.append((suffix, plan["reset"], True, None, None))
 
+        if plan.get("reset") or plan.get("kv_in_key") is not None:
+            self.last_checkpoint_tokens = before
         kv_in_path = plan.get("kv_in")
         can_stream = on_delta is not None and hasattr(self.worker, "request_stream")
         stopped_early = False
@@ -1054,9 +1103,25 @@ class Qwen4Backend(base.Backend):
                     req["kv_in"] = kv_in_path
                     req["reset"] = False
                     kv_in_path = None
+                chunk_periodic_kv = None
                 if seg_final and seg_kv_out is not None:
                     req["kv_out"] = seg_kv_out
                     req["kv_dtype"] = cc.dtype
+                    req["kv_async"] = True
+                elif (
+                    not do_decode
+                    and cc is not None
+                    and cc.enabled
+                    and self.checkpoint_interval > 0
+                    and (len(committed) + len(chunk)) - self.last_checkpoint_tokens >= self.checkpoint_interval
+                ):
+                    ckpt_tokens = committed + chunk
+                    if len(ckpt_tokens) >= cc.min_tokens and not cc.has_exact(ckpt_tokens):
+                        ck_key, ck_path = cc.path_for(ckpt_tokens)
+                        req["kv_out"] = str(ck_path)
+                        req["kv_dtype"] = cc.dtype
+                        req["kv_async"] = True
+                        chunk_periodic_kv = (ck_key, ck_path, ckpt_tokens)
                 if req.get("stream"):
                     response = self.worker.request_stream(req, on_delta=on_delta)
                 else:
@@ -1068,11 +1133,33 @@ class Qwen4Backend(base.Backend):
                 before = response["cache_after"]
                 prefill_seconds += response["prefill_seconds"]
                 decode_seconds += response["decode_seconds"]
+                if chunk_periodic_kv is not None and not plan.get("cancelled"):
+                    ck_key, ck_path, ck_toks = chunk_periodic_kv
+                    cc.register(
+                        ck_toks,
+                        ck_path,
+                        size_hint=int(response.get("kv_out_bytes") or 0),
+                        pending=True,
+                    )
+                    self.last_checkpoint_tokens = len(ck_toks)
+                    print(json.dumps(dict(
+                        event="kv_cache_prefill_checkpoint",
+                        key=ck_key,
+                        tokens=len(ck_toks),
+                        entries=len(cc.entries),
+                    )), flush=True)
                 if plan.get("cancelled"):
                     stopped_early = True
                     break
             if not stopped_early and seg_kv_out is not None and cc is not None:
-                cc.register(plan["ids"][:save_plen], seg_kv_out, pinned=True)
+                cc.register(
+                    plan["ids"][:save_plen],
+                    seg_kv_out,
+                    pinned=True,
+                    size_hint=int(response.get("kv_out_bytes") or 0),
+                    pending=True,
+                )
+                self.last_checkpoint_tokens = save_plen
                 print(json.dumps(dict(
                     event="kv_cache_sys_checkpoint",
                     key=seg_key,
@@ -1265,6 +1352,7 @@ class Qwen4Backend(base.Backend):
             result, _ = self._finalize_turn(
                 plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
             )
+            self._maybe_periodic_checkpoint()
             return result
         except BaseException:
             self.failures += 1
@@ -1345,6 +1433,7 @@ class Qwen4Backend(base.Backend):
             if (plan["payload"].get("stream_options") or {}).get("include_usage", False):
                 on_event(("chunk", dict(chunk_base, choices=[], usage=result["usage"])))
             on_event(("done", result))
+            self._maybe_periodic_checkpoint()
             return result
         except BaseException as error:
             self.failures += 1
@@ -1532,6 +1621,7 @@ def main():
     parser.add_argument("--cache-dir", type=Path, default=None, help="directory for LRU multi-session KV/GDN/DFlash2 cartridges")
     parser.add_argument("--cache-max-gb", type=float, default=12.0, help="max disk budget (GiB) for cached cartridges")
     parser.add_argument("--cache-min-tokens", type=int, default=256, help="minimum prompt tokens to save a cartridge")
+    parser.add_argument("--cache-checkpoint-tokens", type=int, default=8192, help="periodic /fork checkpoint interval in tokens (0 to disable)")
     args = parser.parse_args()
     if args.draft is not None and args.no_draft:
         parser.error("--draft and --no-draft are mutually exclusive")
@@ -1576,6 +1666,7 @@ def main():
         tokenizer, command, args.context, eos, vocab_size, args.max_tokens, args.timeout,
         reasoning_effort=args.reasoning_effort, record=args.record,
         cartridge_cache=cartridge_cache,
+        checkpoint_interval=args.cache_checkpoint_tokens,
     )
     server = Qwen4AdapterServer((args.host, args.port), backend, os.environ.get("NANOATTENTION_API_KEY", "local"))
     stopped = threading.Event()
