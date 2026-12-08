@@ -13189,7 +13189,7 @@ inline void mk_group_bucket4_tasks_tg(
     threadgroup uint *tg_eid, threadgroup uint *tg_pair,
     threadgroup atomic_uint *counts, threadgroup atomic_uint *cursors,
     threadgroup uint *e_base, threadgroup uint *sorted_pairs, threadgroup uint *s_tot,
-    device uint *group_buf, uint lid, uint simd, uint lane) {
+    device uint *group_buf, uint lid, uint simd, uint lane, bool m1_bucket4 = false, bool b28_dspark = false) {
     atomic_store_explicit(&counts[lid], 0u, memory_order_relaxed);
     atomic_store_explicit(&cursors[lid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -13221,6 +13221,78 @@ inline void mk_group_bucket4_tasks_tg(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (b28_dspark) {
+        // 2-bucket layout: b1 (cnt==1 -> QMV at offset 32, stride 6) + unified b2..8 (cnt>=2 -> dspark at offset 800, stride 10).
+        // Avoids splitting 5..8-token experts across 2 tasks (no duplicate weight reads) and eliminates 4 indirect dispatches/layer.
+        const uint full8 = cnt >> 3u;
+        const uint rem8 = cnt & 7u;
+        const uint n_b1 = (rem8 == 1u) ? 1u : 0u;
+        const uint n_b28 = full8 + ((rem8 >= 2u) ? 1u : 0u);
+        const uint add2 = n_b1 | (n_b28 << 16u);
+        uint off2 = simd_prefix_exclusive_sum(add2);
+        if (lane == 31u) s_tot[simd] = off2 + add2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint grp2 = 0u, tot2 = 0u;
+        #pragma unroll
+        for (uint sg = 0u; sg < 8u; ++sg) {
+            if (sg < simd) grp2 += s_tot[sg];
+            tot2 += s_tot[sg];
+        }
+        off2 += grp2;
+        if (lid < 2u) {
+            const uint b_tot = (tot2 >> (lid * 16u)) & 0xffffu;
+            const uint kind_tgs = b4_regmma_tgs & 0x7fffffffu;
+            group_buf[lid * 3u + 0u] = (lid == 0u) ? gu_ntiles : ((kind_tgs != 0u) ? kind_tgs : ((gu_ntiles + 3u) >> 2u));
+            group_buf[lid * 3u + 1u] = b_tot;
+            group_buf[lid * 3u + 2u] = 1u;
+            group_buf[12u + lid * 3u + 0u] = (lid == 0u) ? dn_ntiles : ((dn_ntiles + 7u) >> 3u);
+            group_buf[12u + lid * 3u + 1u] = b_tot;
+            group_buf[12u + lid * 3u + 2u] = 1u;
+            group_buf[24u + lid] = b_tot;
+        }
+        if (lid < num_experts && full8 != 0u && rem8 != 0u) {
+            for (uint a = 1u; a < cnt; ++a) {
+                const uint key = sorted_pairs[e_off + a];
+                uint b = a;
+                while (b > 0u && sorted_pairs[e_off + b - 1u] > key) {
+                    sorted_pairs[e_off + b] = sorted_pairs[e_off + b - 1u];
+                    --b;
+                }
+                sorted_pairs[e_off + b] = key;
+            }
+        }
+        if (n_b28 != 0u) {
+            const uint b28_off = (off2 >> 16u) & 0xffffu;
+            for (uint t = 0u; t < full8; ++t) {
+                const ulong dst = 800ul + ulong(b28_off + t) * 10ul;
+                const uint p0 = e_off + t * 8u;
+                group_buf[dst + 0ul] = lid;
+                group_buf[dst + 1ul] = 8u;
+                #pragma unroll
+                for (uint m = 0u; m < 8u; ++m) group_buf[dst + 2ul + m] = sorted_pairs[p0 + m];
+            }
+            if (rem8 >= 2u) {
+                const ulong dst = 800ul + ulong(b28_off + full8) * 10ul;
+                const uint p0 = e_off + full8 * 8u;
+                group_buf[dst + 0ul] = lid;
+                group_buf[dst + 1ul] = rem8;
+                #pragma unroll
+                for (uint m = 0u; m < 8u; ++m) group_buf[dst + 2ul + m] = (m < rem8) ? sorted_pairs[p0 + m] : 0u;
+            }
+        }
+        if (n_b1 != 0u) {
+            const uint b1_off = off2 & 0xffffu;
+            const ulong dst = 32ul + ulong(b1_off) * 6ul;
+            const uint p0 = e_off + full8 * 8u;
+            group_buf[dst + 0ul] = lid;
+            group_buf[dst + 1ul] = 1u;
+            group_buf[dst + 2ul] = sorted_pairs[p0];
+            group_buf[dst + 3ul] = 0u;
+            group_buf[dst + 4ul] = 0u;
+            group_buf[dst + 5ul] = 0u;
+        }
+        return;
+    }
     const uint full4 = cnt >> 2u;
     const uint rem = cnt & 3u;
     const uint add4 = ((rem == 1u) ? 1u : 0u)
@@ -13241,7 +13313,7 @@ inline void mk_group_bucket4_tasks_tg(
         const uint b_tot = (tot4 >> (lid * 8u)) & 0xffu;
         const bool hi_gu = (b4_regmma_tgs & 0x80000000u) != 0u;
         const uint kind_tgs = b4_regmma_tgs & 0x7fffffffu;
-        group_buf[lid * 3u + 0u] = (lid == 0u) ? gu_ntiles : (hi_gu ? kind_tgs : ((gu_ntiles + 3u) >> 2u));
+        group_buf[lid * 3u + 0u] = (lid == 0u) ? gu_ntiles : (hi_gu ? kind_tgs : ((m1_bucket4 && kind_tgs != 0u) ? kind_tgs : ((gu_ntiles + 3u) >> 2u)));
         group_buf[lid * 3u + 1u] = b_tot;
         group_buf[lid * 3u + 2u] = 1u;
         group_buf[12u + lid * 3u + 0u] = (lid == 0u) ? dn_ntiles : ((dn_ntiles + 7u) >> 3u);
@@ -13357,7 +13429,7 @@ kernel void mk_qwen4_sh_scalar_route_tasks_b4(
     }
     const uint n_pairs = min(p.rows * p.m, 128u);
     mk_group_bucket4_tasks_tg(n_pairs, p.n, p.pad_r, p.taps, p.kind, tg_eid, tg_pair,
-                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane);
+                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane, (p.flags & 0x200u) != 0u, (p.flags & 0x400u) != 0u);
 }
 
 kernel void mk_route_topk_softmax_tasks_b4(
@@ -13387,7 +13459,7 @@ kernel void mk_route_topk_softmax_tasks_b4(
     }
     const uint n_pairs = min(p.rows * p.m, 128u);
     mk_group_bucket4_tasks_tg(n_pairs, p.n, p.pad_r, p.taps, p.kind, tg_eid, tg_pair,
-                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane);
+                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane, (p.flags & 0x200u) != 0u, (p.flags & 0x400u) != 0u);
 }
 
 kernel void mk_mlx_moe_group_routes_tasks_b4(
@@ -13411,7 +13483,7 @@ kernel void mk_mlx_moe_group_routes_tasks_b4(
         tg_pair[lid] = (r << 8u) | slot;
     }
     mk_group_bucket4_tasks_tg(n_pairs, p.dim, p.pad_r, p.taps, p.kind, tg_eid, tg_pair,
-                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane);
+                              counts, cursors, e_base, sorted_pairs, s_tot, group_buf, lid, simd, lane, (p.flags & 0x200u) != 0u, (p.flags & 0x400u) != 0u);
 }
 
 // Wide bucket-4 indirect MoE task builder for short prefill (rows <= 96, n_pairs <= 1024, E <= 256).
@@ -13511,7 +13583,7 @@ kernel void mk_mlx_moe_group_routes_tasks_b4_wide(
         const uint b_tot = (lid == 0u) ? t0 : ((lid == 1u) ? t1 : ((lid == 2u) ? t2 : t3));
         const bool hi_gu = (p.kind & 0x80000000u) != 0u;
         const uint kind_tgs = p.kind & 0x7fffffffu;
-        group_buf[lid * 3u + 0u] = (lid == 0u) ? p.pad_r : (hi_gu ? kind_tgs : ((p.pad_r + 3u) >> 2u));
+        group_buf[lid * 3u + 0u] = (lid == 0u) ? p.pad_r : (hi_gu ? kind_tgs : ((((p.flags & 0x200u) != 0u) && kind_tgs != 0u) ? kind_tgs : ((p.pad_r + 3u) >> 2u)));
         group_buf[lid * 3u + 1u] = b_tot;
         group_buf[lid * 3u + 2u] = 1u;
         group_buf[12u + lid * 3u + 0u] = p.taps;
@@ -17208,4 +17280,167 @@ kernel void mk_mlx_moe_down_q4_prefill_sorted64_f16f32(
             }
         }
     }
+}
+
+// Fast QSA stripe merge + fused sigmoid gate for S <= 32 (inspired by incoai/splash, Apache-2.0):
+// 64 threads/head (2 simdgroups, 1 float4/thread across D=256). Both simdgroups compute per-stripe
+// max, exp(m_s - M), and total in parallel across lane < S using simd_max/simd_sum, then broadcast
+// weights via simd_shuffle instead of 32 serial scalar exp() calls per head.
+// Grid: rows * p.heads * 64, group 64. Buffers: 0=arena, 1=partials. Requires p.dim == 256, S <= 32.
+kernel void mk_qsa_attn_merge_fast(device float *arena [[buffer(0)]], device const float *partials [[buffer(1)]],
+                                   constant MK &p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                   uint lid [[thread_position_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = tgid / p.heads;
+    const uint h = tgid % p.heads;
+    if (r >= p.rows) return;
+    const uint row = p.row0 + r;
+    const uint S = p.taps;
+    const device float *base = partials + ulong(r * p.heads + h) * S * 258u;
+
+    const bool valid = (lane < S);
+    const float l_lane = valid ? base[lane * 258u + 257u] : 0.0f;
+    const bool active = valid && (l_lane > 0.0f);
+    const float m_lane = active ? base[lane * 258u + 256u] : -INFINITY;
+    const float M = simd_max(m_lane);
+    const float f_lane = active ? metal::precise::exp(m_lane - M) : 0.0f;
+    const float total = simd_sum(l_lane * f_lane);
+    const float inv_t = 1.0f / total;
+
+    float4 acc = float4(0.0f);
+    const uint d4 = lid * 4u;
+    for (uint s = 0u; s < S; ++s) {
+        const float f = simd_shuffle(f_lane, ushort(s));
+        if (f == 0.0f) continue;
+        const device float *sp = base + s * 258u;
+        acc += float4(*reinterpret_cast<const device packed_float4 *>(sp + d4)) * f;
+    }
+
+    const device float4 *gp4 = reinterpret_cast<const device float4 *>(arena + p.x + ulong(row) * p.xs + ulong(h) * 512u + 256u);
+    device float4 *op4 = reinterpret_cast<device float4 *>(arena + p.y + ulong(row) * p.ys + ulong(h) * 256u);
+    const float4 g = gp4[lid];
+    const float4 sig = float4(mk_sigmoid(g.x), mk_sigmoid(g.y), mk_sigmoid(g.z), mk_sigmoid(g.w));
+    op4[lid] = (acc * inv_t) * sig;
+}
+
+// 512-thread 1-barrier specialization of mk_hyper_combine_rmsnorm_vec for p.n == 2048 (n4 == 512).
+// Each thread owns one float4; all 16 simdgroups reduce partial[0..15] locally after a single barrier,
+// eliminating the second threadgroup_barrier and the 4x serial loop (inspired by incoai/splash, Apache-2.0).
+// Grid: p.rows * p.heads * 512, group 512. Buffers: 0=norm_w, 1=arena.
+kernel void mk_hyper_combine_rmsnorm_vec_512(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+                                             constant MK &p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                             uint lid [[thread_position_in_threadgroup]],
+                                             uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[16];
+    const uint r = tgid / p.heads;
+    const uint s = tgid % p.heads;
+    if (r >= p.rows) return;
+    const uint row = p.row0 + r;
+    const float inj = arena[p.y + ulong(row) * p.ys + s];
+    device const float4 *bp = reinterpret_cast<const device float4 *>(arena + p.x + ulong(row) * p.xs);
+    device float4 *sp = reinterpret_cast<device float4 *>(arena + p.z + ulong(row) * p.zs + ulong(s) * 2048u);
+    device float4 *yp = reinterpret_cast<device float4 *>(arena + p.every + ulong(row) * p.pad_k + ulong(s) * 2048u);
+
+    const float4 v0 = sp[lid] + bp[lid] * inj;
+    sp[lid] = v0;
+    const float acc = simd_sum(dot(v0, v0));
+    if (lane == 0u) partial[simd] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = simd_sum(lane < 16u ? partial[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(tot / 2048.0f + p.eps);
+    float4 v = v0 * inv;
+    if (p.flags & MK_ROUND_BF16) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    if (p.flags & MK_HAS_WEIGHT) {
+        v *= mk_load4(w, p.w, p.dtype, ulong(s) * 2048u + ulong(lid) * 4u);
+    }
+    if (p.flags & MK_ROUND_OUT) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    yp[lid] = v;
+}
+
+// 512-thread 1-barrier specialization of mk_qwen4_shared_combine_rmsnorm_vec for p.n == 2048.
+// Grid: p.rows * p.heads * 512, group 512. Buffers: 0=norm_w, 1=arena.
+kernel void mk_qwen4_shared_combine_rmsnorm_vec_512(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+                                                    constant MKX &mx [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                                    uint lid [[thread_position_in_threadgroup]],
+                                                    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constant MK &p = mx.p;
+    threadgroup float partial[16];
+    const uint r = tgid / p.heads;
+    const uint s = tgid % p.heads;
+    if (r >= p.rows) return;
+    const uint row = p.row0 + r;
+    const float sh_g = mk_sigmoid(arena[mx.mat[1].y + ulong(row) * mx.mat[1].ys]);
+    const float inj = arena[p.y + ulong(row) * p.ys + s];
+    device const float4 *op = reinterpret_cast<const device float4 *>(arena + p.x + ulong(row) * p.xs);
+    device const float4 *shp = reinterpret_cast<const device float4 *>(arena + mx.mat[0].y + ulong(row) * mx.mat[0].ys);
+    device float4 *sp = reinterpret_cast<device float4 *>(arena + p.z + ulong(row) * p.zs + ulong(s) * 2048u);
+    device float4 *yp = reinterpret_cast<device float4 *>(arena + p.every + ulong(row) * p.pad_k + ulong(s) * 2048u);
+
+    const float4 br = op[lid] + shp[lid] * sh_g;
+    const float4 v0 = sp[lid] + br * inj;
+    sp[lid] = v0;
+    const float acc = simd_sum(dot(v0, v0));
+    if (lane == 0u) partial[simd] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = simd_sum(lane < 16u ? partial[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(tot / 2048.0f + p.eps);
+    float4 v = v0 * inv;
+    if (p.flags & MK_ROUND_BF16) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    if (p.flags & MK_HAS_WEIGHT) {
+        v *= mk_load4(w, p.w, p.dtype, ulong(s) * 2048u + ulong(lid) * 4u);
+    }
+    if (p.flags & MK_ROUND_OUT) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    yp[lid] = v;
+}
+
+// 512-thread 1-barrier specialization of mk_qwen4_moe_reduce_shared_combine_norm for p.n == 2048.
+// Grid: p.rows * p.heads * 512, group 512. Buffers: 0=norm_w, 1=arena, 2=moe_down_tmp.
+kernel void mk_qwen4_moe_reduce_shared_combine_norm_512(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+                                                        device const float *moe_down_tmp [[buffer(2)]],
+                                                        constant MKX &mx [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                                        uint lid [[thread_position_in_threadgroup]],
+                                                        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constant MK &p = mx.p;
+    threadgroup float partial[16];
+    const uint r = tgid / p.heads;
+    const uint s = tgid % p.heads;
+    if (r >= p.rows) return;
+    const uint row = p.row0 + r;
+    const float sh_g = mk_sigmoid(arena[mx.mat[1].y + ulong(row) * mx.mat[1].ys]);
+    const float inj = arena[p.y + ulong(row) * p.ys + s];
+    device const float4 *shp = reinterpret_cast<const device float4 *>(arena + mx.mat[0].y + ulong(row) * mx.mat[0].ys);
+    device float4 *sp = reinterpret_cast<device float4 *>(arena + p.z + ulong(row) * p.zs + ulong(s) * 2048u);
+    device float4 *yp = reinterpret_cast<device float4 *>(arena + p.every + ulong(row) * p.pad_k + ulong(s) * 2048u);
+
+    float4 routed = float4(0.0f);
+    for (uint slot = 0u; slot < p.taps; ++slot) {
+        routed += reinterpret_cast<const device float4 *>(moe_down_tmp + (ulong(r) * p.taps + slot) * 2048u)[lid];
+    }
+    const float4 br = routed + shp[lid] * sh_g;
+    const float4 v0 = sp[lid] + br * inj;
+    sp[lid] = v0;
+    const float acc = simd_sum(dot(v0, v0));
+    if (lane == 0u) partial[simd] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = simd_sum(lane < 16u ? partial[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(tot / 2048.0f + p.eps);
+    float4 v = v0 * inv;
+    if (p.flags & MK_ROUND_BF16) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    if (p.flags & MK_HAS_WEIGHT) {
+        v *= mk_load4(w, p.w, p.dtype, ulong(s) * 2048u + ulong(lid) * 4u);
+    }
+    if (p.flags & MK_ROUND_OUT) {
+        for (uint j = 0; j < 4u; ++j) v[j] = mk_bf16(v[j]);
+    }
+    yp[lid] = v;
 }
