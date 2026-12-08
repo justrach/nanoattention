@@ -40,7 +40,7 @@ python3 tools/qwen4_adapter.py \
 |---|---:|---:|---:|
 | 2K / 4K / 8K Prefill (raw, 100% FP32) | 173.6 / 169.5 / — tok/s | **700.0 / 676.5 / 661.0 tok/s** | **4.0x** |
 | Raw `M=1` Decode (`64` / `2K` / `4K` / `32K`) | 35.2 / 34.1 / — / — tok/s | **79.1 / 73.4 / 71.9 / 70.7 tok/s** (`543` disp/tok) | **2.2x–2.3x** |
-| DFlash2 6-Workload Geomean (`v8`, `2,560/2,560` exact) | OOM on 64 GiB | **102.0 tok/s** (`Pi-3` gm **94.2**, `coding_2k` **140.6**, `lru_python` **121.0**, `pi_edit` **113.4**, `pi_agent_repo` **87.4**, `pi_game` **84.3**, `prose` **79.4**) | **3.0x–4.1x vs stock raw** |
+| DFlash2 6-Workload Geomean (`v8`, `2,560/2,560` exact) | OOM on 64 GiB | **104.7 tok/s** (`Pi-3` gm **96.6**, `coding_2k` **144.5**, `lru_python` **123.4**, `pi_edit` **116.0**, `pi_agent_repo` **89.5**, `pi_game` **86.9**, `prose` **81.9**) | **3.1x–4.2x vs stock raw** |
 | DFlash2 Verbatim Code Copy (`T=0.0` / `T=1.0`, 3-gram bypass) | OOM on 64 GiB | **176.4 / 136.4 tok/s** | **4x–5x vs stock raw** |
 | Multi-Session Cartridge Swap (`2,186` tok = 180 MiB) | Unsupported | **42.7 ms** reload (`0.00e+00` bit-exact, async background save) | **~75x vs cold prefill** |
 
@@ -55,8 +55,8 @@ python3 tools/qwen4_adapter.py \
 | Wave 21 Cartridge Reload (1,800 tok) | Unsupported | **29.8 ms** (`0.0` bit-exact) | — |
 
 - Determinism (`DET_64`, `DET_2048`, `DET_4096`): **`0.00e+00`**.
-- `M=2/4/6/8` vs `M=1` FP32 verify logit `max_abs`: **`2.8e-5`–`4.6e-5`** (`mean_abs = 3e-6`–`5e-6`, `cos = 1.0000000`, `argmax_eq = True`) on both M1-tuned and non-M1/Ultra paths.
-- Non-M1 GPUs (M2/M3/M4/M5, including Ultra) automatically bypass M1-only low-TG kernels (`Engine.m1_tuned`) while keeping all universal wins (fused router+shared-gate, full weights-as-operand-A `dspark` verify MMA down to `rows>=2` across `in_proj`/`o_proj`/`lm_head`/`hyper_down_gate`/`hyper_up_mix`/shared GLU/unified 4-way split-K routed MoE `b2..b8`, shared-expert `down_proj`, pure-FP32 BF16 router/indexer/draft `dspark`, `dspark` Q4_0 DFlash2 draft body, 98K active-vocab draft `lm_head` with auto-widening, 3-gram context-copy, per-request speculation give-up guard, bit-exact 512/1024-thread QSA top-k, parallel 64-thread QSA stripe merge, 512-thread 1-barrier HC combine+RMSNorm, native half-MMA GQA-8 draft attention, dual-regime context-bucketed adaptive DFlash2 depth, and async KV cartridge writer).
+- `M=2/4/6/8` vs `M=1` FP32 verify logit `max_abs`: **`2.3e-5`–`2.9e-5`** (`mean_abs = 3e-6`–`4e-6`, `cos = 1.0000000`, `argmax_eq = True`); `feed=2..16` vs `feed=1` `max_abs`: **`2.3e-5`–`6.7e-5`** (`feed=12` repeat `0.00e+00`) on both `NANO_M1_TUNED=1` and `NANO_M1_TUNED=0` paths.
+- Non-M1 GPUs (M2/M3/M4/M5, including Ultra) automatically bypass M1-only low-TG kernels (`Engine.m1_tuned`) while keeping all universal wins (fused router+shared-gate, full weights-as-operand-A `dspark` verify MMA down to `rows>=2` across `in_proj`/`o_proj`/`lm_head`/`hyper_down_gate`/`hyper_up_mix`/shared GLU/unified 4-way split-K routed MoE `b2..b8`, shared-expert `down_proj`, pure-FP32 BF16 router/indexer/draft `dspark`, `dspark` Q4_0 DFlash2 draft body, 98K active-vocab draft `lm_head` with auto-widening, 3-gram context-copy, per-request speculation give-up guard, bit-exact 512/1024-thread QSA top-k, parallel 64-thread QSA stripe merge, 512-thread 1-barrier HC combine+RMSNorm, 8-SIMD parallel-V GDN verify tape, prefetched-scale/bias `dspark` (`NT=3` multi-Q4, 2-SIMD `NT=4` MoE down), native half-MMA GQA-8 draft attention, dual-regime context-bucketed adaptive DFlash2 depth, and async KV cartridge writer).
 - Prefill precision vs clean FP32 reference (`coding_0_512+16`): **`mean_KL = 0.0160`** (`80x` lower than stock FP16 prefill `1.2726`).
 
 See [M1_MAX_APPLE7_ENGINEERING_LOG.md](M1_MAX_APPLE7_ENGINEERING_LOG.md) for the full wave-by-wave engineering log, measurement methodology, dead ends, and pitfalls.
