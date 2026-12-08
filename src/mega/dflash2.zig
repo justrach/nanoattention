@@ -3060,9 +3060,10 @@ test "dflash2 DCutState calibrated ratios and M=9 boundary" {
 
     var dc: DCutState = .{};
     // High cumulative survival across all 16 tokens prefers full block 16 (even across the M=9 jump).
+    // context_pos=0 uses the <4K bucket; with uninitialized buckets this is the default verify_ms table.
     const high_confs: [15]f32 = @splat(0.99);
-    try testing.expectEqual(@as(u32, 16), dc.selectVerifyLen(&high_confs, 16, 1));
+    try testing.expectEqual(@as(u32, 16), dc.selectVerifyLen(&high_confs, 16, 1, 0));
     // Moderate tail confidence (~0.80 per step after index 7) stops at M=8 instead of crossing into M=9..16.
     const edge_confs = [_]f32{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80 };
-    try testing.expect(dc.selectVerifyLen(&edge_confs, 16, 1) <= 8);
+    try testing.expect(dc.selectVerifyLen(&edge_confs, 16, 1, 0) <= 8);
 }
