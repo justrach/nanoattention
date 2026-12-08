@@ -158,6 +158,8 @@ pub const flag_bias16: u32 = 32;
 pub const flag_fixed_taps: u32 = 128;
 /// Verify MMA kernels: row0 + 8 fits in state capacity (and input is FP32), so 8-row hardware simdgroup_load(A) is in-bounds.
 pub const flag_rows8_pad: u32 = 256;
+pub const flag_m1_bucket4: u32 = 512;
+pub const flag_moe_b28_dspark: u32 = 1024;
 
 comptime {
     if (@sizeOf(ExpertParams) != 96) @compileError("ExpertParams must match MKExpert in inkling_ops.metal");
