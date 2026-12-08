@@ -3688,6 +3688,11 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b_dspark(
         const ulong wb_off = ulong(8u * g + fn) * 4ul;
         const uint2 wg = AL16 ? *reinterpret_cast<const device uint2 *>(wg_row + wb_off) : m1_ld_u2_pu4(wg_row + wb_off);
         const uint2 wu = AL16 ? *reinterpret_cast<const device uint2 *>(wu_row + wb_off) : m1_ld_u2_pu4(wu_row + wb_off);
+        const ulong g_sb = ulong(g) * 2ul;
+        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
+        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
+        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
+        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
 
         const uint xo = 64u * g + 8u * fm;
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + xo);
@@ -3720,11 +3725,6 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b_dspark(
         sum1 += simd_shuffle_xor(sum1, ushort(4));
         sum1 += simd_shuffle_xor(sum1, ushort(16));
 
-        const ulong g_sb = ulong(g) * 2ul;
-        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
-        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
-        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
-        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
         ga0 = fma(gbi, sum0, fma(gsc, Pg.thread_elements()[0], ga0));
         ga1 = fma(gbi, sum1, fma(gsc, Pg.thread_elements()[1], ga1));
         ua0 = fma(ubi, sum0, fma(usc, Pu.thread_elements()[0], ua0));
@@ -3813,6 +3813,11 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b28_dspark_t(
         const ulong wb_off = ulong(8u * g + fn) * 4ul;
         const uint2 wg = AL16 ? *reinterpret_cast<const device uint2 *>(wg_row + wb_off) : m1_ld_u2_pu4(wg_row + wb_off);
         const uint2 wu = AL16 ? *reinterpret_cast<const device uint2 *>(wu_row + wb_off) : m1_ld_u2_pu4(wu_row + wb_off);
+        const ulong g_sb = ulong(g) * 2ul;
+        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
+        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
+        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
+        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
 
         const uint xo = 64u * g + 8u * fm;
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + xo);
@@ -3845,11 +3850,6 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b28_dspark_t(
         sum1 += simd_shuffle_xor(sum1, ushort(4));
         sum1 += simd_shuffle_xor(sum1, ushort(16));
 
-        const ulong g_sb = ulong(g) * 2ul;
-        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
-        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
-        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
-        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
         ga0 = fma(gbi, sum0, fma(gsc, Pg.thread_elements()[0], ga0));
         ga1 = fma(gbi, sum1, fma(gsc, Pg.thread_elements()[1], ga1));
         ua0 = fma(ubi, sum0, fma(usc, Pu.thread_elements()[0], ua0));
@@ -3926,6 +3926,11 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b28_sk4_dspark_t(
         const ulong wb_off = ulong(8u * g + fn) * 4ul;
         const uint2 wg = AL16 ? *reinterpret_cast<const device uint2 *>(wg_row + wb_off) : m1_ld_u2_pu4(wg_row + wb_off);
         const uint2 wu = AL16 ? *reinterpret_cast<const device uint2 *>(wu_row + wb_off) : m1_ld_u2_pu4(wu_row + wb_off);
+        const ulong g_sb = ulong(g) * 2ul;
+        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
+        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
+        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
+        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
 
         const uint xo = 64u * g + 8u * fm;
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + xo);
@@ -3958,11 +3963,6 @@ kernel void mk_m1_mlx_moe_gate_up_q4_b28_sk4_dspark_t(
         sum1 += simd_shuffle_xor(sum1, ushort(4));
         sum1 += simd_shuffle_xor(sum1, ushort(16));
 
-        const ulong g_sb = ulong(g) * 2ul;
-        const float gsc = AL16 ? m1_ld_bf16_al2(gs + eg_s + g_sb) : m1_ld_pbf16(gs + eg_s + g_sb);
-        const float gbi = AL16 ? m1_ld_bf16_al2(gb + eg_b + g_sb) : m1_ld_pbf16(gb + eg_b + g_sb);
-        const float usc = AL16 ? m1_ld_bf16_al2(us + eu_s + g_sb) : m1_ld_pbf16(us + eu_s + g_sb);
-        const float ubi = AL16 ? m1_ld_bf16_al2(ub + eu_b + g_sb) : m1_ld_pbf16(ub + eu_b + g_sb);
         ga0 = fma(gbi, sum0, fma(gsc, Pg.thread_elements()[0], ga0));
         ga1 = fma(gbi, sum1, fma(gsc, Pg.thread_elements()[1], ga1));
         ua0 = fma(ubi, sum0, fma(usc, Pu.thread_elements()[0], ua0));
@@ -4140,10 +4140,11 @@ kernel void mk_m1_mlx_moe_down_q4_b28_dspark_t(
 
     const uint fm = ((lane >> 4u) << 2u) + ((lane >> 1u) & 3u);
     const uint fn = (((lane >> 3u) & 1u) << 2u) + ((lane & 1u) << 1u);
-    const uint col0 = (tgid.x * 4u + simd) * 16u;
+    const uint col0 = (tgid.x * 2u + simd) * 32u;
     if (col0 >= p.m) return;
-    const uint nrow0 = min(col0 + fm, p.m - 1u);
-    const uint nrow1 = min(col0 + 8u + fm, p.m - 1u);
+    uint nrow[4];
+    #pragma unroll
+    for (uint t = 0u; t < 4u; ++t) nrow[t] = min(col0 + 8u * t + fm, p.m - 1u);
 
     const uint r0_i = min(fn, cnt - 1u);
     const uint r1_i = min(fn + 1u, cnt - 1u);
@@ -4156,20 +4157,26 @@ kernel void mk_m1_mlx_moe_down_q4_b28_dspark_t(
     const ulong sb_off = ulong(eid) * ulong(p.m) * 16ul;
     const ulong s_base = p.s + sb_off;
     const ulong b_base = p.b + sb_off;
-    const device uchar *w_row0 = dw + w_base + ulong(nrow0) * 256ul;
-    const device uchar *w_row1 = dw + w_base + ulong(nrow1) * 256ul;
 
     const device float *x0 = arena + p.x + ulong(p.row0 + rl0) * p.xs + ulong(sl0) * 512ul;
     const device float *x1 = arena + p.x + ulong(p.row0 + rl1) * p.xs + ulong(sl1) * 512ul;
 
-    float acc0[2] = { 0.0f, 0.0f };
-    float acc1[2] = { 0.0f, 0.0f };
+    float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (uint g = 0u; g < 8u; ++g) {
-        simdgroup_float8x8 P0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_float8x8 P1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 P[4];
+        uint2 w[4];
+        float sc[4], bi[4];
         const ulong wb_off = ulong(8u * g + fn) * 4ul;
-        const uint2 w0 = AL16 ? *reinterpret_cast<const device uint2 *>(w_row0 + wb_off) : m1_ld_u2_pu4(w_row0 + wb_off);
-        const uint2 w1 = AL16 ? *reinterpret_cast<const device uint2 *>(w_row1 + wb_off) : m1_ld_u2_pu4(w_row1 + wb_off);
+        const ulong g_sb = ulong(g) * 2ul;
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            P[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            const device uchar *wr = dw + w_base + ulong(nrow[t]) * 256ul + wb_off;
+            w[t] = AL16 ? *reinterpret_cast<const device uint2 *>(wr) : m1_ld_u2_pu4(wr);
+            sc[t] = AL16 ? m1_ld_bf16_al2(ds + s_base + ulong(nrow[t]) * 16ul + g_sb) : m1_ld_pbf16(ds + s_base + ulong(nrow[t]) * 16ul + g_sb);
+            bi[t] = AL16 ? m1_ld_bf16_al2(db + b_base + ulong(nrow[t]) * 16ul + g_sb) : m1_ld_pbf16(db + b_base + ulong(nrow[t]) * 16ul + g_sb);
+        }
 
         const uint xo = 64u * g + 8u * fm;
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + xo);
@@ -4185,15 +4192,16 @@ kernel void mk_m1_mlx_moe_down_q4_b28_dspark_t(
         for (uint s = 0u; s < 8u; ++s) {
             const uint mask = 0xFu << (4u * s);
             const float pre = as_type<float>((127u - 4u * s) << 23u);
-            simdgroup_float8x8 a0, a1, b;
+            simdgroup_float8x8 b;
             b.thread_elements()[0] = xv0[s] * pre;
             b.thread_elements()[1] = xv1[s] * pre;
-            a0.thread_elements()[0] = float(w0.x & mask);
-            a0.thread_elements()[1] = float(w0.y & mask);
-            a1.thread_elements()[0] = float(w1.x & mask);
-            a1.thread_elements()[1] = float(w1.y & mask);
-            simdgroup_multiply_accumulate(P0, a0, b, P0);
-            simdgroup_multiply_accumulate(P1, a1, b, P1);
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = float(w[t].x & mask);
+                a.thread_elements()[1] = float(w[t].y & mask);
+                simdgroup_multiply_accumulate(P[t], a, b, P[t]);
+            }
         }
         sum0 += simd_shuffle_xor(sum0, ushort(2));
         sum0 += simd_shuffle_xor(sum0, ushort(4));
@@ -4202,28 +4210,28 @@ kernel void mk_m1_mlx_moe_down_q4_b28_dspark_t(
         sum1 += simd_shuffle_xor(sum1, ushort(4));
         sum1 += simd_shuffle_xor(sum1, ushort(16));
 
-        const ulong g_sb = ulong(g) * 2ul;
-        const float sc0 = AL16 ? m1_ld_bf16_al2(ds + s_base + ulong(nrow0) * 16ul + g_sb) : m1_ld_pbf16(ds + s_base + ulong(nrow0) * 16ul + g_sb);
-        const float bi0 = AL16 ? m1_ld_bf16_al2(db + b_base + ulong(nrow0) * 16ul + g_sb) : m1_ld_pbf16(db + b_base + ulong(nrow0) * 16ul + g_sb);
-        const float sc1 = AL16 ? m1_ld_bf16_al2(ds + s_base + ulong(nrow1) * 16ul + g_sb) : m1_ld_pbf16(ds + s_base + ulong(nrow1) * 16ul + g_sb);
-        const float bi1 = AL16 ? m1_ld_bf16_al2(db + b_base + ulong(nrow1) * 16ul + g_sb) : m1_ld_pbf16(db + b_base + ulong(nrow1) * 16ul + g_sb);
-        acc0[0] = fma(bi0, sum0, fma(sc0, P0.thread_elements()[0], acc0[0]));
-        acc1[0] = fma(bi0, sum1, fma(sc0, P0.thread_elements()[1], acc1[0]));
-        acc0[1] = fma(bi1, sum0, fma(sc1, P1.thread_elements()[0], acc0[1]));
-        acc1[1] = fma(bi1, sum1, fma(sc1, P1.thread_elements()[1], acc1[1]));
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            acc0[t] = fma(bi[t], sum0, fma(sc[t], P[t].thread_elements()[0], acc0[t]));
+            acc1[t] = fma(bi[t], sum1, fma(sc[t], P[t].thread_elements()[1], acc1[t]));
+        }
     }
 
     if (fn < cnt) {
         const float rw0 = arena[p.z + ulong(p.row0 + rl0) * p.zs + p.heads + sl0];
         device float *dst0 = moe_down_tmp + (ulong(rl0) * p.heads + sl0) * p.m;
-        if (col0 + fm < p.m) dst0[col0 + fm] = acc0[0] * rw0;
-        if (col0 + 8u + fm < p.m) dst0[col0 + 8u + fm] = acc0[1] * rw0;
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            if (col0 + 8u * t + fm < p.m) dst0[col0 + 8u * t + fm] = acc0[t] * rw0;
+        }
     }
     if (fn + 1u < cnt) {
         const float rw1 = arena[p.z + ulong(p.row0 + rl1) * p.zs + p.heads + sl1];
         device float *dst1 = moe_down_tmp + (ulong(rl1) * p.heads + sl1) * p.m;
-        if (col0 + fm < p.m) dst1[col0 + fm] = acc1[0] * rw1;
-        if (col0 + 8u + fm < p.m) dst1[col0 + 8u + fm] = acc1[1] * rw1;
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            if (col0 + 8u * t + fm < p.m) dst1[col0 + 8u * t + fm] = acc1[t] * rw1;
+        }
     }
 }
 
@@ -5352,9 +5360,13 @@ kernel void mk_m1_q4_verify_dspark_sk_t(
         for (uint t = 0u; t < NT; ++t) P[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         uint2 w[NT];
+        float sc[NT], bi[NT];
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
             w[t] = *reinterpret_cast<const device uint2 *>(wq_base + ulong(nrow[t]) * WPR + 8u * g + fn);
+            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
+            sc[t] = m1_ld_bf16_al2(sb + p.s + sbo);
+            bi[t] = m1_ld_bf16_al2(bb + p.b + sbo);
         }
 
         const uint xo = 64u * g + 8u * fm;
@@ -5391,11 +5403,8 @@ kernel void mk_m1_q4_verify_dspark_sk_t(
 
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
-            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
-            const float sc = m1_ld_bf16_al2(sb + p.s + sbo);
-            const float bi = m1_ld_bf16_al2(bb + p.b + sbo);
-            acc0[t] = fma(bi, sum0, fma(sc, P[t].thread_elements()[0], acc0[t]));
-            acc1[t] = fma(bi, sum1, fma(sc, P[t].thread_elements()[1], acc1[t]));
+            acc0[t] = fma(bi[t], sum0, fma(sc[t], P[t].thread_elements()[0], acc0[t]));
+            acc1[t] = fma(bi[t], sum1, fma(sc[t], P[t].thread_elements()[1], acc1[t]));
         }
     }
 
@@ -5451,9 +5460,13 @@ kernel void mk_m1_df_q4_verify_dspark_sk_t(
         for (uint t = 0u; t < NT; ++t) P[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         uint2 w[NT];
+        float sc[NT], bi[NT];
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
             w[t] = *reinterpret_cast<const device uint2 *>(wq_base + ulong(nrow[t]) * WPR + 8u * g + fn);
+            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
+            sc[t] = m1_ld_bf16_al2(sb + p.s + sbo);
+            bi[t] = m1_ld_bf16_al2(bb + p.b + sbo);
         }
 
         const uint xo = 64u * g + 8u * fm;
@@ -5490,11 +5503,8 @@ kernel void mk_m1_df_q4_verify_dspark_sk_t(
 
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
-            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
-            const float sc = m1_ld_bf16_al2(sb + p.s + sbo);
-            const float bi = m1_ld_bf16_al2(bb + p.b + sbo);
-            acc0[t] = fma(bi, sum0, fma(sc, P[t].thread_elements()[0], acc0[t]));
-            acc1[t] = fma(bi, sum1, fma(sc, P[t].thread_elements()[1], acc1[t]));
+            acc0[t] = fma(bi[t], sum0, fma(sc[t], P[t].thread_elements()[0], acc0[t]));
+            acc1[t] = fma(bi[t], sum1, fma(sc[t], P[t].thread_elements()[1], acc1[t]));
         }
     }
 
@@ -5762,9 +5772,13 @@ kernel void mk_m1_multi_q4_verify_dspark_t(
         for (uint t = 0u; t < NT; ++t) P[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
         uint2 w[NT];
+        float sc[NT], bi[NT];
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
             w[t] = *reinterpret_cast<const device uint2 *>(wq_base + ulong(nrow[t]) * WPR + 8u * g + fn);
+            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
+            sc[t] = m1_ld_bf16_al2(wb + mt.s + sbo);
+            bi[t] = m1_ld_bf16_al2(wb + mt.b + sbo);
         }
 
         const uint xo = 64u * g + 8u * fm;
@@ -5801,11 +5815,8 @@ kernel void mk_m1_multi_q4_verify_dspark_t(
 
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
-            const ulong sbo = (ulong(nrow[t]) * G + g) * 2ul;
-            const float sc = m1_ld_bf16_al2(wb + mt.s + sbo);
-            const float bi = m1_ld_bf16_al2(wb + mt.b + sbo);
-            acc0[t] = fma(bi, sum0, fma(sc, P[t].thread_elements()[0], acc0[t]));
-            acc1[t] = fma(bi, sum1, fma(sc, P[t].thread_elements()[1], acc1[t]));
+            acc0[t] = fma(bi[t], sum0, fma(sc[t], P[t].thread_elements()[0], acc0[t]));
+            acc1[t] = fma(bi[t], sum1, fma(sc[t], P[t].thread_elements()[1], acc1[t]));
         }
     }
 
@@ -5829,6 +5840,9 @@ kernel void mk_m1_multi_q4_verify_dspark_t(
 }
 
 template [[host_name("mk_m1_multi_q4_verify_dspark_nt4_s4")]] kernel void mk_m1_multi_q4_verify_dspark_t<4u, 4u>(
+    device const uchar *, device float *, constant MKX &, uint, uint, uint);
+
+template [[host_name("mk_m1_multi_q4_verify_dspark_nt3_s4")]] kernel void mk_m1_multi_q4_verify_dspark_t<3u, 4u>(
     device const uchar *, device float *, constant MKX &, uint, uint, uint);
 
 // Hyper-connection down_gate Q4 verify MMA (rows=4..8, K=8192, NT=1, S=8).
@@ -5857,6 +5871,9 @@ kernel void mk_m1_hyper_down_gate_dspark_nt1_s8(
     for (uint g = simd; g < G; g += S) {
         simdgroup_float8x8 P = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         const uint2 w = *reinterpret_cast<const device uint2 *>(wq_base + 8u * g + fn);
+        const ulong sbo = (ulong(nrow) * G + g) * 2ul;
+        const float sc = m1_ld_bf16_al2(sb + p.s + sbo);
+        const float bi = m1_ld_bf16_al2(bb + p.b + sbo);
         const uint xo = 64u * g + 8u * fm;
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + xo);
         const float4 xa1 = *reinterpret_cast<const device float4 *>(x0 + xo + 4u);
@@ -5885,9 +5902,6 @@ kernel void mk_m1_hyper_down_gate_dspark_nt1_s8(
         sum1 += simd_shuffle_xor(sum1, ushort(4));
         sum1 += simd_shuffle_xor(sum1, ushort(16));
 
-        const ulong sbo = (ulong(nrow) * G + g) * 2ul;
-        const float sc = m1_ld_bf16_al2(sb + p.s + sbo);
-        const float bi = m1_ld_bf16_al2(bb + p.b + sbo);
         acc0 = fma(bi, sum0, fma(sc, P.thread_elements()[0], acc0));
         acc1 = fma(bi, sum1, fma(sc, P.thread_elements()[1], acc1));
     }
