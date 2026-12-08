@@ -952,7 +952,7 @@ class Qwen4Backend(base.Backend):
     def __init__(self, tokenizer, command, context, eos, vocab_size, maximum=4096,
                  timeout=900, worker_factory=StreamingNativeSession, reasoning_effort=DEFAULT_EFFORT,
                  record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE,
-                 checkpoint_interval=8192):
+                 checkpoint_interval=8192, strict_cache=False):
         super().__init__(tokenizer, command, context, eos, vocab_size, maximum, timeout, worker_factory)
         if reasoning_effort not in EFFORTS:
             raise AdapterError("unsupported default reasoning_effort")
@@ -961,6 +961,7 @@ class Qwen4Backend(base.Backend):
         self.warm_tokens = warm_tokens
         self.cartridge_cache = cartridge_cache
         self.checkpoint_interval = max(0, int(checkpoint_interval))
+        self.strict_cache = bool(strict_cache)
         self.last_checkpoint_tokens = 0
         self.max_queue = max(1, int(max_queue))
         self._queue_cond = threading.Condition()
@@ -1286,12 +1287,42 @@ class Qwen4Backend(base.Backend):
         except Exception:
             pass
 
+    def _restart_worker(self):
+        worker = self.worker
+        self.worker = None
+        if worker is not None:
+            try:
+                worker.__exit__(None, None, None)
+            except Exception:
+                pass
+        self.cached_ids = []
+        self.needs_reset = True
+        self.last_checkpoint_tokens = 0
+        self.worker = self.worker_factory(self.command, timeout=self.timeout).__enter__()
+        self.worker_starts += 1
+        self._warm()
+
     def _run_native_chunks(self, plan, on_delta=None):
         cc = self.cartridge_cache
         flush_seconds = 0.0
         if plan.get("flush_live"):
-            flush_seconds = self._flush_live_cartridge(keep_key=plan.get("kv_in_key"))
+            try:
+                flush_seconds = self._flush_live_cartridge(keep_key=plan.get("kv_in_key"))
+            except Exception as exc:
+                print(json.dumps(dict(
+                    event="kv_cache_flush_failed",
+                    tokens=len(self.cached_ids),
+                    strict=self.strict_cache,
+                    error=str(exc),
+                )), flush=True)
+                if self.strict_cache:
+                    raise
+                self._restart_worker()
 
+        return self._run_native_chunks_once(plan, on_delta=on_delta, flush_seconds=flush_seconds, allow_kv_retry=True)
+
+    def _run_native_chunks_once(self, plan, on_delta=None, flush_seconds=0.0, allow_kv_retry=True):
+        cc = self.cartridge_cache
         prefill_seconds, decode_seconds = 0.0, 0.0
         before = plan["reused"]
         committed = list(plan["ids"][:before])
@@ -1313,6 +1344,13 @@ class Qwen4Backend(base.Backend):
         kv_in_path = plan.get("kv_in")
         can_stream = on_delta is not None and hasattr(self.worker, "request_stream")
         stopped_early = False
+        delta_emitted = [False]
+
+        def tracked_on_delta(tok, is_eos):
+            delta_emitted[0] = True
+            on_delta(tok, is_eos)
+
+        stream_cb = tracked_on_delta if on_delta is not None else None
         for seg_tokens, seg_reset, seg_decode, seg_kv_out, seg_key in segments:
             if stopped_early:
                 break
@@ -1359,9 +1397,11 @@ class Qwen4Backend(base.Backend):
                         if isinstance(end_id, int) and 0 < end_id < self.vocab_size:
                             req["max_thinking_tokens"] = mt
                             req["think_end_token"] = end_id
+                sent_kv_in = None
                 if kv_in_path is not None:
                     req["kv_in"] = kv_in_path
                     req["reset"] = False
+                    sent_kv_in = kv_in_path
                     kv_in_path = None
                 chunk_periodic_kv = None
                 if seg_final and seg_kv_out is not None:
@@ -1382,11 +1422,49 @@ class Qwen4Backend(base.Backend):
                         req["kv_dtype"] = cc.dtype
                         req["kv_async"] = True
                         chunk_periodic_kv = (ck_key, ck_path, ckpt_tokens)
-                if req.get("stream"):
-                    response = self.worker.request_stream(req, on_delta=on_delta)
-                else:
-                    response = self.worker.request(req)
-                generated = self._check_native(response, req, before)
+                try:
+                    if req.get("stream"):
+                        response = self.worker.request_stream(req, on_delta=stream_cb)
+                    else:
+                        response = self.worker.request(req)
+                    generated = self._check_native(response, req, before)
+                except Exception as exc:
+                    if (
+                        allow_kv_retry
+                        and sent_kv_in is not None
+                        and not delta_emitted[0]
+                        and not plan.get("cancelled")
+                        and plan["epoch"] == self.epoch
+                        and not self.closed
+                    ):
+                        bad_key = plan.get("kv_in_key")
+                        print(json.dumps(dict(
+                            event="kv_cache_load_failed",
+                            key=bad_key,
+                            path=sent_kv_in,
+                            reused_tokens=plan["reused"],
+                            strict=self.strict_cache,
+                            error=str(exc),
+                        )), flush=True)
+                        if self.strict_cache:
+                            raise
+                        if cc is not None:
+                            if bad_key is not None:
+                                cc.invalidate(bad_key)
+                            cc._remove_files(sent_kv_in)
+                        self._restart_worker()
+                        plan["kv_in"] = None
+                        plan["kv_in_key"] = None
+                        plan["reused"] = 0
+                        plan["suffix"] = list(plan["ids"])
+                        plan["reset"] = True
+                        plan["cache_source"] = "none"
+                        plan["flush_live"] = False
+                        plan["save_prefix_len"] = self._find_system_prefix_len(plan)
+                        return self._run_native_chunks_once(
+                            plan, on_delta=on_delta, flush_seconds=flush_seconds, allow_kv_retry=False
+                        )
+                    raise
                 committed.extend(chunk)
                 committed.extend(generated)
                 plan["committed_ids"] = committed
@@ -1891,6 +1969,7 @@ def main():
     parser.add_argument("--cache-max-gb", type=float, default=12.0, help="max disk budget (GiB) for cached cartridges")
     parser.add_argument("--cache-min-tokens", type=int, default=256, help="minimum prompt tokens to save a cartridge")
     parser.add_argument("--cache-checkpoint-tokens", type=int, default=8192, help="periodic /fork checkpoint interval in tokens (0 to disable)")
+    parser.add_argument("--strict-cache", action="store_true", help="hard-fail on KV cartridge load/flush errors instead of deleting and redoing cold prefill (also via NANO_STRICT_CACHE=1)")
     args = parser.parse_args()
     if args.draft is not None and args.no_draft:
         parser.error("--draft and --no-draft are mutually exclusive")
@@ -1936,6 +2015,7 @@ def main():
         reasoning_effort=args.reasoning_effort, record=args.record,
         cartridge_cache=cartridge_cache,
         checkpoint_interval=args.cache_checkpoint_tokens,
+        strict_cache=bool(args.strict_cache or os.environ.get("NANO_STRICT_CACHE", "").strip().lower() in ("1", "true", "yes")),
     )
     server = Qwen4AdapterServer((args.host, args.port), backend, os.environ.get("NANOATTENTION_API_KEY", "local"))
     stopped = threading.Event()

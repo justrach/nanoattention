@@ -891,5 +891,154 @@ class Qwen4AdapterTests(unittest.TestCase):
                                 arg_parts.append((tc.get("function") or {}).get("arguments", ""))
                 self.assertEqual("".join(arg_parts), expected_args, f"mode={mode} raw={raw!r}")
 
+    def test_cartridge_load_failure_invalidates_and_retries_full_prefill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "kv-cache"
+            tok = Qwen4CharTokenizer()
+            cc = qwen4_adapter.CartridgeCache(
+                cache_dir=cache_dir,
+                max_bytes=1024 * 1024 * 64,
+                checkpoint_id="test-model",
+                context=4096,
+                has_draft=True,
+                min_tokens=4,
+            )
+
+            # Build a fake prompt long enough to register a prefix cartridge
+            payload = dict(
+                model="flint",
+                messages=[dict(role="user", content="hello world from cartridge recovery test")],
+                reasoning_effort="off",
+                max_tokens=64,
+                stream=True,
+            )
+            created_workers = []
+
+            class FlakyCartridgeWorker:
+                def __init__(self, command, timeout=900):
+                    self.reqs = []
+                    self.pos = 0
+                    self.idx = len(created_workers)
+                    created_workers.append(self)
+
+                def __enter__(self):
+                    return self
+
+                def close(self, graceful=False):
+                    pass
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                def _handle(self, req, on_delta=None):
+                    self.reqs.append(dict(req))
+                    if req.get("kv_in"):
+                        raise qwen4_adapter.base.ProtocolError("Session failed: CartridgeStateMismatch")
+                    before_pos = 0 if req.get("reset") else self.pos
+                    gen = []
+                    eos = False
+                    if req["max_tokens"] > 0:
+                        gen = tok.encode("recovered ok") + [eos_id]
+                        for t in gen:
+                            if on_delta is not None:
+                                on_delta(t, t == eos_id)
+                        eos = True
+                    self.pos = before_pos + len(req["tokens"]) + len(gen)
+                    return dict(
+                        id=req["id"],
+                        tokens=gen,
+                        eos=eos,
+                        cache_before=before_pos,
+                        cache_after=self.pos,
+                        prefill_tokens=len(req["tokens"]),
+                        decode_forward_tokens=len(gen),
+                        reused_prefix_tokens=before_pos,
+                        prefill_seconds=0.01,
+                        decode_seconds=0.01,
+                        kv_allocated_bytes=1024,
+                        kv_valid_bytes=512,
+                        kv_storage="fp32",
+                    )
+
+                def request(self, req):
+                    return self._handle(req)
+
+                def request_stream(self, req, on_delta=None):
+                    return self._handle(req, on_delta=on_delta)
+
+            eos_id = 3
+            backend = qwen4_adapter.Qwen4Backend(
+                tok, ["fake"], 4096, {eos_id}, 2048,
+                maximum=128, worker_factory=FlakyCartridgeWorker, warm_tokens=0,
+                cartridge_cache=cc,
+            )
+            try:
+                # Seed a corrupt cartridge for a real prefix of this prompt
+                probe_plan = backend.prepare(payload)
+                prefix_ids = probe_plan["ids"][:8]
+                key, bad_path = cc.path_for(prefix_ids)
+                bad_path.write_bytes(b"corrupt-nkv")
+                Path(str(bad_path) + ".df2").write_bytes(b"corrupt-df2")
+                cc.register(prefix_ids, bad_path)
+                self.assertIn(key, cc.entries)
+                self.assertTrue(bad_path.is_file())
+                self.assertTrue(Path(str(bad_path) + ".df2").is_file())
+
+                # Re-prepare now that cartridge is registered -> should plan a cartridge hit
+                plan = backend.prepare(payload)
+                self.assertEqual(plan["kv_in_key"], key)
+                self.assertEqual(plan["reused"], len(prefix_ids))
+
+                events = []
+                backend.execute_stream(plan, events.append)
+
+                # Verify cartridge was invalidated & deleted from disk
+                self.assertNotIn(key, cc.entries)
+                self.assertFalse(bad_path.exists())
+                self.assertFalse(Path(str(bad_path) + ".df2").exists())
+
+                # Verify worker restarted and retried with full cold prefill (reset=True, no kv_in)
+                self.assertEqual(len(created_workers), 2)
+                self.assertEqual(created_workers[0].reqs[0].get("kv_in"), str(bad_path))
+                retry_req = created_workers[1].reqs[0]
+                self.assertIsNone(retry_req.get("kv_in"))
+                self.assertTrue(retry_req.get("reset"))
+                self.assertEqual(retry_req["tokens"], plan["ids"])
+
+                # Verify streamed content came through cleanly with zero error
+                content = "".join(
+                    ev[1]["choices"][0]["delta"].get("content", "")
+                    for ev in events if ev[0] == "chunk"
+                )
+                self.assertEqual(content, "recovered ok")
+            finally:
+                backend.close()
+
+            # strict_cache=True must raise a hard error and keep the failing cartridge intact
+            created_workers.clear()
+            strict_backend = qwen4_adapter.Qwen4Backend(
+                tok, ["fake"], 4096, {eos_id}, 2048,
+                maximum=128, worker_factory=FlakyCartridgeWorker, warm_tokens=0,
+                cartridge_cache=cc, strict_cache=True,
+            )
+            try:
+                probe_plan = strict_backend.prepare(payload)
+                prefix_ids = probe_plan["ids"][:8]
+                key, bad_path = cc.path_for(prefix_ids)
+                bad_path.write_bytes(b"corrupt-nkv")
+                Path(str(bad_path) + ".df2").write_bytes(b"corrupt-df2")
+                cc.register(prefix_ids, bad_path)
+
+                plan = strict_backend.prepare(payload)
+                self.assertEqual(plan["kv_in_key"], key)
+                with self.assertRaises(qwen4_adapter.base.ProtocolError):
+                    strict_backend.execute_stream(plan, lambda ev: None)
+                self.assertEqual(len(created_workers), 1)
+                self.assertIn(key, cc.entries)
+                self.assertTrue(bad_path.is_file())
+            finally:
+                strict_backend.close()
+
+
 if __name__ == "__main__":
     unittest.main()
