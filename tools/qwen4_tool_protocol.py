@@ -27,7 +27,18 @@ with empty `tool_calls`, visible raw text in `content`, and diagnostics in
 
 import json
 
-from flint_tool_protocol import ProtocolError, _coerce, _json, _schemas, _validate
+from flint_tool_protocol import ProtocolError, _coerce, _json, _schemas, _type_hints, _validate
+
+
+def is_pure_string_schema(schema):
+    """Return True iff `_coerce()` will always treat the raw parameter value as a literal string."""
+    if not isinstance(schema, dict):
+        return False
+    try:
+        kinds = _type_hints(schema)
+    except ProtocolError:
+        return False
+    return bool(kinds) and all(kind == "string" for kind in kinds)
 
 IM_END = "<|im_end|>"
 ENDOFTEXT = "<|endoftext|>"
