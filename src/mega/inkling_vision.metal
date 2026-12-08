@@ -785,7 +785,7 @@ kernel void mk_vis_attention_flash64(device const float *q_buf [[buffer(0)]],
         for (uint kb = 0u; kb < 4u; kb++) {
             simdgroup_store(S_frag[kb], &S_smem[sg_q][kb * 8u], 36);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 3. Online softmax per simdgroup over its 8 rows x 32 keys; write half P back into S_smem[sg_q..sg_q+7].
         bool valid_k = (k_base + lane) < S;
@@ -793,7 +793,7 @@ kernel void mk_vis_attention_flash64(device const float *q_buf [[buffer(0)]],
         for (uint r = 0u; r < 8u; r++) {
             s_row[r] = valid_k ? (S_smem[sg_q + r][lane] * scale_log2e) : -INFINITY;
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         threadgroup half *P_sg = (threadgroup half *)(&S_smem[sg_q][0]);
         float alpha_row[8];
@@ -821,7 +821,9 @@ kernel void mk_vis_attention_flash64(device const float *q_buf [[buffer(0)]],
             uint r1 = (lane + 32u) >> 3;
             uint c1 = (lane + 32u) & 7u;
             D_smem[simd][r1][c1] = (r1 == c1) ? alpha_row[r1] : 0.0f;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (need_rescale) {
             simdgroup_float8x8 d_mat;
             simdgroup_load(d_mat, &D_smem[simd][0][0], 8);
             for (uint db = 0u; db < 8u; db++) {
@@ -829,8 +831,6 @@ kernel void mk_vis_attention_flash64(device const float *q_buf [[buffer(0)]],
                 simdgroup_multiply(tmp, d_mat, O_frag[db]);
                 O_frag[db] = tmp;
             }
-        } else {
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         // 5. O_frag[0..7] += P_sg @ V_smem  ([8, 32] @ [32, 64] -> [8, 64], FP16-MMA).
@@ -855,7 +855,7 @@ kernel void mk_vis_attention_flash64(device const float *q_buf [[buffer(0)]],
         uint r1 = (lane + 32u) >> 3;
         uint c1 = (lane + 32u) & 7u;
         D_smem[simd][r1][c1] = (r1 == c1) ? (l_row[r1] > 0.0f ? 1.0f / l_row[r1] : 0.0f) : 0.0f;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 inv_mat;
         simdgroup_load(inv_mat, &D_smem[simd][0][0], 8);
         for (uint half_d = 0u; half_d < 2u; half_d++) {

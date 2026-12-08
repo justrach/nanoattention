@@ -16512,6 +16512,8 @@ test "compact GDN conv ring, QSA idx_raw_k/idx_blk_k cap_div, growable sequence 
     defer _ = unlink(wpath);
     const nkv_path = try std.fmt.allocPrintSentinel(a, "{s}/state.nkv", .{dir}, 0);
     defer _ = unlink(nkv_path);
+    const nkv_async_path = try std.fmt.allocPrintSentinel(a, "{s}/state_async.nkv", .{dir}, 0);
+    defer _ = unlink(nkv_async_path);
     try writeProgramTestWeights(a, &p, wpath);
 
     const ctx = try gpu.open();
@@ -16595,8 +16597,37 @@ test "compact GDN conv ring, QSA idx_raw_k/idx_blk_k cap_div, growable sequence 
     try eng.forward(&draft_block, 0);
     try ref.forward(draft_block[0..4], 3);
     try eng.rewind(4129 + 4);
+
+    // AsyncWriter cartridge round-trip on compacted conv ring + cap_div + grown sequence + GDN tape.
+    var async_writer = kv_cartridge.AsyncWriter.init(gpa);
+    defer async_writer.deinit();
+    const ser = try kv_cartridge.serializeToBytes(&eng, gpa, .f32, "{}");
+    try async_writer.enqueue(nkv_async_path, ser.bytes, null, null);
+    var eng_async = try exec.Engine.init(gpa, &p, ctx, &store, eng_knobs, 4224);
+    defer eng_async.deinit();
+    const NoopDraft = struct {
+        pub fn load(_: @This(), _: []const u8, _: u32) !void {}
+    };
+    const pending_sum = try async_writer.loadPending(nkv_async_path, &eng_async, a, NoopDraft{});
+    const async_sum = pending_sum orelse try kv_cartridge.load(&eng_async, a, nkv_async_path);
+    try testing.expectEqual(@as(u32, 4133), async_sum.position);
+    try testing.expectEqual(@as(u32, 4133), eng_async.position);
+    try testing.expectEqual(@as(u32, 4224), eng_async.seq_cap);
+
+    async_writer.drain();
+    try testing.expectEqual(@as(u64, 0), async_writer.write_errors);
+    var eng_disk = try exec.Engine.init(gpa, &p, ctx, &store, eng_knobs, 4224);
+    defer eng_disk.deinit();
+    const disk_sum = try kv_cartridge.load(&eng_disk, a, nkv_async_path);
+    try testing.expectEqual(@as(u32, 4133), disk_sum.position);
+    try testing.expectEqual(@as(u32, 4224), eng_disk.seq_cap);
+
     try eng.forward(&.{17}, 0);
     try ref.forward(&.{17}, 0);
+    try eng_async.forward(&.{17}, 0);
+    try eng_disk.forward(&.{17}, 0);
+    try testing.expectEqualSlices(f32, try eng.logits(0), try eng_async.logits(0));
+    try testing.expectEqualSlices(f32, try eng.logits(0), try eng_disk.logits(0));
     for (try ref.logits(0), try eng.logits(0)) |rv, ev| {
         try testing.expect(std.math.isFinite(ev));
         try testing.expectApproxEqAbs(rv, ev, 1e-4);
