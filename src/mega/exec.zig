@@ -1926,8 +1926,8 @@ pub const Engine = struct {
         const live = self.arena.floats()[lw.off..][0..kept.len];
         @memcpy(kept, live);
         if (ahead and @atomicLoad(u32, &gw[1], .acquire) != 0) {
-            @atomicStore(u32, &gw[1], 0, .release);
             try self.d2Release();
+            @atomicStore(u32, &gw[1], 0, .release);
             self.d2_redos += 1;
             const nx = self.words(self.program.next);
             const watch: *volatile u32 = @ptrCast(&self.arena.structs(u32)[nx.off]);
@@ -7576,9 +7576,25 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
         // Non-finite logits, or no argmax written after the sentinel (the forward
         // ran before the host opened its gate): wait for the buffer, then decide.
         try gpu.drain(self.ctx, @intFromBool(ahead));
-        if (@atomicLoad(u32, &gw[1], .acquire) != 0) {
-            @atomicStore(u32, &gw[1], 0, .release);
+        var gave_up = @atomicLoad(u32, &gw[1], .acquire) != 0;
+        if (!gave_up and ahead) {
+            // The ahead gated buffer may have timed out and clobbered `watch` before
+            // its relaxed `gw[1]` write became host-visible. Drain it first, then check
+            // `gw[1]`; if it had not timed out, recompute `pos` cleanly (preserving any
+            // genuine NonFiniteLogits without counting a gate redo).
             try self.d2Release();
+            gave_up = @atomicLoad(u32, &gw[1], .acquire) != 0;
+            if (!gave_up) {
+                watch.* = sentinel;
+                const tok = self.words(self.program.tokens);
+                self.arena.structs(u32)[tok.off] = token;
+                try d2Encode(self, pos, null);
+                try self.ctx.finish();
+            }
+        }
+        if (gave_up) {
+            try self.d2Release();
+            @atomicStore(u32, &gw[1], 0, .release);
             self.d2_redos += 1;
             watch.* = sentinel;
             const tok = self.words(self.program.tokens);

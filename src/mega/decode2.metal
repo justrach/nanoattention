@@ -43,7 +43,7 @@ kernel void mk_d2_embed_gated(device const uchar *w [[buffer(0)]], device const 
     uint row = p.row0 + r;
     uint word = atomic_load_explicit(gate, memory_order_relaxed);
     if ((word >> 20) != p.every) {
-        if (c == 0) atomic_store_explicit(gate + 1, 1u, memory_order_relaxed);
+        atomic_store_explicit(gate + 1, 1u, memory_order_relaxed);
         arena[p.y + row * p.ys + c] = NAN;
         return;
     }
