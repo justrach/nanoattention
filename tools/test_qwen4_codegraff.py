@@ -605,5 +605,291 @@ class Qwen4AdapterTests(unittest.TestCase):
         self.assertEqual(w.requests[1]["tokens"][:len(close_toks)], close_toks)
 
 
+    def test_incremental_tool_call_streaming_exact_parity_and_splice(self):
+        class TokWithEos(Qwen4CharTokenizer):
+            def encode(self, text, add_special_tokens=False):
+                out, i, marker = [], 0, "<|im_end|>"
+                while i < len(text):
+                    if text.startswith(marker, i):
+                        out.append(248046)
+                        i += len(marker)
+                    else:
+                        out.append(ord(text[i]))
+                        i += 1
+                return out
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return "".join("<|im_end|>" if t == 248046 else chr(t) for t in ids)
+
+        class StreamingWorker(FakeQwen4Worker):
+            def request_stream(self, payload, on_delta=None):
+                self.requests.append(payload)
+                full_reply = type(self).replies.pop(0)
+                before = 0 if payload["reset"] else self.position
+                for tok in full_reply:
+                    if on_delta is not None:
+                        on_delta(tok, tok == 248046)
+                self.position = before + len(payload["tokens"]) + len(full_reply)
+                return dict(
+                    id=payload["id"],
+                    tokens=list(full_reply),
+                    eos=bool(full_reply and full_reply[-1] == 248046),
+                    cancelled=False,
+                    cache_before=before,
+                    cache_after=self.position,
+                    prefill_tokens=len(payload["tokens"]),
+                    decode_forward_tokens=len(full_reply),
+                    reused_prefix_tokens=before,
+                    prefill_seconds=0.05,
+                    decode_seconds=0.05,
+                    kv_allocated_bytes=1024,
+                    kv_valid_bytes=512,
+                    kv_storage="fp32",
+                )
+
+        def reassemble_stream(events):
+            reasoning, content = [], []
+            calls = {}
+            finish = None
+            tool_delta_chunks = 0
+            for kind, item in events:
+                if kind != "chunk":
+                    continue
+                choices = item.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    reasoning.append(delta["reasoning_content"])
+                if delta.get("content"):
+                    content.append(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    tool_delta_chunks += 1
+                    idx = tc["index"]
+                    cur = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        cur["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        cur["function"]["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        cur["function"]["arguments"] += fn["arguments"]
+            ordered = [calls[i] for i in sorted(calls)]
+            return "".join(reasoning), "".join(content), ordered, finish, tool_delta_chunks
+
+        tok = TokWithEos()
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "dry_run": {"type": "boolean"},
+                            "nullable_limit": {"type": ["integer", "null"]},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "pwd",
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            },
+        ]
+
+        # 1) Pure tool-call turn (no thinking, no content): streams string params token-by-token
+        #    and matches byte-for-byte with parse_completion + allows turn-2 prefix-cache splice!
+        reply1 = (
+            "<tool_call>\n<function=edit_file>\n"
+            "<parameter=path>\nsrc/app.py\n</parameter>\n"
+            "<parameter=content>\nline1 \"quoted\"\\path\n<tag>not_close\n\n</parameter>\n"
+            "<parameter=start_line>\n42\n</parameter>\n"
+            "<parameter=dry_run>\ntrue\n</parameter>\n"
+            "<parameter=nullable_limit>\nnull\n</parameter>\n"
+            "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        reply2 = "All set."
+        FakeQwen4Worker.instances = []
+        StreamingWorker.replies = [
+            tok.encode(reply1 + "<|im_end|>"),
+            tok.encode(reply2 + "<|im_end|>"),
+        ]
+        backend = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [248046], 1 << 20, 1024, 10,
+            worker_factory=StreamingWorker, reasoning_effort="off", warm_tokens=0,
+        )
+        req1 = {"model": "qwen4", "messages": [{"role": "user", "content": "edit"}], "tools": tools, "stream": True}
+        plan1 = backend.prepare(req1)
+        events1 = []
+        res1 = backend.execute_stream(plan1, events1.append)
+        r1, c1, calls1, fin1, n_deltas1 = reassemble_stream(events1)
+        self.assertEqual(fin1, "tool_calls")
+        self.assertEqual(r1, "")
+        self.assertEqual(c1, "")
+        # Multiple incremental deltas must have arrived (not one buffered blob).
+        self.assertGreater(n_deltas1, 10)
+        self.assertEqual(len(calls1), 1)
+        expected_call1 = res1["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(calls1[0]["id"], expected_call1["id"])
+        self.assertEqual(calls1[0]["function"]["name"], "edit_file")
+        self.assertEqual(calls1[0]["function"]["arguments"], expected_call1["function"]["arguments"])
+        self.assertEqual(
+            json.loads(calls1[0]["function"]["arguments"]),
+            {
+                "path": "src/app.py",
+                "content": 'line1 "quoted"\\path\n<tag>not_close\n',
+                "start_line": 42,
+                "dry_run": True,
+                "nullable_limit": None,
+                "tags": ["a", "b"],
+            },
+        )
+
+        # Turn 2 replays the streamed tool call + tool result: must hit GPU prefix cache (reset=False)!
+        req2 = {
+            "model": "qwen4",
+            "messages": [
+                {"role": "user", "content": "edit"},
+                {"role": "assistant", "content": "", "tool_calls": calls1},
+                {"role": "tool", "tool_call_id": calls1[0]["id"], "content": "ok"},
+            ],
+            "tools": tools,
+            "stream": True,
+        }
+        plan2 = backend.prepare(req2)
+        self.assertFalse(plan2["reset"])
+        self.assertGreater(plan2["reused"], 0)
+        events2 = []
+        backend.execute_stream(plan2, events2.append)
+        _, c2, calls2, fin2, _ = reassemble_stream(events2)
+        self.assertEqual(c2, "All set.")
+        self.assertEqual(calls2, [])
+        self.assertEqual(fin2, "stop")
+
+        # 2) Parallel tool calls (0-arg XML + JSON fallback) + thinking + whitespace
+        reply3 = (
+            "plan</think>Running:"
+            "<tool_call>\n<function=pwd>\n</function>\n</tool_call>\n"
+            "<tool_call>{\"name\": \"edit_file\", \"arguments\": {\"path\": \"b.py\", \"content\": \"x\"}}</tool_call>"
+        )
+        StreamingWorker.replies = [tok.encode(reply3 + "<|im_end|>")]
+        b_par = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [248046], 1 << 20, 1024, 10,
+            worker_factory=StreamingWorker, reasoning_effort="low", warm_tokens=0,
+        )
+        ev3 = []
+        res3 = b_par.execute_stream(
+            b_par.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "both"}], "tools": tools, "stream": True}),
+            ev3.append,
+        )
+        r3, c3, calls3, fin3, _ = reassemble_stream(ev3)
+        self.assertEqual(r3, "plan")
+        self.assertEqual(c3, "Running:\n")
+        self.assertEqual(fin3, "tool_calls")
+        self.assertEqual(calls3, res3["choices"][0]["message"]["tool_calls"])
+        self.assertEqual([c["function"]["name"] for c in calls3], ["pwd", "edit_file"])
+        self.assertEqual(json.loads(calls3[0]["function"]["arguments"]), {})
+
+        # 3) Unknown function name must NOT stream a tool_call and must demote cleanly to content
+        reply4 = "ok<tool_call>\n<function=nope>\n</function>\n</tool_call>"
+        StreamingWorker.replies = [tok.encode(reply4 + "<|im_end|>")]
+        b_bad = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [248046], 1 << 20, 1024, 10,
+            worker_factory=StreamingWorker, reasoning_effort="off", warm_tokens=0,
+        )
+        ev4 = []
+        b_bad.execute_stream(
+            b_bad.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "bad"}], "tools": tools, "stream": True}),
+            ev4.append,
+        )
+        _, c4, calls4, fin4, n_deltas4 = reassemble_stream(ev4)
+        self.assertEqual(n_deltas4, 0)
+        self.assertEqual(calls4, [])
+        self.assertEqual(fin4, "stop")
+        self.assertIn("<function=nope>", c4)
+
+        # 4) Truncated tool call (eos=False -> finish_reason=length) does not duplicate raw XML into content
+        reply5 = "Working<tool_call>\n<function=edit_file>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\npartial body"
+        StreamingWorker.replies = [tok.encode(reply5)]  # no EOS token [3]
+        b_trunc = qwen4_adapter.Qwen4Backend(
+            tok, ["nano"], 4096, [248046], 1 << 20, 1024, 10,
+            worker_factory=StreamingWorker, reasoning_effort="off", warm_tokens=0,
+        )
+        ev5 = []
+        b_trunc.execute_stream(
+            b_trunc.prepare({"model": "qwen4", "messages": [{"role": "user", "content": "trunc"}], "tools": tools, "stream": True}),
+            ev5.append,
+        )
+        _, c5, calls5, fin5, n_deltas5 = reassemble_stream(ev5)
+        self.assertEqual(fin5, "length")
+        self.assertEqual(c5, "Working")
+        self.assertGreater(n_deltas5, 3)
+        self.assertEqual(calls5[0]["function"]["name"], "edit_file")
+
+    def test_incremental_string_param_edge_newlines_exhaustive(self):
+        tok = Qwen4CharTokenizer()
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "parameters": {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]},
+            },
+        }]
+        edge_values = [
+            "",
+            "\n",
+            "\n\n",
+            "\r\n",
+            "\r\n\r\n",
+            "\r",
+            "\ra",
+            "\r\r\n",
+            "\na\n",
+            "\na\n\n",
+            "\r\nabc\r\n",
+            "a\r\n\r\n",
+            "\n</para_not_close>\n",
+            "quote\"slash\\tab\t",
+        ]
+        for raw in edge_values:
+            text = "<tool_call>\n<function=echo>\n<parameter=s>" + raw + "</parameter>\n</function>\n</tool_call>"
+            expected = protocol.parse_completion(text, tools, stopped=True, thinking_prefilled=False)
+            self.assertEqual(len(expected["tool_calls"]), 1, repr(raw))
+            expected_args = expected["tool_calls"][0]["function"]["arguments"]
+
+            # Test both 1-char token streaming and whole-string streaming.
+            for mode in ("char", "chunked"):
+                splitter = qwen4_adapter.IncrementalQwen4Splitter(
+                    tok, False, tools=tools, call_id_prefix="call_t_"
+                )
+                arg_parts = []
+                if mode == "char":
+                    for t in tok.encode(text):
+                        for field, val in splitter.feed_token(t, False):
+                            if field == "tool_calls":
+                                for tc in val:
+                                    arg_parts.append((tc.get("function") or {}).get("arguments", ""))
+                else:
+                    # Feed whole text via a custom chunk decoder
+                    splitter.buf += text
+                    for field, val in splitter._drain():
+                        if field == "tool_calls":
+                            for tc in val:
+                                arg_parts.append((tc.get("function") or {}).get("arguments", ""))
+                self.assertEqual("".join(arg_parts), expected_args, f"mode={mode} raw={raw!r}")
+
 if __name__ == "__main__":
     unittest.main()
