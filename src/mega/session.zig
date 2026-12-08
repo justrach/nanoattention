@@ -44,6 +44,7 @@ pub const Request = struct {
     kv_in: ?[]const u8 = null,
     kv_out: ?[]const u8 = null,
     kv_dtype: ?[]const u8 = null,
+    kv_async: bool = false,
     temperature: f32 = 0,
     top_p: f32 = 1,
     top_k: u32 = 0,
@@ -70,6 +71,7 @@ pub const Response = struct {
     decode_seconds: f64,
     kv_allocated_bytes: u64,
     kv_valid_bytes: u64,
+    kv_out_bytes: u64 = 0,
     kv_storage: []const u8 = "fp32",
     speculative_batches: usize = 0,
     speculative_proposed: usize = 0,
@@ -152,7 +154,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -186,6 +188,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .kv_in = if (object.get("kv_in")) |v| try jsonString(v) else null,
         .kv_out = if (object.get("kv_out")) |v| try jsonString(v) else null,
         .kv_dtype = if (object.get("kv_dtype")) |v| try jsonString(v) else null,
+        .kv_async = if (object.get("kv_async")) |v| try jsonBool(v) else false,
         .temperature = if (object.get("temperature")) |v| try jsonF32(v) else 0,
         .top_p = if (object.get("top_p")) |v| try jsonF32(v) else 1,
         .top_k = if (object.get("top_k")) |v| try jsonU32(v) else 0,
@@ -238,7 +241,47 @@ pub fn expandImagePlaceholders(a: Allocator, tokens: []const u32, counts: []cons
     return out.items;
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+fn saveCartridgeOut(
+    engine: *exec.Engine,
+    gpa: Allocator,
+    a: Allocator,
+    draft: ?*dflash2.Draft,
+    kv_writer: *kv_cartridge.AsyncWriter,
+    out_path: []const u8,
+    dtype: kv_cartridge.DType,
+    async_write: bool,
+) !u64 {
+    if (async_write) {
+        const ser = try kv_cartridge.serializeToBytes(engine, gpa, dtype, "{}");
+        errdefer gpa.free(ser.bytes);
+        var df_path_opt: ?[]const u8 = null;
+        var df_bytes_opt: ?[]u8 = null;
+        errdefer if (df_bytes_opt) |b| gpa.free(b);
+        if (draft) |d| {
+            try engine.ctx.finish();
+            df_path_opt = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
+            df_bytes_opt = try d.serializeCartridge(gpa);
+        }
+        const total_bytes: u64 = ser.bytes.len + (if (df_bytes_opt) |b| b.len else 0);
+        try kv_writer.enqueue(out_path, ser.bytes, df_path_opt, df_bytes_opt);
+        return total_bytes;
+    } else {
+        kv_writer.drain();
+        const sum = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
+        var total_bytes: u64 = sum.bytes;
+        if (draft) |d| {
+            try engine.ctx.finish();
+            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
+            try d.saveCartridge(a, df_path);
+            const kv_dim = d.cfg.num_key_value_heads * d.cfg.head_dim;
+            const ring_words: u64 = (@as(u64, d.ring_cap) * kv_dim + 1) / 2;
+            total_bytes += 32 + @as(u64, d.layers.len) * 2 * ring_words * 4;
+        }
+        return total_bytes;
+    }
+}
+
+fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -249,12 +292,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         if (engine.failed) return error.ModelNeedsReset;
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
         const out_path = request.kv_out.?;
-        _ = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
-        if (draft) |d| {
-            try engine.ctx.finish();
-            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
-            try d.saveCartridge(a, df_path);
-        }
+        const out_bytes = try saveCartridgeOut(engine, gpa, a, draft, kv_writer, out_path, dtype, request.kv_async);
         const bytes = engine.stateBytes(engine.position);
         const response: Response = .{
             .id = request.id,
@@ -269,6 +307,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
             .decode_seconds = 0,
             .kv_allocated_bytes = bytes.allocated,
             .kv_valid_bytes = bytes.valid,
+            .kv_out_bytes = out_bytes,
             .speculative_batches = 0,
             .speculative_proposed = 0,
             .speculative_accepted = 0,
@@ -295,10 +334,19 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     }
 
     if (request.kv_in) |kv_path| {
-        _ = try kv_cartridge.load(engine, a, kv_path);
-        if (draft) |d| {
-            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
-            try d.loadCartridge(a, df_path, engine.position);
+        const DraftLoader = struct {
+            d: ?*dflash2.Draft,
+            pub fn load(self: @This(), raw: []const u8, expected_pos: u32) !void {
+                if (self.d) |dr| try dr.loadCartridgeFromBytes(raw, expected_pos);
+            }
+        };
+        const pending_hit = try kv_writer.loadPending(kv_path, engine, a, DraftLoader{ .d = draft });
+        if (pending_hit == null) {
+            _ = try kv_cartridge.load(engine, a, kv_path);
+            if (draft) |d| {
+                const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
+                try d.loadCartridge(a, df_path, engine.position);
+            }
         }
     }
     var check_req = request;
@@ -497,14 +545,10 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     const decode_seconds = try io.now() - decode_start;
     if (final_copy) |c| @memcpy(c, try engine.logits(row));
     if (engine.position != preflight.cache_before + prompt_tokens.len + count) return error.CachePositionMismatch;
+    var kv_out_bytes: u64 = 0;
     if (request.kv_out) |out_path| {
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
-        _ = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
-        if (draft) |d| {
-            try engine.ctx.finish();
-            const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
-            try d.saveCartridge(a, df_path);
-        }
+        kv_out_bytes = try saveCartridgeOut(engine, gpa, a, draft, kv_writer, out_path, dtype, request.kv_async);
     }
     const bytes = engine.stateBytes(engine.position);
     const response: Response = .{
@@ -521,6 +565,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .decode_seconds = decode_seconds,
         .kv_allocated_bytes = bytes.allocated,
         .kv_valid_bytes = bytes.valid,
+        .kv_out_bytes = kv_out_bytes,
         .speculative_batches = spec_batches,
         .speculative_proposed = spec_proposed,
         .speculative_accepted = spec_accepted,
@@ -552,6 +597,8 @@ pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draf
 
 fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
     catchCancel();
+    var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
+    defer kv_writer.deinit();
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
@@ -564,7 +611,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -575,7 +622,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
