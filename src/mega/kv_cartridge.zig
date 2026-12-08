@@ -121,12 +121,16 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
     for (engine.program.states, 0..) |s, id| {
         if (!s.persistent()) continue;
         const rows: u32 = switch (s.kind) {
-            .sequence => pos,
+            .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
             .ring => @min(pos, s.horizon),
             .recurrent => if (pos > 0) 1 else 0,
             else => unreachable,
         };
-        const first_pos: u32 = if (s.kind == .recurrent) 0 else pos - rows;
+        const first_pos: u32 = switch (s.kind) {
+            .sequence, .recurrent => 0,
+            .ring => pos - rows,
+            else => unreachable,
+        };
         const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
         try entries.append(a, .{
             .state_id = id,
@@ -184,7 +188,7 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
         const floats = buf.floats();
-        const cap = e.s.capacity(engine.batch, engine.context);
+        const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
         if (e.rows > cap) return error.CartridgeCapacityExceeded;
         const dst_off: usize = @intCast(e.data_offset);
