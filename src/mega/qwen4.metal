@@ -6363,14 +6363,14 @@ kernel void mk_qsa_attn_sparse_prefill_mma(device float *arena [[buffer(0)]], de
                 threadgroup float4 *dp = reinterpret_cast<threadgroup float4 *>(my_s + kr * 32u + kc);
                 dp[0] = kp[0];
                 dp[1] = kp[1];
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Km;
                     simdgroup_load(Km, my_s + d * 8u, 32u, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(Sacc, Qr[d], Km, Sacc);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         };
 
@@ -6435,14 +6435,14 @@ kernel void mk_qsa_attn_sparse_prefill_mma(device float *arena [[buffer(0)]], de
                 threadgroup float4 *dp = reinterpret_cast<threadgroup float4 *>(my_s + kr * 32u + kc);
                 dp[0] = vp[0];
                 dp[1] = vp[1];
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Vm;
                     simdgroup_load(Vm, my_s + d * 8u, 32u);
                     simdgroup_multiply_accumulate(Or[d], Pm, Vm, Or[d]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         };
 
@@ -6472,14 +6472,14 @@ kernel void mk_qsa_attn_sparse_prefill_mma(device float *arena [[buffer(0)]], de
                     dp[0] = float4(0.0f);
                     dp[1] = float4(0.0f);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Km;
                     simdgroup_load(Km, my_s + d * 8u, 32u, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(St[kt], Qr[d], Km, St[kt]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         for (uint kt = 0u; kt < 4u; ++kt) simdgroup_store(St[kt], my_s + kt * 8u, 32u);
@@ -6953,14 +6953,14 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
                 threadgroup float4 *dp = reinterpret_cast<threadgroup float4 *>(my_s + kr * 32u + kc);
                 dp[0] = kp[0];
                 dp[1] = kp[1];
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Km;
                     simdgroup_load(Km, my_s + d * 8u, 32u, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(Sacc, Qr[d], Km, Sacc);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         };
 
@@ -7025,14 +7025,14 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
                 threadgroup float4 *dp = reinterpret_cast<threadgroup float4 *>(my_s + kr * 32u + kc);
                 dp[0] = vp[0];
                 dp[1] = vp[1];
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Vm;
                     simdgroup_load(Vm, my_s + d * 8u, 32u);
                     simdgroup_multiply_accumulate(Or[d], Pm, Vm, Or[d]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         };
 
@@ -7062,14 +7062,14 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
                     dp[0] = float4(0.0f);
                     dp[1] = float4(0.0f);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 MK_UNROLL
                 for (uint d = 0u; d < 4u; ++d) {
                     simdgroup_float8x8 Km;
                     simdgroup_load(Km, my_s + d * 8u, 32u, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(St[kt], Qr[d], Km, St[kt]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         for (uint kt = 0u; kt < 4u; ++kt) simdgroup_store(St[kt], my_s + kt * 8u, 32u);
@@ -7119,7 +7119,7 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
                     dp[0] = float4(0.0f);
                     dp[1] = float4(0.0f);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_float8x8 Pm;
                 simdgroup_load(Pm, P_tg + kt * 8u, 32u);
                 MK_UNROLL
@@ -7128,7 +7128,7 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
                     simdgroup_load(Vm, my_s + d * 8u, 32u);
                     simdgroup_multiply_accumulate(Or[d], Pm, Vm, Or[d]);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -7137,7 +7137,7 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
     for (uint d = 0u; d < 4u; ++d) {
         simdgroup_store(Or[d], my_s + d * 8u, 32u);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     {
         const uint hr = lane >> 2u;
         const uint c0 = (lane & 3u) * 8u;
@@ -12273,7 +12273,7 @@ inline void mk_q4_g64_fp32_k128_u4_fast_step(
         const float sc16 = (sub < 2u) ? sc0_16 : sc1_16;
         const float bi = (sub < 2u) ? bi0 : bi1;
         mk_unpack_u32_f4_sc16(dst4, sub_w[sub], sc, sc16, bi);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint k8 = 0u; k8 < 32u; k8 += 8u) {
             simdgroup_float8x8 af, bm;
@@ -12281,7 +12281,7 @@ inline void mk_q4_g64_fp32_k128_u4_fast_step(
             simdgroup_load(bm, my_ws + k8, 36u, ulong2(0), true);
             simdgroup_multiply_accumulate(C, af, bm, C);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -12434,7 +12434,7 @@ inline void mk_q4_g64_fp32_k128_u4_fast_m16_step_al16(
         const float sc16 = (sub < 2u) ? sc0_16 : sc1_16;
         const float bi = (sub < 2u) ? bi0 : bi1;
         mk_unpack_u32_f4_sc16(dst4, sub_w[sub], sc, sc16, bi);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint k8 = 0u; k8 < 32u; k8 += 8u) {
             simdgroup_float8x8 af0, af1, bm;
@@ -12444,7 +12444,7 @@ inline void mk_q4_g64_fp32_k128_u4_fast_m16_step_al16(
             simdgroup_multiply_accumulate(C0, af0, bm, C0);
             simdgroup_multiply_accumulate(C1, af1, bm, C1);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -12801,7 +12801,7 @@ inline void mk_q4_g64_fp32_mma_sk_bn16_bk32_fast_core(
             mk_unpack_u32_f4_sc16(dst4 + 0u, u0, sc, sc16, bi);
             mk_unpack_u32_f4_sc16(dst4 + 2u, u1, sc, sc16, bi);
             const uint k_sub = k + sub * 32u;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint k8 = 0u; k8 < 32u; k8 += 8u) {
                 simdgroup_float8x8 af, B0, B1;
@@ -12811,7 +12811,7 @@ inline void mk_q4_g64_fp32_mma_sk_bn16_bk32_fast_core(
                 simdgroup_multiply_accumulate(C0, af, B0, C0);
                 simdgroup_multiply_accumulate(C1, af, B1, C1);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12919,7 +12919,7 @@ inline void mk_q4_g64_fp32_mma_sk_bn16_m16_bk32_fast_al16_core(
             mk_unpack_u32_f4_sc16(dst4 + 0u, u0, sc, sc16, bi);
             mk_unpack_u32_f4_sc16(dst4 + 2u, u1, sc, sc16, bi);
             const uint k_sub = k + sub * 32u;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint k8 = 0u; k8 < 32u; k8 += 8u) {
                 simdgroup_float8x8 af0, af1, B0, B1;
@@ -12932,7 +12932,7 @@ inline void mk_q4_g64_fp32_mma_sk_bn16_m16_bk32_fast_al16_core(
                 simdgroup_multiply_accumulate(C10, af1, B0, C10);
                 simdgroup_multiply_accumulate(C11, af1, B1, C11);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -15191,7 +15191,7 @@ inline void mk_q4_g64_fp32_regmma_sk_k64_core(
                 my_As[((j_loc + 1u) * 8u + k_lo) * 8u + r] = v.z;
                 my_As[((j_loc + 1u) * 8u + k_hi) * 8u + r] = v.w;
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint jl = 0u; jl < 4u; ++jl) {
                 simdgroup_float8x8 Xm;
@@ -15206,7 +15206,7 @@ inline void mk_q4_g64_fp32_regmma_sk_k64_core(
                     simdgroup_multiply_accumulate(C[nt], Wm, Xm, C[nt]);
                 }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
