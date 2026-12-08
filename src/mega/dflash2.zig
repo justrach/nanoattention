@@ -1002,7 +1002,7 @@ pub const Draft = struct {
                 dcut_enabled = false;
             }
         }
-        var dcut_r_min: u32 = 2;
+        var dcut_r_min: u32 = if (target.m1_tuned) 1 else 2;
         if (std.c.getenv("NANO_DFLASH_DCUT_RMIN")) |raw| {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t");
             if (s.len > 0) {
@@ -2323,12 +2323,14 @@ pub const Draft = struct {
             i += n;
         }
         if (vis) |vs| try vs.finish();
-        if (pos0 == 0) {
-            self.history.clear();
-        } else if (self.history.tokens.items.len > pos0) {
-            self.history.truncate(@intCast(pos0));
+        if (self.history_copy) {
+            if (pos0 == 0) {
+                self.history.clear();
+            } else if (self.history.tokens.items.len > pos0) {
+                self.history.truncate(@intCast(pos0));
+            }
+            try self.history.appendSlice(self.gpa, prompt);
         }
-        try self.history.appendSlice(self.gpa, prompt);
         self.observeVocabTokens(prompt);
         return .{ .last_row = last_row, .dispatches = dispatches, .forwards = forwards };
     }
@@ -2472,7 +2474,7 @@ pub const Draft = struct {
             const anchor_is_stop = (opts.stop_token != null and anchor == opts.stop_token.?);
             if ((opts.stop_on_eos and isEos(target, anchor)) or anchor_is_stop or remaining == 1 or avail_ctx == 0) {
                 try self.retirePendingPipe(target.ctx, &prev_pipe, &verify_seconds, &draft_seconds, &verify_gpu_seconds, &draft_gpu_seconds, &last_draft_ms);
-                try self.history.append(self.gpa, anchor);
+                if (self.history_copy) try self.history.append(self.gpa, anchor);
                 const anchor_eos = opts.stop_on_eos and isEos(target, anchor);
                 out_tokens[count] = anchor;
                 count += 1;
@@ -2721,7 +2723,7 @@ pub const Draft = struct {
                 const emit_start = count;
                 out_tokens[count] = anchor;
                 count += 1;
-                try self.history.append(self.gpa, anchor);
+                if (self.history_copy) try self.history.append(self.gpa, anchor);
                 if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
                 var kept: u32 = 1;
                 for (0..acc) |k| {
@@ -2729,7 +2731,7 @@ pub const Draft = struct {
                     out_tokens[count] = tok;
                     count += 1;
                     kept += 1;
-                    try self.history.append(self.gpa, tok);
+                    if (self.history_copy) try self.history.append(self.gpa, tok);
                     const tok_eos = opts.stop_on_eos and isEos(target, tok);
                     if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
                     if (tok_eos) {
@@ -2847,7 +2849,7 @@ pub const Draft = struct {
                 const emit_start = count;
                 out_tokens[count] = anchor;
                 count += 1;
-                try self.history.append(self.gpa, anchor);
+                if (self.history_copy) try self.history.append(self.gpa, anchor);
                 if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
                 var kept: u32 = 1;
                 var stopped_on_tok = false;
@@ -2856,7 +2858,7 @@ pub const Draft = struct {
                     out_tokens[count] = tok;
                     count += 1;
                     kept += 1;
-                    try self.history.append(self.gpa, tok);
+                    if (self.history_copy) try self.history.append(self.gpa, tok);
                     const tok_eos = opts.stop_on_eos and isEos(target, tok);
                     const tok_stop = tok_eos or (opts.stop_token != null and tok == opts.stop_token.?);
                     if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);

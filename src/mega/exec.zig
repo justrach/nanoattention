@@ -4986,7 +4986,7 @@ pub const Engine = struct {
                         }
                         self.ctx.nano_dispatch_flags = if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
                         if (use_b28) {
-                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_b28_dspark_al16" else "mk_m1_mlx_moe_down_q4_b28_dspark", &bufs, &p, gb, 60, 128);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_b28_dspark_al16" else "mk_m1_mlx_moe_down_q4_b28_dspark", &bufs, &p, gb, 60, 64);
                         } else if (use_b24_dspark and use_b4_grid) {
                             try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_b2_dspark_al16" else "mk_m1_mlx_moe_down_q4_b2_dspark", &bufs, &p, gb, 60, 128);
                             try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_b3_dspark_al16" else "mk_m1_mlx_moe_down_q4_b3_dspark", &bufs, &p, gb, 72, 128);
@@ -6164,7 +6164,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 mx.mat[0].sdtype = @backingInt(cw.tensor.dtype);
                 mx.mat[0].m = ring_cap;
                 mx.mat[0].y = st.src.width;
-                const kname: [:0]const u8 = if (rows <= 4) "mk_gdn_conv_verify_tape_r4" else if (rows <= 8) "mk_gdn_conv_verify_tape_r8" else "mk_gdn_conv_verify_tape_r16";
+                const use_8s = rows <= 8 and g.v_head_dim % 32 == 0;
+                const kname: [:0]const u8 = if (rows <= 4)
+                    (if (use_8s) "mk_gdn_conv_verify_tape_r4_8s" else "mk_gdn_conv_verify_tape_r4")
+                else if (rows <= 8)
+                    (if (use_8s) "mk_gdn_conv_verify_tape_r8_8s" else "mk_gdn_conv_verify_tape_r8")
+                else
+                    "mk_gdn_conv_verify_tape_r16";
                 const vthreads = @as(usize, g.v_heads) * (g.v_head_dim / 4) * 32;
                 try gpu.dispatch(self.ctx, kname, &.{
                     a_log.buffer,
@@ -6175,7 +6181,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     tapes[g.state][curr_idx].?,
                     self.caches[cv.src].?,
                     cw.buffer,
-                }, &mx, vthreads, 128);
+                }, &mx, vthreads, if (use_8s) 256 else 128);
             } else {
                 try encodeGdnPrepConvSilu(self, ops, i, row0, rows);
                 self.ctx.nano_dispatch_flags = null;
@@ -6278,9 +6284,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                             if (rows >= 2 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 512 == 0 and
                                 (if (std.c.getenv("NANO_VERIFY_DSPARK")) |v| v[0] != '0' else true))
                             {
-                                var t32: usize = 0;
-                                for (0..m.count) |k| t32 += (@as(usize, ops[m.first + k].linear.out.width) + 31) / 32;
-                                try gpu.dispatch(self.ctx, "mk_m1_multi_q4_verify_dspark_nt4_s4", &.{ w0.buffer, self.arena }, &x, t32 * 128, 128);
+                                var t24: usize = 0;
+                                for (0..m.count) |k| t24 += (@as(usize, ops[m.first + k].linear.out.width) + 23) / 24;
+                                try gpu.dispatch(self.ctx, "mk_m1_multi_q4_verify_dspark_nt3_s4", &.{ w0.buffer, self.arena }, &x, t24 * 128, 128);
                             } else if (rows == 2 and all_bf16_sb and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 1024 == 0) {
                                 try gpu.dispatch(self.ctx, "mk_q4_g64_fp32_multi_stream_r2", &.{ w0.buffer, self.arena }, &x, stream_tiles * 128, 128);
                             } else if (rows >= 3 and rows <= 8 and all_bf16_sb and all_al16 and (x.p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and x.p.n % 256 == 0) {
