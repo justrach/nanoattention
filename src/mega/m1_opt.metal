@@ -1945,7 +1945,7 @@ kernel void mk_m1_hyper_down_gate_sk8_mma_al16(
                 my_As[((j_loc + 1u) * 8u + k_lo) * 8u + r] = v.z;
                 my_As[((j_loc + 1u) * 8u + k_hi) * 8u + r] = v.w;
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint w = wv[sub];
             _Pragma("clang loop unroll(full)")
             for (uint jl = 0u; jl < 4u; ++jl) {
@@ -1956,7 +1956,7 @@ kernel void mk_m1_hyper_down_gate_sk8_mma_al16(
                 Wm.thread_elements()[1] = fma(float(byte_v >> 4u), sc, bi);
                 simdgroup_multiply_accumulate(C, Wm, Xm, C);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2196,7 +2196,7 @@ inline void mk_q4_g64_fp32_regmma_sk_nt1_m16_k64_core(
                 my_As1[(1u * 8u + q_c * 2u + 0u) * 8u + r] = v1.z;
                 my_As1[(1u * 8u + q_c * 2u + 1u) * 8u + r] = v1.w;
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint jl = 0u; jl < 2u; ++jl) {
                 const uint j = sub * 2u + jl;
@@ -2212,7 +2212,7 @@ inline void mk_q4_g64_fp32_regmma_sk_nt1_m16_k64_core(
                     simdgroup_multiply_accumulate(C1, Wm, Xm1, C1);
                 }
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
