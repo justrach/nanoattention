@@ -869,11 +869,14 @@ const Schedule = struct {
     }
 
     fn linearQ8Hx(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
-        try s.launch("co_linear_q8_hx_16x32", .{
+        const use_8x32 = rows <= 80;
+        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_hx_8x32" else "co_linear_q8_hx_16x32";
+        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m);
+        try s.launch(kernel, .{
             .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
             .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
             .group_size = l.group_size, .flags = flags | (if (l.biased) gpu.flag_bias else 0), .scale = scale,
-        }, gpu.q8Tiles16x32(rows, l.m) * gpu.tile_threads, gpu.tile_threads);
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
     fn qkvHx(s: Schedule, q: gpu.Lin, k: gpu.Lin, v: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize, rows: u32) !void {
