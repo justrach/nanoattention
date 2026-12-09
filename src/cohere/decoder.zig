@@ -511,17 +511,31 @@ pub const Decoder = struct {
         const ib = d.ctrl_buf;
 
         for (d.layers, 0..) |*l, li| {
-            try gpu.dispatchIndirect(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
-                .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
-                .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
-                .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
-                .bias = l.self_norm,
-                .x = @intCast(X),
-                .y = @intCast(Q), .y2 = @intCast(K), .y3 = @intCast(Vb),
-                .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
-                .group_size = l.sq.group_size,
-                .eps = c.dec_rms_eps,
-            }, ib, 0 * 12, 64);
+            if (li == 0) {
+                try gpu.dispatchIndirectWithBarrier(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
+                    .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
+                    .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
+                    .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
+                    .bias = l.self_norm,
+                    .x = @intCast(X),
+                    .y = @intCast(Q), .y2 = @intCast(K), .y3 = @intCast(Vb),
+                    .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
+                    .group_size = l.sq.group_size,
+                    .eps = c.dec_rms_eps,
+                }, ib, 0 * 12, 64);
+            } else {
+                try gpu.dispatchIndirect(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
+                    .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
+                    .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
+                    .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
+                    .bias = l.self_norm,
+                    .x = @intCast(X),
+                    .y = @intCast(Q), .y2 = @intCast(K), .y3 = @intCast(Vb),
+                    .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
+                    .group_size = l.sq.group_size,
+                    .eps = c.dec_rms_eps,
+                }, ib, 0 * 12, 64);
+            }
 
             try gpu.dispatchIndirect(d.ctx, "co_dec_self_attn_one", &.{ d.wbuf, arena, d.rope_cs, d.ctrl_buf }, &.{
                 .bias = l.sq_norm,

@@ -1473,3 +1473,32 @@ test "Stage 2 fused norm GEMVs, half KV attention, prompt batch, and dec_next ma
         }
     }
 }
+
+test "Stage 4A serial non-barrier dispatch and dispatchIndirectWithBarrier stats" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    const arena = try ctx.alloc(64);
+    defer arena.deinit();
+    const ib = try ctx.alloc(4);
+    defer ib.deinit();
+    @memset(arena.floats(), -1);
+    const ib_u32: [*]u32 = @ptrCast(ib.floats().ptr);
+    ib_u32[0] = 1;
+    ib_u32[1] = 1;
+    ib_u32[2] = 1;
+
+    const before = ctx.stats();
+    try gpu.dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 0, .scale = 0.5 }, 32, 32);
+    try gpu.dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 16, .scale = 1.0 }, 32, 32);
+    try gpu.dispatchIndirect(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 32, .scale = 2.0 }, ib, 0, 32);
+    try gpu.dispatchIndirectWithBarrier(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 48, .scale = 4.0 }, ib, 0, 32);
+    try ctx.finish();
+    const after = ctx.stats();
+
+    try testing.expectEqual(@as(u64, 4), after.dispatches - before.dispatches);
+    try testing.expectEqual(@as(u64, 1), after.barriers - before.barriers);
+    try testing.expectEqual(@as(f32, 3.5), arena.floats()[7]);
+    try testing.expectEqual(@as(f32, 7.0), arena.floats()[16 + 7]);
+    try testing.expectEqual(@as(f32, 14.0), arena.floats()[32 + 7]);
+    try testing.expectEqual(@as(f32, 28.0), arena.floats()[48 + 7]);
+}

@@ -258,7 +258,7 @@ const char *fm_device_name(void *context) {
     return c->device.name.UTF8String ?: "unknown";
 }
 
-void *fm_open(const char *source) {
+static void *fm_open_impl(const char *source, int fast_math) {
     FMContext *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->pool = [[NSAutoreleasePool alloc] init];
@@ -276,9 +276,14 @@ void *fm_open(const char *source) {
     MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
     // Precise arithmetic makes the baseline easier to compare with a reference.
     if (@available(macOS 15.0, iOS 18.0, *)) {
-        options.mathMode = MTLMathModeSafe;
+        options.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
         if (options.languageVersion < MTLLanguageVersion3_2)
             options.languageVersion = MTLLanguageVersion3_2;
+    } else if (fast_math) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options.fastMathEnabled = YES;
+#pragma clang diagnostic pop
     }
     c->library = [c->device newLibraryWithSource:[NSString stringWithUTF8String:source]
                                        options:options error:&error];
@@ -295,6 +300,14 @@ bad:
     profile_destroy(c->profile);
     [c->library release]; [c->queue release]; [c->device release];
     [c->pool drain]; free(c); return NULL;
+}
+
+void *fm_open(const char *source) {
+    return fm_open_impl(source, 0);
+}
+
+void *fm_open_fast(const char *source) {
+    return fm_open_impl(source, 1);
 }
 
 static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,

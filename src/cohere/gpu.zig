@@ -3,13 +3,15 @@ const std = @import("std");
 const weights = @import("weights");
 const metal = weights.metal;
 
-extern fn fm_open([*:0]const u8) ?*anyopaque;
+extern fn fm_open_fast([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
-extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
-extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
+extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
+extern fn fm_d2_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize, c_int) c_int;
 extern fn fm_d2_can_spin_async(*anyopaque) c_int;
 extern fn fm_d2_commit(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;
+
+const d2_flag_barrier: c_int = 1;
 
 const source = @embedFile("kernels.metal");
 
@@ -96,21 +98,28 @@ fn failure() error{MetalFailure} {
 }
 
 pub fn open() !metal.Context {
-    return .{ .handle = fm_open(source) orelse return failure() };
+    return .{ .handle = fm_open_fast(source) orelse return failure() };
 }
 
 pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, threads: usize, group: usize) !void {
     if (buffers.len > 8 or threads == 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
-    if (fm_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group) == 0) return failure();
+    if (fm_d2_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group, 0) == 0) return failure();
 }
 
 pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
     if (buffers.len > 8) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
-    if (fm_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), indirect_buf.handle, indirect_off, group) == 0) return failure();
+    if (fm_d2_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), indirect_buf.handle, indirect_off, group, 0) == 0) return failure();
+}
+
+pub fn dispatchIndirectWithBarrier(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
+    if (buffers.len > 8) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    if (fm_d2_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), indirect_buf.handle, indirect_off, group, d2_flag_barrier) == 0) return failure();
 }
 
 pub fn canAsync(ctx: metal.Context) bool {
