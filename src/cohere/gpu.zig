@@ -3,8 +3,11 @@ const std = @import("std");
 const weights = @import("weights");
 const metal = weights.metal;
 
-extern fn fm_open_fast([*:0]const u8) ?*anyopaque;
+extern fn fm_open_fast_hybrid([*:0]const u8, ?[*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
+extern fn fm_is_metal4(*anyopaque) c_int;
+extern fn fm_mpp_mode(*anyopaque) c_int;
+extern fn fm_is_apple10(*anyopaque) c_int;
 extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
 extern fn fm_d2_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize, c_int) c_int;
 extern fn fm_d2_can_spin_async(*anyopaque) c_int;
@@ -12,8 +15,35 @@ extern fn fm_d2_commit(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;
 
 const d2_flag_barrier: c_int = 1;
+const d2_flag_no_barrier: c_int = 4;
 
 const source = @embedFile("kernels.metal");
+const mpp_source = @embedFile("kernels_mpp.metal");
+
+/// Returns true when the context initialized the Metal 4 runtime command queue.
+pub fn isMetal4(ctx: metal.Context) bool {
+    return fm_is_metal4(ctx.handle) != 0;
+}
+
+/// Returns the active Cohere MPP mode (0 = off, 1 = full rows >= 9, 2 = hybrid rows >= 200).
+pub fn mppMode(ctx: metal.Context) u8 {
+    const mode = fm_mpp_mode(ctx.handle);
+    return if (mode > 0) @intCast(mode) else 0;
+}
+
+/// Returns true on Apple10+ GPUs (M5 / NAX tensor hardware).
+pub fn isApple10(ctx: metal.Context) bool {
+    return fm_is_apple10(ctx.handle) != 0;
+}
+
+/// Human-readable active backend identifier for CLI inspection and JSON output.
+pub fn backendName(ctx: metal.Context) []const u8 {
+    return switch (mppMode(ctx)) {
+        0 => if (isMetal4(ctx)) "metal4" else "metal3",
+        1 => if (isMetal4(ctx)) "metal4+mpp" else "metal3+mpp",
+        else => if (isMetal4(ctx)) "metal4+mpp-hybrid" else "metal3+mpp-hybrid",
+    };
+}
 
 /// Mirror of `CK` in `kernels.metal`.
 pub const Params = extern struct {
@@ -100,13 +130,18 @@ pub fn q8Tiles64x32(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 63) / 64) * (outputs / 32);
 }
 
+pub fn mppTiles(rows: u32, outputs: u32, tm: u32, tn: u32) usize {
+    return @as(usize, (rows + tm - 1) / tm) * ((outputs + tn - 1) / tn);
+}
+
 fn failure() error{MetalFailure} {
     std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
     return error.MetalFailure;
 }
 
 pub fn open() !metal.Context {
-    return .{ .handle = fm_open_fast(source) orelse return failure() };
+    const handle = fm_open_fast_hybrid(source, mpp_source);
+    return .{ .handle = handle orelse return failure() };
 }
 
 pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, threads: usize, group: usize) !void {
@@ -114,6 +149,13 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
     if (fm_d2_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group, 0) == 0) return failure();
+}
+
+pub fn dispatchNoBarrier(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, threads: usize, group: usize) !void {
+    if (buffers.len > 8 or threads == 0) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    if (fm_d2_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group, d2_flag_no_barrier) == 0) return failure();
 }
 
 pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {

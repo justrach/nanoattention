@@ -1624,7 +1624,7 @@ test "Stage 4A serial non-barrier dispatch and dispatchIndirectWithBarrier stats
     const after = ctx.stats();
 
     try testing.expectEqual(@as(u64, 4), after.dispatches - before.dispatches);
-    try testing.expectEqual(@as(u64, 1), after.barriers - before.barriers);
+    try testing.expectEqual(if (gpu.isMetal4(ctx)) @as(u64, 3) else @as(u64, 1), after.barriers - before.barriers);
     try testing.expectEqual(@as(f32, 3.5), arena.floats()[7]);
     try testing.expectEqual(@as(f32, 7.0), arena.floats()[16 + 7]);
     try testing.expectEqual(@as(f32, 14.0), arena.floats()[32 + 7]);
@@ -4063,4 +4063,33 @@ test "Stage 6F nrows=6 batch fast paths and Q8/Q5 decoder kernels match CPU" {
             try testing.expectApproxEqAbs(want, mem[Y_off + r], 2e-2);
         }
     }
+}
+
+test "Hybrid Metal 3/Metal 4 backend selection matches hardware and overrides" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    const m4_env = if (std.c.getenv("NANO_METAL4")) |raw| std.mem.span(raw) else "";
+    const mpp_env = if (std.c.getenv("NANO_COHERE_MPP")) |raw| std.mem.span(raw) else "";
+    const is_apple10 = gpu.isApple10(ctx);
+    const has_6gb = ctx.recommendedWorkingSetSize() >= @as(u64, 6) * 1024 * 1024 * 1024;
+    const auto_m4 = m4_env.len == 0 or std.mem.eql(u8, m4_env, "auto");
+    const want_m4 = std.mem.eql(u8, m4_env, "1") or std.mem.eql(u8, m4_env, "spin") or
+        (auto_m4 and is_apple10 and has_6gb);
+    try testing.expectEqual(want_m4, gpu.isMetal4(ctx));
+
+    if (std.mem.eql(u8, mpp_env, "0")) {
+        try testing.expectEqual(@as(u8, 0), gpu.mppMode(ctx));
+    } else if (std.mem.eql(u8, mpp_env, "1")) {
+        try testing.expectEqual(@as(u8, 1), gpu.mppMode(ctx));
+    } else if (std.mem.eql(u8, mpp_env, "auto")) {
+        if (gpu.mppMode(ctx) > 0) {
+            try testing.expectEqual(if (is_apple10) @as(u8, 1) else @as(u8, 2), gpu.mppMode(ctx));
+        }
+    } else if (std.mem.eql(u8, m4_env, "0") or !is_apple10 or !has_6gb) {
+        try testing.expectEqual(@as(u8, 0), gpu.mppMode(ctx));
+    }
+
+    const name = gpu.backendName(ctx);
+    try testing.expect(name.len > 0);
 }

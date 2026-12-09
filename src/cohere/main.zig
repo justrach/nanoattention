@@ -77,10 +77,10 @@ fn inspect(init: std.process.Init, args: []const []const u8, comptime program: [
         return fail(program ++ ": {s}: {s}\n", .{ args[0], @errorName(err) });
     defer model.deinit();
     const c = &model.config;
-    try print(init.io, "cohere_asr_v2: enc {d}x{d} ({d}h/{d}d, ff {d}, k {d}), dec {d}x{d} ({d}q/{d}kv, ff {d}), vocab {d}, q{d}_g{d}, {d} MB\n", .{
+    try print(init.io, "cohere_asr_v2: enc {d}x{d} ({d}h/{d}d, ff {d}, k {d}), dec {d}x{d} ({d}q/{d}kv, ff {d}), vocab {d}, q{d}_g{d}, {d} MB, backend={s}\n", .{
         c.enc_layers, c.enc_hidden, c.enc_heads, c.enc_head_dim, c.enc_ff, c.conv_kernel,
         c.dec_layers, c.dec_hidden, c.dec_heads, c.dec_kv_heads, c.dec_ff,
-        c.vocab_size, c.bits, c.group_size, model.store.bytes >> 20,
+        c.vocab_size, c.bits, c.group_size, model.store.bytes >> 20, model.backendName(),
     });
 }
 
@@ -220,6 +220,7 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
     const audio_s = @as(f64, @floatFromInt(pcm.len)) / asr.sample_rate;
     const total = result.mel_s + result.encode_s + result.decode_s;
     try print(io, "{f}\n", .{std.json.fmt(.{
+        .backend = model.backendName(),
         .text = result.text,
         .tokens = result.tokens,
         .frames = result.frames,

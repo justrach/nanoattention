@@ -112,6 +112,10 @@ pub const Model = struct {
         return slot.*.?;
     }
 
+    pub fn backendName(m: *const Model) []const u8 {
+        return gpu.backendName(m.ctx);
+    }
+
     pub fn deinit(m: *Model) void {
         if (m.arena) |a| a.deinit();
         if (m.arena_private) |a| a.deinit();

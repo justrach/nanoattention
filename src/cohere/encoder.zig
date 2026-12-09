@@ -44,6 +44,14 @@ const Layer = struct {
     ff2_gate: gpu.Lin,
     ff2_up: gpu.Lin,
     ff2_down: gpu.Lin,
+    fp16_ff1_gu: u64 = 0,
+    fp16_ff1_down: u64 = 0,
+    fp16_qkv: u64 = 0,
+    fp16_out: u64 = 0,
+    fp16_pw1: u64 = 0,
+    fp16_pw2: u64 = 0,
+    fp16_ff2_gu: u64 = 0,
+    fp16_ff2_down: u64 = 0,
 };
 
 pub const Encoder = struct {
@@ -53,6 +61,7 @@ pub const Encoder = struct {
     ctx: metal.Context,
     c: *const Config,
     wbuf: metal.Buffer,
+    fp16_buf: ?metal.Buffer = null,
     sub_conv_w: metal.Buffer,
     rope_cs: metal.Buffer,
     sub_conv0_t_off: u64,
@@ -115,7 +124,7 @@ pub const Encoder = struct {
             }
         }
 
-        const e: Encoder = .{
+        var e: Encoder = .{
             .gpa = gpa,
             .ctx = ctx,
             .c = c,
@@ -164,10 +173,49 @@ pub const Encoder = struct {
                 .ff2_down = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward2.down_proj", .{p}), ff, d, true),
             };
         }
+        if (gpu.mppMode(ctx) > 0 and d % 32 == 0 and ff % 32 == 0) {
+            var fp16_off: u64 = 0;
+            for (e.layers) |*l| {
+                l.fp16_ff1_gu = takeByteAligned(&fp16_off, @as(u64, 2) * ff * d * 2);
+                l.fp16_ff1_down = takeByteAligned(&fp16_off, @as(u64, d) * ff * 2);
+                l.fp16_qkv = takeByteAligned(&fp16_off, @as(u64, 3) * d * d * 2);
+                l.fp16_out = takeByteAligned(&fp16_off, @as(u64, d) * d * 2);
+                l.fp16_pw1 = takeByteAligned(&fp16_off, @as(u64, 2) * d * d * 2);
+                l.fp16_pw2 = takeByteAligned(&fp16_off, @as(u64, d) * d * 2);
+                l.fp16_ff2_gu = takeByteAligned(&fp16_off, @as(u64, 2) * ff * d * 2);
+                l.fp16_ff2_down = takeByteAligned(&fp16_off, @as(u64, d) * ff * 2);
+            }
+            const fb = try ctx.allocPrivate(@as(usize, @intCast(fp16_off)) / 4);
+            errdefer fb.deinit();
+            for (e.layers) |*l| {
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_gate, l.fp16_ff1_gu);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_up, l.fp16_ff1_gu + @as(u64, ff) * d * 2);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_down, l.fp16_ff1_down);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.q, l.fp16_qkv);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.k, l.fp16_qkv + @as(u64, d) * d * 2);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.v, l.fp16_qkv + @as(u64, 2) * d * d * 2);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.out, l.fp16_out);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.pw1, l.fp16_pw1);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.pw2, l.fp16_pw2);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_gate, l.fp16_ff2_gu);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_up, l.fp16_ff2_gu + @as(u64, ff) * d * 2);
+                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_down, l.fp16_ff2_down);
+            }
+            e.fp16_buf = fb;
+            if (gpu.canAsync(ctx)) {
+                try gpu.commitAsync(ctx);
+            } else {
+                try ctx.finish();
+            }
+        }
         return e;
     }
 
     pub fn deinit(e: *Encoder) void {
+        if (e.fp16_buf) |b| {
+            if (gpu.canAsync(e.ctx)) gpu.drainAsync(e.ctx, 0) catch {};
+            b.deinit();
+        }
         e.rope_cs.deinit();
         e.sub_conv_w.deinit();
         e.gpa.free(e.layers);
@@ -509,12 +557,87 @@ pub const Encoder = struct {
 
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         const fa_groups: usize = @as(usize, H) * ((T + 31) / 32);
+        const mpp_mode = gpu.mppMode(e.ctx);
+        const min_mpp_rows: u32 = if (mpp_mode == 2) 200 else 9;
+        const use_mpp = e.fp16_buf != null and mpp_mode > 0 and rows >= min_mpp_rows and d % 32 == 0 and c.enc_ff % 32 == 0;
         const use_tg = isTgMode(e.tile_mode) and rows > 8 and d % 64 == 0 and c.enc_ff % 64 == 0;
         const use_hx = e.tile_mode == .t16x32hx and rows > 8 and d % 32 == 0 and c.enc_ff % 32 == 0;
         const h_tiles = (2 * H + 3) / 4;
         const dw_ctiles = (d + 255) / 256;
+        const mpp_cfg = pickMppConfig(rows, gpu.isApple10(e.ctx));
 
         for (e.layers) |*l| {
+            if (use_mpp) {
+                const fp16_b = e.fp16_buf.?;
+                try s.rmsnormHalf64(l.norm_ff1, X, Hn, d);
+                try s.mppSwiglu(fp16_b, l.fp16_ff1_gu, l.ff1_gate, l.ff1_up, Hn, MID, rows, mpp_cfg);
+                try s.mppRes(fp16_b, l.fp16_ff1_down, l.ff1_down, MID, X, rows, 0.5, mpp_cfg);
+
+                try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
+                try s.mppQkv(fp16_b, l.fp16_qkv, Hn, Q, Kk, Vv, rows, d, mpp_cfg);
+                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
+                    .bias = l.q_norm,
+                    .w = l.k_norm,
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .heads = H,
+                    .dim = D,
+                    .pos = 0,
+                    .eps = c.enc_rms_eps,
+                }, @as(usize, rows) * h_tiles * 128, 128);
+                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .v = @intCast(Vv),
+                    .vs = d,
+                    .y = @intCast(MIX),
+                    .ys = d,
+                    .heads = H,
+                    .dim = D,
+                    .scale = attn_scale,
+                }, fa_groups * 128, 128);
+                try s.mppRes(fp16_b, l.fp16_out, l.out, MIX, X, rows, 1.0, mpp_cfg);
+
+                try s.rmsnormHalf64(l.norm_conv, X, Hn, d);
+                try s.mppGlu(fp16_b, l.fp16_pw1, l.pw1, Hn, CO, rows, d, mpp_cfg);
+                if (c.conv_kernel == 9) {
+                    try gpu.dispatch(e.ctx, "co_dwconv_silu_half_t", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                        .w = l.dw_t_off,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, ((@as(usize, rows) + 3) / 4) * dw_ctiles * 256, 256);
+                } else {
+                    try s.launch("co_dwconv_silu_half", .{
+                        .w = l.dw_w,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, @as(usize, rows) * d, 64);
+                }
+                try s.mppRes(fp16_b, l.fp16_pw2, l.pw2, Hn, X, rows, 1.0, mpp_cfg);
+
+                try s.rmsnormHalf64(l.norm_ff2, X, Hn, d);
+                try s.mppSwiglu(fp16_b, l.fp16_ff2_gu, l.ff2_gate, l.ff2_up, Hn, MID, rows, mpp_cfg);
+                try s.mppRes(fp16_b, l.fp16_ff2_down, l.ff2_down, MID, X, rows, 0.5, mpp_cfg);
+                continue;
+            }
             if (use_tg) {
                 try s.rmsnormHalf64(l.norm_ff1, X, Hn, d);
                 try s.swigluTgHx(l.ff1_gate, l.ff1_up, Hn, MID, rows);
@@ -761,6 +884,76 @@ const Schedule = struct {
     e: *const Encoder,
     arena: metal.Buffer,
     rows: u32,
+
+    fn launchMpp(s: Schedule, fp16_b: metal.Buffer, kernel: [:0]const u8, p: gpu.Params, threads: usize, group: usize) !void {
+        try gpu.dispatch(s.e.ctx, kernel, &.{ fp16_b, s.arena, s.e.wbuf }, &p, threads, group);
+    }
+
+    fn mppRes(s: Schedule, fp16_b: metal.Buffer, w_off: u64, l: gpu.Lin, x: usize, y: usize, rows: u32, scale: f32, cfg: MppConfig) !void {
+        const tiles = gpu.mppTiles(rows, l.m, cfg.tm, cfg.tn);
+        try s.launchMpp(fp16_b, cfg.res_k, .{
+            .w = w_off,
+            .bias = l.bias,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = l.n,
+            .y = @intCast(y),
+            .ys = l.m,
+            .n = l.n,
+            .m = l.m,
+            .flags = if (l.biased) gpu.flag_bias else 0,
+            .scale = scale,
+        }, tiles * cfg.tpg, cfg.tpg);
+    }
+
+    fn mppSwiglu(s: Schedule, fp16_b: metal.Buffer, w_off: u64, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32, cfg: MppConfig) !void {
+        const tiles = gpu.mppTiles(rows, gate.m, cfg.tm, cfg.tn);
+        try s.launchMpp(fp16_b, cfg.swiglu_k, .{
+            .w = w_off,
+            .bias = gate.bias,
+            .bias2 = up.bias,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = gate.n,
+            .y = @intCast(y),
+            .ys = gate.m,
+            .n = gate.n,
+            .m = gate.m,
+            .flags = if (gate.biased) gpu.flag_bias else 0,
+        }, tiles * cfg.tpg, cfg.tpg);
+    }
+
+    fn mppGlu(s: Schedule, fp16_b: metal.Buffer, w_off: u64, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32, cfg: MppConfig) !void {
+        const tiles = gpu.mppTiles(rows, d, cfg.tm, cfg.tn);
+        try s.launchMpp(fp16_b, cfg.glu_k, .{
+            .w = w_off,
+            .bias = pw1.bias,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = pw1.n,
+            .y = @intCast(y),
+            .ys = d,
+            .n = pw1.n,
+            .m = d,
+            .flags = if (pw1.biased) gpu.flag_bias else 0,
+        }, tiles * cfg.tpg, cfg.tpg);
+    }
+
+    fn mppQkv(s: Schedule, fp16_b: metal.Buffer, w_off: u64, x: usize, yq: usize, yk: usize, yv: usize, rows: u32, d: u32, cfg: MppConfig) !void {
+        const tiles = 3 * gpu.mppTiles(rows, d, cfg.tm, cfg.tn);
+        try s.launchMpp(fp16_b, cfg.qkv_k, .{
+            .w = w_off,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = d,
+            .y = @intCast(yq),
+            .y2 = @intCast(yk),
+            .y3 = @intCast(yv),
+            .ys = d,
+            .n = d,
+            .m = d,
+        }, tiles * cfg.tpg, cfg.tpg);
+    }
 
     fn launch(s: Schedule, kernel: [:0]const u8, p: gpu.Params, threads: usize, group: usize) !void {
         try gpu.dispatch(s.e.ctx, kernel, &.{ s.e.wbuf, s.arena }, &p, threads, group);
@@ -1088,4 +1281,102 @@ fn transposeConvK(wbuf: metal.Buffer, src_off: u64, dst: []f32, channels: usize,
     for (0..kernel_len) |k| {
         for (0..channels) |ch| dst[k * channels + ch] = src[ch * kernel_len + k];
     }
+}
+
+const MppConfig = struct {
+    tm: u32,
+    tn: u32,
+    tpg: usize,
+    res_k: [:0]const u8,
+    swiglu_k: [:0]const u8,
+    glu_k: [:0]const u8,
+    qkv_k: [:0]const u8,
+};
+
+const mpp_8x32_1: MppConfig = .{
+    .tm = 8, .tn = 32, .tpg = 32,
+    .res_k = "co_mpp_gemm_res_8x32_1",
+    .swiglu_k = "co_mpp_gemm_swiglu_8x32_1",
+    .glu_k = "co_mpp_gemm_glu_8x32_1",
+    .qkv_k = "co_mpp_gemm_qkv_8x32_1",
+};
+const mpp_8x32_2: MppConfig = .{
+    .tm = 8, .tn = 32, .tpg = 64,
+    .res_k = "co_mpp_gemm_res_8x32_2",
+    .swiglu_k = "co_mpp_gemm_swiglu_8x32_2",
+    .glu_k = "co_mpp_gemm_glu_8x32_2",
+    .qkv_k = "co_mpp_gemm_qkv_8x32_2",
+};
+const mpp_16x32_1: MppConfig = .{
+    .tm = 16, .tn = 32, .tpg = 32,
+    .res_k = "co_mpp_gemm_res_16x32_1",
+    .swiglu_k = "co_mpp_gemm_swiglu_16x32_1",
+    .glu_k = "co_mpp_gemm_glu_16x32_1",
+    .qkv_k = "co_mpp_gemm_qkv_16x32_1",
+};
+const mpp_16x32: MppConfig = .{
+    .tm = 16, .tn = 32, .tpg = 64,
+    .res_k = "co_mpp_gemm_res_16x32_2",
+    .swiglu_k = "co_mpp_gemm_swiglu_16x32_2",
+    .glu_k = "co_mpp_gemm_glu_16x32_2",
+    .qkv_k = "co_mpp_gemm_qkv_16x32_2",
+};
+const mpp_16x64: MppConfig = .{
+    .tm = 16, .tn = 64, .tpg = 64,
+    .res_k = "co_mpp_gemm_res_16x64_2",
+    .swiglu_k = "co_mpp_gemm_swiglu_16x64_2",
+    .glu_k = "co_mpp_gemm_glu_16x64_2",
+    .qkv_k = "co_mpp_gemm_qkv_16x64_2",
+};
+const mpp_32x64: MppConfig = .{
+    .tm = 32, .tn = 64, .tpg = 128,
+    .res_k = "co_mpp_gemm_res_32x64_4",
+    .swiglu_k = "co_mpp_gemm_swiglu_32x64_4",
+    .glu_k = "co_mpp_gemm_glu_32x64_4",
+    .qkv_k = "co_mpp_gemm_qkv_32x64_4",
+};
+const mpp_64x64: MppConfig = .{
+    .tm = 64, .tn = 64, .tpg = 128,
+    .res_k = "co_mpp_gemm_res_64x64_4",
+    .swiglu_k = "co_mpp_gemm_swiglu_64x64_4",
+    .glu_k = "co_mpp_gemm_glu_64x64_4",
+    .qkv_k = "co_mpp_gemm_qkv_64x64_4",
+};
+
+fn pickMppConfig(rows: u32, is_apple10: bool) MppConfig {
+    if (std.c.getenv("NANO_COHERE_MPP_TILE")) |raw| {
+        const val = std.mem.span(raw);
+        if (std.mem.eql(u8, val, "8x32_1")) return mpp_8x32_1;
+        if (std.mem.eql(u8, val, "8x32_2")) return mpp_8x32_2;
+        if (std.mem.eql(u8, val, "16x32_1")) return mpp_16x32_1;
+        if (std.mem.eql(u8, val, "16x32")) return mpp_16x32;
+        if (std.mem.eql(u8, val, "16x64")) return mpp_16x64;
+        if (std.mem.eql(u8, val, "32x64")) return mpp_32x64;
+        if (std.mem.eql(u8, val, "64x64")) return mpp_64x64;
+    }
+    if (is_apple10) {
+        if (rows <= 80) return mpp_16x64;
+        return mpp_32x64;
+    }
+    if (rows <= 80) return mpp_8x32_2;
+    return mpp_16x32;
+}
+
+fn takeByteAligned(at: *u64, bytes: u64) u64 {
+    const start = at.*;
+    at.* = (start + bytes + 255) & ~@as(u64, 255);
+    return start;
+}
+
+fn unpackQ8ToFp16(ctx: metal.Context, wbuf: metal.Buffer, fp16_buf: metal.Buffer, orig: gpu.Lin, dst_off: u64) !void {
+    const g32: usize = @as(usize, orig.m) * (orig.n >> 5);
+    try gpu.dispatchNoBarrier(ctx, "co_unpack_q8_to_fp16", &.{ wbuf, fp16_buf }, &.{
+        .w = orig.w,
+        .s = orig.s,
+        .b = orig.b,
+        .w2 = dst_off,
+        .n = orig.n,
+        .m = orig.m,
+        .group_size = orig.group_size,
+    }, g32, 256);
 }

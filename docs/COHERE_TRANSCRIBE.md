@@ -92,3 +92,15 @@ Key optimizations (`v0.3.76` -> `v0.3.77`, Stages 1–6F) while remaining 100% M
 1. **GPU Log-Mel FFT Frontend & Private Arena (`Stages 1, 5C`):** Replaced host FP64 mel computation (`4.99 ms -> 0.35 ms` on `25.68 s`) and moved clip scratch/KV buffers to `MTLResourceStorageModePrivate` with zero CPU-side padding fills.
 2. **Native-Half Conformer Pipeline (`Stages 3, 4A–4B, 5F`):** Direct `half` inputs/intermediates, `8,192 B` `co_flash_attn_half_8k`, coalesced `co_dwconv_silu_half_t`, fused QKV / SwiGLU / GLU, and explicit-scalar `16x32` / `8x32` kernels (`30.78 ms -> 20.75 ms` encoder on `25.68 s`).
 3. **Load-Time Private Q5-g32 Decoder + Folded Cross-KV + Split-K Attention (`Stages 2, 5D–6F`):** Repacked inner decoder matrices to `Q5_0` `g=32` in private GPU memory at load (`~0.37 ms`) while keeping `qkv` and `lm_head` at Q8 (`56/56` exact NeMo parity), folded cross-KV projections with `encoder_bridge` at load, enabled Split-K self/cross attention + fused `reduce4`/`reduce8` output GEMVs, and overlapped GPU command buffers asynchronously (`41.51 ms -> 18.42 ms` decoder on `25.68 s`).
+
+## Hybrid Metal 3 / Metal 4 Backend (M1–M4 vs M5)
+
+`cohere` automatically picks the best Metal runtime and encoder kernel family for the host GPU, OS version, and memory budget:
+
+- **Apple7–Apple9 (`M1–M4`, `A14–A18`), OS `< 26.0`, or `< 6 GiB` working set (`metal3`):** Uses `MTLLanguageVersion3_2`, `MTLCommandQueue`, Q8 `16x32` / `8x32` Conformer encoder (`<= 11,904 B` threadgroup SRAM), and private Q5-g32 / Q8 decoder for fast `~38–40 ms` warm load and minimum GPU memory (`450.8 MiB` model mapping).
+- **Apple10+ (`M5`, macOS/iOS `26.0+`, `>= 6 GiB` working set, `metal4+mpp`):** Automatically enables the Metal 4 runtime (`MTL4CommandQueue`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTLSharedEvent` spin wait) and the MSL 4.0 MPP FP16 NAX tensor encoder (`mpp::tensor_ops::matmul2d` with `16x64_2` / `32x64_4` tiles) paired with the Q5-g32 / Q8 decoder.
+
+Environment overrides for benchmarking or tuning:
+- `NANO_METAL4=auto|0|msl4|msl41|1|spin`: Force Metal 3 (`0`), MSL 4.0/4.1 on Metal 3 queues (`msl4` / `msl41`), or Metal 4 runtime (`1` event wait, `spin` busy-wait). Default is `auto` (Metal 4 `spin` on Apple10+, Metal 3 on older chips).
+- `NANO_COHERE_MPP=0|1|auto`: Disable (`0`), enable MPP encoder for `rows >= 9` (`1`), or use architecture-aware hybrid dispatch (`auto`: full MPP on Apple10+, long-clip `rows >= 200` `8x32_2`/`16x32` MPP on Apple9).
+- `NANO_COHERE_MPP_TILE=8x32_1|8x32_2|16x32_1|16x32|16x64|32x64|64x64`: Override the MPP matmul2d tile variant.

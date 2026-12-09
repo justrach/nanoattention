@@ -227,14 +227,14 @@ pub const Decoder = struct {
                 const fold_tgs: usize = (dh >> 5) * (eh >> 5);
                 for (d.layers, 0..) |*l, li| {
                     try copyToPrivate(ctx, d.wbuf, l.ck_norm, qb, d.p_ck_norms + @as(u64, li) * D * 4, D * 4);
-                    try gpu.dispatch(ctx, "co_fold_q8_mm_half_32x32", &.{ d.wbuf, qb }, &.{
+                    try gpu.dispatchNoBarrier(ctx, "co_fold_q8_mm_half_32x32", &.{ d.wbuf, qb }, &.{
                         .w = l.ck.w, .s = l.ck.s, .b = l.ck.b,
                         .w2 = d.bridge.w, .s2 = d.bridge.s, .b2 = d.bridge.b,
                         .w3 = d.p_cross_kv_w + @as(u64, li * 2 + 0) * mat_bytes,
                         .n = @intCast(dh), .m = @intCast(dh), .m2 = @intCast(eh),
                         .group_size = l.ck.group_size, .dim = d.bridge.group_size,
                     }, fold_tgs * 128, 128);
-                    try gpu.dispatch(ctx, "co_fold_q8_mm_half_32x32", &.{ d.wbuf, qb }, &.{
+                    try gpu.dispatchNoBarrier(ctx, "co_fold_q8_mm_half_32x32", &.{ d.wbuf, qb }, &.{
                         .w = l.cv.w, .s = l.cv.s, .b = l.cv.b,
                         .w2 = d.bridge.w, .s2 = d.bridge.s, .b2 = d.bridge.b,
                         .w3 = d.p_cross_kv_w + @as(u64, li * 2 + 1) * mat_bytes,
@@ -1080,7 +1080,7 @@ fn copyToPrivate(ctx: metal.Context, src: metal.Buffer, src_off: u64, dst: metal
         nbytes >> 1
     else
         nbytes;
-    try gpu.dispatch(ctx, "co_copy_bytes", &.{ src, dst }, &.{
+    try gpu.dispatchNoBarrier(ctx, "co_copy_bytes", &.{ src, dst }, &.{
         .w = src_off,
         .w2 = dst_off,
         .n = n_u32,
@@ -1090,7 +1090,7 @@ fn copyToPrivate(ctx: metal.Context, src: metal.Buffer, src_off: u64, dst: metal
 fn packLin(ctx: metal.Context, src: metal.Buffer, dst: metal.Buffer, orig: gpu.Lin, pl: PackedLin) !void {
     if (pl.is_q5) {
         const groups: usize = @as(usize, orig.m) * (orig.n >> 5);
-        try gpu.dispatch(ctx, "co_repack_q8_to_q5_g32", &.{ src, dst }, &.{
+        try gpu.dispatchNoBarrier(ctx, "co_repack_q8_to_q5_g32", &.{ src, dst }, &.{
             .w = orig.w,
             .s = orig.s,
             .b = orig.b,
