@@ -551,8 +551,52 @@ test "native-half encoder kernels match CPU" {
         }
     };
 
-    // 3. co_linear_q8_hx_16x32, co_linear_q8_qkv_hx_16x32, swiglu_hx, glu_hx
+    // 3. co_linear_q8_{hx,qkv_hx,swiglu_hx,glu_hx}_{8x32,16x32,32x32} (gs=64)
+    try verifyQ8HxTiles(gpa, ctx, group_size, wbuf, arena, mem, qh, kh, vh, hn_h, X, Hn, Q, Kk, Vv, O, w1, b1, w2, b2, w3, b3, w1_codes, w1_scales, w1_biases, w1_bias, w2_codes, w2_scales, w2_biases, w2_bias, w3_codes, w3_scales, w3_biases, w3_bias, T, n, m);
+}
+
+fn verifyQ8HxTiles(
+    gpa: std.mem.Allocator,
+    ctx: metal.Context,
+    group_size: u32,
+    wbuf: metal.Buffer,
+    arena: metal.Buffer,
+    mem: []f32,
+    qh: [*]const f16,
+    kh: [*]const f16,
+    vh: [*]const f16,
+    hn_h: [*]const f16,
+    X: u32,
+    Hn: u32,
+    Q: u32,
+    Kk: u32,
+    Vv: u32,
+    O: u32,
+    w1: []const f32,
+    b1: []const f32,
+    w2: []const f32,
+    b2: []const f32,
+    w3: []const f32,
+    b3: []const f32,
+    w1_codes: u64,
+    w1_scales: u64,
+    w1_biases: u64,
+    w1_bias: u64,
+    w2_codes: u64,
+    w2_scales: u64,
+    w2_biases: u64,
+    w2_bias: u64,
+    w3_codes: u64,
+    w3_scales: u64,
+    w3_biases: u64,
+    w3_bias: u64,
+    T: u32,
+    n: u32,
+    m: u32,
+) !void {
     @memset(mem, 0);
+    var prng: std.Random.DefaultPrng = .init(202 + group_size);
+    const random = prng.random();
     const x_f = try gpa.alloc(f32, T * n);
     defer gpa.free(x_f);
     fill(random, x_f, 1.0);
@@ -571,51 +615,135 @@ test "native-half encoder kernels match CPU" {
     host.linear(w1[0 .. m * n], b1[0..m], x_f, want1[0 .. T * m], T, n, m);
     host.linear(w2, b2, x_f, want2, T, n, m);
     host.linear(w3, b3, x_f, want3, T, n, m);
+    const want_glu = try gpa.alloc(f32, T * 2 * m);
+    defer gpa.free(want_glu);
+    host.linear(w1, b1, x_f, want_glu, T, n, 2 * m);
 
-    try gpu.dispatch(ctx, "co_linear_q8_hx_16x32", &.{ wbuf, arena }, &.{
-        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
-        .rows = T, .x = X, .xs = n, .y = O, .ys = m, .n = n, .m = m,
-        .group_size = group_size, .flags = gpu.flag_bias,
-    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
-    try ctx.finish();
-    for (0 .. T * m) |i| try testing.expectApproxEqAbs(want1[i], mem[O + i], 5e-3 + 1e-3 * @abs(want1[i]));
-
-    try gpu.dispatch(ctx, "co_linear_q8_qkv_hx_16x32", &.{ wbuf, arena }, &.{
-        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
-        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
-        .w3 = w3_codes, .s3 = w3_scales, .b3 = w3_biases, .bias3 = w3_bias,
-        .rows = T, .x = X, .xs = n, .y = Q, .y2 = Kk, .y3 = Vv, .ys = m, .n = n, .m = m,
-        .group_size = group_size, .flags = 7,
-    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
-
-    try gpu.dispatch(ctx, "co_linear_q8_swiglu_hx_16x32", &.{ wbuf, arena }, &.{
-        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
-        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
-        .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
-        .group_size = group_size, .flags = gpu.flag_bias,
-    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
-    try ctx.finish();
-
-    for (0 .. T * m) |i| {
-        try testing.expectApproxEqAbs(want1[i], mem[O + i], 5e-3 + 1e-3 * @abs(want1[i]));
-        try testing.expectApproxEqAbs(want1[i], @as(f32, qh[i]), 5e-3 + 2e-3 * @abs(want1[i]));
-        try testing.expectApproxEqAbs(want2[i], @as(f32, kh[i]), 5e-3 + 2e-3 * @abs(want2[i]));
-        try testing.expectApproxEqAbs(want3[i], @as(f32, vh[i]), 5e-3 + 2e-3 * @abs(want3[i]));
-        const sw_exp = host.silu(want1[i]) * want2[i];
-        try testing.expectApproxEqAbs(sw_exp, @as(f32, hn_h[i]), 1e-2 + 3e-3 * @abs(sw_exp));
-    }
-
-    try gpu.dispatch(ctx, "co_linear_q8_glu_hx_16x32", &.{ wbuf, arena }, &.{
-        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
-        .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
-        .group_size = group_size,
-    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
-    try ctx.finish();
-    host.linear(w1, b1, x_f, want1, T, n, 2 * m);
-    for (0..T) |r| for (0..m) |c| {
-        const exp = want1[r * 2 * m + c] * host.sigmoid(want1[r * 2 * m + m + c]);
-        try testing.expectApproxEqAbs(exp, @as(f32, hn_h[r * m + c]), 5e-3 + 2e-3 * @abs(exp));
+    const Variant = struct {
+        hx: [:0]const u8,
+        qkv: [:0]const u8,
+        swiglu: [:0]const u8,
+        glu: [:0]const u8,
+        tiles: usize,
     };
+    const variants = [_]Variant{
+        .{ .hx = "co_linear_q8_hx_8x32", .qkv = "co_linear_q8_qkv_hx_8x32", .swiglu = "co_linear_q8_swiglu_hx_8x32", .glu = "co_linear_q8_glu_hx_8x32", .tiles = gpu.q8Tiles8x32(T, m) },
+        .{ .hx = "co_linear_q8_hx_16x32", .qkv = "co_linear_q8_qkv_hx_16x32", .swiglu = "co_linear_q8_swiglu_hx_16x32", .glu = "co_linear_q8_glu_hx_16x32", .tiles = gpu.q8Tiles16x32(T, m) },
+    };
+
+    for (variants) |v| {
+        @memset(mem[Hn..], 0);
+        try gpu.dispatch(ctx, v.hx, &.{ wbuf, arena }, &.{
+            .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+            .rows = T, .x = X, .xs = n, .y = O, .ys = m, .n = n, .m = m,
+            .group_size = group_size, .flags = gpu.flag_bias,
+        }, v.tiles * gpu.tile_threads, gpu.tile_threads);
+        try gpu.dispatch(ctx, v.qkv, &.{ wbuf, arena }, &.{
+            .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+            .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+            .w3 = w3_codes, .s3 = w3_scales, .b3 = w3_biases, .bias3 = w3_bias,
+            .rows = T, .x = X, .xs = n, .y = Q, .y2 = Kk, .y3 = Vv, .ys = m, .n = n, .m = m,
+            .group_size = group_size, .flags = 7,
+        }, v.tiles * gpu.tile_threads, gpu.tile_threads);
+        try gpu.dispatch(ctx, v.swiglu, &.{ wbuf, arena }, &.{
+            .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+            .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+            .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
+            .group_size = group_size, .flags = gpu.flag_bias,
+        }, v.tiles * gpu.tile_threads, gpu.tile_threads);
+        try ctx.finish();
+
+        for (0 .. T * m) |i| {
+            try testing.expectApproxEqAbs(want1[i], mem[O + i], 5e-3 + 1e-3 * @abs(want1[i]));
+            try testing.expectApproxEqAbs(want1[i], @as(f32, qh[i]), 5e-3 + 2e-3 * @abs(want1[i]));
+            try testing.expectApproxEqAbs(want2[i], @as(f32, kh[i]), 5e-3 + 2e-3 * @abs(want2[i]));
+            try testing.expectApproxEqAbs(want3[i], @as(f32, vh[i]), 5e-3 + 2e-3 * @abs(want3[i]));
+            const sw_exp = host.silu(want1[i]) * want2[i];
+            try testing.expectApproxEqAbs(sw_exp, @as(f32, hn_h[i]), 1e-2 + 3e-3 * @abs(sw_exp));
+        }
+
+        @memset(mem[Hn..][0 .. T * m], 0);
+        try gpu.dispatch(ctx, v.glu, &.{ wbuf, arena }, &.{
+            .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+            .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
+            .group_size = group_size,
+        }, v.tiles * gpu.tile_threads, gpu.tile_threads);
+        try ctx.finish();
+        for (0..T) |r| for (0..m) |c| {
+            const exp = want_glu[r * 2 * m + c] * host.sigmoid(want_glu[r * 2 * m + m + c]);
+            try testing.expectApproxEqAbs(exp, @as(f32, hn_h[r * m + c]), 5e-3 + 2e-3 * @abs(exp));
+        };
+    }
+}
+
+test "native-half encoder Q8 hx tiles match CPU for gs=32" {
+    const gpa = testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    const T = 37;
+    const Tp = 64;
+    const d = 288;
+    const n = 128;
+    const m = 64;
+    const group_size = 32;
+    const groups = n / group_size;
+    var prng: std.Random.DefaultPrng = .init(303);
+    const random = prng.random();
+
+    const w1_codes = 0;
+    const w1_scales = w1_codes + 2 * m * n;
+    const w1_biases = w1_scales + 2 * m * groups * 2;
+    const w1_bias = w1_biases + 2 * m * groups * 2;
+    const w2_codes = w1_bias + 2 * m * 4;
+    const w2_scales = w2_codes + m * n;
+    const w2_biases = w2_scales + m * groups * 2;
+    const w2_bias = w2_biases + m * groups * 2;
+    const w3_codes = w2_bias + m * 4;
+    const w3_scales = w3_codes + m * n;
+    const w3_biases = w3_scales + m * groups * 2;
+    const w3_bias = w3_biases + m * groups * 2;
+    const wbuf = try ctx.alloc((w3_bias + m * 4 + 3) / 4);
+    defer wbuf.deinit();
+    const wb = bytesOf(wbuf);
+
+    const w1 = try gpa.alloc(f32, 2 * m * n);
+    defer gpa.free(w1);
+    const b1 = try gpa.alloc(f32, 2 * m);
+    defer gpa.free(b1);
+    const w2 = try gpa.alloc(f32, m * n);
+    defer gpa.free(w2);
+    const b2 = try gpa.alloc(f32, m);
+    defer gpa.free(b2);
+    const w3 = try gpa.alloc(f32, m * n);
+    defer gpa.free(w3);
+    const b3 = try gpa.alloc(f32, m);
+    defer gpa.free(b3);
+
+    fillQ8Matrix(random, wb, w1_codes, w1_scales, w1_biases, 2 * m, n, group_size, w1);
+    fillQ8Matrix(random, wb, w2_codes, w2_scales, w2_biases, m, n, group_size, w2);
+    fillQ8Matrix(random, wb, w3_codes, w3_scales, w3_biases, m, n, group_size, w3);
+    fill(random, b1, 0.3);
+    fill(random, b2, 0.3);
+    fill(random, b3, 0.3);
+    for (b1, 0..) |v, i| std.mem.writeInt(u32, wb[w1_bias + i * 4 ..][0..4], @bitCast(v), .little);
+    for (b2, 0..) |v, i| std.mem.writeInt(u32, wb[w2_bias + i * 4 ..][0..4], @bitCast(v), .little);
+    for (b3, 0..) |v, i| std.mem.writeInt(u32, wb[w3_bias + i * 4 ..][0..4], @bitCast(v), .little);
+
+    const arena = try ctx.alloc(Tp * d * 6);
+    defer arena.deinit();
+    const mem = arena.floats();
+    const X = 0;
+    const Hn = Tp * d;
+    const Q = 2 * Tp * d;
+    const Kk = 3 * Tp * d;
+    const Vv = 4 * Tp * d;
+    const O = 5 * Tp * d;
+    const hn_h: [*]const f16 = @ptrCast(@alignCast(mem[Hn..].ptr));
+    const qh: [*]const f16 = @ptrCast(@alignCast(mem[Q..].ptr));
+    const kh: [*]const f16 = @ptrCast(@alignCast(mem[Kk..].ptr));
+    const vh: [*]const f16 = @ptrCast(@alignCast(mem[Vv..].ptr));
+
+    try verifyQ8HxTiles(gpa, ctx, group_size, wbuf, arena, mem, qh, kh, vh, hn_h, X, Hn, Q, Kk, Vv, O, w1, b1, w2, b2, w3, b3, w1_codes, w1_scales, w1_biases, w1_bias, w2_codes, w2_scales, w2_biases, w2_bias, w3_codes, w3_scales, w3_biases, w3_bias, T, n, m);
 }
 
 test "co_gemv_q8 matches CPU" {

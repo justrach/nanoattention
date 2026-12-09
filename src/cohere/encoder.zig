@@ -906,10 +906,13 @@ const Schedule = struct {
     }
 
     fn qkvHx(s: Schedule, q: gpu.Lin, k: gpu.Lin, v: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize, rows: u32) !void {
+        const use_8x32 = rows <= 80;
+        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_qkv_hx_8x32" else "co_linear_q8_qkv_hx_16x32";
+        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, q.m) else gpu.q8Tiles16x32(rows, q.m);
         const flags: u32 = (if (q.biased) @as(u32, 1) else 0) |
             (if (k.biased) @as(u32, 2) else 0) |
             (if (v.biased) @as(u32, 4) else 0);
-        try s.launch("co_linear_q8_qkv_hx_16x32", .{
+        try s.launch(kernel, .{
             .w = q.w, .s = q.s, .b = q.b, .bias = q.bias,
             .w2 = k.w, .s2 = k.s, .b2 = k.b, .bias2 = k.bias,
             .w3 = v.w, .s3 = v.s, .b3 = v.b, .bias3 = v.bias,
@@ -917,25 +920,31 @@ const Schedule = struct {
             .y = @intCast(yq), .y2 = @intCast(yk), .y3 = @intCast(yv),
             .ys = q.m, .n = q.n, .m = q.m,
             .group_size = q.group_size, .flags = flags,
-        }, gpu.q8Tiles16x32(rows, q.m) * gpu.tile_threads, gpu.tile_threads);
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
     fn swigluHx(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
-        try s.launch("co_linear_q8_swiglu_hx_16x32", .{
+        const use_8x32 = rows <= 80;
+        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_swiglu_hx_8x32" else "co_linear_q8_swiglu_hx_16x32";
+        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, gate.m) else gpu.q8Tiles16x32(rows, gate.m);
+        try s.launch(kernel, .{
             .w = gate.w, .s = gate.s, .b = gate.b, .bias = gate.bias,
             .w2 = up.w, .s2 = up.s, .b2 = up.b, .bias2 = up.bias,
             .rows = rows, .x = @intCast(x), .xs = gate.n, .y = @intCast(y), .ys = gate.m,
             .n = gate.n, .m = gate.m, .group_size = gate.group_size,
             .flags = if (gate.biased) gpu.flag_bias else 0,
-        }, gpu.q8Tiles16x32(rows, gate.m) * gpu.tile_threads, gpu.tile_threads);
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
     fn pw1GluHx(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
-        try s.launch("co_linear_q8_glu_hx_16x32", .{
+        const use_8x32 = rows <= 80;
+        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_glu_hx_8x32" else "co_linear_q8_glu_hx_16x32";
+        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, d) else gpu.q8Tiles16x32(rows, d);
+        try s.launch(kernel, .{
             .w = pw1.w, .s = pw1.s, .b = pw1.b, .bias = pw1.bias,
             .rows = rows, .x = @intCast(x), .xs = pw1.n, .y = @intCast(y), .ys = d,
             .n = pw1.n, .m = d, .group_size = pw1.group_size,
-        }, gpu.q8Tiles16x32(rows, d) * gpu.tile_threads, gpu.tile_threads);
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
     fn swiglu(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
