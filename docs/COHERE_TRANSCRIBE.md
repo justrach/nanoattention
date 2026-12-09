@@ -4,6 +4,7 @@
 
 - Upstream model: [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`)
 - Self-hosted pre-converted Q8_0 download: [`codegraff.com/cohere-transcribe`](https://codegraff.com/cohere-transcribe) (473 MB total with `model.safetensors`, `config.json`, `LICENSE`, and `NOTICE`)
+- Benchmarks & interactive report: [`standardharness.com/research/apple-silicon-speech`](https://standardharness.com/research/apple-silicon-speech)
 - License: Apache License, Version 2.0 ([`licenses/cohere-APACHE-2.0.txt`](../licenses/cohere-APACHE-2.0.txt), [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md))
 
 | File | Role |
@@ -46,7 +47,7 @@ zig build -Doptimize=ReleaseFast
 
 ### iOS Static Library & Demo App
 
-Every kernel in `src/cohere/kernels.metal` is Apple7+ iOS safe (threadgroup SRAM strictly `<= 16 KB`: `co_flash_attn` `9,344 B`, `co_dec_attn_split` / `co_dec_attn_4sg` `2,080 B`, `co_rmsnorm_1d` `32 B`, `co_linear_q8_16x32*` `0 B`, unconditional barriers, FP32 accumulation):
+Every kernel in `src/cohere/kernels.metal` is Apple7+ iOS safe (threadgroup SRAM strictly `<= 16 KB`: `co_flash_attn_half_8k` `8,192 B` active / `<= 11,904 B` max across all Cohere kernels, `co_dec_self_attn_split4_h` / `co_dec_cross_attn_split4_h` `<= 2,080 B`, `co_rmsnorm_1d` `32 B`, `co_linear_q8_hx_16x32` `0 B`, unconditional barriers, FP32 accumulation):
 
 ```sh
 zig build -Dtarget=aarch64-ios -Doptimize=ReleaseFast
@@ -66,39 +67,28 @@ xcodebuild -project /tmp/CohereDemo/CohereDemo.xcodeproj -scheme CohereDemo -sdk
 
 ## Verification & Parity
 
-- **Unit tests (`zig build test-cohere -Doptimize=ReleaseFast`):** `15/15` tests pass (Metal kernels vs CPU FP32 reference across unaligned dimensions, Split-K decoder attention, `co_rmsnorm_1d`, `co_dec_qkv_q8`, `co_conv0_silu`, frontend, config, tokenizer, converter).
+- **Unit tests (`zig build test-cohere -Doptimize=ReleaseFast`):** `30/30` tests pass (Metal kernels vs CPU FP32 reference across unaligned dimensions, Q5-g32 load-time decoder repack, folded half cross-KV, Split-K decoder attention, `co_rmsnorm_half_64`, `co_dec_qkv_norm_h_q8_8sg`, GPU log-mel FFT frontend, config, tokenizer, converter).
 - **Encoder Metal vs CPU FP32 (`--compare`):**
   - `en_us-1671__row_000110.wav` (10.02s): max abs error `6.85e-6` (`encoder_peak = 0.54299`), exact tokens and transcript.
   - `en_us-1852__row_000300.wav` (25.68s): max abs error `2.61e-5` (`encoder_peak = 0.67479`), exact tokens and transcript.
-- **Full 14-Language FLEURS Suite (28 WAVs x `clean` & `verbatim` = 56 CLI runs against upstream `tests/samples.json`):**
-  - `cohere-q8-g64`: `56/56` exact match with NeMo (`55/56` exact match with PyTorch `transformers`), `976.8 s` total audio processed in `6.940 s` subprocess wall time (**`140.76x` aggregate end-to-end process RTFx**, including 56 process launches and weight loads).
+- **Full 14-Language FLEURS Suite (28 WAVs x `clean` & `verbatim` = 56 runs against upstream `tests/samples.json`, `976.8 s` audio):**
+  - `cohere-q8-g64` (`v0.3.77` Stage 6F): `56/56` exact match with NeMo (`55/56` exact match with PyTorch `transformers`) at **`497.0x`** aggregate idle-GPU RTFx (up from `234.7x` in `v0.3.76`), with `38.2–39.7 ms` warm mmap load + `0.37 ms` private Q5 repack.
   - `cohere-q8-g32` (`477 MB`): identical `56/56` NeMo exact match.
 
-## M3 Ultra Metal Hill-Climb
+## M3 Ultra Metal Hill-Climb (`v0.3.76` -> `v0.3.77`)
 
-All benchmarks below were measured on Apple M3 Ultra (`cohere-q8-g64`) with `--repeats=6` (A/B) and `--repeats=8` at `0%` median background `IOAccelerator` GPU utilization (`ioreg`):
+All benchmarks below were measured on Apple M3 Ultra (`cohere-q8-g64`) with `--repeats=6` at `0%` background `IOAccelerator` GPU utilization (`ioreg`). Full multi-engine interactive comparison (including `cohere-metal` INT4/INT8 modes) is published at [`standardharness.com/research/apple-silicon-speech`](https://standardharness.com/research/apple-silicon-speech).
 
-### Warm Inference Latency (Idle GPU Median of 3 Trials, `--repeats=8`)
+### Warm Inference Latency (Idle GPU Median, `--repeats=6`)
 
-| Clip | Tokens | Baseline (`8x32 + 1r + nosplit + b=1`) | Hill-Climbed (`16x32 + Split-K + rmsnorm_1d + fused QKV + b=8`) | Speedup | Idle RTFx |
+| Clip | Tokens | `v0.3.76` (Baseline Hill-Climb) | `v0.3.77` (Stages 1–6F) | Speedup | Idle RTFx |
 | --- | --- | --- | --- | --- | --- |
-| `5.0 s` | 15 | `39.88 ms` (`125.4x`) | `22.82 ms` | `1.75x` | **`219.1x`** |
-| `10.02 s` (`en_us-1671`) | 35 | `92.94 ms` (`107.8x`) | `40.74 ms` | `2.28x` | **`245.9x`** |
-| `25.68 s` (`en_us-1852`) | 65 | `210.75 ms` (`121.8x`) | `78.03 ms` | `2.70x` | **`329.1x`** |
-| `30.0 s` | 105 | `346.28 ms` (`86.6x`) | `109.76 ms` | `3.15x` | **`273.3x`** |
+| `5.0 s` | 15 | `23.10 ms` (`216.5x`) | **`11.83 ms`** (min `11.29 ms`) | `1.95x` | **`422.8x`** |
+| `10.02 s` (`en_us-1671`) | 35 | `40.63 ms` (`246.6x`) | **`19.79 ms`** (min `19.62 ms`) | `2.05x` | **`506.3x`** |
+| `25.68 s` (`en_us-1852`) | 65 | `77.78 ms` (`330.2x`) | **`38.88 ms`** (min `38.70 ms`) | `2.00x` | **`660.5x`** |
+| `30.0 s` | 105 | `104.14 ms` (`288.1x`) | **`52.36 ms`** (min `52.11 ms`) | `1.99x` | **`573.0x`** |
 
-### `FLINT_PROFILE=1` GPU Kernel Breakdown
-
-| Kernel Stage | `10.02 s` Before | `10.02 s` After | `25.68 s` Before | `25.68 s` After |
-| --- | --- | --- | --- | --- |
-| Decoder Attention (`co_dec_attn*`) | `28.80 ms` | **`6.38 ms`** | `113.48 ms` | **`13.74 ms`** |
-| RMSNorm (`co_rmsnorm` + `1d`) | `18.32 ms` | **`4.19 ms`** | `30.12 ms` | **`6.47 ms`** |
-| Decoder GEMV + QKV + SwiGLU | `20.16 ms` | **`12.82 ms`** | `34.82 ms` | **`21.90 ms`** |
-| **Total Profiled GPU Kernels** | **`93.25 ms`** | **`42.59 ms`** | **`222.07 ms`** | **`81.47 ms`** |
-
-Key optimizations that won on M3 Ultra while remaining iOS Apple7+ safe:
-1. **8-way Split-K FlashDecoding + 4-simdgroup decoder attention** (`co_dec_attn_split` + `co_dec_attn_reduce` for `nkeys >= 48`, `co_dec_attn_4sg` below): replaced serial 8-simdgroup key scans (`113.5 ms -> 13.7 ms`, **8.26x faster**).
-2. **256-thread 1-row `co_rmsnorm_1d` + FP4-cached `co_rmsnorm`**: replaced 32-thread two-pass scalar loops (`30.1 ms -> 6.5 ms`).
-3. **8-elem/lane bitshift GEMVs + fused decoder QKV** (`co_gemv_q8_2r`/`4r`, `co_dec_qkv_q8`, `co_gemv_q8_swiglu_2r`): halved scale/bias loads, eliminated integer division, fused 3 decoder QKV launches per layer, and tuned `2r` (4-sg TG) for `m <= 1024` vs `4r` for `lm_head` (`16384`).
-4. **Register-lean `16x32` encoder kernels & `conv0` split** (`co_linear_q8_16x32`, `co_linear_q8_swiglu_16x32`, `co_linear_q8_glu_16x32`, `co_conv0_silu`): doubled threadgroup occupancy over `32x32` and quadrupled over `32x64` without threadgroup-SRAM barriers or register spilling.
-5. **Batched indirect GPU decode (`--batch=8`)**: amortizes `ctx.finish()` sync latency to once every 8 generated tokens.
+Key optimizations (`v0.3.76` -> `v0.3.77`, Stages 1–6F) while remaining 100% Metal 3 + Apple7+ iOS safe (`<= 11,904 B` max TG SRAM):
+1. **GPU Log-Mel FFT Frontend & Private Arena (`Stages 1, 5C`):** Replaced host FP64 mel computation (`4.99 ms -> 0.35 ms` on `25.68 s`) and moved clip scratch/KV buffers to `MTLResourceStorageModePrivate` with zero CPU-side padding fills.
+2. **Native-Half Conformer Pipeline (`Stages 3, 4A–4B, 5F`):** Direct `half` inputs/intermediates, `8,192 B` `co_flash_attn_half_8k`, coalesced `co_dwconv_silu_half_t`, fused QKV / SwiGLU / GLU, and explicit-scalar `16x32` / `8x32` kernels (`30.78 ms -> 20.75 ms` encoder on `25.68 s`).
+3. **Load-Time Private Q5-g32 Decoder + Folded Cross-KV + Split-K Attention (`Stages 2, 5D–6F`):** Repacked inner decoder matrices to `Q5_0` `g=32` in private GPU memory at load (`~0.37 ms`) while keeping `qkv` and `lm_head` at Q8 (`56/56` exact NeMo parity), folded cross-KV projections with `encoder_bridge` at load, enabled Split-K self/cross attention + fused `reduce4`/`reduce8` output GEMVs, and overlapped GPU command buffers asynchronously (`41.51 ms -> 18.42 ms` decoder on `25.68 s`).
