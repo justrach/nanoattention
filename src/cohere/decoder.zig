@@ -50,7 +50,7 @@ pub const Decoder = struct {
     use_gemv_multi: bool = true,
     use_split_attn: bool = true,
     use_fast_norm_qkv: bool = true,
-    tile_mode: gpu.TileMode = .t16x32,
+    tile_mode: gpu.TileMode = .t16x32hx,
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, store: *const weights.Store, c: *const Config) !Decoder {
         const dh: usize = c.dec_hidden;
@@ -630,17 +630,21 @@ const DecSchedule = struct {
 
     fn projTiled(s: DecSchedule, l: gpu.Lin, x: usize, y: usize, rows: u32) !void {
         const mode: gpu.TileMode = if (rows <= 8) .t8x32 else s.d.tile_mode;
+        const can_h32 = l.m % 32 == 0 and l.n % 32 == 0 and (l.group_size == 32 or l.group_size == 64);
         const kernel: [:0]const u8 = switch (mode) {
             .t8x32 => "co_linear_q8_8x32",
             .t16x32 => "co_linear_q8_16x32",
+            .t16x32h, .t16x32hx => "co_linear_q8_half_16x32",
             .t32x32 => "co_linear_q8",
             .t32x64 => if (l.m % 64 == 0) "co_linear_q8_32x64" else "co_linear_q8",
+            .t32x64h => if (can_h32) "co_linear_q8_half_32x32" else "co_linear_q8_16x32",
         };
         const tiles = switch (mode) {
             .t8x32 => gpu.q8Tiles8x32(rows, l.m),
-            .t16x32 => gpu.q8Tiles16x32(rows, l.m),
+            .t16x32, .t16x32h, .t16x32hx => gpu.q8Tiles16x32(rows, l.m),
             .t32x32 => gpu.q8Tiles32x32(rows, l.m),
             .t32x64 => if (l.m % 64 == 0) gpu.q8Tiles32x64(rows, l.m) else gpu.q8Tiles32x32(rows, l.m),
+            .t32x64h => if (can_h32) gpu.q8Tiles32x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m),
         };
         try s.launch(kernel, .{
             .w = l.w,

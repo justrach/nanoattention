@@ -58,7 +58,7 @@ pub const Encoder = struct {
     layers: []Layer,
     final_norm: u64,
     // Configurable dispatch strategy for hill-climbing
-    tile_mode: gpu.TileMode = .t16x32,
+    tile_mode: gpu.TileMode = .t16x32hx,
     use_fused_swiglu: bool = true,
     use_fused_glu: bool = true,
 
@@ -267,9 +267,10 @@ pub const Encoder = struct {
         @memset(mem[lay.A1 + @as(usize, lay.px2) * C ..][0 .. @as(usize, pad(lay.px2) - lay.px2) * C], 0);
         @memset(mem[lay.A3 + @as(usize, lay.px3) * C ..][0 .. @as(usize, pad(lay.px3) - lay.px3) * C], 0);
         @memset(mem[lay.FLAT + T * C * lay.f3 ..][0 .. (Tp - T) * C * lay.f3], 0);
-        @memset(mem[lay.MID + T * ff ..][0 .. (Tp - T) * ff], 0);
-        for ([_]usize{ lay.X, lay.Hn, lay.Q, lay.Kk, lay.Vv, lay.MIX, lay.CO }) |array| {
-            @memset(mem[array + T * d ..][0 .. (Tp - T) * d], 0);
+        @memset(mem[lay.MID + (T * ff) / 2 ..][0 .. Tp * ff - (T * ff) / 2], 0);
+        @memset(mem[lay.X + T * d ..][0 .. (Tp - T) * d], 0);
+        for ([_]usize{ lay.Hn, lay.Q, lay.Kk, lay.Vv, lay.MIX, lay.CO }) |array| {
+            @memset(mem[array + (T * d) / 2 ..][0 .. Tp * d - (T * d) / 2], 0);
         }
         return lay;
     }
@@ -363,8 +364,66 @@ pub const Encoder = struct {
 
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         const fa_groups: usize = @as(usize, H) * ((T + 31) / 32);
+        const use_hx = e.tile_mode == .t16x32hx and rows > 8 and d % 32 == 0 and c.enc_ff % 32 == 0;
 
         for (e.layers) |*l| {
+            if (use_hx) {
+                try s.rmsnormHalf(l.norm_ff1, X, Hn, d);
+                try s.swigluHx(l.ff1_gate, l.ff1_up, Hn, MID, rows);
+                try s.linearQ8Hx(l.ff1_down, MID, X, rows, gpu.flag_add, 0.5);
+
+                try s.rmsnormHalf(l.norm_attn, X, Hn, d);
+                try s.qkvHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
+                try s.launch("co_qknorm_rope_half", .{
+                    .bias = l.q_norm,
+                    .w = l.k_norm,
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .heads = H,
+                    .dim = D,
+                    .pos = 0,
+                    .eps = c.enc_rms_eps,
+                    .theta = c.enc_rope_theta,
+                }, @as(usize, rows) * H * 2 * 32, 32);
+                try gpu.dispatch(e.ctx, "co_flash_attn_half", &.{arena}, &.{
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .v = @intCast(Vv),
+                    .vs = d,
+                    .y = @intCast(MIX),
+                    .ys = d,
+                    .heads = H,
+                    .dim = D,
+                    .scale = attn_scale,
+                }, fa_groups * 128, 128);
+                try s.linearQ8Hx(l.out, MIX, X, rows, gpu.flag_add, 1.0);
+
+                try s.rmsnormHalf(l.norm_conv, X, Hn, d);
+                try s.pw1GluHx(l.pw1, Hn, CO, rows, d);
+                try s.launch("co_dwconv_silu_half", .{
+                    .w = l.dw_w,
+                    .bias = l.dw_b,
+                    .rows = rows,
+                    .x = @intCast(CO),
+                    .xs = d,
+                    .y = @intCast(Hn),
+                    .ys = d,
+                    .n = d,
+                    .m = c.conv_kernel,
+                }, @as(usize, rows) * d, 64);
+                try s.linearQ8Hx(l.pw2, Hn, X, rows, gpu.flag_add, 1.0);
+
+                try s.rmsnormHalf(l.norm_ff2, X, Hn, d);
+                try s.swigluHx(l.ff2_gate, l.ff2_up, Hn, MID, rows);
+                try s.linearQ8Hx(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
+                continue;
+            }
             // FFN 1
             try s.rmsnorm(l.norm_ff1, X, Hn, d);
             try s.swiglu(l.ff1_gate, l.ff1_up, Hn, MID, rows);
@@ -483,17 +542,21 @@ const Schedule = struct {
 
     fn linearQ8(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
         const mode: gpu.TileMode = if (rows <= 8) .t8x32 else s.e.tile_mode;
+        const can_h32 = l.m % 32 == 0 and l.n % 32 == 0 and (l.group_size == 32 or l.group_size == 64);
         const kernel: [:0]const u8 = switch (mode) {
             .t8x32 => "co_linear_q8_8x32",
             .t16x32 => "co_linear_q8_16x32",
+            .t16x32h, .t16x32hx => "co_linear_q8_half_16x32",
             .t32x32 => "co_linear_q8",
             .t32x64 => if (l.m % 64 == 0) "co_linear_q8_32x64" else "co_linear_q8",
+            .t32x64h => if (can_h32) "co_linear_q8_half_32x32" else "co_linear_q8_16x32",
         };
         const tiles = switch (mode) {
             .t8x32 => gpu.q8Tiles8x32(rows, l.m),
-            .t16x32 => gpu.q8Tiles16x32(rows, l.m),
+            .t16x32, .t16x32h, .t16x32hx => gpu.q8Tiles16x32(rows, l.m),
             .t32x32 => gpu.q8Tiles32x32(rows, l.m),
             .t32x64 => if (l.m % 64 == 0) gpu.q8Tiles32x64(rows, l.m) else gpu.q8Tiles32x32(rows, l.m),
+            .t32x64h => if (can_h32) gpu.q8Tiles32x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m),
         };
         try s.launch(kernel, .{
             .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
@@ -502,18 +565,80 @@ const Schedule = struct {
         }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
+    fn rmsnormHalf(s: Schedule, weight: u64, x: usize, y: usize, d: u32) !void {
+        try s.launch("co_rmsnorm_half", .{
+            .bias = weight,
+            .rows = s.rows,
+            .x = @intCast(x),
+            .xs = d,
+            .y = @intCast(y),
+            .ys = d,
+            .n = d,
+            .eps = s.e.c.enc_rms_eps,
+        }, @as(usize, s.rows) * 32, 32);
+    }
+
+    fn linearQ8Hx(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
+        try s.launch("co_linear_q8_hx_16x32", .{
+            .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
+            .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
+            .group_size = l.group_size, .flags = flags | (if (l.biased) gpu.flag_bias else 0), .scale = scale,
+        }, gpu.q8Tiles16x32(rows, l.m) * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn qkvHx(s: Schedule, q: gpu.Lin, k: gpu.Lin, v: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize, rows: u32) !void {
+        const flags: u32 = (if (q.biased) @as(u32, 1) else 0) |
+            (if (k.biased) @as(u32, 2) else 0) |
+            (if (v.biased) @as(u32, 4) else 0);
+        try s.launch("co_linear_q8_qkv_hx_16x32", .{
+            .w = q.w, .s = q.s, .b = q.b, .bias = q.bias,
+            .w2 = k.w, .s2 = k.s, .b2 = k.b, .bias2 = k.bias,
+            .w3 = v.w, .s3 = v.s, .b3 = v.b, .bias3 = v.bias,
+            .rows = rows, .x = @intCast(x), .xs = q.n,
+            .y = @intCast(yq), .y2 = @intCast(yk), .y3 = @intCast(yv),
+            .ys = q.m, .n = q.n, .m = q.m,
+            .group_size = q.group_size, .flags = flags,
+        }, gpu.q8Tiles16x32(rows, q.m) * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn swigluHx(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
+        try s.launch("co_linear_q8_swiglu_hx_16x32", .{
+            .w = gate.w, .s = gate.s, .b = gate.b, .bias = gate.bias,
+            .w2 = up.w, .s2 = up.s, .b2 = up.b, .bias2 = up.bias,
+            .rows = rows, .x = @intCast(x), .xs = gate.n, .y = @intCast(y), .ys = gate.m,
+            .n = gate.n, .m = gate.m, .group_size = gate.group_size,
+            .flags = if (gate.biased) gpu.flag_bias else 0,
+        }, gpu.q8Tiles16x32(rows, gate.m) * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn pw1GluHx(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
+        try s.launch("co_linear_q8_glu_hx_16x32", .{
+            .w = pw1.w, .s = pw1.s, .b = pw1.b, .bias = pw1.bias,
+            .rows = rows, .x = @intCast(x), .xs = pw1.n, .y = @intCast(y), .ys = d,
+            .n = pw1.n, .m = d, .group_size = pw1.group_size,
+        }, gpu.q8Tiles16x32(rows, d) * gpu.tile_threads, gpu.tile_threads);
+    }
+
     fn swiglu(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
+        const use_half = s.e.tile_mode == .t32x64h and rows > 8 and gate.m % 32 == 0 and gate.n % 32 == 0 and (gate.group_size == 32 or gate.group_size == 64);
         const use_wide = s.e.tile_mode == .t32x64 and rows > 8 and gate.m % 64 == 0;
-        const use_16 = s.e.tile_mode == .t16x32 and rows > 8;
-        const kernel: [:0]const u8 = if (use_wide)
+        const use_16h = s.e.tile_mode == .t16x32h and rows > 8;
+        const use_16 = (s.e.tile_mode == .t16x32 or (s.e.tile_mode == .t32x64h and !use_half)) and rows > 8;
+        const kernel: [:0]const u8 = if (use_half)
+            "co_linear_q8_swiglu_half_32x32"
+        else if (use_wide)
             "co_linear_q8_swiglu_32x64"
+        else if (use_16h)
+            "co_linear_q8_swiglu_half_16x32"
         else if (use_16)
             "co_linear_q8_swiglu_16x32"
         else
             "co_linear_q8_swiglu";
-        const tiles = if (use_wide)
+        const tiles = if (use_half)
+            gpu.q8Tiles32x32(rows, gate.m)
+        else if (use_wide)
             gpu.q8Tiles32x64(rows, gate.m)
-        else if (use_16)
+        else if (use_16 or use_16h)
             gpu.q8Tiles16x32(rows, gate.m)
         else
             gpu.q8Tiles32x32(rows, gate.m);
@@ -527,17 +652,25 @@ const Schedule = struct {
     }
 
     fn pw1Glu(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
+        const use_half = s.e.tile_mode == .t32x64h and rows > 8 and d % 32 == 0 and pw1.n % 32 == 0 and (pw1.group_size == 32 or pw1.group_size == 64);
         const use_wide = s.e.tile_mode == .t32x64 and rows > 8 and d % 64 == 0;
-        const use_16 = s.e.tile_mode == .t16x32 and rows > 8;
-        const kernel: [:0]const u8 = if (use_wide)
+        const use_16h = s.e.tile_mode == .t16x32h and rows > 8;
+        const use_16 = (s.e.tile_mode == .t16x32 or (s.e.tile_mode == .t32x64h and !use_half)) and rows > 8;
+        const kernel: [:0]const u8 = if (use_half)
+            "co_linear_q8_glu_half_32x32"
+        else if (use_wide)
             "co_linear_q8_glu_32x64"
+        else if (use_16h)
+            "co_linear_q8_glu_half_16x32"
         else if (use_16)
             "co_linear_q8_glu_16x32"
         else
             "co_linear_q8_glu";
-        const tiles = if (use_wide)
+        const tiles = if (use_half)
+            gpu.q8Tiles32x32(rows, d)
+        else if (use_wide)
             gpu.q8Tiles32x64(rows, d)
-        else if (use_16)
+        else if (use_16 or use_16h)
             gpu.q8Tiles16x32(rows, d)
         else
             gpu.q8Tiles32x32(rows, d);

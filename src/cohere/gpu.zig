@@ -26,6 +26,7 @@ pub const Params = extern struct {
     w3: u64 = 0,
     s3: u64 = 0,
     b3: u64 = 0,
+    bias3: u64 = 0,
     rows: u32 = 0,
     x: u32 = 0,
     xs: u32 = 0,
@@ -53,7 +54,7 @@ pub const Params = extern struct {
 };
 
 comptime {
-    if (@sizeOf(Params) != 184) @compileError("CK / gpu.Params size mismatch");
+    if (@sizeOf(Params) != 192) @compileError("CK / gpu.Params size mismatch");
 }
 
 pub const flag_bias: u32 = 1;
@@ -65,12 +66,13 @@ pub const flag_indirect_tok: u32 = 32;
 pub const flag_mel_norm: u32 = 64;
 pub const flag_norm: u32 = 128;
 pub const flag_argmax: u32 = 256;
+pub const flag_half_out: u32 = 512;
 
 pub const tile_rows = 32;
 pub const tile_outputs = 64;
 pub const tile_threads = 128;
 
-pub const TileMode = enum { t16x32, t8x32, t32x32, t32x64 };
+pub const TileMode = enum { t16x32, t8x32, t32x32, t32x64, t32x64h, t16x32h, t16x32hx };
 
 pub fn q8Tiles8x32(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 7) / 8) * (outputs / 32);

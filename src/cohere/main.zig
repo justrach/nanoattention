@@ -160,6 +160,12 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
             opts.tile_mode = .t32x32;
         } else if (std.mem.eql(u8, arg, "--use-32x64")) {
             opts.tile_mode = .t32x64;
+        } else if (std.mem.eql(u8, arg, "--use-32x64h")) {
+            opts.tile_mode = .t32x64h;
+        } else if (std.mem.eql(u8, arg, "--use-16x32h")) {
+            opts.tile_mode = .t16x32h;
+        } else if (std.mem.eql(u8, arg, "--use-hx")) {
+            opts.tile_mode = .t16x32hx;
         } else if (std.mem.eql(u8, arg, "--no-gemv-multi")) {
             opts.use_gemv_multi = false;
         } else if (std.mem.eql(u8, arg, "--no-split-attn")) {

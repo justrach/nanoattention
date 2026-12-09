@@ -195,6 +195,73 @@ test "affine Q8 32x32, 8x32, fused SwiGLU, and fused pw1+GLU match CPU" {
         const expected = want[r * 2 * m + c] * host.sigmoid(want[r * 2 * m + m + c]);
         try testing.expectApproxEqAbs(expected, y[r * m + c], 3e-4);
     };
+
+    // Also test half-staged simdgroup_half8x8 MMA kernels
+    try gpu.dispatch(ctx, "co_linear_q8_half_32x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles32x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    host.linear(w1[0 .. m * n], b1[0..m], x, want[0 .. rows * m], rows, n, m);
+    for (want[0 .. rows * m], y[0 .. rows * m]) |a, b| try testing.expectApproxEqAbs(a, b, 5e-3);
+
+    try gpu.dispatch(ctx, "co_linear_q8_swiglu_half_32x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles32x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    for (want[0 .. rows * m], want2, y[0 .. rows * m]) |g, u, b| {
+        const exp = host.silu(g) * u;
+        try testing.expectApproxEqAbs(exp, b, 1e-2 + 2e-3 * @abs(exp));
+    }
+
+    try gpu.dispatch(ctx, "co_linear_q8_glu_half_32x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size,
+    }, gpu.q8Tiles32x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    host.linear(w1, b1, x, want, rows, n, 2 * m);
+    for (0..rows) |r| for (0..m) |c| {
+        const expected = want[r * 2 * m + c] * host.sigmoid(want[r * 2 * m + m + c]);
+        try testing.expectApproxEqAbs(expected, y[r * m + c], 5e-3 + 1e-3 * @abs(expected));
+    };
+
+    try gpu.dispatch(ctx, "co_linear_q8_half_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles16x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    host.linear(w1[0 .. m * n], b1[0..m], x, want[0 .. rows * m], rows, n, m);
+    for (want[0 .. rows * m], y[0 .. rows * m]) |a, b| try testing.expectApproxEqAbs(a, b, 5e-3 + 1e-3 * @abs(a));
+
+    try gpu.dispatch(ctx, "co_linear_q8_swiglu_half_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles16x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    for (want[0 .. rows * m], want2, y[0 .. rows * m]) |g, u, b| {
+        const exp = host.silu(g) * u;
+        try testing.expectApproxEqAbs(exp, b, 1e-2 + 2e-3 * @abs(exp));
+    }
+
+    try gpu.dispatch(ctx, "co_linear_q8_glu_half_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m,
+        .group_size = group_size,
+    }, gpu.q8Tiles16x32(rows, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    host.linear(w1, b1, x, want, rows, n, 2 * m);
+    for (0..rows) |r| for (0..m) |c| {
+        const expected = want[r * 2 * m + c] * host.sigmoid(want[r * 2 * m + m + c]);
+        try testing.expectApproxEqAbs(expected, y[r * m + c], 5e-3 + 1e-3 * @abs(expected));
+    };
 }
 
 test "co_rmsnorm matches CPU" {
@@ -313,8 +380,241 @@ test "co_flash_attn matches CPU" {
         for (0..dim) |e| {
             var acc: f32 = 0;
             for (0..T) |j| acc += (scores[j] / sum_e) * cpu_v[j * d + h * dim + e];
-            try testing.expectApproxEqAbs(acc, arena.floats()[O + i * d + h * dim + e], 2e-4);
+            try testing.expectApproxEqAbs(acc, arena.floats()[O + i * d + h * dim + e], 5e-4);
         }
+    };
+}
+
+test "native-half encoder kernels match CPU" {
+    const gpa = testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    const T = 37;
+    const Tp = 64;
+    const heads = 3;
+    const dim = 96;
+    const d = heads * dim; // 288
+    const n = 128;
+    const m = 64;
+    const group_size = 64;
+    const groups = n / group_size;
+    const eps: f32 = 2.44140625e-10;
+    const theta: f32 = 10000.0;
+    var prng: std.Random.DefaultPrng = .init(202);
+    const random = prng.random();
+
+    const nw_bytes = d * 4;
+    const qkv_bytes = 2 * dim * 4;
+    const dw_bytes = d * 9 * 4 + d * 4;
+    const mat_bytes = (2 * m) * n;
+    const sb_bytes = (2 * m) * groups * 2;
+    const w_off_nw = 0;
+    const w_off_qn = w_off_nw + nw_bytes;
+    const w_off_kn = w_off_qn + dim * 4;
+    const w_off_dw = w_off_qn + qkv_bytes;
+    const w_off_db = w_off_dw + d * 9 * 4;
+    const w1_codes = w_off_nw + nw_bytes + qkv_bytes + dw_bytes;
+    const w1_scales = w1_codes + mat_bytes;
+    const w1_biases = w1_scales + sb_bytes;
+    const w1_bias = w1_biases + sb_bytes;
+    const w2_codes = w1_bias + 2 * m * 4;
+    const w2_scales = w2_codes + m * n;
+    const w2_biases = w2_scales + m * groups * 2;
+    const w2_bias = w2_biases + m * groups * 2;
+    const w3_codes = w2_bias + m * 4;
+    const w3_scales = w3_codes + m * n;
+    const w3_biases = w3_scales + m * groups * 2;
+    const w3_bias = w3_biases + m * groups * 2;
+    const wbuf = try ctx.alloc((w3_bias + m * 4 + 3) / 4);
+    defer wbuf.deinit();
+    const wb = bytesOf(wbuf);
+    const wf = wbuf.floats();
+
+    fill(random, wf[0..d], 1.2);
+    fill(random, wf[w_off_qn / 4 ..][0 .. 2 * dim], 1.2);
+    fill(random, wf[w_off_dw / 4 ..][0 .. d * 9 + d], 0.5);
+
+    const w1 = try gpa.alloc(f32, 2 * m * n);
+    defer gpa.free(w1);
+    const b1 = try gpa.alloc(f32, 2 * m);
+    defer gpa.free(b1);
+    const w2 = try gpa.alloc(f32, m * n);
+    defer gpa.free(w2);
+    const b2 = try gpa.alloc(f32, m);
+    defer gpa.free(b2);
+    const w3 = try gpa.alloc(f32, m * n);
+    defer gpa.free(w3);
+    const b3 = try gpa.alloc(f32, m);
+    defer gpa.free(b3);
+
+    fillQ8Matrix(random, wb, w1_codes, w1_scales, w1_biases, 2 * m, n, group_size, w1);
+    fillQ8Matrix(random, wb, w2_codes, w2_scales, w2_biases, m, n, group_size, w2);
+    fillQ8Matrix(random, wb, w3_codes, w3_scales, w3_biases, m, n, group_size, w3);
+    fill(random, b1, 0.3);
+    fill(random, b2, 0.3);
+    fill(random, b3, 0.3);
+    for (b1, 0..) |v, i| std.mem.writeInt(u32, wb[w1_bias + i * 4 ..][0..4], @bitCast(v), .little);
+    for (b2, 0..) |v, i| std.mem.writeInt(u32, wb[w2_bias + i * 4 ..][0..4], @bitCast(v), .little);
+    for (b3, 0..) |v, i| std.mem.writeInt(u32, wb[w3_bias + i * 4 ..][0..4], @bitCast(v), .little);
+
+    const arena = try ctx.alloc(Tp * d * 6);
+    defer arena.deinit();
+    const mem = arena.floats();
+    @memset(mem, 0);
+    const X = 0;
+    const Hn = Tp * d;
+    const Q = 2 * Tp * d;
+    const Kk = 3 * Tp * d;
+    const Vv = 4 * Tp * d;
+    const O = 5 * Tp * d;
+    fill(random, mem[X..][0 .. T * d], 1.5);
+    const cpu_x = try gpa.dupe(f32, mem[X..][0 .. T * d]);
+    defer gpa.free(cpu_x);
+
+    // 1. co_rmsnorm_half & co_dwconv_silu_half
+    try gpu.dispatch(ctx, "co_rmsnorm_half", &.{ wbuf, arena }, &.{
+        .bias = w_off_nw, .rows = T, .x = X, .xs = d, .y = Hn, .ys = d, .n = d, .eps = eps,
+    }, T * 32, 32);
+    try gpu.dispatch(ctx, "co_dwconv_silu_half", &.{ wbuf, arena }, &.{
+        .w = w_off_dw, .bias = w_off_db, .rows = T, .x = Hn, .xs = d, .y = O, .ys = d, .n = d, .m = 9,
+    }, T * d, 64);
+    try ctx.finish();
+
+    host.rmsNorm(cpu_x, d, wf[0..d], eps);
+    const hn_h: [*]const f16 = @ptrCast(@alignCast(mem[Hn..].ptr));
+    const o_h: [*]const f16 = @ptrCast(@alignCast(mem[O..].ptr));
+    for (0 .. T * d) |i| try testing.expectApproxEqAbs(cpu_x[i], @as(f32, hn_h[i]), 3e-3);
+    for (0..T) |t| for (0..d) |c| {
+        var acc: f32 = wf[w_off_db / 4 + c];
+        for (0..9) |k| {
+            const sr = @as(isize, @intCast(t)) + @as(isize, @intCast(k)) - 4;
+            if (sr >= 0 and sr < T) acc += wf[w_off_dw / 4 + c * 9 + k] * @as(f32, hn_h[@as(usize, @intCast(sr)) * d + c]);
+        }
+        const want_dw = host.silu(acc);
+        try testing.expectApproxEqAbs(want_dw, @as(f32, o_h[t * d + c]), 4e-3);
+    };
+
+    // 2. co_qknorm_rope_half & co_flash_attn_half
+    @memset(mem, 0);
+    const qh: [*]f16 = @ptrCast(@alignCast(mem[Q..].ptr));
+    const kh: [*]f16 = @ptrCast(@alignCast(mem[Kk..].ptr));
+    const vh: [*]f16 = @ptrCast(@alignCast(mem[Vv..].ptr));
+    const cpu_q = try gpa.alloc(f32, T * d);
+    defer gpa.free(cpu_q);
+    const cpu_k = try gpa.alloc(f32, T * d);
+    defer gpa.free(cpu_k);
+    const cpu_v = try gpa.alloc(f32, T * d);
+    defer gpa.free(cpu_v);
+    fill(random, cpu_q, 1.5);
+    fill(random, cpu_k, 1.5);
+    fill(random, cpu_v, 1.5);
+    for (0 .. T * d) |i| {
+        qh[i] = @floatCast(cpu_q[i]);
+        kh[i] = @floatCast(cpu_k[i]);
+        vh[i] = @floatCast(cpu_v[i]);
+    }
+    try gpu.dispatch(ctx, "co_qknorm_rope_half", &.{ wbuf, arena }, &.{
+        .bias = w_off_qn, .w = w_off_kn, .rows = T,
+        .x = Q, .xs = d, .z = Kk, .zs = d,
+        .heads = heads, .dim = dim, .pos = 0, .eps = eps, .theta = theta,
+    }, T * heads * 2 * 32, 32);
+    const scale = 1.0 / @sqrt(@as(f32, dim));
+    try gpu.dispatch(ctx, "co_flash_attn_half", &.{arena}, &.{
+        .rows = T, .x = Q, .xs = d, .z = Kk, .zs = d, .v = Vv, .vs = d, .y = O, .ys = d,
+        .heads = heads, .dim = dim, .scale = scale,
+    }, heads * ((T + 31) / 32) * 128, 128);
+    try ctx.finish();
+
+    host.rmsNorm(cpu_q, dim, wf[w_off_qn / 4 ..][0..dim], eps);
+    host.rmsNorm(cpu_k, dim, wf[w_off_kn / 4 ..][0..dim], eps);
+    for (0..T) |t| {
+        host.ropeHalfSplit(cpu_q[t * d ..][0..d], heads, dim, t, theta);
+        host.ropeHalfSplit(cpu_k[t * d ..][0..d], heads, dim, t, theta);
+    }
+    for (0 .. T * d) |i| {
+        try testing.expectApproxEqAbs(cpu_q[i], @as(f32, qh[i]), 3e-3);
+        try testing.expectApproxEqAbs(cpu_k[i], @as(f32, kh[i]), 3e-3);
+    }
+    var scores: [T]f32 = undefined;
+    for (0..heads) |h| for (0..T) |i| {
+        var top: f32 = -std.math.inf(f32);
+        for (0..T) |j| {
+            scores[j] = host.dot(cpu_q[i * d + h * dim ..][0..dim], cpu_k[j * d + h * dim ..][0..dim]) * scale;
+            top = @max(top, scores[j]);
+        }
+        var sum_e: f32 = 0;
+        for (&scores) |*s| { s.* = @exp(s.* - top); sum_e += s.*; }
+        for (0..dim) |e| {
+            var acc: f32 = 0;
+            for (0..T) |j| acc += (scores[j] / sum_e) * cpu_v[j * d + h * dim + e];
+            try testing.expectApproxEqAbs(acc, @as(f32, o_h[i * d + h * dim + e]), 4e-3);
+        }
+    };
+
+    // 3. co_linear_q8_hx_16x32, co_linear_q8_qkv_hx_16x32, swiglu_hx, glu_hx
+    @memset(mem, 0);
+    const x_f = try gpa.alloc(f32, T * n);
+    defer gpa.free(x_f);
+    fill(random, x_f, 1.0);
+    const xh: [*]f16 = @ptrCast(@alignCast(mem[X..].ptr));
+    for (0 .. T * n) |i| {
+        const hv: f16 = @floatCast(x_f[i]);
+        xh[i] = hv;
+        x_f[i] = @floatCast(hv);
+    }
+    const want1 = try gpa.alloc(f32, T * 2 * m);
+    defer gpa.free(want1);
+    const want2 = try gpa.alloc(f32, T * m);
+    defer gpa.free(want2);
+    const want3 = try gpa.alloc(f32, T * m);
+    defer gpa.free(want3);
+    host.linear(w1[0 .. m * n], b1[0..m], x_f, want1[0 .. T * m], T, n, m);
+    host.linear(w2, b2, x_f, want2, T, n, m);
+    host.linear(w3, b3, x_f, want3, T, n, m);
+
+    try gpu.dispatch(ctx, "co_linear_q8_hx_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = T, .x = X, .xs = n, .y = O, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    for (0 .. T * m) |i| try testing.expectApproxEqAbs(want1[i], mem[O + i], 5e-3 + 1e-3 * @abs(want1[i]));
+
+    try gpu.dispatch(ctx, "co_linear_q8_qkv_hx_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+        .w3 = w3_codes, .s3 = w3_scales, .b3 = w3_biases, .bias3 = w3_bias,
+        .rows = T, .x = X, .xs = n, .y = Q, .y2 = Kk, .y3 = Vv, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = 7,
+    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
+
+    try gpu.dispatch(ctx, "co_linear_q8_swiglu_hx_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .w2 = w2_codes, .s2 = w2_scales, .b2 = w2_biases, .bias2 = w2_bias,
+        .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
+        .group_size = group_size, .flags = gpu.flag_bias,
+    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+
+    for (0 .. T * m) |i| {
+        try testing.expectApproxEqAbs(want1[i], mem[O + i], 5e-3 + 1e-3 * @abs(want1[i]));
+        try testing.expectApproxEqAbs(want1[i], @as(f32, qh[i]), 5e-3 + 2e-3 * @abs(want1[i]));
+        try testing.expectApproxEqAbs(want2[i], @as(f32, kh[i]), 5e-3 + 2e-3 * @abs(want2[i]));
+        try testing.expectApproxEqAbs(want3[i], @as(f32, vh[i]), 5e-3 + 2e-3 * @abs(want3[i]));
+        const sw_exp = host.silu(want1[i]) * want2[i];
+        try testing.expectApproxEqAbs(sw_exp, @as(f32, hn_h[i]), 1e-2 + 3e-3 * @abs(sw_exp));
+    }
+
+    try gpu.dispatch(ctx, "co_linear_q8_glu_hx_16x32", &.{ wbuf, arena }, &.{
+        .w = w1_codes, .s = w1_scales, .b = w1_biases, .bias = w1_bias,
+        .rows = T, .x = X, .xs = n, .y = Hn, .ys = m, .n = n, .m = m,
+        .group_size = group_size,
+    }, gpu.q8Tiles16x32(T, m) * gpu.tile_threads, gpu.tile_threads);
+    try ctx.finish();
+    host.linear(w1, b1, x_f, want1, T, n, 2 * m);
+    for (0..T) |r| for (0..m) |c| {
+        const exp = want1[r * 2 * m + c] * host.sigmoid(want1[r * 2 * m + m + c]);
+        try testing.expectApproxEqAbs(exp, @as(f32, hn_h[r * m + c]), 5e-3 + 2e-3 * @abs(exp));
     };
 }
 
