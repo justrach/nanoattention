@@ -4900,11 +4900,12 @@ kernel void co_dec_kv_prep_batch(const device uchar *wbuf [[buffer(0)]], device 
     }
 }
 
-// Shared online-softmax helper over half head-first K/V [nkeys][dim] (`dim <= 128`).
+// Shared online-softmax accumulation + local SG reduction helper over half head-first K/V [nkeys][dim] (`dim <= 128`).
 template <uint NSG>
-inline float co_attend_half_kv(threadgroup const float *q, const device half *K, const device half *V,
-                               uint nkeys, uint dim, float init_m, float init_l, float4 init_o,
-                               uint tid, uint lane, uint sg, threadgroup float *red) {
+inline void co_attend_half_kv_reduce(threadgroup const float *q, const device half *K, const device half *V,
+                                       uint nkeys, uint dim, float init_m, float init_l, float4 init_o,
+                                       uint lane, uint sg, threadgroup float *red,
+                                       thread float &out_m, thread float &out_l) {
     const uint base_d = lane * 4;
     const bool valid_d = (base_d + 3 < dim);
     const float4 qv = valid_d ? *(threadgroup const float4 *)(q + base_d) : float4(0.0f);
@@ -4982,13 +4983,40 @@ inline float co_attend_half_kv(threadgroup const float *q, const device half *K,
         const float w = (lane < NSG && my_l > 0.0f) ? exp2(my_m - M) : 0.0f;
         const float L = simd_sum(w * my_l);
         if (lane < NSG) rm[lane] = (L > 0.0f) ? (w / L) : 0.0f;
+        if (lane == 0) { rl[0] = M; rl[1] = L; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    out_m = rl[0];
+    out_l = rl[1];
+}
+
+template <uint NSG>
+inline float co_attend_half_kv(threadgroup const float *q, const device half *K, const device half *V,
+                               uint nkeys, uint dim, float init_m, float init_l, float4 init_o,
+                               uint tid, uint lane, uint sg, threadgroup float *red) {
+    float dummy_m, dummy_l;
+    co_attend_half_kv_reduce<NSG>(q, K, V, nkeys, dim, init_m, init_l, init_o, lane, sg, red, dummy_m, dummy_l);
     if (tid >= dim) return 0.0f;
     float acc = 0.0f;
     #pragma unroll
-    for (uint g = 0; g < NSG; ++g) acc += rm[g] * red[g * 128 + tid];
+    for (uint g = 0; g < NSG; ++g) acc += red[NSG * 128 + g] * red[g * 128 + tid];
     return acc;
+}
+
+template <uint NSG>
+inline void co_attend_half_kv_split(threadgroup const float *q, const device half *K, const device half *V,
+                                    uint nkeys, uint dim, float init_m, float init_l, float4 init_o,
+                                    uint tid, uint lane, uint sg, threadgroup float *red,
+                                    device half *out_o, device float2 *out_ml) {
+    float M_sp, L_sp;
+    co_attend_half_kv_reduce<NSG>(q, K, V, nkeys, dim, init_m, init_l, init_o, lane, sg, red, M_sp, L_sp);
+    if (tid == 0u) *out_ml = float2(M_sp, L_sp);
+    for (uint d = tid; d < dim; d += NSG * 32u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint g = 0u; g < NSG; ++g) acc += red[NSG * 128u + g] * red[g * 128u + d];
+        out_o[d] = half(acc);
+    }
 }
 
 // Batched prompt self-attention (4 simdgroups, 128 threads/TG, 2,592 B TG SRAM, Apple7+ safe).
@@ -5591,6 +5619,245 @@ kernel void co_dec_cross_attn_h(const device uchar *wbuf [[buffer(0)]], device f
     const float o = co_attend_half_kv<16>(tg_q, kc, vc, p.rows, p.dim, -1e30f, 0.0f, float4(0.0f), tid, lane, sg, red);
     if (tid < p.dim) reinterpret_cast<device half *>(arena + p.y)[ulong(row) * p.ys + h * p.dim + tid] = half(o);
 }
+
+// 6b) Stage 5D Split-K Cross/Self Attention + Fused Reduce-Into-Proj Output GEMV (Apple7+ safe, <= 4,352 B TG SRAM)
+template <uint SPLITS, uint NSG>
+kernel void co_dec_cross_attn_split_h_t(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                        constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_q[128];
+    threadgroup float red[NSG * 130];
+
+    const uint h = group.x / SPLITS;
+    const uint sp = group.x % SPLITS;
+    if (h >= p.heads) return;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+    if (sg == 0u) {
+        const device half *qp = reinterpret_cast<const device half *>(arena + p.x) + h * p.dim;
+        const uint base_d = lane * 4u;
+        const bool valid_d = (base_d + 3u < p.dim);
+        float4 qv = valid_d ? float4(*(reinterpret_cast<const device half4 *>(qp + base_d))) : float4(0.0f);
+        if (p.flags & CO_BIAS) {
+            const float ss = simd_sum(dot(qv, qv));
+            const float inv = rsqrt(ss / float(p.dim) + p.eps) * scale_log2;
+            const device float *qw = reinterpret_cast<const device float *>(wbuf + p.bias);
+            if (valid_d) {
+                const float4 wv = ((p.bias & 15u) == 0u)
+                    ? *(reinterpret_cast<const device float4 *>(qw + base_d))
+                    : float4(qw[base_d], qw[base_d + 1], qw[base_d + 2], qw[base_d + 3]);
+                qv *= inv * wv;
+            }
+        } else {
+            qv *= scale_log2;
+        }
+        if (valid_d) *(reinterpret_cast<threadgroup float4 *>(tg_q + base_d)) = qv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint k_begin = (p.rows * sp) / SPLITS;
+    const uint k_end = (p.rows * (sp + 1u)) / SPLITS;
+    const uint k_len = k_end - k_begin;
+    const device half *kc = reinterpret_cast<const device half *>(arena + p.z) + ulong(h) * p.zs * p.dim + ulong(k_begin) * p.dim;
+    const device half *vc = reinterpret_cast<const device half *>(arena + p.v) + ulong(h) * p.vs * p.dim + ulong(k_begin) * p.dim;
+    device half *out_o = reinterpret_cast<device half *>(arena + p.y) + ulong(h * SPLITS + sp) * p.dim;
+    device float2 *out_ml = reinterpret_cast<device float2 *>(arena + p.y2) + (h * SPLITS + sp);
+    co_attend_half_kv_split<NSG>(tg_q, kc, vc, k_len, p.dim, -1e30f, 0.0f, float4(0.0f), tid, lane, sg, red, out_o, out_ml);
+}
+
+template [[host_name("co_dec_cross_attn_split4_h")]]
+kernel void co_dec_cross_attn_split_h_t<4, 4>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint);
+template [[host_name("co_dec_cross_attn_split8_h")]]
+kernel void co_dec_cross_attn_split_h_t<8, 4>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint);
+
+template <uint SPLITS, uint NSG>
+kernel void co_dec_self_attn_split_h_t(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                       const device float2 *rope_cs [[buffer(2)]], const device uint *ctrl [[buffer(3)]],
+                                       constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_q[128];
+    threadgroup half tg_k[128];
+    threadgroup half tg_v[128];
+    threadgroup float red[NSG * 130];
+
+    const uint h = group.x / SPLITS;
+    const uint sp = group.x % SPLITS;
+    if (h >= p.heads) return;
+    const uint gqa = p.heads / p.kv_heads;
+    const uint kvh = h / gqa;
+    const bool write_cache = (sp == 0u) && ((h % gqa) == 0u);
+    const uint pos = (p.flags & CO_INDIRECT_TOK) ? ctrl[p.pos] : p.pos;
+    const uint half_d = p.dim / 2u;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+    const device float2 *cs = rope_cs + ulong(pos) * half_d;
+
+    device half *k_cache = reinterpret_cast<device half *>(arena + uint(p.w2)) + ulong(kvh) * p.ys * p.dim;
+    device half *v_cache = reinterpret_cast<device half *>(arena + uint(p.s2)) + ulong(kvh) * p.ys * p.dim;
+
+    if (sg == 0u) {
+        const device half *qin = reinterpret_cast<const device half *>(arena + p.x) + h * p.dim;
+        const device float *qw = reinterpret_cast<const device float *>(wbuf + p.bias);
+        float lo[2], hi[2];
+        co_norm_rope_head_h(qin, qw, cs, p.dim, p.eps, lane, lo, hi);
+        for (uint j = 0u, i = lane; i < half_d; i += 32u, ++j) {
+            tg_q[i] = lo[j] * scale_log2;
+            tg_q[i + half_d] = hi[j] * scale_log2;
+        }
+    } else if (sg == 1u && sp == 0u) {
+        const device half *kin = reinterpret_cast<const device half *>(arena + p.z) + kvh * p.dim;
+        const device float *kw = reinterpret_cast<const device float *>(wbuf + p.w);
+        float lo[2], hi[2];
+        co_norm_rope_head_h(kin, kw, cs, p.dim, p.eps, lane, lo, hi);
+        device half *kdst = k_cache + ulong(pos) * p.dim;
+        for (uint j = 0u, i = lane; i < half_d; i += 32u, ++j) {
+            const half h0 = half(lo[j]), h1 = half(hi[j]);
+            tg_k[i] = h0; tg_k[i + half_d] = h1;
+            if (write_cache) { kdst[i] = h0; kdst[i + half_d] = h1; }
+        }
+        const device half *vin = reinterpret_cast<const device half *>(arena + p.v) + kvh * p.dim;
+        device half *vdst = v_cache + ulong(pos) * p.dim;
+        for (uint i = lane; i < p.dim; i += 32u) {
+            const half hv = vin[i];
+            tg_v[i] = hv;
+            if (write_cache) vdst[i] = hv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float init_m = -1e30f, init_l = 0.0f;
+    float4 init_o = float4(0.0f);
+    if (sp == 0u && sg == 0u) {
+        const uint base_d = lane * 4u;
+        const bool valid_d = (base_d + 3u < p.dim);
+        const float4 qv_cur = valid_d ? *(threadgroup const float4 *)(tg_q + base_d) : float4(0.0f);
+        const float4 kv_cur = valid_d ? float4(*(threadgroup const half4 *)(tg_k + base_d)) : float4(0.0f);
+        const float4 vv_cur = valid_d ? float4(*(threadgroup const half4 *)(tg_v + base_d)) : float4(0.0f);
+        init_m = simd_sum(dot(kv_cur, qv_cur));
+        init_l = 1.0f;
+        init_o = vv_cur;
+    }
+
+    const uint k_begin = (pos * sp) / SPLITS;
+    const uint k_end = (pos * (sp + 1u)) / SPLITS;
+    const uint k_len = k_end - k_begin;
+    const device half *kc = k_cache + ulong(k_begin) * p.dim;
+    const device half *vc = v_cache + ulong(k_begin) * p.dim;
+    device half *out_o = reinterpret_cast<device half *>(arena + p.y) + ulong(h * SPLITS + sp) * p.dim;
+    device float2 *out_ml = reinterpret_cast<device float2 *>(arena + p.y2) + (h * SPLITS + sp);
+    co_attend_half_kv_split<NSG>(tg_q, kc, vc, k_len, p.dim, init_m, init_l, init_o, tid, lane, sg, red, out_o, out_ml);
+}
+
+template [[host_name("co_dec_self_attn_split4_h")]]
+kernel void co_dec_self_attn_split_h_t<4, 2>(const device uchar *, device float *, const device float2 *, const device uint *, constant CK &, uint3, uint, uint, uint);
+
+// Fused split-K softmax reduction + Q8 M=1 GEMV (8 SG/TG = 256 thr, 2 rows/sg = 16 rows/TG -> 64 TGs @ 1024).
+// p.x = partial half O [H * SPLITS][D], p.z = float2 ml [H * SPLITS], p.y = out float [m].
+template <uint SPLITS>
+kernel void co_gemv_q8_reduce_h2f_add_t(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                        constant CK &p [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tx[1024];
+    threadgroup float alpha[8 * SPLITS];
+
+    const device float2 *ml = reinterpret_cast<const device float2 *>(arena + p.z);
+    if (SPLITS == 4u) {
+        if (sg == 0u) {
+            const uint h = lane / 4u;
+            const uint sp = lane % 4u;
+            const float2 mlv = ml[h * 4u + sp];
+            float m_max = (mlv.y > 0.0f) ? mlv.x : -1e30f;
+            m_max = max(m_max, simd_shuffle_xor(m_max, 1));
+            m_max = max(m_max, simd_shuffle_xor(m_max, 2));
+            const float w = (mlv.y > 0.0f) ? exp2(mlv.x - m_max) * mlv.y : 0.0f;
+            float l_tot = w;
+            l_tot += simd_shuffle_xor(l_tot, 1);
+            l_tot += simd_shuffle_xor(l_tot, 2);
+            alpha[lane] = (l_tot > 0.0f) ? (w / l_tot) : 0.0f;
+        }
+    } else {
+        if (sg < 2u) {
+            const uint h = sg * 4u + (lane / 8u);
+            const uint sp = lane % 8u;
+            const float2 mlv = ml[h * 8u + sp];
+            float m_max = (mlv.y > 0.0f) ? mlv.x : -1e30f;
+            m_max = max(m_max, simd_shuffle_xor(m_max, 1));
+            m_max = max(m_max, simd_shuffle_xor(m_max, 2));
+            m_max = max(m_max, simd_shuffle_xor(m_max, 4));
+            const float w = (mlv.y > 0.0f) ? exp2(mlv.x - m_max) * mlv.y : 0.0f;
+            float l_tot = w;
+            l_tot += simd_shuffle_xor(l_tot, 1);
+            l_tot += simd_shuffle_xor(l_tot, 2);
+            l_tot += simd_shuffle_xor(l_tot, 4);
+            alpha[h * 8u + sp] = (l_tot > 0.0f) ? (w / l_tot) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device half *op = reinterpret_cast<const device half *>(arena + p.x);
+    const uint d = tid & 127u;
+    const uint h0 = (tid >> 7u) * 4u;
+    for (uint h = h0; h < h0 + 4u; ++h) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint sp = 0u; sp < SPLITS; ++sp) {
+            acc = fma(alpha[h * SPLITS + sp], float(op[ulong(h * SPLITS + sp) * 128u + d]), acc);
+        }
+        tx[h * 128u + d] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_row = (tg * 8u + sg) * 2u;
+    if (base_row >= p.m) return;
+    const uint gshift = (p.group_size == 32u) ? 5u : 6u;
+    const uint groups_per_row = p.n >> gshift;
+    const bool has_r1 = (base_row + 1u < p.m);
+    const uint r1 = has_r1 ? (base_row + 1u) : base_row;
+
+    const device uchar *c0 = wbuf + p.w + ulong(base_row) * p.n;
+    const device uchar *c1 = wbuf + p.w + ulong(r1) * p.n;
+    const device half *s0 = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(base_row) * groups_per_row;
+    const device half *s1 = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(r1) * groups_per_row;
+    const device half *b0 = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(base_row) * groups_per_row;
+    const device half *b1 = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(r1) * groups_per_row;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint k = 0u; k < p.n; k += 512u) {
+        const uint idx = k + lane * 16u;
+        if (idx < p.n) {
+            const uint g = idx >> gshift;
+            const threadgroup float4 *px = reinterpret_cast<const threadgroup float4 *>(tx + idx);
+            const float4 fx0 = px[0], fx1 = px[1], fx2 = px[2], fx3 = px[3];
+            const float4 fs = (fx0 + fx1) + (fx2 + fx3);
+            const float xsum = (fs.x + fs.y) + (fs.z + fs.w);
+            const uint4 q0 = *(reinterpret_cast<const device uint4 *>(c0 + idx));
+            const uint4 q1 = *(reinterpret_cast<const device uint4 *>(c1 + idx));
+            a0 += fma(float(s0[g]), dot(fx0, float4(as_type<uchar4>(q0.x))) + dot(fx1, float4(as_type<uchar4>(q0.y)))
+                                  + dot(fx2, float4(as_type<uchar4>(q0.z))) + dot(fx3, float4(as_type<uchar4>(q0.w))), float(b0[g]) * xsum);
+            a1 += fma(float(s1[g]), dot(fx0, float4(as_type<uchar4>(q1.x))) + dot(fx1, float4(as_type<uchar4>(q1.y)))
+                                  + dot(fx2, float4(as_type<uchar4>(q1.z))) + dot(fx3, float4(as_type<uchar4>(q1.w))), float(b1[g]) * xsum);
+        }
+    }
+    const float res0 = simd_sum(a0), res1 = simd_sum(a1);
+    if (lane == 0u) {
+        if (p.flags & CO_ADD) {
+            arena[p.y + base_row + 0u] += res0;
+            if (has_r1) arena[p.y + base_row + 1u] += res1;
+        } else {
+            arena[p.y + base_row + 0u] = res0;
+            if (has_r1) arena[p.y + base_row + 1u] = res1;
+        }
+    }
+}
+
+template [[host_name("co_gemv_q8_reduce4_h2f_add")]]
+kernel void co_gemv_q8_reduce_h2f_add_t<4>(const device uchar *, device float *, constant CK &, uint, uint, uint, uint);
+template [[host_name("co_gemv_q8_reduce8_h2f_add")]]
+kernel void co_gemv_q8_reduce_h2f_add_t<8>(const device uchar *, device float *, constant CK &, uint, uint, uint, uint);
 
 // Batched prompt (M <= 8) half-intermediate kernels
 kernel void co_gemv_q8_batch_h(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
