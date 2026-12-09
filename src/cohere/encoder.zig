@@ -47,6 +47,8 @@ const Layer = struct {
 };
 
 pub const Encoder = struct {
+    pub const HxTile = enum { h8, h16 };
+
     gpa: std.mem.Allocator,
     ctx: metal.Context,
     c: *const Config,
@@ -289,18 +291,23 @@ pub const Encoder = struct {
         const d: usize = c.enc_hidden;
         const ff: usize = c.enc_ff;
         const C: usize = c.sub_channels;
+        const half_enc = (T > 8 and d % 32 == 0 and ff % 32 == 0);
+        const f_start = if (half_enc) (T * ff) / 2 else T * ff;
+        const f_words = (if (half_enc) (Tp * ff + 1) / 2 else Tp * ff) - f_start;
+        const d_start = if (half_enc) (T * d) / 2 else T * d;
+        const d_words = (if (half_enc) (Tp * d + 1) / 2 else Tp * d) - d_start;
         return .{
             .{ .start = lay.A1 + (@as(usize, lay.px2) * C) / 2, .words = (@as(usize, pad(lay.px2) - lay.px2) * C) / 2 },
             .{ .start = lay.A3 + (@as(usize, lay.px3) * C) / 2, .words = (@as(usize, pad(lay.px3) - lay.px3) * C) / 2 },
             .{ .start = lay.FLAT + (T * C * lay.f3) / 2, .words = ((Tp - T) * C * lay.f3) / 2 },
-            .{ .start = lay.MID + (T * ff) / 2, .words = Tp * ff - (T * ff) / 2 },
+            .{ .start = lay.MID + f_start, .words = f_words },
             .{ .start = lay.X + T * d, .words = (Tp - T) * d },
-            .{ .start = lay.Hn + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
-            .{ .start = lay.Q + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
-            .{ .start = lay.Kk + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
-            .{ .start = lay.Vv + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
-            .{ .start = lay.MIX + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
-            .{ .start = lay.CO + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.Hn + d_start, .words = d_words },
+            .{ .start = lay.Q + d_start, .words = d_words },
+            .{ .start = lay.Kk + d_start, .words = d_words },
+            .{ .start = lay.Vv + d_start, .words = d_words },
+            .{ .start = lay.MIX + d_start, .words = d_words },
+            .{ .start = lay.CO + d_start, .words = d_words },
         };
     }
 
@@ -316,15 +323,35 @@ pub const Encoder = struct {
         return lay;
     }
 
-    /// Zeroes tile padding regions in a private GPU `arena` via `co_zero_words`.
+    /// Zeroes tile padding regions in a private GPU `arena` via one batched `co_zero_tails` dispatch.
     pub fn preparePrivateArena(e: *const Encoder, arena: metal.Buffer, frames: usize) !ArenaLayout {
         const lay = layout(e.c, frames, 0);
+        var packed_ranges: [11]u64 = @splat(0);
+        var count: usize = 0;
+        var max_words: usize = 0;
         for (paddingTails(e.c, lay, frames)) |r| {
             if (r.words == 0) continue;
-            try gpu.dispatch(e.ctx, "co_zero_words", &.{arena}, &.{
-                .x = @intCast(r.start),
-                .n = @intCast(r.words),
-            }, ((r.words + 255) / 256) * 256, 256);
+            packed_ranges[count] = @as(u64, @intCast(r.start)) | (@as(u64, @intCast(r.words)) << 32);
+            max_words = @max(max_words, r.words);
+            count += 1;
+        }
+        if (count > 0) {
+            const tgs_per: usize = (max_words + 1023) / 1024;
+            try gpu.dispatch(e.ctx, "co_zero_tails", &.{arena}, &.{
+                .w = packed_ranges[0],
+                .s = packed_ranges[1],
+                .b = packed_ranges[2],
+                .bias = packed_ranges[3],
+                .w2 = packed_ranges[4],
+                .s2 = packed_ranges[5],
+                .b2 = packed_ranges[6],
+                .bias2 = packed_ranges[7],
+                .w3 = packed_ranges[8],
+                .s3 = packed_ranges[9],
+                .b3 = packed_ranges[10],
+                .rows = @intCast(count),
+                .m = @intCast(tgs_per),
+            }, count * tgs_per * 256, 256);
         }
         return lay;
     }
@@ -689,7 +716,21 @@ pub const Encoder = struct {
             try s.swiglu(l.ff2_gate, l.ff2_up, Hn, MID, rows);
             try s.linearQ8(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
         }
-        try s.rmsnorm(e.final_norm, X, X, d);
+        if (d % 64 == 0) {
+            try s.launch("co_rmsnorm_dual_64", .{
+                .bias = e.final_norm,
+                .rows = rows,
+                .x = @intCast(X),
+                .xs = d,
+                .y = @intCast(X),
+                .y2 = @intCast(Hn),
+                .ys = d,
+                .n = d,
+                .eps = c.enc_rms_eps,
+            }, @as(usize, rows) * 64, 64);
+        } else {
+            try s.rmsnorm(e.final_norm, X, X, d);
+        }
         if (sync) try e.ctx.finish();
         return T;
     }
@@ -894,10 +935,27 @@ const Schedule = struct {
         }, @as(usize, s.rows) * 32, 32);
     }
 
+    fn pickHxTile(s: Schedule, rows: u32, m: u32) Encoder.HxTile {
+        _ = s;
+        _ = m;
+        if (rows <= 80) return .h8;
+        return .h16;
+    }
+
+    fn hxTilesCount(tile: Encoder.HxTile, rows: u32, m: u32) usize {
+        return switch (tile) {
+            .h8 => gpu.q8Tiles8x32(rows, m),
+            .h16 => gpu.q8Tiles16x32(rows, m),
+        };
+    }
+
     fn linearQ8Hx(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
-        const use_8x32 = rows <= 80;
-        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_hx_8x32" else "co_linear_q8_hx_16x32";
-        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m);
+        const tile = s.pickHxTile(rows, l.m);
+        const kernel: [:0]const u8 = switch (tile) {
+            .h8 => "co_linear_q8_hx_8x32",
+            .h16 => "co_linear_q8_hx_16x32",
+        };
+        const tiles = hxTilesCount(tile, rows, l.m);
         try s.launch(kernel, .{
             .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
             .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
@@ -906,9 +964,12 @@ const Schedule = struct {
     }
 
     fn qkvHx(s: Schedule, q: gpu.Lin, k: gpu.Lin, v: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize, rows: u32) !void {
-        const use_8x32 = rows <= 80;
-        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_qkv_hx_8x32" else "co_linear_q8_qkv_hx_16x32";
-        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, q.m) else gpu.q8Tiles16x32(rows, q.m);
+        const tile = s.pickHxTile(rows, q.m);
+        const kernel: [:0]const u8 = switch (tile) {
+            .h8 => "co_linear_q8_qkv_hx_8x32",
+            .h16 => "co_linear_q8_qkv_hx_16x32",
+        };
+        const tiles = hxTilesCount(tile, rows, q.m);
         const flags: u32 = (if (q.biased) @as(u32, 1) else 0) |
             (if (k.biased) @as(u32, 2) else 0) |
             (if (v.biased) @as(u32, 4) else 0);
@@ -924,9 +985,12 @@ const Schedule = struct {
     }
 
     fn swigluHx(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
-        const use_8x32 = rows <= 80;
-        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_swiglu_hx_8x32" else "co_linear_q8_swiglu_hx_16x32";
-        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, gate.m) else gpu.q8Tiles16x32(rows, gate.m);
+        const tile = s.pickHxTile(rows, gate.m);
+        const kernel: [:0]const u8 = switch (tile) {
+            .h8 => "co_linear_q8_swiglu_hx_8x32",
+            .h16 => "co_linear_q8_swiglu_hx_16x32",
+        };
+        const tiles = hxTilesCount(tile, rows, gate.m);
         try s.launch(kernel, .{
             .w = gate.w, .s = gate.s, .b = gate.b, .bias = gate.bias,
             .w2 = up.w, .s2 = up.s, .b2 = up.b, .bias2 = up.bias,
@@ -937,9 +1001,12 @@ const Schedule = struct {
     }
 
     fn pw1GluHx(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
-        const use_8x32 = rows <= 80;
-        const kernel: [:0]const u8 = if (use_8x32) "co_linear_q8_glu_hx_8x32" else "co_linear_q8_glu_hx_16x32";
-        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, d) else gpu.q8Tiles16x32(rows, d);
+        const tile = s.pickHxTile(rows, d);
+        const kernel: [:0]const u8 = switch (tile) {
+            .h8 => "co_linear_q8_glu_hx_8x32",
+            .h16 => "co_linear_q8_glu_hx_16x32",
+        };
+        const tiles = hxTilesCount(tile, rows, d);
         try s.launch(kernel, .{
             .w = pw1.w, .s = pw1.s, .b = pw1.b, .bias = pw1.bias,
             .rows = rows, .x = @intCast(x), .xs = pw1.n, .y = @intCast(y), .ys = d,

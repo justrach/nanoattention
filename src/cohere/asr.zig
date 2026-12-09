@@ -32,7 +32,7 @@ pub const Options = struct {
     reference: bool = false,
     compare: bool = false,
     sync_encode: bool = false,
-    decode_batch: usize = 12,
+    decode_batch: usize = 8,
     tile_mode: gpu.TileMode = .t16x32hx,
     use_gemv_multi: bool = true,
     use_split_attn: bool = true,
@@ -198,7 +198,8 @@ pub const Model = struct {
                 _ = try m.encoder.encodeFromArena(arena, lay, true, opts.sync_encode);
                 encode_s += lap(&clock);
 
-                tokens = try m.decoder.decode(gpa, arena, T, &prompt);
+                const enc_half_off: ?usize = if (m.config.enc_hidden % 64 == 0 and T > 8) lay.Hn else null;
+                tokens = try m.decoder.decodeWithHalfEnc(gpa, arena, T, enc_half_off, &prompt);
                 decode_s += lap(&clock);
             } else {
                 const mel = try m.frontend.compute(gpa, sub);
@@ -232,7 +233,8 @@ pub const Model = struct {
                         }
                         _ = lap(&clock);
                     }
-                    tokens = try m.decoder.decode(gpa, arena, T, &prompt);
+                    const enc_half_off: ?usize = if (m.config.enc_hidden % 64 == 0 and T > 8) Encoder.layout(&m.config, frames, 0).Hn else null;
+                    tokens = try m.decoder.decodeWithHalfEnc(gpa, arena, T, enc_half_off, &prompt);
                     decode_s += lap(&clock);
                 }
             }

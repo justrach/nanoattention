@@ -176,7 +176,7 @@ pub const Frontend = struct {
             try gpu.dispatch(ctx, "co_mel_frames", &.{ g.buf, arena }, &params, frame_groups * 128, 128);
         }
 
-        const stat_groups = (f.mels + 31) / 32;
+        const stat_groups = (f.mels + 7) / 8;
         try gpu.dispatch(ctx, "co_mel_stats", &.{arena}, &.{
             .rows = @intCast(frame_count),
             .x = @intCast(mel_off),
