@@ -9,6 +9,7 @@ extern fn fm_d2_flush_async(*anyopaque) c_int;
 extern fn fm_d2_finish_split(*anyopaque, c_int, usize, ?*f64, ?*f64) c_int;
 extern fn fm_profile_begin(*anyopaque) c_int;
 extern fn fm_alloc(*anyopaque, usize) ?*anyopaque;
+extern fn fm_alloc_private(*anyopaque, usize) ?*anyopaque;
 extern fn fm_wrap(*anyopaque, *anyopaque, usize) ?*anyopaque;
 extern fn fm_contents(*anyopaque) *anyopaque;
 extern fn fm_release(*anyopaque) void;
@@ -172,6 +173,10 @@ pub const Context = struct {
     pub fn alloc(self: Context, count: usize) !Buffer {
         const bytes = try std.math.mul(usize, count, @sizeOf(f32));
         return .{ .handle = fm_alloc(self.handle, bytes) orelse return failure(), .len = bytes };
+    }
+    pub fn allocPrivate(self: Context, count: usize) !Buffer {
+        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+        return .{ .handle = fm_alloc_private(self.handle, bytes) orelse return failure(), .len = bytes };
     }
     pub fn allocBytes(self: Context, bytes: usize) !Buffer {
         return .{ .handle = fm_alloc(self.handle, bytes) orelse return failure(), .len = bytes };

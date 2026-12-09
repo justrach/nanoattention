@@ -128,21 +128,53 @@ pub const Frontend = struct {
         mel_off: usize,
         stats_off: usize,
     ) !void {
+        try f.dispatchGpuCommon(ctx, arena, null, audio_off, pcm_len, frame_count, mel_off, stats_off);
+    }
+
+    pub fn dispatchGpuExt(
+        f: *const Frontend,
+        ctx: metal.Context,
+        arena: metal.Buffer,
+        audio_buf: metal.Buffer,
+        pcm_len: usize,
+        frame_count: usize,
+        mel_off: usize,
+        stats_off: usize,
+    ) !void {
+        try f.dispatchGpuCommon(ctx, arena, audio_buf, 0, pcm_len, frame_count, mel_off, stats_off);
+    }
+
+    fn dispatchGpuCommon(
+        f: *const Frontend,
+        ctx: metal.Context,
+        arena: metal.Buffer,
+        audio_buf: ?metal.Buffer,
+        audio_off: usize,
+        pcm_len: usize,
+        frame_count: usize,
+        mel_off: usize,
+        stats_off: usize,
+    ) !void {
         const g = f.gpu orelse return error.MissingGpuTables;
         const frame_groups = (frame_count + 3) / 4;
-        try gpu.dispatch(ctx, "co_mel_frames", &.{ g.buf, arena }, &.{
+        const params: gpu.Params = .{
             .w = g.win_off,
             .s = g.tw_off,
             .b = g.filters_off,
             .bias = g.spans_off,
             .rows = @intCast(frame_count),
-            .x = @intCast(audio_off),
+            .x = @intCast(if (audio_buf != null) 0 else audio_off),
             .y = @intCast(mel_off),
             .n = @intCast(pcm_len),
             .m = @intCast(f.mels),
             .scale = @floatCast(f.pre_emphasis),
             .eps = 0x1p-24,
-        }, frame_groups * 128, 128);
+        };
+        if (audio_buf) |abuf| {
+            try gpu.dispatch(ctx, "co_mel_frames_ext", &.{ g.buf, arena, abuf }, &params, frame_groups * 128, 128);
+        } else {
+            try gpu.dispatch(ctx, "co_mel_frames", &.{ g.buf, arena }, &params, frame_groups * 128, 128);
+        }
 
         const stat_groups = (f.mels + 31) / 32;
         try gpu.dispatch(ctx, "co_mel_stats", &.{arena}, &.{

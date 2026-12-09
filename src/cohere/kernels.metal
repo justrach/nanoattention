@@ -2173,20 +2173,18 @@ kernel void co_linear_f32_half(const device uchar *wbuf [[buffer(0)]], device fl
 // power spectrum [0..256], sparse Slaney filterbank, log(m + 2^-24).
 // TG SRAM: 880*4 + 4*256*8 = 11,712 B <= 16 KB (Apple7+ iOS safe).
 constant uint CO_MEL_MF = 4;
+constant int CO_MEL_HOP = 160;
+constant int CO_MEL_SPAN = CO_MEL_HOP * int(CO_MEL_MF - 1) + 400;
 
 inline float2 co_cmul(float2 a, float2 b) {
     return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-kernel void co_mel_frames(const device uchar *tbuf [[buffer(0)]], device float *arena [[buffer(1)]],
-                          constant CK &p [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int HOP = 160, NB = 257, SPAN = HOP * int(CO_MEL_MF - 1) + 400;
-    threadgroup float xs[SPAN];
-    threadgroup float2 Z[CO_MEL_MF][256];
+inline void co_mel_frames_impl(const device uchar *tbuf, device float *arena, const device float *audio,
+                                threadgroup float *xs, threadgroup float2 (*Z)[256],
+                                constant CK &p, uint tg, uint tid, uint lane, uint sg) {
+    constexpr int HOP = CO_MEL_HOP, NB = 257, SPAN = CO_MEL_SPAN;
 
-    const device float *audio = arena + p.x;
     device float *mel = arena + p.y;
     const device float *win = reinterpret_cast<const device float *>(tbuf + p.w);
     const device float2 *tw = reinterpret_cast<const device float2 *>(tbuf + p.s);
@@ -2291,6 +2289,30 @@ kernel void co_mel_frames(const device uchar *tbuf [[buffer(0)]], device float *
         for (uint k = rng.x; k < rng.y; ++k) m += pw[k] * F[b * NB + k];
         mel[ulong(f) * p.m + b] = log(m + p.eps);
     }
+}
+
+kernel void co_mel_frames(const device uchar *tbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                          constant CK &p [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float xs[CO_MEL_SPAN];
+    threadgroup float2 Z[CO_MEL_MF][256];
+    co_mel_frames_impl(tbuf, arena, arena + p.x, xs, Z, p, tg, tid, lane, sg);
+}
+
+kernel void co_mel_frames_ext(const device uchar *tbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                              const device float *audio [[buffer(2)]], constant CK &p [[buffer(8)]],
+                              uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float xs[CO_MEL_SPAN];
+    threadgroup float2 Z[CO_MEL_MF][256];
+    co_mel_frames_impl(tbuf, arena, audio, xs, Z, p, tg, tid, lane, sg);
+}
+
+// Zeroes `p.n` 32-bit words in `arena` starting at word offset `p.x` (0 B TG SRAM, Apple7+ safe).
+kernel void co_zero_words(device uint *arena [[buffer(0)]], constant CK &p [[buffer(8)]],
+                          uint id [[thread_position_in_grid]]) {
+    if (id < p.n) arena[p.x + id] = 0u;
 }
 
 // Per-bin mean and 1 / (unbiased std + eps): 4 TGs of 256 threads (1,024 B TG SRAM).

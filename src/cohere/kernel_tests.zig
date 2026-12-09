@@ -2330,3 +2330,78 @@ test "Stage 4C half-IO decoder GEMVs, LM head, self/cross attn, and batch prompt
         }
     }
 }
+
+test "co_zero_words and co_mel_frames_ext private arena match host" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    const gpa = testing.allocator;
+
+    // 1. Verify co_zero_words zeroes exact [x, x + n) leaving neighbor sentinel words untouched.
+    {
+        const words: usize = 600;
+        const zero_off: usize = 19;
+        const zero_len: usize = 517;
+        const sh = try ctx.alloc(words);
+        defer sh.deinit();
+        const priv = try ctx.allocPrivate(words);
+        defer priv.deinit();
+        for (sh.structs(u32), 0..) |*w, i| w.* = 0xA5000000 | @as(u32, @intCast(i));
+        try ctx.blitCopy(sh, 0, priv, 0, words * 4);
+        try gpu.dispatch(ctx, "co_zero_words", &.{priv}, &.{
+            .x = @intCast(zero_off),
+            .n = @intCast(zero_len),
+        }, ((zero_len + 255) / 256) * 256, 256);
+        try ctx.blitCopy(priv, 0, sh, 0, words * 4);
+        try ctx.finish();
+        for (sh.structs(u32), 0..) |got, i| {
+            const want: u32 = if (i >= zero_off and i < zero_off + zero_len) 0 else (0xA5000000 | @as(u32, @intCast(i)));
+            try testing.expectEqual(want, got);
+        }
+    }
+
+    // 2. Verify co_mel_frames_ext + co_mel_stats into private arena matches CPU frontend.
+    {
+        var c = try config.Config.parse(gpa, config.test_json);
+        defer c.deinit();
+        var fe = try mel_mod.Frontend.init(gpa, &c);
+        defer fe.deinit();
+        try fe.initGpu(ctx);
+
+        const pcm_len = 160 * 37 + 75;
+        const frames = fe.frames(pcm_len);
+        const pcm = try gpa.alloc(f32, pcm_len);
+        defer gpa.free(pcm);
+        for (pcm, 0..) |*s, i| {
+            const t = @as(f64, @floatFromInt(i)) / 16000.0;
+            s.* = @floatCast(0.25 * @sin(2.0 * std.math.pi * 440.0 * t) + 0.1 * @cos(2.0 * std.math.pi * 1100.0 * t));
+        }
+
+        const want_mel = try fe.compute(gpa, pcm);
+        defer gpa.free(want_mel);
+
+        const audio_buf = try ctx.alloc(pcm_len);
+        defer audio_buf.deinit();
+        @memcpy(audio_buf.floats(), pcm);
+
+        const mel_words = frames * c.mels;
+        const stats_off = (mel_words + 1) & ~@as(usize, 1);
+        const total_words = stats_off + c.mels * 2;
+        const priv = try ctx.allocPrivate(total_words);
+        defer priv.deinit();
+        const out_sh = try ctx.alloc(total_words);
+        defer out_sh.deinit();
+
+        try fe.dispatchGpuExt(ctx, priv, audio_buf, pcm_len, frames, 0, stats_off);
+        try ctx.blitCopy(priv, 0, out_sh, 0, total_words * 4);
+        try ctx.finish();
+
+        const gpu_mel = out_sh.floats()[0..mel_words];
+        const gpu_stats = out_sh.floats()[stats_off..][0 .. c.mels * 2];
+        for (0..frames) |t| {
+            for (0..c.mels) |b| {
+                const got = (gpu_mel[t * c.mels + b] - gpu_stats[b * 2]) * gpu_stats[b * 2 + 1];
+                try testing.expectApproxEqAbs(want_mel[t * c.mels + b], got, 5e-4);
+            }
+        }
+    }
+}

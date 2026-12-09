@@ -281,24 +281,50 @@ pub const Encoder = struct {
         return layout(c, frames, pcm_len).total_words;
     }
 
-    /// Zeroes tile padding regions and optionally copies `pcm` into `lay.AUDIO`.
-    /// Must be called before queuing any GPU work on `arena`.
-    pub fn prepareArenaAndAudio(c: *const Config, arena: metal.Buffer, frames: usize, pcm: []const f32) ArenaLayout {
-        const lay = layout(c, frames, pcm.len);
+    const TailRange = struct { start: usize, words: usize };
+
+    fn paddingTails(c: *const Config, lay: ArenaLayout, frames: usize) [11]TailRange {
         const T = reference.encodedFrames(frames);
         const Tp = pad(lay.rows);
         const d: usize = c.enc_hidden;
         const ff: usize = c.enc_ff;
         const C: usize = c.sub_channels;
+        return .{
+            .{ .start = lay.A1 + (@as(usize, lay.px2) * C) / 2, .words = (@as(usize, pad(lay.px2) - lay.px2) * C) / 2 },
+            .{ .start = lay.A3 + (@as(usize, lay.px3) * C) / 2, .words = (@as(usize, pad(lay.px3) - lay.px3) * C) / 2 },
+            .{ .start = lay.FLAT + (T * C * lay.f3) / 2, .words = ((Tp - T) * C * lay.f3) / 2 },
+            .{ .start = lay.MID + (T * ff) / 2, .words = Tp * ff - (T * ff) / 2 },
+            .{ .start = lay.X + T * d, .words = (Tp - T) * d },
+            .{ .start = lay.Hn + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.Q + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.Kk + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.Vv + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.MIX + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+            .{ .start = lay.CO + (T * d) / 2, .words = Tp * d - (T * d) / 2 },
+        };
+    }
+
+    /// Zeroes tile padding regions and optionally copies `pcm` into `lay.AUDIO`.
+    /// Must be called before queuing any GPU work on `arena`.
+    pub fn prepareArenaAndAudio(c: *const Config, arena: metal.Buffer, frames: usize, pcm: []const f32) ArenaLayout {
+        const lay = layout(c, frames, pcm.len);
         const mem = arena.floats();
         if (pcm.len > 0) @memcpy(mem[lay.AUDIO..][0..pcm.len], pcm);
-        @memset(mem[lay.A1 + (@as(usize, lay.px2) * C) / 2 ..][0 .. (@as(usize, pad(lay.px2) - lay.px2) * C) / 2], 0);
-        @memset(mem[lay.A3 + (@as(usize, lay.px3) * C) / 2 ..][0 .. (@as(usize, pad(lay.px3) - lay.px3) * C) / 2], 0);
-        @memset(mem[lay.FLAT + (T * C * lay.f3) / 2 ..][0 .. ((Tp - T) * C * lay.f3) / 2], 0);
-        @memset(mem[lay.MID + (T * ff) / 2 ..][0 .. Tp * ff - (T * ff) / 2], 0);
-        @memset(mem[lay.X + T * d ..][0 .. (Tp - T) * d], 0);
-        for ([_]usize{ lay.Hn, lay.Q, lay.Kk, lay.Vv, lay.MIX, lay.CO }) |array| {
-            @memset(mem[array + (T * d) / 2 ..][0 .. Tp * d - (T * d) / 2], 0);
+        for (paddingTails(c, lay, frames)) |r| {
+            if (r.words > 0) @memset(mem[r.start..][0..r.words], 0);
+        }
+        return lay;
+    }
+
+    /// Zeroes tile padding regions in a private GPU `arena` via `co_zero_words`.
+    pub fn preparePrivateArena(e: *const Encoder, arena: metal.Buffer, frames: usize) !ArenaLayout {
+        const lay = layout(e.c, frames, 0);
+        for (paddingTails(e.c, lay, frames)) |r| {
+            if (r.words == 0) continue;
+            try gpu.dispatch(e.ctx, "co_zero_words", &.{arena}, &.{
+                .x = @intCast(r.start),
+                .n = @intCast(r.words),
+            }, ((r.words + 255) / 256) * 256, 256);
         }
         return lay;
     }

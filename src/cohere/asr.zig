@@ -65,6 +65,11 @@ pub const Model = struct {
     decoder: Decoder,
     arena: ?metal.Buffer = null,
     arena_words: usize = 0,
+    arena_private: ?metal.Buffer = null,
+    arena_private_words: usize = 0,
+    audio_buf: ?metal.Buffer = null,
+    audio_buf_words: usize = 0,
+    use_private_arena: bool = true,
 
     pub fn load(gpa: std.mem.Allocator, dir: []const u8) !*Model {
         const m = try gpa.create(Model);
@@ -77,6 +82,11 @@ pub const Model = struct {
         m.gpa = gpa;
         m.arena = null;
         m.arena_words = 0;
+        m.arena_private = null;
+        m.arena_private_words = 0;
+        m.audio_buf = null;
+        m.audio_buf_words = 0;
+        m.use_private_arena = if (std.c.getenv("NANO_COHERE_PRIVATE_ARENA")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         m.config = try Config.parse(gpa, map.bytes);
         errdefer m.config.deinit();
         m.ctx = try gpu.open();
@@ -92,8 +102,20 @@ pub const Model = struct {
         return m;
     }
 
+    fn ensureBuffer(ctx: metal.Context, slot: *?metal.Buffer, cap: *usize, need_words: usize, private: bool) !metal.Buffer {
+        if (slot.* == null or cap.* < need_words) {
+            if (slot.*) |b| b.deinit();
+            slot.* = null;
+            slot.* = if (private) try ctx.allocPrivate(need_words) else try ctx.alloc(need_words);
+            cap.* = need_words;
+        }
+        return slot.*.?;
+    }
+
     pub fn deinit(m: *Model) void {
         if (m.arena) |a| a.deinit();
+        if (m.arena_private) |a| a.deinit();
+        if (m.audio_buf) |a| a.deinit();
         m.decoder.deinit();
         m.encoder.deinit();
         m.frontend.deinit();
@@ -155,16 +177,21 @@ pub const Model = struct {
             var tokens: []u32 = undefined;
             if (!opts.reference and !opts.compare and m.frontend.canRunGpu()) {
                 try m.frontend.initGpu(m.ctx);
-                const need_words = @max(Encoder.requiredWordsWithAudio(&m.config, frames, sub.len), Decoder.requiredWords(&m.config, T));
-                if (m.arena == null or m.arena_words < need_words) {
-                    if (m.arena) |a| a.deinit();
-                    m.arena = null;
-                    m.arena = try m.ctx.alloc(need_words);
-                    m.arena_words = need_words;
-                }
-                const arena = m.arena.?;
-                const lay = Encoder.prepareArenaAndAudio(&m.config, arena, frames, sub);
-                try m.frontend.dispatchGpu(m.ctx, arena, lay.AUDIO, sub.len, frames, lay.MEL, lay.STATS);
+                const arena, const lay = if (m.use_private_arena) blk: {
+                    const need_words = @max(Encoder.requiredWords(&m.config, frames), Decoder.requiredWords(&m.config, T));
+                    const priv = try ensureBuffer(m.ctx, &m.arena_private, &m.arena_private_words, need_words, true);
+                    const abuf = try ensureBuffer(m.ctx, &m.audio_buf, &m.audio_buf_words, @max(sub.len, 1), false);
+                    if (sub.len > 0) @memcpy(abuf.floats()[0..sub.len], sub);
+                    const lay_p = try m.encoder.preparePrivateArena(priv, frames);
+                    try m.frontend.dispatchGpuExt(m.ctx, priv, abuf, sub.len, frames, lay_p.MEL, lay_p.STATS);
+                    break :blk .{ priv, lay_p };
+                } else blk: {
+                    const need_words = @max(Encoder.requiredWordsWithAudio(&m.config, frames, sub.len), Decoder.requiredWords(&m.config, T));
+                    const sh = try ensureBuffer(m.ctx, &m.arena, &m.arena_words, need_words, false);
+                    const lay_s = Encoder.prepareArenaAndAudio(&m.config, sh, frames, sub);
+                    try m.frontend.dispatchGpu(m.ctx, sh, lay_s.AUDIO, sub.len, frames, lay_s.MEL, lay_s.STATS);
+                    break :blk .{ sh, lay_s };
+                };
                 if (opts.sync_encode) try m.ctx.finish();
                 mel_s += lap(&clock);
 

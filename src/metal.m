@@ -462,6 +462,13 @@ void *fm_alloc(void *opaque, size_t length) {
     if (!b) fail(@"Metal buffer allocation failed (size or memory limit)");
     return b;
 }
+void *fm_alloc_private(void *opaque, size_t length) {
+    FMContext *c = opaque;
+    size_t alloc_len = ((MAX(length, (size_t)4) + 15u) & ~(size_t)15u) + 16u;
+    id<MTLBuffer> b = [c->device newBufferWithLength:alloc_len options:MTLResourceStorageModePrivate];
+    if (!b) fail(@"Metal private buffer allocation failed (size or memory limit)");
+    return b;
+}
 void *fm_wrap(void *opaque, void *bytes, size_t length) {
     FMContext *c = opaque;
     id<MTLBuffer> b = [c->device newBufferWithBytesNoCopy:bytes length:length
