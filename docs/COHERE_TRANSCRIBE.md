@@ -3,6 +3,7 @@
 `cohere` and `nano transcribe` run Cohere Labs' 2.0 Nano FastConformer-Transformer speech recognition model natively on Apple Silicon (macOS and iOS) using Zig and Metal. It supports 14 languages (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`), automatic language identification (`--lang=auto`), `clean` and `verbatim` formatting, punctuation toggling, and automatic energy-based chunking for long audio.
 
 - Upstream model: [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`)
+- Self-hosted pre-converted Q8_0 download: [`codegraff.com/cohere-transcribe`](https://codegraff.com/cohere-transcribe) (473 MB total with `model.safetensors`, `config.json`, `LICENSE`, and `NOTICE`)
 - License: Apache License, Version 2.0 ([`licenses/cohere-APACHE-2.0.txt`](../licenses/cohere-APACHE-2.0.txt), [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md))
 
 | File | Role |
@@ -26,16 +27,17 @@
 ### Build and CLI
 
 ```sh
-# Build standalone CLI or unified nano CLI
+# Option A: Download pre-converted Q8_0 (g=64) checkpoint from CodeGraff
+curl -fLO https://codegraff.com/cohere-transcribe/download.sh && sh download.sh
+
+# Option B: Build standalone CLI or unified nano CLI and convert upstream HuggingFace snapshot
 zig build cohere -Doptimize=ReleaseFast
 zig build -Doptimize=ReleaseFast
-
-# Convert upstream HuggingFace snapshot to Q8_0 (g=64, ~450 MB mapped)
-./zig-out/bin/cohere convert /path/to/cohere-transcribe-2.0-nano-hf /path/to/cohere-q8-g64 --group-size=64
+./zig-out/bin/cohere convert /path/to/cohere-transcribe-2.0-nano-hf ./cohere-transcribe-2.0-nano-q8 --group-size=64
 
 # Transcribe via cohere or unified nano (auto-detects cohere_asr_v2 checkpoints)
-./zig-out/bin/cohere transcribe /path/to/cohere-q8-g64 clip.wav --lang=auto --mode=clean
-./zig-out/bin/nano transcribe /path/to/cohere-q8-g64 clip.wav
+./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 clip.wav --lang=auto --mode=clean
+./zig-out/bin/nano transcribe ./cohere-transcribe-2.0-nano-q8 clip.wav
 
 # Compare Metal encoder output against FP32 CPU reference or emit warm JSON timings
 ./zig-out/bin/cohere transcribe /path/to/cohere-q8-g64 clip.wav --lang=en --mode=verbatim --compare

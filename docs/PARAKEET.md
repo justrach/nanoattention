@@ -18,10 +18,16 @@
 
 ## Use
 
+Download the unmodified `parakeet-unified-en-0.6b-Q8_0.gguf` (plus NVIDIA Open Model License `LICENSE` and `NOTICE`) from [codegraff.com/parakeet](https://codegraff.com/parakeet):
+
+```sh
+curl -fLO https://codegraff.com/parakeet/download.sh && sh download.sh
+```
+
 The Mac release includes speech in the `nano` executable. Convert the model once and reuse it for subsequent clips.
 
 ```sh
-./nano convert parakeet-unified-en-0.6b-Q8_0.gguf checkpoint/
+./nano convert parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf checkpoint/
 ./nano transcribe clip.wav
 ./nano parakeet inspect checkpoint/
 ```
@@ -50,7 +56,7 @@ defer result.deinit(gpa);
 
 ## The checkpoint
 
-A directory: `config.json` (`model_type` `parakeet`, the encoder, predictor, joint and front-end numbers, the 1,025-piece vocabulary) and `model.safetensors`. It is made from the GGUF that transcribe.cpp's converter publishes for this model (`handy-computer/parakeet-unified-en-0.6b-gguf`, `parakeet-unified-en-0.6b-Q8_0.gguf`, 731 MB) and changes no value:
+A directory: `config.json` (`model_type` `parakeet`, the encoder, predictor, joint and front-end numbers, the 1,025-piece vocabulary) and `model.safetensors`. It is made from the GGUF that transcribe.cpp's converter publishes for this model (`handy-computer/parakeet-unified-en-0.6b-gguf`, `parakeet-unified-en-0.6b-Q8_0.gguf`, 731 MB — mirrored unmodified with `LICENSE` and `NOTICE` at [codegraff.com/parakeet](https://codegraff.com/parakeet)) and changes no value:
 
 - F32 and F16 tensors are copied.
 - A Q8_0 tensor (blocks of 32: an f16 scale `d` and 32 int8 `q`, value `d * q`) becomes the MLX affine 8-bit triple the weight store already binds: `X.weight` u8 codes (`q + 128`), `X.scales` f16 (`d`), `X.biases` f16 (`-128 d`), group size 32. `scale * code + bias` is `d * q` exactly; the converter refuses a bias that is not exact in f16.
