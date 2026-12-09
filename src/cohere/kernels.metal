@@ -51,6 +51,7 @@ constant uint CO_ADD = 4;
 constant uint CO_SCALE = 8;
 constant uint CO_NO_ROPE = 16;
 constant uint CO_INDIRECT_TOK = 32;
+constant uint CO_MEL_NORM = 64;
 
 inline float co_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 inline float co_silu(float x) { return x / (1.0f + exp(-x)); }
@@ -815,6 +816,272 @@ kernel void co_linear_q8_glu_16x32(const device uchar *wbuf [[buffer(0)]], devic
             float vv = acc_v[i].thread_elements()[e] + bias[col + e];
             float gv = acc_g[i].thread_elements()[e] + bias[col_gate + e];
             arena[p.y + ulong(row) * p.ys + col + e] = vv * co_sigmoid(gv);
+        }
+    }
+}
+
+// ---- GPU Mel Spectrogram (512-pt real FFT + Slaney mel + per-bin stats) -----
+// Mirrors src/cohere/mel.zig: 0.97 preemphasis, 400-pt Hann centered in 512,
+// power spectrum [0..256], sparse Slaney filterbank, log(m + 2^-24).
+// TG SRAM: 880*4 + 4*256*8 = 11,712 B <= 16 KB (Apple7+ iOS safe).
+constant uint CO_MEL_MF = 4;
+
+inline float2 co_cmul(float2 a, float2 b) {
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+kernel void co_mel_frames(const device uchar *tbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                          constant CK &p [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int HOP = 160, NB = 257, SPAN = HOP * int(CO_MEL_MF - 1) + 400;
+    threadgroup float xs[SPAN];
+    threadgroup float2 Z[CO_MEL_MF][256];
+
+    const device float *audio = arena + p.x;
+    device float *mel = arena + p.y;
+    const device float *win = reinterpret_cast<const device float *>(tbuf + p.w);
+    const device float2 *tw = reinterpret_cast<const device float2 *>(tbuf + p.s);
+    const device float *F = reinterpret_cast<const device float *>(tbuf + p.b);
+    const device uint2 *binRange = reinterpret_cast<const device uint2 *>(tbuf + p.bias);
+
+    const int f0 = int(tg) * int(CO_MEL_MF);
+    const int n = int(p.n);
+    const int T = int(p.rows);
+    const int s0 = f0 * HOP - 200;
+    for (int i = int(tid); i < SPAN; i += int(CO_MEL_MF) * 32) {
+        const int t = s0 + i;
+        float v = 0.0f;
+        if (t == 0 && n > 0) v = audio[0];
+        else if (t > 0 && t < n) v = audio[t] - p.scale * audio[t - 1];
+        xs[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 a[8];
+    const int xoff = int(sg) * HOP - 56;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int m = r * 32 + int(lane), i0 = 2 * m, i1 = i0 + 1;
+        a[r] = float2((i0 >= 56 && i0 < 456) ? xs[xoff + i0] * win[i0 - 56] : 0.0f,
+                      (i1 >= 56 && i1 < 456) ? xs[xoff + i1] * win[i1 - 56] : 0.0f);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int j = r * 32 + int(lane);
+        const float2 u = a[r], v = a[r + 4];
+        a[r] = u + v;
+        a[r + 4] = co_cmul(u - v, tw[2 * j]);
+    }
+    #pragma unroll
+    for (int b = 0; b < 8; b += 4) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int j = r * 32 + int(lane);
+            const float2 u = a[b + r], v = a[b + r + 2];
+            a[b + r] = u + v;
+            a[b + r + 2] = co_cmul(u - v, tw[4 * j]);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < 8; b += 2) {
+        const float2 u = a[b], v = a[b + 1];
+        a[b] = u + v;
+        a[b + 1] = co_cmul(u - v, tw[8 * int(lane)]);
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float2 x = a[r];
+        { const float2 o = simd_shuffle_xor(x, 16); x = (lane & 16) == 0 ? (x + o) : co_cmul(o - x, tw[16 * int(lane & 15)]); }
+        { const float2 o = simd_shuffle_xor(x, 8);  x = (lane & 8) == 0  ? (x + o) : co_cmul(o - x, tw[32 * int(lane & 7)]); }
+        { const float2 o = simd_shuffle_xor(x, 4);  x = (lane & 4) == 0  ? (x + o) : co_cmul(o - x, tw[64 * int(lane & 3)]); }
+        { const float2 o = simd_shuffle_xor(x, 2);  x = (lane & 2) == 0  ? (x + o) : co_cmul(o - x, tw[128 * int(lane & 1)]); }
+        { const float2 o = simd_shuffle_xor(x, 1);  x = (lane & 1) == 0  ? (x + o) : (o - x); }
+        Z[sg][reverse_bits(uint(r * 32 + int(lane))) >> 24] = x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float plo[4], phi[4];
+    float p128 = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int k = r * 32 + int(lane);
+        if (k == 0) {
+            const float2 z0 = Z[sg][0];
+            const float dc = z0.x + z0.y, nyq = z0.x - z0.y;
+            plo[r] = dc * dc;
+            phi[r] = nyq * nyq;
+            p128 = dot(Z[sg][128], Z[sg][128]);
+        } else {
+            const float2 za = Z[sg][k], zb = Z[sg][256 - k];
+            const float2 E = 0.5f * float2(za.x + zb.x, za.y - zb.y);
+            const float2 O = 0.5f * float2(za.y + zb.y, zb.x - za.x);
+            const float2 WO = co_cmul(tw[k], O);
+            const float2 Xk = E + WO, Xmk = E - WO;
+            plo[r] = dot(Xk, Xk);
+            phi[r] = dot(Xmk, Xmk);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *pw = reinterpret_cast<threadgroup float *>(Z[sg]);
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int k = r * 32 + int(lane);
+        pw[k] = plo[r];
+        pw[256 - k] = phi[r];
+    }
+    if (lane == 0) pw[128] = p128;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int f = f0 + int(sg);
+    if (f >= T) return;
+
+    for (uint b = lane; b < p.m; b += 32) {
+        const uint2 rng = binRange[b];
+        float m = 0.0f;
+        for (uint k = rng.x; k < rng.y; ++k) m += pw[k] * F[b * NB + k];
+        mel[ulong(f) * p.m + b] = log(m + p.eps);
+    }
+}
+
+// Per-bin mean and 1 / (unbiased std + eps): 4 TGs of 256 threads (1,024 B TG SRAM).
+kernel void co_mel_stats(device float *arena [[buffer(0)]], constant CK &p [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[8][32];
+    const device float *mel = arena + p.x;
+    device float2 *stats = reinterpret_cast<device float2 *>(arena + p.y);
+    const uint b = tg * 32 + lane;
+    const uint T = p.rows;
+    const uint mels = p.n;
+    float s = 0.0f;
+    if (b < mels) {
+        for (uint t = sg; t < T; t += 8) s += mel[ulong(t) * mels + b];
+    }
+    part[sg][lane] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8; ++g) total += part[g][lane];
+        part[0][lane] = total / float(T);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = part[0][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float v = 0.0f;
+    if (b < mels) {
+        for (uint t = sg; t < T; t += 8) {
+            const float d = mel[ulong(t) * mels + b] - mean;
+            v += d * d;
+        }
+    }
+    part[sg][lane] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && b < mels) {
+        float var = 0.0f;
+        #pragma unroll
+        for (uint g = 0; g < 8; ++g) var += part[g][lane];
+        const float denom = float(max(int(T) - 1, 1));
+        stats[b] = float2(mean, 1.0f / (sqrt(var / denom) + p.eps));
+    }
+}
+
+// Fast coalesced conv0 + SiLU (with optional inline mel normalization via CO_MEL_NORM).
+// Reads transposed conv0 weights [9][C] from buffer(0), bias [C] from buffer(1),
+// mel [T0][F0] + optional stats [F0] -> out [T1][F1][C] in arena (buffer(2)).
+// Grid: t1 * ceil(f1/4) TGs of 256 threads (108 B TG SRAM, Apple7+ safe).
+kernel void co_sub_conv0(const device uchar *conv_w [[buffer(0)]], const device uchar *wbuf [[buffer(1)]],
+                         device float *arena [[buffer(2)]], constant CK &p [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float patch[3][9];
+    const uint f_tiles = (p.n + 3) / 4;
+    const uint t = tg / f_tiles;
+    const uint f0 = (tg % f_tiles) * 4;
+    const int T0 = int(p.zs), F0 = int(p.vs);
+    const device float2 *stats = reinterpret_cast<const device float2 *>(arena + p.z);
+    if (t < p.rows && tid < 27) {
+        const uint dt = tid / 9, df = tid % 9;
+        const int ti = 2 * int(t) + int(dt) - 1;
+        const int fi = 2 * int(f0) + int(df) - 1;
+        float val = 0.0f;
+        if (ti >= 0 && ti < T0 && fi >= 0 && fi < F0) {
+            val = arena[p.x + ulong(ti) * uint(F0) + uint(fi)];
+            if (p.flags & CO_MEL_NORM) {
+                const float2 st = stats[fi];
+                val = (val - st.x) * st.y;
+            }
+        }
+        patch[dt][df] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t >= p.rows) return;
+
+    const device float *w = reinterpret_cast<const device float *>(conv_w + p.w);
+    const device float *bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    for (uint c = tid; c < p.m; c += 256) {
+        const float bc = bias[c];
+        float wk[9];
+        #pragma unroll
+        for (uint k = 0; k < 9; ++k) wk[k] = w[ulong(k) * p.m + c];
+
+        #pragma unroll
+        for (uint u = 0; u < 4; ++u) {
+            const uint f = f0 + u;
+            if (f >= p.n) break;
+            float acc = bc;
+            #pragma unroll
+            for (uint dt = 0; dt < 3; ++dt) {
+                #pragma unroll
+                for (uint df = 0; df < 3; ++df) acc += wk[dt * 3 + df] * patch[dt][2 * u + df];
+            }
+            arena[p.y + (ulong(t) * p.n + f) * p.m + c] = co_silu(acc);
+        }
+    }
+}
+
+// Fast coalesced depthwise 3x3 stride-2 conv: reads transposed [9][C] from buffer(0),
+// bias [C] from buffer(1), x [Ti][Fi][C] -> y [To][Fo][C] in arena (buffer(2)).
+// Grid: To * ceil(Fo / 4) TGs of 256 threads (0 B TG SRAM, Apple7+ safe).
+kernel void co_sub_dw(const device uchar *conv_w [[buffer(0)]], const device uchar *wbuf [[buffer(1)]],
+                      device float *arena [[buffer(2)]], constant CK &p [[buffer(8)]],
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint f_tiles = (p.n + 3) / 4;
+    const uint t = tg / f_tiles;
+    const uint f0 = (tg % f_tiles) * 4;
+    if (t >= p.rows) return;
+    const int Ti = int(p.zs), Fi = int(p.vs);
+    const device float *w = reinterpret_cast<const device float *>(conv_w + p.w);
+    const device float *bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    for (uint c = tid; c < p.m; c += 256) {
+        const float bc = bias[c];
+        float wk[9];
+        #pragma unroll
+        for (uint k = 0; k < 9; ++k) wk[k] = w[ulong(k) * p.m + c];
+        float acc[4] = { bc, bc, bc, bc };
+        #pragma unroll
+        for (uint dt = 0; dt < 3; ++dt) {
+            const int ti = 2 * int(t) + int(dt) - 1;
+            if (ti < 0 || ti >= Ti) continue;
+            float row[9];
+            #pragma unroll
+            for (uint df = 0; df < 9; ++df) {
+                const int fi = 2 * int(f0) + int(df) - 1;
+                row[df] = (fi >= 0 && fi < Fi) ? arena[p.x + (ulong(ti) * uint(Fi) + uint(fi)) * p.m + c] : 0.0f;
+            }
+            #pragma unroll
+            for (uint u = 0; u < 4; ++u) {
+                acc[u] += wk[dt * 3 + 0] * row[2 * u + 0]
+                        + wk[dt * 3 + 1] * row[2 * u + 1]
+                        + wk[dt * 3 + 2] * row[2 * u + 2];
+            }
+        }
+        #pragma unroll
+        for (uint u = 0; u < 4; ++u) {
+            const uint f = f0 + u;
+            if (f >= p.n) break;
+            arena[p.y + (ulong(t) * p.n + f) * p.m + c] = acc[u];
         }
     }
 }

@@ -50,6 +50,10 @@ pub const Encoder = struct {
     ctx: metal.Context,
     c: *const Config,
     wbuf: metal.Buffer,
+    sub_conv_w: metal.Buffer,
+    sub_conv0_t_off: u64,
+    sub_dw2_t_off: u64,
+    sub_dw5_t_off: u64,
     sub: Subsample,
     layers: []Layer,
     final_norm: u64,
@@ -68,24 +72,38 @@ pub const Encoder = struct {
         const K: usize = c.conv_kernel;
         const b: gpu.Binder = .{ .store = store };
 
+        const sub: Subsample = .{
+            .conv0_w = try b.f32s("encoder.pre_encode.conv.0.weight", &.{ C, 1, 3, 3 }),
+            .conv0_b = try b.f32s("encoder.pre_encode.conv.0.bias", &.{C}),
+            .dw2_w = try b.f32s("encoder.pre_encode.conv.2.weight", &.{ C, 1, 3, 3 }),
+            .dw2_b = try b.f32s("encoder.pre_encode.conv.2.bias", &.{C}),
+            .pw3 = try b.linearF32("encoder.pre_encode.conv.3", C, C, true),
+            .dw5_w = try b.f32s("encoder.pre_encode.conv.5.weight", &.{ C, 1, 3, 3 }),
+            .dw5_b = try b.f32s("encoder.pre_encode.conv.5.bias", &.{C}),
+            .pw6 = try b.linearF32("encoder.pre_encode.conv.6", C, C, true),
+            .out = try b.linearQ8("encoder.pre_encode.out", C * (c.mels / 8), d, true),
+        };
+        const wbuf = store.shards.items[0].buffer;
+        const stride_words = C * 9;
+        const sub_conv_w = try ctx.alloc(3 * stride_words);
+        errdefer sub_conv_w.deinit();
+        const conv_floats = sub_conv_w.floats();
+        transposeConv3x3(wbuf, sub.conv0_w, conv_floats[0..stride_words], C);
+        transposeConv3x3(wbuf, sub.dw2_w, conv_floats[stride_words .. 2 * stride_words], C);
+        transposeConv3x3(wbuf, sub.dw5_w, conv_floats[2 * stride_words .. 3 * stride_words], C);
+
         const e: Encoder = .{
             .gpa = gpa,
             .ctx = ctx,
             .c = c,
-            .wbuf = store.shards.items[0].buffer,
+            .wbuf = wbuf,
+            .sub_conv_w = sub_conv_w,
+            .sub_conv0_t_off = 0,
+            .sub_dw2_t_off = @intCast(stride_words * 4),
+            .sub_dw5_t_off = @intCast(2 * stride_words * 4),
             .layers = try gpa.alloc(Layer, c.enc_layers),
             .final_norm = try b.f32s("encoder.final_norm.weight", &.{d}),
-            .sub = .{
-                .conv0_w = try b.f32s("encoder.pre_encode.conv.0.weight", &.{ C, 1, 3, 3 }),
-                .conv0_b = try b.f32s("encoder.pre_encode.conv.0.bias", &.{C}),
-                .dw2_w = try b.f32s("encoder.pre_encode.conv.2.weight", &.{ C, 1, 3, 3 }),
-                .dw2_b = try b.f32s("encoder.pre_encode.conv.2.bias", &.{C}),
-                .pw3 = try b.linearF32("encoder.pre_encode.conv.3", C, C, true),
-                .dw5_w = try b.f32s("encoder.pre_encode.conv.5.weight", &.{ C, 1, 3, 3 }),
-                .dw5_b = try b.f32s("encoder.pre_encode.conv.5.bias", &.{C}),
-                .pw6 = try b.linearF32("encoder.pre_encode.conv.6", C, C, true),
-                .out = try b.linearQ8("encoder.pre_encode.out", C * (c.mels / 8), d, true),
-            },
+            .sub = sub,
         };
         errdefer gpa.free(e.layers);
 
@@ -120,52 +138,44 @@ pub const Encoder = struct {
     }
 
     pub fn deinit(e: *Encoder) void {
+        e.sub_conv_w.deinit();
         e.gpa.free(e.layers);
     }
 
-    pub fn requiredWords(c: *const Config, frames: usize) usize {
-        const T = reference.encodedFrames(frames);
-        const Tp = pad(@intCast(T));
-        const t1 = reference.halved(frames);
-        const t2 = reference.halved(t1);
-        const f0: usize = c.mels;
-        const f1 = reference.halved(f0);
-        const f2 = reference.halved(f1);
-        const f3 = reference.halved(f2);
-        const px1 = t1 * f1;
-        const px2 = t2 * f2;
-        const px3 = T * f3;
-        const d: usize = c.enc_hidden;
-        const ff: usize = c.enc_ff;
-        const C: usize = c.sub_channels;
-        return Tp * d + // X (at offset 0!)
-            Tp * d + // Hn
-            Tp * ff + // MID
-            Tp * d + // Q
-            Tp * d + // Kk
-            Tp * d + // Vv
-            Tp * d + // MIX
-            Tp * d + // CO
-            frames * f0 + // MEL
-            px1 * C + // A0
-            @as(usize, pad(@intCast(px2))) * C + // A1
-            @as(usize, pad(@intCast(px2))) * C + // A2
-            @as(usize, pad(@intCast(px3))) * C + // A3
-            @as(usize, pad(@intCast(px3))) * C + // A4
-            Tp * C * f3; // FLAT
-    }
+    pub const ArenaLayout = struct {
+        X: usize,
+        Hn: usize,
+        MID: usize,
+        Q: usize,
+        Kk: usize,
+        Vv: usize,
+        MIX: usize,
+        CO: usize,
+        MEL: usize,
+        STATS: usize,
+        A0: usize,
+        A1: usize,
+        A2: usize,
+        A3: usize,
+        A4: usize,
+        FLAT: usize,
+        AUDIO: usize,
+        total_words: usize,
+        rows: u32,
+        t0: u32,
+        f0: u32,
+        t1: u32,
+        f1: u32,
+        t2: u32,
+        f2: u32,
+        f3: u32,
+        px1: u32,
+        px2: u32,
+        px3: u32,
+    };
 
-    /// Runs encoder on `arena` leaving `enc_out` [T, 768] at word offset 0.
-    /// Does NOT call `ctx.finish()` unless `sync` is true.
-    pub fn encodeIntoArena(e: *const Encoder, arena: metal.Buffer, mel: []const f32, frames: usize, sync: bool) !usize {
+    pub fn layout(c: *const Config, frames: usize, pcm_len: usize) ArenaLayout {
         const T = reference.encodedFrames(frames);
-        if (frames < 2 or T > max_frames) return error.UtteranceTooLong;
-        const c = e.c;
-        const d: u32 = c.enc_hidden;
-        const ff: u32 = c.enc_ff;
-        const H: u32 = c.enc_heads;
-        const D: u32 = c.enc_head_dim;
-        const C: u32 = c.sub_channels;
         const rows: u32 = @intCast(T);
         const Tp = pad(rows);
         const t0: u32 = @intCast(frames);
@@ -178,6 +188,9 @@ pub const Encoder = struct {
         const px1 = t1 * f1;
         const px2 = t2 * f2;
         const px3 = rows * f3;
+        const d: u32 = c.enc_hidden;
+        const ff: u32 = c.enc_ff;
+        const C: u32 = c.sub_channels;
 
         var at: usize = 0;
         const X = take(&at, Tp * d);
@@ -189,69 +202,164 @@ pub const Encoder = struct {
         const MIX = take(&at, Tp * d);
         const CO = take(&at, Tp * d);
         const MEL = take(&at, @as(usize, t0) * f0);
+        at = (at + 1) & ~@as(usize, 1);
+        const STATS = take(&at, @as(usize, f0) * 2);
         const A0 = take(&at, @as(usize, px1) * C);
         const A1 = take(&at, @as(usize, pad(px2)) * C);
         const A2 = take(&at, @as(usize, pad(px2)) * C);
         const A3 = take(&at, @as(usize, pad(px3)) * C);
         const A4 = take(&at, @as(usize, pad(px3)) * C);
         const FLAT = take(&at, @as(usize, Tp) * C * f3);
+        const AUDIO = take(&at, pcm_len);
 
+        return .{
+            .X = X,
+            .Hn = Hn,
+            .MID = MID,
+            .Q = Q,
+            .Kk = Kk,
+            .Vv = Vv,
+            .MIX = MIX,
+            .CO = CO,
+            .MEL = MEL,
+            .STATS = STATS,
+            .A0 = A0,
+            .A1 = A1,
+            .A2 = A2,
+            .A3 = A3,
+            .A4 = A4,
+            .FLAT = FLAT,
+            .AUDIO = AUDIO,
+            .total_words = at,
+            .rows = rows,
+            .t0 = t0,
+            .f0 = f0,
+            .t1 = t1,
+            .f1 = f1,
+            .t2 = t2,
+            .f2 = f2,
+            .f3 = f3,
+            .px1 = px1,
+            .px2 = px2,
+            .px3 = px3,
+        };
+    }
+
+    pub fn requiredWords(c: *const Config, frames: usize) usize {
+        return layout(c, frames, 0).total_words;
+    }
+
+    pub fn requiredWordsWithAudio(c: *const Config, frames: usize, pcm_len: usize) usize {
+        return layout(c, frames, pcm_len).total_words;
+    }
+
+    /// Zeroes tile padding regions and optionally copies `pcm` into `lay.AUDIO`.
+    /// Must be called before queuing any GPU work on `arena`.
+    pub fn prepareArenaAndAudio(c: *const Config, arena: metal.Buffer, frames: usize, pcm: []const f32) ArenaLayout {
+        const lay = layout(c, frames, pcm.len);
+        const T = reference.encodedFrames(frames);
+        const Tp = pad(lay.rows);
+        const d: usize = c.enc_hidden;
+        const ff: usize = c.enc_ff;
+        const C: usize = c.sub_channels;
         const mem = arena.floats();
-        @memcpy(mem[MEL..][0 .. frames * f0], mel[0 .. frames * f0]);
-        @memset(mem[A1 + @as(usize, px2) * C ..][0 .. @as(usize, pad(px2) - px2) * C], 0);
-        @memset(mem[A3 + @as(usize, px3) * C ..][0 .. @as(usize, pad(px3) - px3) * C], 0);
-        @memset(mem[FLAT + T * C * f3 ..][0 .. (Tp - T) * C * f3], 0);
-        @memset(mem[MID + T * ff ..][0 .. (Tp - T) * ff], 0);
-        for ([_]usize{ X, Hn, Q, Kk, Vv, MIX, CO }) |array| {
+        if (pcm.len > 0) @memcpy(mem[lay.AUDIO..][0..pcm.len], pcm);
+        @memset(mem[lay.A1 + @as(usize, lay.px2) * C ..][0 .. @as(usize, pad(lay.px2) - lay.px2) * C], 0);
+        @memset(mem[lay.A3 + @as(usize, lay.px3) * C ..][0 .. @as(usize, pad(lay.px3) - lay.px3) * C], 0);
+        @memset(mem[lay.FLAT + T * C * lay.f3 ..][0 .. (Tp - T) * C * lay.f3], 0);
+        @memset(mem[lay.MID + T * ff ..][0 .. (Tp - T) * ff], 0);
+        for ([_]usize{ lay.X, lay.Hn, lay.Q, lay.Kk, lay.Vv, lay.MIX, lay.CO }) |array| {
             @memset(mem[array + T * d ..][0 .. (Tp - T) * d], 0);
         }
+        return lay;
+    }
+
+    /// Runs encoder on `arena` leaving `enc_out` [T, 768] at word offset 0.
+    /// Does NOT call `ctx.finish()` unless `sync` is true.
+    pub fn encodeIntoArena(e: *const Encoder, arena: metal.Buffer, mel: []const f32, frames: usize, sync: bool) !usize {
+        const T = reference.encodedFrames(frames);
+        if (frames < 2 or T > max_frames) return error.UtteranceTooLong;
+        const lay = prepareArenaAndAudio(e.c, arena, frames, &.{});
+        @memcpy(arena.floats()[lay.MEL..][0 .. frames * lay.f0], mel[0 .. frames * lay.f0]);
+        return e.encodeFromArena(arena, lay, false, sync);
+    }
+
+    /// Runs encoder directly from `lay.MEL` (and `lay.STATS` when `mel_norm` is true).
+    /// Does NOT call `ctx.finish()` unless `sync` is true.
+    pub fn encodeFromArena(e: *const Encoder, arena: metal.Buffer, lay: ArenaLayout, mel_norm: bool, sync: bool) !usize {
+        const T = reference.encodedFrames(lay.t0);
+        if (lay.t0 < 2 or T > max_frames) return error.UtteranceTooLong;
+        const c = e.c;
+        const d: u32 = c.enc_hidden;
+        const H: u32 = c.enc_heads;
+        const D: u32 = c.enc_head_dim;
+        const C: u32 = c.sub_channels;
+        const rows = lay.rows;
 
         const s: Schedule = .{ .e = e, .arena = arena, .rows = rows };
         const u = &e.sub;
-        try s.launch("co_conv0_silu", .{
-            .w = u.conv0_w,
+        const conv0_ftiles = (lay.f1 + 3) / 4;
+        try gpu.dispatch(e.ctx, "co_sub_conv0", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+            .w = e.sub_conv0_t_off,
             .bias = u.conv0_b,
-            .rows = t1,
-            .n = f1,
+            .rows = lay.t1,
+            .n = lay.f1,
             .m = C,
-            .x = @intCast(MEL),
-            .zs = t0,
-            .vs = f0,
-            .y = @intCast(A0),
-        }, @as(usize, px1) * C, 64);
-        try s.launch("co_dwconv2d", .{
-            .w = u.dw2_w,
+            .x = @intCast(lay.MEL),
+            .z = @intCast(lay.STATS),
+            .zs = lay.t0,
+            .vs = lay.f0,
+            .y = @intCast(lay.A0),
+            .flags = if (mel_norm) gpu.flag_mel_norm else 0,
+        }, @as(usize, lay.t1) * conv0_ftiles * 256, 256);
+
+        const dw2_ftiles = (lay.f2 + 3) / 4;
+        try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+            .w = e.sub_dw2_t_off,
             .bias = u.dw2_b,
-            .rows = t2,
-            .n = f2,
+            .rows = lay.t2,
+            .n = lay.f2,
             .m = C,
-            .x = @intCast(A0),
-            .zs = t1,
-            .vs = f1,
-            .y = @intCast(A1),
-        }, @as(usize, px2) * C, 64);
-        try s.linearF32(u.pw3, A1, A2, px2, gpu.flag_silu, 0);
-        try s.launch("co_dwconv2d", .{
-            .w = u.dw5_w,
+            .x = @intCast(lay.A0),
+            .zs = lay.t1,
+            .vs = lay.f1,
+            .y = @intCast(lay.A1),
+        }, @as(usize, lay.t2) * dw2_ftiles * 256, 256);
+
+        try s.linearF32(u.pw3, lay.A1, lay.A2, lay.px2, gpu.flag_silu, 0);
+
+        const dw5_ftiles = (lay.f3 + 3) / 4;
+        try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+            .w = e.sub_dw5_t_off,
             .bias = u.dw5_b,
             .rows = rows,
-            .n = f3,
+            .n = lay.f3,
             .m = C,
-            .x = @intCast(A2),
-            .zs = t2,
-            .vs = f2,
-            .y = @intCast(A3),
-        }, @as(usize, px3) * C, 64);
-        try s.linearF32(u.pw6, A3, A4, px3, gpu.flag_silu, 0);
+            .x = @intCast(lay.A2),
+            .zs = lay.t2,
+            .vs = lay.f2,
+            .y = @intCast(lay.A3),
+        }, @as(usize, rows) * dw5_ftiles * 256, 256);
+
+        try s.linearF32(u.pw6, lay.A3, lay.A4, lay.px3, gpu.flag_silu, 0);
         try s.launch("co_flatten", .{
             .rows = rows,
-            .n = f3,
+            .n = lay.f3,
             .m = C,
-            .x = @intCast(A4),
-            .y = @intCast(FLAT),
-            .ys = C * f3,
-        }, @as(usize, rows) * C * f3, 64);
-        try s.linearQ8(u.out, FLAT, X, rows, 0, 0);
+            .x = @intCast(lay.A4),
+            .y = @intCast(lay.FLAT),
+            .ys = C * lay.f3,
+        }, @as(usize, rows) * C * lay.f3, 64);
+        try s.linearQ8(u.out, lay.FLAT, lay.X, rows, 0, 0);
+
+        const X = lay.X;
+        const Hn = lay.Hn;
+        const MID = lay.MID;
+        const Q = lay.Q;
+        const Kk = lay.Kk;
+        const Vv = lay.Vv;
+        const MIX = lay.MIX;
+        const CO = lay.CO;
 
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         const fa_groups: usize = @as(usize, H) * ((T + 31) / 32);
@@ -441,3 +549,11 @@ const Schedule = struct {
         }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 };
+
+fn transposeConv3x3(wbuf: metal.Buffer, src_off: u64, dst: []f32, channels: usize) void {
+    const base: [*]const u8 = @ptrCast(wbuf.floats().ptr);
+    const src: [*]const f32 = @ptrCast(@alignCast(base + src_off));
+    for (0..9) |k| {
+        for (0..channels) |ch| dst[k * channels + ch] = src[ch * 9 + k];
+    }
+}

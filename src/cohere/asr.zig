@@ -85,6 +85,7 @@ pub const Model = struct {
         errdefer m.store.deinit();
         m.frontend = try Frontend.init(gpa, &m.config);
         errdefer m.frontend.deinit();
+        if (m.frontend.canRunGpu()) try m.frontend.initGpu(m.ctx);
         m.encoder = try Encoder.init(gpa, m.ctx, &m.store, &m.config);
         errdefer m.encoder.deinit();
         m.decoder = try Decoder.init(gpa, m.ctx, &m.store, &m.config);
@@ -145,23 +146,16 @@ pub const Model = struct {
             var clock = ios_io.now() catch 0;
             const frames = m.frontend.frames(sub.len);
             if (frames < 2) continue;
-            const mel = try m.frontend.compute(gpa, sub);
-            defer gpa.free(mel);
-            mel_s += lap(&clock);
 
             const T = reference.encodedFrames(frames);
+            if (!opts.reference and T > @import("encoder.zig").max_frames) return error.UtteranceTooLong;
             total_frames += T;
             const ref: reference.Reference = .{ .gpa = gpa, .store = &m.store, .c = &m.config };
 
             var tokens: []u32 = undefined;
-            if (opts.reference) {
-                const enc = try ref.encode(mel, frames);
-                defer gpa.free(enc);
-                encode_s += lap(&clock);
-                tokens = try ref.decodeGreedy(enc, T, &prompt, m.config.max_length - prompt.len);
-                decode_s += lap(&clock);
-            } else {
-                const need_words = @max(Encoder.requiredWords(&m.config, frames), Decoder.requiredWords(&m.config, T));
+            if (!opts.reference and !opts.compare and m.frontend.canRunGpu()) {
+                try m.frontend.initGpu(m.ctx);
+                const need_words = @max(Encoder.requiredWordsWithAudio(&m.config, frames, sub.len), Decoder.requiredWords(&m.config, T));
                 if (m.arena == null or m.arena_words < need_words) {
                     if (m.arena) |a| a.deinit();
                     m.arena = null;
@@ -169,20 +163,51 @@ pub const Model = struct {
                     m.arena_words = need_words;
                 }
                 const arena = m.arena.?;
-                _ = try m.encoder.encodeIntoArena(arena, mel, frames, opts.compare or opts.sync_encode);
+                const lay = Encoder.prepareArenaAndAudio(&m.config, arena, frames, sub);
+                try m.frontend.dispatchGpu(m.ctx, arena, lay.AUDIO, sub.len, frames, lay.MEL, lay.STATS);
+                if (opts.sync_encode) try m.ctx.finish();
+                mel_s += lap(&clock);
+
+                _ = try m.encoder.encodeFromArena(arena, lay, true, opts.sync_encode);
                 encode_s += lap(&clock);
-                if (opts.compare) {
-                    const want = try ref.encode(mel, frames);
-                    defer gpa.free(want);
-                    const got = arena.floats()[0 .. T * m.config.enc_hidden];
-                    for (want, got) |a_v, b_v| {
-                        enc_err = @max(enc_err, @abs(a_v - b_v));
-                        enc_peak = @max(enc_peak, @abs(a_v));
-                    }
-                    _ = lap(&clock);
-                }
+
                 tokens = try m.decoder.decode(gpa, arena, T, &prompt);
                 decode_s += lap(&clock);
+            } else {
+                const mel = try m.frontend.compute(gpa, sub);
+                defer gpa.free(mel);
+                mel_s += lap(&clock);
+
+                if (opts.reference) {
+                    const enc = try ref.encode(mel, frames);
+                    defer gpa.free(enc);
+                    encode_s += lap(&clock);
+                    tokens = try ref.decodeGreedy(enc, T, &prompt, m.config.max_length - prompt.len);
+                    decode_s += lap(&clock);
+                } else {
+                    const need_words = @max(Encoder.requiredWords(&m.config, frames), Decoder.requiredWords(&m.config, T));
+                    if (m.arena == null or m.arena_words < need_words) {
+                        if (m.arena) |a| a.deinit();
+                        m.arena = null;
+                        m.arena = try m.ctx.alloc(need_words);
+                        m.arena_words = need_words;
+                    }
+                    const arena = m.arena.?;
+                    _ = try m.encoder.encodeIntoArena(arena, mel, frames, opts.compare or opts.sync_encode);
+                    encode_s += lap(&clock);
+                    if (opts.compare) {
+                        const want = try ref.encode(mel, frames);
+                        defer gpa.free(want);
+                        const got = arena.floats()[0 .. T * m.config.enc_hidden];
+                        for (want, got) |a_v, b_v| {
+                            enc_err = @max(enc_err, @abs(a_v - b_v));
+                            enc_peak = @max(enc_peak, @abs(a_v));
+                        }
+                        _ = lap(&clock);
+                    }
+                    tokens = try m.decoder.decode(gpa, arena, T, &prompt);
+                    decode_s += lap(&clock);
+                }
             }
             defer gpa.free(tokens);
             try all_tokens.appendSlice(gpa, tokens);

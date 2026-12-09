@@ -4,6 +4,8 @@ const std = @import("std");
 const metal = @import("weights").metal;
 const gpu = @import("gpu.zig");
 const host = @import("host.zig");
+const config = @import("config.zig");
+const mel_mod = @import("mel.zig");
 const testing = std.testing;
 
 fn bytesOf(buf: metal.Buffer) []u8 {
@@ -621,6 +623,158 @@ test "co_rmsnorm_1d, co_dec_attn_4sg, co_dec_attn_split, and co_conv0_silu match
                 sum += w0[ch * 9 + kh * 3 + kw] * mel[(st - 1) * F0 + (sf - 1)];
             };
             try testing.expectApproxEqAbs(host.silu(sum), out[(t * F1 + f) * C + ch], 2e-4);
+        };
+    }
+}
+
+test "GPU co_mel_frames, co_mel_stats, co_sub_conv0, and co_sub_dw match CPU" {
+    const gpa = testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng: std.Random.DefaultPrng = .init(301);
+    const random = prng.random();
+
+    // 1. GPU Mel spectrogram + stats vs CPU Frontend.compute (non-4-aligned frame count = 37)
+    {
+        var c = try config.Config.parse(gpa, config.test_json);
+        defer c.deinit();
+        var fe = try mel_mod.Frontend.init(gpa, &c);
+        defer fe.deinit();
+        try fe.initGpu(ctx);
+
+        const pcm_len = 160 * 37 + 75;
+        const frames = fe.frames(pcm_len);
+        try testing.expectEqual(@as(usize, 37), frames);
+
+        const pcm = try gpa.alloc(f32, pcm_len);
+        defer gpa.free(pcm);
+        for (pcm, 0..) |*s, i| {
+            const t = @as(f64, @floatFromInt(i)) / 16000.0;
+            s.* = @floatCast(0.25 * @sin(2.0 * std.math.pi * 440.0 * t) + 0.1 * @cos(2.0 * std.math.pi * 1100.0 * t));
+        }
+
+        const want_mel = try fe.compute(gpa, pcm);
+        defer gpa.free(want_mel);
+
+        const audio_off: usize = 0;
+        const mel_off = pcm_len;
+        const stats_off = (mel_off + frames * c.mels + 1) & ~@as(usize, 1);
+        const arena = try ctx.alloc(stats_off + c.mels * 2);
+        defer arena.deinit();
+        @memcpy(arena.floats()[audio_off..][0..pcm_len], pcm);
+        try fe.dispatchGpu(ctx, arena, audio_off, pcm_len, frames, mel_off, stats_off);
+        try ctx.finish();
+
+        const gpu_mel = arena.floats()[mel_off..][0 .. frames * c.mels];
+        const gpu_stats = arena.floats()[stats_off..][0 .. c.mels * 2];
+        for (0..frames) |t| {
+            for (0..c.mels) |b| {
+                const mean = gpu_stats[b * 2];
+                const inv_std = gpu_stats[b * 2 + 1];
+                const got = (gpu_mel[t * c.mels + b] - mean) * inv_std;
+                try testing.expectApproxEqAbs(want_mel[t * c.mels + b], got, 5e-4);
+            }
+        }
+    }
+
+    // 2. co_sub_conv0 (with CO_MEL_NORM) and co_sub_dw vs CPU
+    {
+        const T0 = 25;
+        const F0 = 16;
+        const C = 256;
+        const T1 = (T0 - 1) / 2 + 1;
+        const F1 = (F0 - 1) / 2 + 1;
+        const T2 = (T1 - 1) / 2 + 1;
+        const F2 = (F1 - 1) / 2 + 1;
+
+        const w_words = C * 9;
+        const conv_w = try ctx.alloc(w_words * 2);
+        defer conv_w.deinit();
+        const wbuf = try ctx.alloc(C * 2);
+        defer wbuf.deinit();
+
+        const w0_orig = try gpa.alloc(f32, w_words);
+        defer gpa.free(w0_orig);
+        const w1_orig = try gpa.alloc(f32, w_words);
+        defer gpa.free(w1_orig);
+        fill(random, w0_orig, 0.4);
+        fill(random, w1_orig, 0.4);
+        fill(random, wbuf.floats(), 0.25);
+
+        const cw = conv_w.floats();
+        for (0..9) |k| for (0..C) |ch| {
+            cw[k * C + ch] = w0_orig[ch * 9 + k];
+            cw[w_words + k * C + ch] = w1_orig[ch * 9 + k];
+        };
+
+        const mel_off: usize = 0;
+        const stats_off = (T0 * F0 + 1) & ~@as(usize, 1);
+        const a0_off = stats_off + F0 * 2;
+        const a1_off = a0_off + T1 * F1 * C;
+        const arena = try ctx.alloc(a1_off + T2 * F2 * C);
+        defer arena.deinit();
+        const mem = arena.floats();
+        fill(random, mem[mel_off..][0 .. T0 * F0], 1.5);
+        for (0..F0) |b| {
+            mem[stats_off + b * 2] = (random.float(f32) - 0.5) * 0.4;
+            mem[stats_off + b * 2 + 1] = 0.8 + random.float(f32) * 0.6;
+        }
+
+        try gpu.dispatch(ctx, "co_sub_conv0", &.{ conv_w, wbuf, arena }, &.{
+            .w = 0,
+            .bias = 0,
+            .rows = T1,
+            .n = F1,
+            .m = C,
+            .x = mel_off,
+            .z = stats_off,
+            .zs = T0,
+            .vs = F0,
+            .y = a0_off,
+            .flags = gpu.flag_mel_norm,
+        }, T1 * ((F1 + 3) / 4) * 256, 256);
+
+        try gpu.dispatch(ctx, "co_sub_dw", &.{ conv_w, wbuf, arena }, &.{
+            .w = w_words * 4,
+            .bias = C * 4,
+            .rows = T2,
+            .n = F2,
+            .m = C,
+            .x = a0_off,
+            .zs = T1,
+            .vs = F1,
+            .y = a1_off,
+        }, T2 * ((F2 + 3) / 4) * 256, 256);
+        try ctx.finish();
+
+        const b0 = wbuf.floats()[0..C];
+        const b1 = wbuf.floats()[C .. 2 * C];
+        const cpu_a0 = try gpa.alloc(f32, T1 * F1 * C);
+        defer gpa.free(cpu_a0);
+        for (0..T1) |t| for (0..F1) |f| for (0..C) |ch| {
+            var sum = b0[ch];
+            for (0..3) |kh| for (0..3) |kw| {
+                const st = 2 * t + kh;
+                const sf = 2 * f + kw;
+                if (st < 1 or st > T0 or sf < 1 or sf > F0) continue;
+                const raw = mem[mel_off + (st - 1) * F0 + (sf - 1)];
+                const norm = (raw - mem[stats_off + (sf - 1) * 2]) * mem[stats_off + (sf - 1) * 2 + 1];
+                sum += w0_orig[ch * 9 + kh * 3 + kw] * norm;
+            };
+            const val = host.silu(sum);
+            cpu_a0[(t * F1 + f) * C + ch] = val;
+            try testing.expectApproxEqAbs(val, mem[a0_off + (t * F1 + f) * C + ch], 2e-4);
+        };
+
+        for (0..T2) |t| for (0..F2) |f| for (0..C) |ch| {
+            var sum = b1[ch];
+            for (0..3) |kh| for (0..3) |kw| {
+                const st = 2 * t + kh;
+                const sf = 2 * f + kw;
+                if (st < 1 or st > T1 or sf < 1 or sf > F1) continue;
+                sum += w1_orig[ch * 9 + kh * 3 + kw] * cpu_a0[((st - 1) * F1 + (sf - 1)) * C + ch];
+            };
+            try testing.expectApproxEqAbs(sum, mem[a1_off + (t * F2 + f) * C + ch], 2e-4);
         };
     }
 }

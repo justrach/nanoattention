@@ -4,35 +4,50 @@
 //! 2. Log-mel filterbank frontend (0.97 preemphasis, 512-FFT, 400 symmetric Hann window,
 //!    160 hop, 128 Slaney mel bins, ln(x + 2^-24), per-bin unbiased normalization).
 const std = @import("std");
+const metal = @import("weights").metal;
 const Config = @import("config.zig").Config;
+const gpu = @import("gpu.zig");
 
 const n_fft = 512;
 const half_fft = n_fft / 2;
 const bins = half_fft + 1;
 const HalfIndex = std.math.IntFittingRange(0, half_fft - 1);
 
+pub const GpuTables = struct {
+    buf: metal.Buffer,
+    win_off: u64,
+    tw_off: u64,
+    filters_off: u64,
+    spans_off: u64,
+    win_len: u32,
+};
+
 pub const Frontend = struct {
     gpa: std.mem.Allocator,
     mels: usize,
     hop: usize,
+    win_length: usize,
     pre_emphasis: f64,
     window: [n_fft]f64,
     filters: []f64,
     spans: [][2]u16,
     cos_table: [n_fft]f64,
     sin_table: [n_fft]f64,
+    gpu: ?GpuTables = null,
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config) !Frontend {
         var f: Frontend = .{
             .gpa = gpa,
             .mels = c.mels,
             .hop = c.hop,
+            .win_length = c.win_length,
             .pre_emphasis = c.pre_emphasis,
             .window = @splat(0),
             .filters = try gpa.alloc(f64, c.mels * bins),
             .spans = try gpa.alloc([2]u16, c.mels),
             .cos_table = undefined,
             .sin_table = undefined,
+            .gpu = null,
         };
         const win = c.win_length;
         const lead = (n_fft - win) / 2;
@@ -58,7 +73,89 @@ pub const Frontend = struct {
         return f;
     }
 
+    pub fn canRunGpu(f: *const Frontend) bool {
+        return f.hop == 160 and f.win_length == 400 and f.mels > 0;
+    }
+
+    pub fn initGpu(f: *Frontend, ctx: metal.Context) !void {
+        if (f.gpu != null) return;
+        const win_words = (f.win_length + 1) & ~@as(usize, 1);
+        const tw_words = half_fft * 2;
+        const filt_words = (f.mels * bins + 1) & ~@as(usize, 1);
+        const span_words = f.mels * 2;
+        const total_words = win_words + tw_words + filt_words + span_words;
+        const buf = try ctx.alloc(total_words);
+        errdefer buf.deinit();
+
+        const floats = buf.floats();
+        const u32s: [*]u32 = @ptrCast(floats.ptr);
+        const lead = (n_fft - f.win_length) / 2;
+        for (0..f.win_length) |i| floats[i] = @floatCast(f.window[lead + i]);
+
+        const tw_word_off = win_words;
+        for (0..half_fft) |k| {
+            const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, n_fft);
+            floats[tw_word_off + k * 2] = @floatCast(@cos(angle));
+            floats[tw_word_off + k * 2 + 1] = @floatCast(@sin(angle));
+        }
+
+        const filt_word_off = tw_word_off + tw_words;
+        for (f.filters, 0..) |v, i| floats[filt_word_off + i] = @floatCast(v);
+
+        const span_word_off = filt_word_off + filt_words;
+        for (f.spans, 0..) |sp, i| {
+            u32s[span_word_off + i * 2] = sp[0];
+            u32s[span_word_off + i * 2 + 1] = sp[1];
+        }
+
+        f.gpu = .{
+            .buf = buf,
+            .win_off = 0,
+            .tw_off = @intCast(tw_word_off * 4),
+            .filters_off = @intCast(filt_word_off * 4),
+            .spans_off = @intCast(span_word_off * 4),
+            .win_len = @intCast(f.win_length),
+        };
+    }
+
+    pub fn dispatchGpu(
+        f: *const Frontend,
+        ctx: metal.Context,
+        arena: metal.Buffer,
+        audio_off: usize,
+        pcm_len: usize,
+        frame_count: usize,
+        mel_off: usize,
+        stats_off: usize,
+    ) !void {
+        const g = f.gpu orelse return error.MissingGpuTables;
+        const frame_groups = (frame_count + 3) / 4;
+        try gpu.dispatch(ctx, "co_mel_frames", &.{ g.buf, arena }, &.{
+            .w = g.win_off,
+            .s = g.tw_off,
+            .b = g.filters_off,
+            .bias = g.spans_off,
+            .rows = @intCast(frame_count),
+            .x = @intCast(audio_off),
+            .y = @intCast(mel_off),
+            .n = @intCast(pcm_len),
+            .m = @intCast(f.mels),
+            .scale = @floatCast(f.pre_emphasis),
+            .eps = 0x1p-24,
+        }, frame_groups * 128, 128);
+
+        const stat_groups = (f.mels + 31) / 32;
+        try gpu.dispatch(ctx, "co_mel_stats", &.{arena}, &.{
+            .rows = @intCast(frame_count),
+            .x = @intCast(mel_off),
+            .y = @intCast(stats_off),
+            .n = @intCast(f.mels),
+            .eps = 1e-5,
+        }, stat_groups * 256, 256);
+    }
+
     pub fn deinit(f: *Frontend) void {
+        if (f.gpu) |g| g.buf.deinit();
         f.gpa.free(f.spans);
         f.gpa.free(f.filters);
     }

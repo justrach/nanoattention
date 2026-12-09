@@ -58,6 +58,7 @@ pub const flag_add: u32 = 4;
 pub const flag_scale: u32 = 8;
 pub const flag_no_rope: u32 = 16;
 pub const flag_indirect_tok: u32 = 32;
+pub const flag_mel_norm: u32 = 64;
 
 pub const tile_rows = 32;
 pub const tile_outputs = 64;
