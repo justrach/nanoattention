@@ -59,7 +59,7 @@ pub const Decoder = struct {
         const dh: usize = c.dec_hidden;
         const eh: usize = c.enc_hidden;
         const D: usize = c.dec_head_dim;
-        if (D > 128 or D % 4 != 0) return error.UnsupportedDecoder;
+        if (D > 128 or D % 4 != 0 or dh > 1024) return error.UnsupportedDecoder;
         const kv_w: usize = c.dec_kv_heads * D;
         const ff: usize = c.dec_ff;
         const b: gpu.Binder = .{ .store = store };
@@ -150,7 +150,7 @@ pub const Decoder = struct {
         const enc_out_words = Tp * c.enc_hidden;
         const cross_half_words = pad4((Tp * dh + 1) / 2);
         const self_half_words = pad4((max_steps * kv_w + 1) / 2);
-        const lm_pairs = ((c.vocab_size + 31) / 32) * 2;
+        const lm_pairs = ((c.vocab_size + 15) / 16) * 2;
         const half_q = pad4((max_prompt_batch * dh + 1) / 2);
         const half_kv = pad4((max_prompt_batch * kv_w + 1) / 2);
         const half_mid = pad4((max_prompt_batch * c.dec_ff + 1) / 2);
@@ -209,7 +209,7 @@ pub const Decoder = struct {
         const Vb = take(&at, pad4((max_prompt_batch * kv_w + 1) / 2));
         const ATT = take(&at, pad4((max_prompt_batch * dh + 1) / 2));
         const MID = take(&at, pad4((max_prompt_batch * ff + 1) / 2));
-        const num_lm_pairs: u32 = (V + 31) / 32;
+        const num_lm_pairs: u32 = (V + 15) / 16;
         const LOGITS_PARTIALS = take(&at, @as(usize, num_lm_pairs) * 2);
         const SPLIT_O = take(&at, pad4((@as(usize, H) * 8 * D + 1) / 2));
         const SPLIT_ML = take(&at, pad4(@as(usize, H) * 8 * 2));
@@ -327,9 +327,9 @@ pub const Decoder = struct {
             (dh + 7) / 8, // 3: co_gemv_q8_norm_h_2r (cross.q, 4 SG/TG, 8 rows/TG, 128 thr/TG)
             if (cross_splits > 0) H * cross_splits else H, // 4: co_dec_cross_attn_{split4,split8,}_h
             if (cross_splits > 0) (dh + 15) / 16 else (dh + 1) / 2, // 5: cross.o (fused reduce4/8 or 2 rows/TG)
-            (ff + 3) / 4, // 6: co_gemv_q8_swiglu_norm_h_2r (gate_up, 2 SG/TG, 4 rows/TG, 64 thr/TG)
+            (ff + 7) / 8, // 6: co_gemv_q8_swiglu_norm_h_8sg_1r (gate_up, 8 SG/TG, 8 rows/TG, 256 thr/TG)
             (dh + 1) / 2, // 7: co_gemv_q8_h2f_add_2r (down, 2 rows/TG, 32 thr/TG)
-            num_lm_pairs, // 8: co_dec_lm_head_argmax_fast_q8 (8 SG/TG, 32 rows/TG, 256 thr/TG)
+            num_lm_pairs, // 8: co_dec_lm_head_argmax_2r_tg_q8 (8 SG/TG, 16 rows/TG, 256 thr/TG)
             1, // 9: co_dec_next
         };
         for (widths, 0..) |w, i| {
@@ -488,7 +488,7 @@ pub const Decoder = struct {
         }
 
         if (emit_next) {
-            try s.launch("co_dec_lm_head_argmax_fast_q8", .{
+            try s.launch("co_dec_lm_head_argmax_2r_tg_q8", .{
                 .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
                 .bias = d.final_norm,
                 .x = @intCast(X + @as(usize, nrows - 1) * dh),
@@ -681,7 +681,7 @@ pub const Decoder = struct {
                 }, ib, 5 * 12, 32);
             }
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_swiglu_norm_h_2r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_swiglu_norm_h_8sg_1r", &bufs2, &.{
                 .w = l.fg.w, .s = l.fg.s, .b = l.fg.b,
                 .w2 = l.fu.w, .s2 = l.fu.s, .b2 = l.fu.b,
                 .bias = l.ffn_norm,
@@ -689,7 +689,7 @@ pub const Decoder = struct {
                 .n = dh, .m = ff,
                 .group_size = l.fg.group_size,
                 .eps = c.dec_rms_eps,
-            }, ib, 6 * 12, 64);
+            }, ib, 6 * 12, 256);
 
             try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_h2f_add_2r", &bufs2, &.{
                 .w = l.fd.w, .s = l.fd.s, .b = l.fd.b,
@@ -700,7 +700,7 @@ pub const Decoder = struct {
             }, ib, 7 * 12, 32);
         }
 
-        try gpu.dispatchIndirect(d.ctx, "co_dec_lm_head_argmax_fast_q8", &bufs2, &.{
+        try gpu.dispatchIndirect(d.ctx, "co_dec_lm_head_argmax_2r_tg_q8", &bufs2, &.{
             .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
             .bias = d.final_norm,
             .x = @intCast(X),

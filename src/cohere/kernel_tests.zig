@@ -1995,7 +1995,7 @@ test "Stage 4C half-IO decoder GEMVs, LM head, self/cross attn, and batch prompt
         host.rmsNorm(xn, n, nw, eps);
 
         for ([_][5][:0]const u8{
-            .{ "co_dec_qkv_norm_h_q8", "co_gemv_q8_norm_h_2r", "co_gemv_q8_swiglu_norm_h_2r", "co_gemv_q8_h2f_add_2r", "co_dec_lm_head_argmax_fast_q8" },
+            .{ "co_dec_qkv_norm_h_q8", "co_gemv_q8_norm_h_2r", "co_gemv_q8_swiglu_norm_h_8sg_1r", "co_gemv_q8_h2f_add_2r", "co_dec_lm_head_argmax_2r_tg_q8" },
         }) |kset| {
             const tol: f32 = 1.5e-2;
             const qkv_sgs = (m_q + 1) / 2 + ((m_k + 1) / 2) + ((m_v + 1) / 2);
@@ -2016,7 +2016,7 @@ test "Stage 4C half-IO decoder GEMVs, LM head, self/cross attn, and batch prompt
                 .w = q_off, .s = q_sc, .b = q_bi,
                 .w2 = u_off, .s2 = u_sc, .b2 = u_bi,
                 .bias = nw_off, .x = X, .y = YS, .n = n, .m = m_ff, .group_size = group_size, .eps = eps,
-            }, ((m_ff + 3) / 4) * 64, 64);
+            }, ((m_ff + 7) / 8) * 256, 256);
             try ctx.finish();
 
             const yqh: [*]const f16 = @ptrCast(@alignCast(mem[YQ..].ptr));
@@ -2057,10 +2057,10 @@ test "Stage 4C half-IO decoder GEMVs, LM head, self/cross attn, and batch prompt
                     best_idx = @intCast(vi);
                 }
             }
-            const num_pairs: u32 = (V + 31) / 32;
+            const num_pairs: u32 = (V + 15) / 16;
             try gpu.dispatch(ctx, kset[4], &.{ wbuf, arena }, &.{
                 .w = q_off, .s = q_sc, .b = q_bi, .bias = nw_off,
-                .x = X, .y = LP, .n = n, .m = V, .group_size = group_size,
+                .x = X, .y = LP, .n = n, .m = V, .group_size = group_size, .eps = eps,
             }, num_pairs * 256, 256);
             try ctx.finish();
 
