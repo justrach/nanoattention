@@ -6,6 +6,10 @@ const metal = weights.metal;
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
+extern fn fm_d2_can_spin_async(*anyopaque) c_int;
+extern fn fm_d2_commit(*anyopaque) c_int;
+extern fn fm_d2_drain(*anyopaque, usize) c_int;
 
 const source = @embedFile("kernels.metal");
 
@@ -59,6 +63,8 @@ pub const flag_scale: u32 = 8;
 pub const flag_no_rope: u32 = 16;
 pub const flag_indirect_tok: u32 = 32;
 pub const flag_mel_norm: u32 = 64;
+pub const flag_norm: u32 = 128;
+pub const flag_argmax: u32 = 256;
 
 pub const tile_rows = 32;
 pub const tile_outputs = 64;
@@ -96,6 +102,25 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
     if (fm_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group) == 0) return failure();
+}
+
+pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
+    if (buffers.len > 8) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    if (fm_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), indirect_buf.handle, indirect_off, group) == 0) return failure();
+}
+
+pub fn canAsync(ctx: metal.Context) bool {
+    return fm_d2_can_spin_async(ctx.handle) != 0;
+}
+
+pub fn commitAsync(ctx: metal.Context) !void {
+    if (fm_d2_commit(ctx.handle) == 0) return failure();
+}
+
+pub fn drainAsync(ctx: metal.Context, keep: usize) !void {
+    if (fm_d2_drain(ctx.handle, keep) == 0) return failure();
 }
 
 pub const Lin = struct {

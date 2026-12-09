@@ -30,13 +30,18 @@ const Layer = struct {
     fd: gpu.Lin,
 };
 
-const attn_splits = 8;
+const max_prompt_batch = 8;
+const num_indirect_slots = 10;
+const ctrl_state_off: usize = 16 * 3;
+const ctrl_tokens_off: usize = ctrl_state_off + 8;
 
 pub const Decoder = struct {
     gpa: std.mem.Allocator,
     ctx: metal.Context,
     c: *const Config,
     wbuf: metal.Buffer,
+    rope_cs: metal.Buffer,
+    ctrl_buf: metal.Buffer,
     embed: gpu.Lin,
     bridge: gpu.Lin,
     final_norm: u64,
@@ -51,15 +56,37 @@ pub const Decoder = struct {
         const dh: usize = c.dec_hidden;
         const eh: usize = c.enc_hidden;
         const D: usize = c.dec_head_dim;
+        if (D > 128 or D % 4 != 0) return error.UnsupportedDecoder;
         const kv_w: usize = c.dec_kv_heads * D;
         const ff: usize = c.dec_ff;
         const b: gpu.Binder = .{ .store = store };
+
+        const rope_cs = try ctx.alloc(@as(usize, c.max_length) * D);
+        errdefer rope_cs.deinit();
+        const cs_floats = rope_cs.floats();
+        const half_d: usize = D / 2;
+        const ftheta: f64 = @floatCast(c.dec_rope_theta);
+        const fdim: f64 = @floatFromInt(D);
+        for (0..c.max_length) |p_i| {
+            const fpos: f64 = @floatFromInt(p_i);
+            for (0..half_d) |i| {
+                const inv = 1.0 / std.math.pow(f64, ftheta, @as(f64, @floatFromInt(2 * i)) / fdim);
+                const angle = fpos * inv;
+                cs_floats[(p_i * half_d + i) * 2] = @floatCast(@cos(angle));
+                cs_floats[(p_i * half_d + i) * 2 + 1] = @floatCast(@sin(angle));
+            }
+        }
+
+        const ctrl_buf = try ctx.alloc(ctrl_tokens_off + c.max_length);
+        errdefer ctrl_buf.deinit();
 
         const d: Decoder = .{
             .gpa = gpa,
             .ctx = ctx,
             .c = c,
             .wbuf = store.shards.items[0].buffer,
+            .rope_cs = rope_cs,
+            .ctrl_buf = ctrl_buf,
             .embed = try b.linearQ8("transf_decoder._decoder.embedding.token_embedding", dh, c.vocab_size, false),
             .bridge = try b.linearQ8("transf_decoder._decoder.encoder_bridge", eh, dh, false),
             .final_norm = try b.f32s("transf_decoder._decoder.final_norm.weight", &.{dh}),
@@ -96,6 +123,8 @@ pub const Decoder = struct {
     }
 
     pub fn deinit(d: *Decoder) void {
+        d.ctrl_buf.deinit();
+        d.rope_cs.deinit();
         d.gpa.free(d.layers);
     }
 
@@ -106,19 +135,19 @@ pub const Decoder = struct {
         const kv_w: usize = c.dec_kv_heads * c.dec_head_dim;
         const L: usize = c.dec_layers;
         const enc_out_words = Tp * c.enc_hidden;
+        const cross_half_words = (Tp * dh + 1) / 2;
+        const self_half_words = (max_steps * kv_w + 1) / 2;
+        const lm_pairs = ((c.vocab_size + 31) / 32) * 2;
         return enc_out_words +
-            Tp * dh + // enc_proj (temp before self_kv/cross_kv reuse? Keep separate!)
-            L * Tp * dh * 2 + // cross_K, cross_V
-            L * max_steps * kv_w * 2 + // self_K, self_V
-            dh * 6 + // x, hn, q, k, v, att
-            c.dec_ff + // mid
-            c.vocab_size + // logits
-            c.dec_heads * attn_splits * 130 + // split-K attention partials
-            64; // tok_ring (up to 64 batched tokens)
+            Tp * dh * 3 + // enc_proj, tmp_ck, tmp_cv
+            L * cross_half_words * 2 + // half cross_K, cross_V
+            L * self_half_words * 2 + // half self_K, self_V
+            max_prompt_batch * (dh * 4 + kv_w * 2 + c.dec_ff) + // X, Q, ATT, K, Vb, MID
+            lm_pairs;
     }
 
-    /// Consumes `enc_out` at `arena[0 .. Tp * enc_hidden]`, precomputes bridged cross-KV,
-    /// prefills `prompt` in one batch, and runs greedy decoding up to `c.max_length`.
+    /// Consumes `enc_out` at `arena[0 .. Tp * enc_hidden]`, precomputes half head-first cross-KV,
+    /// prefills `prompt` in batched chunks, and runs greedy decoding with indirect EOS termination.
     pub fn decode(d: *const Decoder, gpa: std.mem.Allocator, arena: metal.Buffer, enc_T: usize, prompt: []const u32) ![]u32 {
         const c = d.c;
         const Tp = pad32(@intCast(enc_T));
@@ -136,117 +165,170 @@ pub const Decoder = struct {
 
         var at: usize = Tp * eh; // enc_out stays intact at word offset 0..at
         const enc_proj = take(&at, Tp * dh);
+        const tmp_ck = take(&at, Tp * dh);
+        const tmp_cv = take(&at, Tp * dh);
+        const cross_half_words = (Tp * dh + 1) / 2;
+        const self_half_words = (max_steps * kv_w + 1) / 2;
         var cross_k: [8]usize = undefined;
         var cross_v: [8]usize = undefined;
         var self_k: [8]usize = undefined;
         var self_v: [8]usize = undefined;
         std.debug.assert(L <= 8);
         for (0..L) |l| {
-            cross_k[l] = take(&at, Tp * dh);
-            cross_v[l] = take(&at, Tp * dh);
-            self_k[l] = take(&at, max_steps * kv_w);
-            self_v[l] = take(&at, max_steps * kv_w);
+            cross_k[l] = take(&at, cross_half_words);
+            cross_v[l] = take(&at, cross_half_words);
+            self_k[l] = take(&at, self_half_words);
+            self_v[l] = take(&at, self_half_words);
         }
-        const X = take(&at, dh);
-        const Hn = take(&at, dh);
-        const Q = take(&at, dh);
-        const K = take(&at, kv_w);
-        const Vb = take(&at, kv_w);
-        const ATT = take(&at, dh);
-        const MID = take(&at, ff);
-        const LOGITS = take(&at, V);
-        const PARTIALS = take(&at, c.dec_heads * attn_splits * 130);
-        const TOK_RING = take(&at, 64);
+        const X = take(&at, max_prompt_batch * dh);
+        const Q = take(&at, max_prompt_batch * dh);
+        const K = take(&at, max_prompt_batch * kv_w);
+        const Vb = take(&at, max_prompt_batch * kv_w);
+        const ATT = take(&at, max_prompt_batch * dh);
+        const MID = take(&at, max_prompt_batch * ff);
+        const num_lm_pairs: u32 = (V + 31) / 32;
+        const LOGITS_PARTIALS = take(&at, @as(usize, num_lm_pairs) * 2);
+
+        const ctrl_u32: [*]u32 = @ptrCast(d.ctrl_buf.floats().ptr);
+        for (prompt, 0..) |tid, i| ctrl_u32[ctrl_tokens_off + i] = tid;
+        const st_ptr: [*]volatile u32 = @ptrCast(ctrl_u32 + ctrl_state_off);
+        st_ptr[0] = @intCast(prompt.len - 1);
+        st_ptr[1] = 0;
+        st_ptr[2] = @intCast(max_steps);
+        st_ptr[3] = tok.tok_eos;
+        st_ptr[4] = 0;
+        st_ptr[5] = @intCast(prompt.len);
+
+        d.initIndirectArgs(dh, kv_w, ff, H, num_lm_pairs);
 
         const rows_T: u32 = @intCast(enc_T);
+        const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         const s: DecSchedule = .{ .d = d, .arena = arena };
-        // 1. Bridge enc_out -> enc_proj and precompute cross_K/cross_V for all layers
+
+        // 1. Bridge enc_out -> enc_proj and precompute half head-first cross_K/cross_V for all layers.
         try s.projTiled(d.bridge, 0, enc_proj, rows_T);
         for (d.layers, 0..) |*l, li| {
-            try s.projTiled(l.ck, enc_proj, cross_k[li], rows_T);
-            try s.projTiled(l.cv, enc_proj, cross_v[li], rows_T);
-            try s.launch("co_qknorm_rope", .{
+            try s.projTiled(l.ck, enc_proj, tmp_ck, rows_T);
+            try s.projTiled(l.cv, enc_proj, tmp_cv, rows_T);
+            try s.launch("co_cross_kv_norm_transpose", .{
                 .bias = l.ck_norm,
                 .rows = rows_T,
-                .x = @intCast(cross_k[li]),
+                .x = @intCast(tmp_ck),
                 .xs = dh,
+                .z = @intCast(tmp_cv),
+                .zs = dh,
+                .y = @intCast(cross_k[li]),
+                .v = @intCast(cross_v[li]),
+                .ys = Tp,
                 .heads = H,
                 .dim = D,
-                .flags = gpu.flag_no_rope,
                 .eps = c.dec_rms_eps,
-            }, @as(usize, rows_T) * H * 32, 32);
+            }, @as(usize, rows_T) * H * 32, @as(usize, H) * 32);
         }
 
-        const mem_u32: [*]u32 = @ptrCast(arena.floats().ptr);
-        const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-
-        // 2. Run prompt tokens 0..prompt.len-1 cleanly (computing logits+argmax only on last prompt token)
-        for (prompt, 0..) |tid, p_idx| {
-            try d.stepToken(s, tid, 0, TOK_RING, @intCast(p_idx), rows_T, &cross_k, &cross_v, &self_k, &self_v, X, Hn, Q, K, Vb, ATT, MID, LOGITS, PARTIALS, attn_scale, p_idx + 1 == prompt.len);
+        // 2. Run prompt in batched chunk(s) of <= 8 rows, emitting logits+next only on last prompt token.
+        var p_off: usize = 0;
+        while (p_off < prompt.len) {
+            const chunk: u32 = @intCast(@min(max_prompt_batch, prompt.len - p_off));
+            const is_last = (p_off + chunk == prompt.len);
+            try d.stepBatch(s, ctrl_tokens_off + p_off, chunk, @intCast(p_off), rows_T, Tp, &cross_k, &cross_v, &self_k, &self_v, X, Q, K, Vb, ATT, MID, LOGITS_PARTIALS, num_lm_pairs, attn_scale, is_last);
+            p_off += chunk;
         }
-        try d.ctx.finish();
 
-        var out_tokens: std.ArrayList(u32) = .empty;
-        errdefer out_tokens.deinit(gpa);
+        const use_async = gpu.canAsync(d.ctx);
+        errdefer if (use_async) {
+            gpu.drainAsync(d.ctx, 0) catch {};
+        };
 
-        const first_tok = mem_u32[TOK_RING];
-        if (first_tok == tok.tok_eos or first_tok >= c.vocab_size) return out_tokens.toOwnedSlice(gpa);
-        try out_tokens.append(gpa, first_tok);
-
-        var pos: usize = prompt.len;
         const max_gen = max_steps - prompt.len;
         const batch = @min(@max(d.decode_batch, 1), 32);
+        var encoded_steps: usize = 0;
 
-        while (out_tokens.items.len < max_gen) {
-            const rem = max_gen - out_tokens.items.len;
-            const n_steps = @min(batch, rem);
-            // Step 0 uses the last host-synced token (`out_tokens.getLast()`) and writes TOK_RING[0];
-            // step k>0 reads TOK_RING[k-1] indirectly and writes TOK_RING[k].
-            for (0..n_steps) |s_idx| {
-                const explicit_tok: ?u32 = if (s_idx == 0) out_tokens.items[out_tokens.items.len - 1] else null;
-                const read_slot = TOK_RING + (s_idx -| 1);
-                const write_slot = TOK_RING + s_idx;
-                try d.stepToken(s, explicit_tok, read_slot, write_slot, @intCast(pos + s_idx), rows_T, &cross_k, &cross_v, &self_k, &self_v, X, Hn, Q, K, Vb, ATT, MID, LOGITS, PARTIALS, attn_scale, true);
-            }
-            try d.ctx.finish();
-            var saw_eos = false;
-            for (0..n_steps) |s_idx| {
-                const next_id = mem_u32[TOK_RING + s_idx];
-                if (next_id == tok.tok_eos or next_id >= c.vocab_size) {
-                    saw_eos = true;
-                    break;
+        if (use_async) {
+            try gpu.commitAsync(d.ctx);
+            var inflight: usize = 1;
+            while (encoded_steps < max_gen) {
+                if (inflight >= 2) {
+                    try gpu.drainAsync(d.ctx, 1);
+                    inflight = 1;
                 }
-                try out_tokens.append(gpa, next_id);
+                if (@atomicLoad(u32, &st_ptr[1], .acquire) != 0) break;
+                const n_steps = @min(batch, max_gen - encoded_steps);
+                for (0..n_steps) |_| {
+                    try d.stepIndirect(arena, rows_T, Tp, &cross_k, &cross_v, &self_k, &self_v, X, Q, K, Vb, ATT, MID, LOGITS_PARTIALS, num_lm_pairs, attn_scale);
+                }
+                try gpu.commitAsync(d.ctx);
+                inflight += 1;
+                encoded_steps += n_steps;
             }
-            if (saw_eos) break;
-            pos += n_steps;
+            try gpu.drainAsync(d.ctx, 0);
+        } else {
+            try d.ctx.finish();
+            while (encoded_steps < max_gen and @atomicLoad(u32, &st_ptr[1], .acquire) == 0) {
+                const n_steps = @min(batch, max_gen - encoded_steps);
+                for (0..n_steps) |_| {
+                    try d.stepIndirect(arena, rows_T, Tp, &cross_k, &cross_v, &self_k, &self_v, X, Q, K, Vb, ATT, MID, LOGITS_PARTIALS, num_lm_pairs, attn_scale);
+                }
+                try d.ctx.finish();
+                encoded_steps += n_steps;
+            }
+        }
+
+        const written = @min(@as(usize, st_ptr[5]), max_steps);
+        var out_tokens: std.ArrayList(u32) = .empty;
+        errdefer out_tokens.deinit(gpa);
+        for (prompt.len..written) |ti| {
+            const tid = ctrl_u32[ctrl_tokens_off + ti];
+            if (tid == tok.tok_eos or tid >= V) break;
+            try out_tokens.append(gpa, tid);
         }
         return out_tokens.toOwnedSlice(gpa);
     }
 
-    fn stepToken(
+    fn initIndirectArgs(d: *const Decoder, dh: u32, kv_w: u32, ff: u32, H: u32, num_lm_pairs: u32) void {
+        const args: [*]u32 = @ptrCast(d.ctrl_buf.floats().ptr);
+        const qkv_n = dh + 2 * kv_w;
+        const widths = [num_indirect_slots]u32{
+            (qkv_n + 3) / 4, // 0: co_dec_qkv_norm_q8 (2r * 2 sg = 4 rows/TG, 64 thr/TG)
+            H, // 1: co_dec_self_attn_one
+            (dh + 3) / 4, // 2: co_gemv_q8_2r (self.o, 4 rows/TG, 64 thr/TG)
+            (dh + 3) / 4, // 3: co_gemv_q8_norm_2r (cross.q, 4 rows/TG, 64 thr/TG)
+            H, // 4: co_dec_cross_attn
+            (dh + 3) / 4, // 5: co_gemv_q8_2r (cross.o, 4 rows/TG, 64 thr/TG)
+            (ff + 1) / 2, // 6: co_gemv_q8_swiglu_norm_1r (gate_up, 2 rows/TG, 64 thr/TG)
+            (dh + 3) / 4, // 7: co_gemv_q8_2r (down, 4 rows/TG, 64 thr/TG)
+            num_lm_pairs, // 8: co_dec_lm_head_argmax_q8
+            1, // 9: co_dec_next
+        };
+        for (widths, 0..) |w, i| {
+            args[i * 3 + 0] = w;
+            args[i * 3 + 1] = 1;
+            args[i * 3 + 2] = 1;
+        }
+    }
+
+    fn stepBatch(
         d: *const Decoder,
         s: DecSchedule,
-        explicit_tok: ?u32,
-        indirect_slot: usize,
-        out_tok_slot: usize,
-        pos: u32,
+        tok_slot: usize,
+        nrows: u32,
+        pos0: u32,
         enc_rows: u32,
+        Tp: u32,
         cross_k: []const usize,
         cross_v: []const usize,
         self_k: []const usize,
         self_v: []const usize,
         X: usize,
-        Hn: usize,
         Q: usize,
         K: usize,
         Vb: usize,
         ATT: usize,
         MID: usize,
-        LOGITS: usize,
-        PARTIALS: usize,
+        LOGITS_PARTIALS: usize,
+        num_lm_pairs: u32,
         attn_scale: f32,
-        emit_logits: bool,
+        emit_next: bool,
     ) !void {
         const c = d.c;
         const dh = c.dec_hidden;
@@ -254,24 +336,194 @@ pub const Decoder = struct {
         const Hkv = c.dec_kv_heads;
         const D = c.dec_head_dim;
         const kv_w = Hkv * D;
+        const ff = c.dec_ff;
+        const V = c.vocab_size;
+        const max_steps: u32 = c.max_length;
 
-        try s.launch("co_embed_lookup_q8", .{
+        try gpu.dispatch(d.ctx, "co_embed_lookup_q8", &.{ d.wbuf, s.arena, d.ctrl_buf }, &.{
             .w = d.embed.w,
             .s = d.embed.s,
             .b = d.embed.b,
+            .rows = nrows,
             .n = dh,
             .group_size = d.embed.group_size,
-            .pos = explicit_tok orelse 0,
-            .z = @intCast(indirect_slot),
+            .z = @intCast(tok_slot),
             .y = @intCast(X),
-            .flags = if (explicit_tok == null) gpu.flag_indirect_tok else 0,
-        }, dh, 64);
+            .flags = gpu.flag_indirect_tok,
+        }, @as(usize, nrows) * dh, 64);
 
         for (d.layers, 0..) |*l, li| {
-            // 1. Causal GQA self-attention
-            try s.rmsnorm1(l.self_norm, X, Hn, dh);
-            try s.qkv(l.sq, l.sk, l.sv, Hn, Q, K, Vb);
-            try s.launch("co_dec_kv_prep", .{
+            try s.launch("co_dec_qkv_norm_batch_q8", .{
+                .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
+                .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
+                .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
+                .bias = l.self_norm,
+                .rows = nrows,
+                .x = @intCast(X),
+                .y = @intCast(Q), .y2 = @intCast(K), .y3 = @intCast(Vb),
+                .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
+                .group_size = l.sq.group_size,
+                .eps = c.dec_rms_eps,
+            }, (@as(usize, dh) + 2 * kv_w) * 32, 128);
+
+            try gpu.dispatch(d.ctx, "co_dec_kv_prep_batch", &.{ d.wbuf, s.arena, d.rope_cs }, &.{
+                .bias = l.sq_norm,
+                .w = l.sk_norm,
+                .rows = nrows,
+                .x = @intCast(Q), .xs = dh,
+                .z = @intCast(K), .zs = kv_w,
+                .v = @intCast(Vb), .vs = kv_w,
+                .w2 = @intCast(self_k[li]),
+                .s2 = @intCast(self_v[li]),
+                .ys = max_steps,
+                .heads = H, .kv_heads = Hkv, .dim = D,
+                .pos = pos0,
+                .eps = c.dec_rms_eps,
+            }, @as(usize, nrows) * (H + Hkv) * 32, 32);
+
+            try gpu.dispatch(d.ctx, "co_dec_self_attn_batch", &.{ d.wbuf, s.arena }, &.{
+                .rows = nrows,
+                .x = @intCast(Q), .xs = dh,
+                .z = @intCast(self_k[li]), .zs = max_steps,
+                .v = @intCast(self_v[li]), .vs = max_steps,
+                .y = @intCast(ATT), .ys = dh,
+                .heads = H, .kv_heads = Hkv, .dim = D,
+                .pos = pos0,
+                .scale = attn_scale,
+            }, @as(usize, nrows) * H * 128, 128);
+
+            try s.launch("co_gemv_q8_batch", .{
+                .w = l.so.w, .s = l.so.s, .b = l.so.b,
+                .rows = nrows,
+                .x = @intCast(ATT), .y = @intCast(X),
+                .n = dh, .m = dh,
+                .group_size = l.so.group_size,
+                .flags = gpu.flag_add,
+            }, @as(usize, dh) * 32, 128);
+
+            try s.launch("co_gemv_q8_batch", .{
+                .w = l.cq.w, .s = l.cq.s, .b = l.cq.b,
+                .bias = l.cross_norm,
+                .rows = nrows,
+                .x = @intCast(X), .y = @intCast(Q),
+                .n = dh, .m = dh,
+                .group_size = l.cq.group_size,
+                .eps = c.dec_rms_eps,
+                .flags = gpu.flag_norm,
+            }, @as(usize, dh) * 32, 128);
+
+            try s.launch("co_dec_cross_attn", .{
+                .bias = l.cq_norm,
+                .rows = enc_rows,
+                .x = @intCast(Q), .xs = dh,
+                .z = @intCast(cross_k[li]), .zs = Tp,
+                .v = @intCast(cross_v[li]), .vs = Tp,
+                .y = @intCast(ATT), .ys = dh,
+                .heads = H, .dim = D,
+                .scale = attn_scale,
+                .eps = c.dec_rms_eps,
+                .flags = gpu.flag_bias,
+            }, @as(usize, nrows) * H * 512, 512);
+
+            try s.launch("co_gemv_q8_batch", .{
+                .w = l.co.w, .s = l.co.s, .b = l.co.b,
+                .rows = nrows,
+                .x = @intCast(ATT), .y = @intCast(X),
+                .n = dh, .m = dh,
+                .group_size = l.co.group_size,
+                .flags = gpu.flag_add,
+            }, @as(usize, dh) * 32, 128);
+
+            try s.launch("co_gemv_q8_swiglu_norm_batch", .{
+                .w = l.fg.w, .s = l.fg.s, .b = l.fg.b,
+                .w2 = l.fu.w, .s2 = l.fu.s, .b2 = l.fu.b,
+                .bias = l.ffn_norm,
+                .rows = nrows,
+                .x = @intCast(X), .y = @intCast(MID),
+                .n = dh, .m = ff,
+                .group_size = l.fg.group_size,
+                .eps = c.dec_rms_eps,
+            }, @as(usize, ff) * 32, 128);
+
+            try s.launch("co_gemv_q8_batch", .{
+                .w = l.fd.w, .s = l.fd.s, .b = l.fd.b,
+                .rows = nrows,
+                .x = @intCast(MID), .y = @intCast(X),
+                .n = ff, .m = dh,
+                .group_size = l.fd.group_size,
+                .flags = gpu.flag_add,
+            }, @as(usize, dh) * 32, 128);
+        }
+
+        if (emit_next) {
+            try s.launch("co_dec_lm_head_argmax_q8", .{
+                .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
+                .bias = d.final_norm,
+                .x = @intCast(X + @as(usize, nrows - 1) * dh),
+                .y = @intCast(LOGITS_PARTIALS),
+                .n = dh, .m = V,
+                .group_size = d.embed.group_size,
+            }, @as(usize, num_lm_pairs) * 256, 256);
+
+            try gpu.dispatch(d.ctx, "co_dec_next", &.{ d.wbuf, s.arena, d.ctrl_buf }, &.{
+                .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
+                .x = @intCast(LOGITS_PARTIALS),
+                .y = @intCast(ctrl_tokens_off),
+                .z = @intCast(ctrl_state_off),
+                .v = @intCast(X),
+                .n = dh, .m = num_lm_pairs,
+                .rows = num_indirect_slots,
+                .dim = V,
+                .group_size = d.embed.group_size,
+            }, 256, 256);
+        }
+    }
+
+    fn stepIndirect(
+        d: *const Decoder,
+        arena: metal.Buffer,
+        enc_rows: u32,
+        Tp: u32,
+        cross_k: []const usize,
+        cross_v: []const usize,
+        self_k: []const usize,
+        self_v: []const usize,
+        X: usize,
+        Q: usize,
+        K: usize,
+        Vb: usize,
+        ATT: usize,
+        MID: usize,
+        LOGITS_PARTIALS: usize,
+        num_lm_pairs: u32,
+        attn_scale: f32,
+    ) !void {
+        const c = d.c;
+        const dh = c.dec_hidden;
+        const H = c.dec_heads;
+        const Hkv = c.dec_kv_heads;
+        const D = c.dec_head_dim;
+        const kv_w = Hkv * D;
+        const ff = c.dec_ff;
+        const V = c.vocab_size;
+        const max_steps: u32 = c.max_length;
+        const bufs2 = [_]metal.Buffer{ d.wbuf, arena };
+        const ib = d.ctrl_buf;
+
+        for (d.layers, 0..) |*l, li| {
+            try gpu.dispatchIndirect(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
+                .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
+                .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
+                .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
+                .bias = l.self_norm,
+                .x = @intCast(X),
+                .y = @intCast(Q), .y2 = @intCast(K), .y3 = @intCast(Vb),
+                .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
+                .group_size = l.sq.group_size,
+                .eps = c.dec_rms_eps,
+            }, ib, 0 * 12, 64);
+
+            try gpu.dispatchIndirect(d.ctx, "co_dec_self_attn_one", &.{ d.wbuf, arena, d.rope_cs, d.ctrl_buf }, &.{
                 .bias = l.sq_norm,
                 .w = l.sk_norm,
                 .x = @intCast(Q),
@@ -279,45 +531,92 @@ pub const Decoder = struct {
                 .v = @intCast(Vb),
                 .w2 = @intCast(self_k[li]),
                 .s2 = @intCast(self_v[li]),
-                .heads = H,
-                .kv_heads = Hkv,
-                .dim = D,
-                .pos = pos,
+                .y = @intCast(ATT),
+                .ys = max_steps,
+                .heads = H, .kv_heads = Hkv, .dim = D,
+                .pos = @intCast(ctrl_state_off),
+                .scale = attn_scale,
                 .eps = c.dec_rms_eps,
-                .theta = c.dec_rope_theta,
-            }, @as(usize, H + Hkv) * 32, 32);
-            try s.attn(null, Q, self_k[li], kv_w, self_v[li], kv_w, Hkv, pos + 1, PARTIALS, ATT, attn_scale);
-            try s.gemv(l.so, ATT, X, gpu.flag_add);
+                .flags = gpu.flag_indirect_tok,
+            }, ib, 1 * 12, 256);
 
-            // 2. Cross-attention (with inline q_norm via flag_bias)
-            try s.rmsnorm1(l.cross_norm, X, Hn, dh);
-            try s.gemv(l.cq, Hn, Q, 0);
-            try s.attn(l.cq_norm, Q, cross_k[li], dh, cross_v[li], dh, H, enc_rows, PARTIALS, ATT, attn_scale);
-            try s.gemv(l.co, ATT, X, gpu.flag_add);
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+                .w = l.so.w, .s = l.so.s, .b = l.so.b,
+                .x = @intCast(ATT), .y = @intCast(X),
+                .n = dh, .m = dh,
+                .group_size = l.so.group_size,
+                .flags = gpu.flag_add,
+            }, ib, 2 * 12, 64);
 
-            // 3. Fused SwiGLU MLP
-            try s.rmsnorm1(l.ffn_norm, X, Hn, dh);
-            const use_2r = d.use_gemv_multi and (l.fg.m % 2 == 0);
-            const sw_sg: usize = if (use_2r) @as(usize, l.fg.m / 2) else @as(usize, l.fg.m);
-            const sw_tg: usize = if (use_2r) 128 else 32;
-            const sw_threads = if (use_2r) ((sw_sg + 3) / 4) * 128 else sw_sg * 32;
-            try s.launch(if (use_2r) "co_gemv_q8_swiglu_2r" else "co_gemv_q8_swiglu", .{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_norm_2r", &bufs2, &.{
+                .w = l.cq.w, .s = l.cq.s, .b = l.cq.b,
+                .bias = l.cross_norm,
+                .x = @intCast(X), .y = @intCast(Q),
+                .n = dh, .m = dh,
+                .group_size = l.cq.group_size,
+                .eps = c.dec_rms_eps,
+            }, ib, 3 * 12, 64);
+
+            try gpu.dispatchIndirect(d.ctx, "co_dec_cross_attn", &bufs2, &.{
+                .bias = l.cq_norm,
+                .rows = enc_rows,
+                .x = @intCast(Q), .xs = dh,
+                .z = @intCast(cross_k[li]), .zs = Tp,
+                .v = @intCast(cross_v[li]), .vs = Tp,
+                .y = @intCast(ATT), .ys = dh,
+                .heads = H, .dim = D,
+                .scale = attn_scale,
+                .eps = c.dec_rms_eps,
+                .flags = gpu.flag_bias,
+            }, ib, 4 * 12, 512);
+
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+                .w = l.co.w, .s = l.co.s, .b = l.co.b,
+                .x = @intCast(ATT), .y = @intCast(X),
+                .n = dh, .m = dh,
+                .group_size = l.co.group_size,
+                .flags = gpu.flag_add,
+            }, ib, 5 * 12, 64);
+
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_swiglu_norm_1r", &bufs2, &.{
                 .w = l.fg.w, .s = l.fg.s, .b = l.fg.b,
                 .w2 = l.fu.w, .s2 = l.fu.s, .b2 = l.fu.b,
-                .x = @intCast(Hn), .y = @intCast(MID), .n = dh, .m = l.fg.m, .group_size = l.fg.group_size,
-            }, sw_threads, sw_tg);
-            try s.gemv(l.fd, MID, X, gpu.flag_add);
+                .bias = l.ffn_norm,
+                .x = @intCast(X), .y = @intCast(MID),
+                .n = dh, .m = ff,
+                .group_size = l.fg.group_size,
+                .eps = c.dec_rms_eps,
+            }, ib, 6 * 12, 64);
+
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+                .w = l.fd.w, .s = l.fd.s, .b = l.fd.b,
+                .x = @intCast(MID), .y = @intCast(X),
+                .n = ff, .m = dh,
+                .group_size = l.fd.group_size,
+                .flags = gpu.flag_add,
+            }, ib, 7 * 12, 64);
         }
 
-        if (emit_logits) {
-            try s.rmsnorm1(d.final_norm, X, Hn, dh);
-            try s.gemv(d.embed, Hn, LOGITS, 0);
-            try gpu.dispatch(d.ctx, "co_argmax", &.{s.arena}, &.{
-                .x = @intCast(LOGITS),
-                .y = @intCast(out_tok_slot),
-                .n = c.vocab_size,
-            }, 256, 256);
-        }
+        try gpu.dispatchIndirect(d.ctx, "co_dec_lm_head_argmax_q8", &bufs2, &.{
+            .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
+            .bias = d.final_norm,
+            .x = @intCast(X),
+            .y = @intCast(LOGITS_PARTIALS),
+            .n = dh, .m = V,
+            .group_size = d.embed.group_size,
+        }, ib, 8 * 12, 256);
+
+        try gpu.dispatchIndirect(d.ctx, "co_dec_next", &.{ d.wbuf, arena, d.ctrl_buf }, &.{
+            .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
+            .x = @intCast(LOGITS_PARTIALS),
+            .y = @intCast(ctrl_tokens_off),
+            .z = @intCast(ctrl_state_off),
+            .v = @intCast(X),
+            .n = dh, .m = num_lm_pairs,
+            .rows = num_indirect_slots,
+            .dim = V,
+            .group_size = d.embed.group_size,
+        }, ib, 9 * 12, 256);
     }
 };
 
@@ -356,127 +655,6 @@ const DecSchedule = struct {
             .m = l.m,
             .group_size = l.group_size,
         }, tiles * gpu.tile_threads, gpu.tile_threads);
-    }
-
-    fn rmsnorm1(s: DecSchedule, weight: u64, x: usize, y: usize, n: u32) !void {
-        if (s.d.use_fast_norm_qkv and n <= 1024 and n % 4 == 0) {
-            try s.launch("co_rmsnorm_1d", .{
-                .bias = weight,
-                .rows = 1,
-                .x = @intCast(x),
-                .xs = n,
-                .y = @intCast(y),
-                .ys = n,
-                .n = n,
-                .eps = s.d.c.dec_rms_eps,
-            }, 256, 256);
-            return;
-        }
-        try s.launch("co_rmsnorm", .{
-            .bias = weight,
-            .rows = 1,
-            .x = @intCast(x),
-            .xs = n,
-            .y = @intCast(y),
-            .ys = n,
-            .n = n,
-            .eps = s.d.c.dec_rms_eps,
-        }, 32, 32);
-    }
-
-    fn qkv(s: DecSchedule, sq: gpu.Lin, sk: gpu.Lin, sv: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize) !void {
-        if (s.d.use_fast_norm_qkv and sq.m % 2 == 0 and sk.m % 2 == 0 and sv.m % 2 == 0) {
-            const sg_cnt: usize = (@as(usize, sq.m) + sk.m + sv.m) / 2;
-            const threads = ((sg_cnt + 3) / 4) * 128;
-            try s.launch("co_dec_qkv_q8", .{
-                .w = sq.w, .s = sq.s, .b = sq.b,
-                .w2 = sk.w, .s2 = sk.s, .b2 = sk.b,
-                .w3 = sv.w, .s3 = sv.s, .b3 = sv.b,
-                .x = @intCast(x),
-                .y = @intCast(yq), .y2 = @intCast(yk), .y3 = @intCast(yv),
-                .n = sq.n,
-                .m = sq.m, .m2 = sk.m, .m3 = sv.m,
-                .group_size = sq.group_size,
-            }, threads, 128);
-            return;
-        }
-        try s.gemv(sq, x, yq, 0);
-        try s.gemv(sk, x, yk, 0);
-        try s.gemv(sv, x, yv, 0);
-    }
-
-    fn attn(
-        s: DecSchedule,
-        q_norm: ?u64,
-        Q: usize,
-        k_buf: usize,
-        k_stride: u32,
-        v_buf: usize,
-        v_stride: u32,
-        kv_heads: u32,
-        nkeys: u32,
-        PARTIALS: usize,
-        ATT: usize,
-        attn_scale: f32,
-    ) !void {
-        const c = s.d.c;
-        const H: u32 = c.dec_heads;
-        const D: u32 = c.dec_head_dim;
-        const bias_off = q_norm orelse 0;
-        const flags: u32 = if (q_norm != null) gpu.flag_bias else 0;
-        if (!s.d.use_split_attn) {
-            try s.launch("co_dec_attn", .{
-                .bias = bias_off, .x = @intCast(Q), .z = @intCast(k_buf), .zs = k_stride,
-                .v = @intCast(v_buf), .vs = v_stride, .y = @intCast(ATT),
-                .heads = H, .kv_heads = kv_heads, .dim = D, .rows = nkeys,
-                .scale = attn_scale, .eps = c.dec_rms_eps, .flags = flags,
-            }, @as(usize, H) * 32, 32);
-            return;
-        }
-        if (nkeys >= 48) {
-            try s.launch("co_dec_attn_split", .{
-                .bias = bias_off, .x = @intCast(Q), .z = @intCast(k_buf), .zs = k_stride,
-                .v = @intCast(v_buf), .vs = v_stride, .y = @intCast(PARTIALS),
-                .heads = H, .kv_heads = kv_heads, .dim = D, .rows = nkeys,
-                .pos = attn_splits, .scale = attn_scale, .eps = c.dec_rms_eps, .flags = flags,
-            }, @as(usize, H) * attn_splits * 128, 128);
-            try gpu.dispatch(s.d.ctx, "co_dec_attn_reduce", &.{s.arena}, &.{
-                .x = @intCast(PARTIALS), .y = @intCast(ATT),
-                .heads = H, .dim = D, .pos = attn_splits,
-            }, @as(usize, H) * 128, 128);
-            return;
-        }
-        try s.launch("co_dec_attn_4sg", .{
-            .bias = bias_off, .x = @intCast(Q), .z = @intCast(k_buf), .zs = k_stride,
-            .v = @intCast(v_buf), .vs = v_stride, .y = @intCast(ATT),
-            .heads = H, .kv_heads = kv_heads, .dim = D, .rows = nkeys,
-            .scale = attn_scale, .eps = c.dec_rms_eps, .flags = flags,
-        }, @as(usize, H) * 128, 128);
-    }
-
-    fn gemv(s: DecSchedule, l: gpu.Lin, x: usize, y: usize, flags: u32) !void {
-        if (s.d.use_gemv_multi) {
-            if (l.m > 1024 and l.m % 4 == 0) {
-                const sg_cnt: usize = l.m / 4;
-                try s.launch("co_gemv_q8_4r", .{
-                    .w = l.w, .s = l.s, .b = l.b, .x = @intCast(x), .y = @intCast(y),
-                    .n = l.n, .m = l.m, .group_size = l.group_size, .flags = flags,
-                }, ((sg_cnt + 3) / 4) * 128, 128);
-                return;
-            }
-            if (l.m % 2 == 0) {
-                const sg_cnt: usize = l.m / 2;
-                try s.launch("co_gemv_q8_2r", .{
-                    .w = l.w, .s = l.s, .b = l.b, .x = @intCast(x), .y = @intCast(y),
-                    .n = l.n, .m = l.m, .group_size = l.group_size, .flags = flags,
-                }, ((sg_cnt + 3) / 4) * 128, 128);
-                return;
-            }
-        }
-        try s.launch("co_gemv_q8", .{
-            .w = l.w, .s = l.s, .b = l.b, .x = @intCast(x), .y = @intCast(y),
-            .n = l.n, .m = l.m, .group_size = l.group_size, .flags = flags,
-        }, @as(usize, l.m) * 32, 32);
     }
 };
 
