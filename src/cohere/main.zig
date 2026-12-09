@@ -21,6 +21,10 @@ const transcribe_options =
     \\  --use-16x32      use 16x32 encoder GEMM (default)
     \\  --use-32x32      use 32x32 encoder GEMM
     \\  --use-32x64      use 32x64 shared-X encoder GEMM
+    \\  --use-hx         use native-half 0-barrier 16x32 encoder GEMM (default)
+    \\  --use-xs         use shared-half-X 16x32 encoder GEMM
+    \\  --use-8x32-hx    use native-half 0-barrier 8x32 encoder GEMM
+    \\  --use-tg-auto    use adaptive xs/8x32/16x32 encoder schedule
     \\  --no-gemv-multi  use single-row decoder GEMV
     \\  --no-split-attn  use single-simdgroup decoder attention
     \\  --no-fast-dec    disable 256-thread rmsnorm_1d and fused decoder QKV
@@ -166,6 +170,12 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
             opts.tile_mode = .t16x32h;
         } else if (std.mem.eql(u8, arg, "--use-hx")) {
             opts.tile_mode = .t16x32hx;
+        } else if (std.mem.eql(u8, arg, "--use-tg-auto")) {
+            opts.tile_mode = .t_tg_auto;
+        } else if (std.mem.eql(u8, arg, "--use-xs")) {
+            opts.tile_mode = .t_xs_16x32;
+        } else if (std.mem.eql(u8, arg, "--use-8x32-hx")) {
+            opts.tile_mode = .t_hx_8x32;
         } else if (std.mem.eql(u8, arg, "--no-gemv-multi")) {
             opts.use_gemv_multi = false;
         } else if (std.mem.eql(u8, arg, "--no-split-attn")) {

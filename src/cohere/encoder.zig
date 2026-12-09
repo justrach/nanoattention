@@ -37,6 +37,7 @@ const Layer = struct {
     norm_conv: u64,
     pw1: gpu.Lin,
     dw_w: u64,
+    dw_t_off: u64,
     dw_b: u64,
     pw2: gpu.Lin,
     norm_ff2: u64,
@@ -51,6 +52,7 @@ pub const Encoder = struct {
     c: *const Config,
     wbuf: metal.Buffer,
     sub_conv_w: metal.Buffer,
+    rope_cs: metal.Buffer,
     sub_conv0_t_off: u64,
     sub_dw2_t_off: u64,
     sub_dw5_t_off: u64,
@@ -84,13 +86,32 @@ pub const Encoder = struct {
             .out = try b.linearQ8("encoder.pre_encode.out", C * (c.mels / 8), d, true),
         };
         const wbuf = store.shards.items[0].buffer;
-        const stride_words = C * 9;
-        const sub_conv_w = try ctx.alloc(3 * stride_words);
+        const sub_stride_words = C * 9;
+        const dw_stride_words = d * K;
+        const total_conv_words = 3 * sub_stride_words + (if (K == 9) c.enc_layers * dw_stride_words else 0);
+        const sub_conv_w = try ctx.alloc(total_conv_words);
         errdefer sub_conv_w.deinit();
         const conv_floats = sub_conv_w.floats();
-        transposeConv3x3(wbuf, sub.conv0_w, conv_floats[0..stride_words], C);
-        transposeConv3x3(wbuf, sub.dw2_w, conv_floats[stride_words .. 2 * stride_words], C);
-        transposeConv3x3(wbuf, sub.dw5_w, conv_floats[2 * stride_words .. 3 * stride_words], C);
+        transposeConv3x3(wbuf, sub.conv0_w, conv_floats[0..sub_stride_words], C);
+        transposeConv3x3(wbuf, sub.dw2_w, conv_floats[sub_stride_words .. 2 * sub_stride_words], C);
+        transposeConv3x3(wbuf, sub.dw5_w, conv_floats[2 * sub_stride_words .. 3 * sub_stride_words], C);
+
+        const rope_cs = try ctx.alloc(@as(usize, max_frames) * D);
+        errdefer rope_cs.deinit();
+        {
+            const cs_floats = rope_cs.floats();
+            const half_d: usize = D / 2;
+            const ftheta: f64 = @floatCast(c.enc_rope_theta);
+            const fdim: f64 = @floatFromInt(D);
+            for (0..half_d) |i| {
+                const inv = 1.0 / std.math.pow(f64, ftheta, @as(f64, @floatFromInt(2 * i)) / fdim);
+                for (0..max_frames) |p_i| {
+                    const angle = @as(f64, @floatFromInt(p_i)) * inv;
+                    cs_floats[(p_i * half_d + i) * 2] = @floatCast(@cos(angle));
+                    cs_floats[(p_i * half_d + i) * 2 + 1] = @floatCast(@sin(angle));
+                }
+            }
+        }
 
         const e: Encoder = .{
             .gpa = gpa,
@@ -98,9 +119,10 @@ pub const Encoder = struct {
             .c = c,
             .wbuf = wbuf,
             .sub_conv_w = sub_conv_w,
+            .rope_cs = rope_cs,
             .sub_conv0_t_off = 0,
-            .sub_dw2_t_off = @intCast(stride_words * 4),
-            .sub_dw5_t_off = @intCast(2 * stride_words * 4),
+            .sub_dw2_t_off = @intCast(sub_stride_words * 4),
+            .sub_dw5_t_off = @intCast(2 * sub_stride_words * 4),
             .layers = try gpa.alloc(Layer, c.enc_layers),
             .final_norm = try b.f32s("encoder.final_norm.weight", &.{d}),
             .sub = sub,
@@ -111,6 +133,11 @@ pub const Encoder = struct {
         for (e.layers, 0..) |*l, i| {
             const p = try std.fmt.bufPrint(&buf, "encoder.layers.{d}", .{i});
             var name_buf: [192]u8 = undefined;
+            const dw_w_off = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.conv.depthwise_conv.weight", .{p}), &.{ d, K });
+            const dw_t_word_off = 3 * sub_stride_words + i * dw_stride_words;
+            if (K == 9) {
+                transposeConvK(wbuf, dw_w_off, conv_floats[dw_t_word_off..][0..dw_stride_words], d, K);
+            }
             l.* = .{
                 .norm_ff1 = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_feed_forward1.weight", .{p}), &.{d}),
                 .ff1_gate = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward1.gate_proj", .{p}), d, ff, true),
@@ -125,7 +152,8 @@ pub const Encoder = struct {
                 .out = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.linear_out", .{p}), d, d, true),
                 .norm_conv = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_conv.weight", .{p}), &.{d}),
                 .pw1 = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.conv.pointwise_conv1", .{p}), d, 2 * d, true),
-                .dw_w = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.conv.depthwise_conv.weight", .{p}), &.{ d, K }),
+                .dw_w = dw_w_off,
+                .dw_t_off = @intCast(dw_t_word_off * 4),
                 .dw_b = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.conv.depthwise_conv.bias", .{p}), &.{d}),
                 .pw2 = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.conv.pointwise_conv2", .{p}), d, d, true),
                 .norm_ff2 = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_feed_forward2.weight", .{p}), &.{d}),
@@ -138,6 +166,7 @@ pub const Encoder = struct {
     }
 
     pub fn deinit(e: *Encoder) void {
+        e.rope_cs.deinit();
         e.sub_conv_w.deinit();
         e.gpa.free(e.layers);
     }
@@ -201,15 +230,14 @@ pub const Encoder = struct {
         const Vv = take(&at, Tp * d);
         const MIX = take(&at, Tp * d);
         const CO = take(&at, Tp * d);
-        const MEL = take(&at, @as(usize, t0) * f0);
-        at = (at + 1) & ~@as(usize, 1);
-        const STATS = take(&at, @as(usize, f0) * 2);
-        const A0 = take(&at, @as(usize, px1) * C);
-        const A1 = take(&at, @as(usize, pad(px2)) * C);
-        const A2 = take(&at, @as(usize, pad(px2)) * C);
-        const A3 = take(&at, @as(usize, pad(px3)) * C);
-        const A4 = take(&at, @as(usize, pad(px3)) * C);
-        const FLAT = take(&at, @as(usize, Tp) * C * f3);
+        const MEL = take(&at, pad4(@as(usize, t0) * f0));
+        const STATS = take(&at, pad4(@as(usize, f0) * 2));
+        const A0 = take(&at, pad4((@as(usize, px1) * C + 1) / 2));
+        const A1 = take(&at, pad4((@as(usize, pad(px2)) * C + 1) / 2));
+        const A2 = take(&at, pad4((@as(usize, pad(px2)) * C + 1) / 2));
+        const A3 = take(&at, pad4((@as(usize, pad(px3)) * C + 1) / 2));
+        const A4 = take(&at, pad4((@as(usize, pad(px3)) * C + 1) / 2));
+        const FLAT = take(&at, pad4((@as(usize, Tp) * C * f3 + 1) / 2));
         const AUDIO = take(&at, pcm_len);
 
         return .{
@@ -264,9 +292,9 @@ pub const Encoder = struct {
         const C: usize = c.sub_channels;
         const mem = arena.floats();
         if (pcm.len > 0) @memcpy(mem[lay.AUDIO..][0..pcm.len], pcm);
-        @memset(mem[lay.A1 + @as(usize, lay.px2) * C ..][0 .. @as(usize, pad(lay.px2) - lay.px2) * C], 0);
-        @memset(mem[lay.A3 + @as(usize, lay.px3) * C ..][0 .. @as(usize, pad(lay.px3) - lay.px3) * C], 0);
-        @memset(mem[lay.FLAT + T * C * lay.f3 ..][0 .. (Tp - T) * C * lay.f3], 0);
+        @memset(mem[lay.A1 + (@as(usize, lay.px2) * C) / 2 ..][0 .. (@as(usize, pad(lay.px2) - lay.px2) * C) / 2], 0);
+        @memset(mem[lay.A3 + (@as(usize, lay.px3) * C) / 2 ..][0 .. (@as(usize, pad(lay.px3) - lay.px3) * C) / 2], 0);
+        @memset(mem[lay.FLAT + (T * C * lay.f3) / 2 ..][0 .. ((Tp - T) * C * lay.f3) / 2], 0);
         @memset(mem[lay.MID + (T * ff) / 2 ..][0 .. Tp * ff - (T * ff) / 2], 0);
         @memset(mem[lay.X + T * d ..][0 .. (Tp - T) * d], 0);
         for ([_]usize{ lay.Hn, lay.Q, lay.Kk, lay.Vv, lay.MIX, lay.CO }) |array| {
@@ -300,58 +328,122 @@ pub const Encoder = struct {
         const s: Schedule = .{ .e = e, .arena = arena, .rows = rows };
         const u = &e.sub;
         const conv0_ftiles = (lay.f1 + 3) / 4;
-        try gpu.dispatch(e.ctx, "co_sub_conv0", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
-            .w = e.sub_conv0_t_off,
-            .bias = u.conv0_b,
-            .rows = lay.t1,
-            .n = lay.f1,
-            .m = C,
-            .x = @intCast(lay.MEL),
-            .z = @intCast(lay.STATS),
-            .zs = lay.t0,
-            .vs = lay.f0,
-            .y = @intCast(lay.A0),
-            .flags = if (mel_norm) gpu.flag_mel_norm else 0,
-        }, @as(usize, lay.t1) * conv0_ftiles * 256, 256);
+        const use_half_sub = (C % 64 == 0 and lay.f3 * C % 32 == 0 and rows > 8);
+        if (use_half_sub) {
+            try gpu.dispatch(e.ctx, "co_sub_conv0_half", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_conv0_t_off,
+                .bias = u.conv0_b,
+                .rows = lay.t1,
+                .n = lay.f1,
+                .m = C,
+                .x = @intCast(lay.MEL),
+                .z = @intCast(lay.STATS),
+                .zs = lay.t0,
+                .vs = lay.f0,
+                .y = @intCast(lay.A0),
+                .flags = if (mel_norm) gpu.flag_mel_norm else 0,
+            }, @as(usize, lay.t1) * conv0_ftiles * 256, 256);
 
-        const dw2_ftiles = (lay.f2 + 3) / 4;
-        try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
-            .w = e.sub_dw2_t_off,
-            .bias = u.dw2_b,
-            .rows = lay.t2,
-            .n = lay.f2,
-            .m = C,
-            .x = @intCast(lay.A0),
-            .zs = lay.t1,
-            .vs = lay.f1,
-            .y = @intCast(lay.A1),
-        }, @as(usize, lay.t2) * dw2_ftiles * 256, 256);
+            const dw2_ftiles = (lay.f2 + 3) / 4;
+            try gpu.dispatch(e.ctx, "co_sub_dw_half", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_dw2_t_off,
+                .bias = u.dw2_b,
+                .rows = lay.t2,
+                .n = lay.f2,
+                .m = C,
+                .x = @intCast(lay.A0),
+                .zs = lay.t1,
+                .vs = lay.f1,
+                .y = @intCast(lay.A1),
+            }, @as(usize, lay.t2) * dw2_ftiles * 256, 256);
 
-        try s.linearF32(u.pw3, lay.A1, lay.A2, lay.px2, gpu.flag_silu, 0);
+            try s.linearF32Half(u.pw3, lay.A1, lay.A2, lay.px2, gpu.flag_silu, 0);
 
-        const dw5_ftiles = (lay.f3 + 3) / 4;
-        try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
-            .w = e.sub_dw5_t_off,
-            .bias = u.dw5_b,
-            .rows = rows,
-            .n = lay.f3,
-            .m = C,
-            .x = @intCast(lay.A2),
-            .zs = lay.t2,
-            .vs = lay.f2,
-            .y = @intCast(lay.A3),
-        }, @as(usize, rows) * dw5_ftiles * 256, 256);
+            const dw5_ftiles = (lay.f3 + 3) / 4;
+            try gpu.dispatch(e.ctx, "co_sub_dw_half", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_dw5_t_off,
+                .bias = u.dw5_b,
+                .rows = rows,
+                .n = lay.f3,
+                .m = C,
+                .x = @intCast(lay.A2),
+                .zs = lay.t2,
+                .vs = lay.f2,
+                .y = @intCast(lay.A3),
+            }, @as(usize, rows) * dw5_ftiles * 256, 256);
 
-        try s.linearF32(u.pw6, lay.A3, lay.A4, lay.px3, gpu.flag_silu, 0);
-        try s.launch("co_flatten", .{
-            .rows = rows,
-            .n = lay.f3,
-            .m = C,
-            .x = @intCast(lay.A4),
-            .y = @intCast(lay.FLAT),
-            .ys = C * lay.f3,
-        }, @as(usize, rows) * C * lay.f3, 64);
-        try s.linearQ8(u.out, lay.FLAT, lay.X, rows, 0, 0);
+            try s.linearF32Half(u.pw6, lay.A3, lay.A4, lay.px3, gpu.flag_silu, 0);
+            const flat_threads = if (lay.f3 == 16 and C == 256)
+                @as(usize, rows) * 256
+            else
+                ((@as(usize, rows) * C * lay.f3 + 255) / 256) * 256;
+            try s.launch("co_flatten_half", .{
+                .rows = rows,
+                .n = lay.f3,
+                .m = C,
+                .x = @intCast(lay.A4),
+                .y = @intCast(lay.FLAT),
+                .ys = C * lay.f3,
+            }, flat_threads, 256);
+            if (isTgMode(e.tile_mode)) {
+                try s.linearQ8TgHx(u.out, lay.FLAT, lay.X, rows, 0, 0);
+            } else {
+                try s.linearQ8Hx(u.out, lay.FLAT, lay.X, rows, 0, 0);
+            }
+        } else {
+            try gpu.dispatch(e.ctx, "co_sub_conv0", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_conv0_t_off,
+                .bias = u.conv0_b,
+                .rows = lay.t1,
+                .n = lay.f1,
+                .m = C,
+                .x = @intCast(lay.MEL),
+                .z = @intCast(lay.STATS),
+                .zs = lay.t0,
+                .vs = lay.f0,
+                .y = @intCast(lay.A0),
+                .flags = if (mel_norm) gpu.flag_mel_norm else 0,
+            }, @as(usize, lay.t1) * conv0_ftiles * 256, 256);
+
+            const dw2_ftiles = (lay.f2 + 3) / 4;
+            try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_dw2_t_off,
+                .bias = u.dw2_b,
+                .rows = lay.t2,
+                .n = lay.f2,
+                .m = C,
+                .x = @intCast(lay.A0),
+                .zs = lay.t1,
+                .vs = lay.f1,
+                .y = @intCast(lay.A1),
+            }, @as(usize, lay.t2) * dw2_ftiles * 256, 256);
+
+            try s.linearF32(u.pw3, lay.A1, lay.A2, lay.px2, gpu.flag_silu, 0);
+
+            const dw5_ftiles = (lay.f3 + 3) / 4;
+            try gpu.dispatch(e.ctx, "co_sub_dw", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                .w = e.sub_dw5_t_off,
+                .bias = u.dw5_b,
+                .rows = rows,
+                .n = lay.f3,
+                .m = C,
+                .x = @intCast(lay.A2),
+                .zs = lay.t2,
+                .vs = lay.f2,
+                .y = @intCast(lay.A3),
+            }, @as(usize, rows) * dw5_ftiles * 256, 256);
+
+            try s.linearF32(u.pw6, lay.A3, lay.A4, lay.px3, gpu.flag_silu, 0);
+            try s.launch("co_flatten", .{
+                .rows = rows,
+                .n = lay.f3,
+                .m = C,
+                .x = @intCast(lay.A4),
+                .y = @intCast(lay.FLAT),
+                .ys = C * lay.f3,
+            }, @as(usize, rows) * C * lay.f3, 64);
+            try s.linearQ8(u.out, lay.FLAT, lay.X, rows, 0, 0);
+        }
 
         const X = lay.X;
         const Hn = lay.Hn;
@@ -364,17 +456,20 @@ pub const Encoder = struct {
 
         const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         const fa_groups: usize = @as(usize, H) * ((T + 31) / 32);
+        const use_tg = isTgMode(e.tile_mode) and rows > 8 and d % 64 == 0 and c.enc_ff % 64 == 0;
         const use_hx = e.tile_mode == .t16x32hx and rows > 8 and d % 32 == 0 and c.enc_ff % 32 == 0;
+        const h_tiles = (2 * H + 3) / 4;
+        const dw_ctiles = (d + 255) / 256;
 
         for (e.layers) |*l| {
-            if (use_hx) {
-                try s.rmsnormHalf(l.norm_ff1, X, Hn, d);
-                try s.swigluHx(l.ff1_gate, l.ff1_up, Hn, MID, rows);
-                try s.linearQ8Hx(l.ff1_down, MID, X, rows, gpu.flag_add, 0.5);
+            if (use_tg) {
+                try s.rmsnormHalf64(l.norm_ff1, X, Hn, d);
+                try s.swigluTgHx(l.ff1_gate, l.ff1_up, Hn, MID, rows);
+                try s.linearQ8TgHx(l.ff1_down, MID, X, rows, gpu.flag_add, 0.5);
 
-                try s.rmsnormHalf(l.norm_attn, X, Hn, d);
-                try s.qkvHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
-                try s.launch("co_qknorm_rope_half", .{
+                try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
+                try s.qkvTgHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
+                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
                     .bias = l.q_norm,
                     .w = l.k_norm,
                     .rows = rows,
@@ -386,9 +481,78 @@ pub const Encoder = struct {
                     .dim = D,
                     .pos = 0,
                     .eps = c.enc_rms_eps,
-                    .theta = c.enc_rope_theta,
-                }, @as(usize, rows) * H * 2 * 32, 32);
-                try gpu.dispatch(e.ctx, "co_flash_attn_half", &.{arena}, &.{
+                }, @as(usize, rows) * h_tiles * 128, 128);
+                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .v = @intCast(Vv),
+                    .vs = d,
+                    .y = @intCast(MIX),
+                    .ys = d,
+                    .heads = H,
+                    .dim = D,
+                    .scale = attn_scale,
+                }, fa_groups * 128, 128);
+                try s.linearQ8TgHx(l.out, MIX, X, rows, gpu.flag_add, 1.0);
+
+                try s.rmsnormHalf64(l.norm_conv, X, Hn, d);
+                try s.pw1GluTgHx(l.pw1, Hn, CO, rows, d);
+                if (c.conv_kernel == 9) {
+                    try gpu.dispatch(e.ctx, "co_dwconv_silu_half_t", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                        .w = l.dw_t_off,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, ((@as(usize, rows) + 3) / 4) * dw_ctiles * 256, 256);
+                } else {
+                    try s.launch("co_dwconv_silu_half", .{
+                        .w = l.dw_w,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, @as(usize, rows) * d, 64);
+                }
+                try s.linearQ8TgHx(l.pw2, Hn, X, rows, gpu.flag_add, 1.0);
+
+                try s.rmsnormHalf64(l.norm_ff2, X, Hn, d);
+                try s.swigluTgHx(l.ff2_gate, l.ff2_up, Hn, MID, rows);
+                try s.linearQ8TgHx(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
+                continue;
+            }
+            if (use_hx) {
+                try s.rmsnormHalf64(l.norm_ff1, X, Hn, d);
+                try s.swigluHx(l.ff1_gate, l.ff1_up, Hn, MID, rows);
+                try s.linearQ8Hx(l.ff1_down, MID, X, rows, gpu.flag_add, 0.5);
+
+                try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
+                try s.qkvHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
+                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
+                    .bias = l.q_norm,
+                    .w = l.k_norm,
+                    .rows = rows,
+                    .x = @intCast(Q),
+                    .xs = d,
+                    .z = @intCast(Kk),
+                    .zs = d,
+                    .heads = H,
+                    .dim = D,
+                    .pos = 0,
+                    .eps = c.enc_rms_eps,
+                }, @as(usize, rows) * h_tiles * 128, 128);
+                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
                     .rows = rows,
                     .x = @intCast(Q),
                     .xs = d,
@@ -404,22 +568,36 @@ pub const Encoder = struct {
                 }, fa_groups * 128, 128);
                 try s.linearQ8Hx(l.out, MIX, X, rows, gpu.flag_add, 1.0);
 
-                try s.rmsnormHalf(l.norm_conv, X, Hn, d);
+                try s.rmsnormHalf64(l.norm_conv, X, Hn, d);
                 try s.pw1GluHx(l.pw1, Hn, CO, rows, d);
-                try s.launch("co_dwconv_silu_half", .{
-                    .w = l.dw_w,
-                    .bias = l.dw_b,
-                    .rows = rows,
-                    .x = @intCast(CO),
-                    .xs = d,
-                    .y = @intCast(Hn),
-                    .ys = d,
-                    .n = d,
-                    .m = c.conv_kernel,
-                }, @as(usize, rows) * d, 64);
+                if (c.conv_kernel == 9) {
+                    try gpu.dispatch(e.ctx, "co_dwconv_silu_half_t", &.{ e.sub_conv_w, e.wbuf, arena }, &.{
+                        .w = l.dw_t_off,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, ((@as(usize, rows) + 3) / 4) * dw_ctiles * 256, 256);
+                } else {
+                    try s.launch("co_dwconv_silu_half", .{
+                        .w = l.dw_w,
+                        .bias = l.dw_b,
+                        .rows = rows,
+                        .x = @intCast(CO),
+                        .xs = d,
+                        .y = @intCast(Hn),
+                        .ys = d,
+                        .n = d,
+                        .m = c.conv_kernel,
+                    }, @as(usize, rows) * d, 64);
+                }
                 try s.linearQ8Hx(l.pw2, Hn, X, rows, gpu.flag_add, 1.0);
 
-                try s.rmsnormHalf(l.norm_ff2, X, Hn, d);
+                try s.rmsnormHalf64(l.norm_ff2, X, Hn, d);
                 try s.swigluHx(l.ff2_gate, l.ff2_up, Hn, MID, rows);
                 try s.linearQ8Hx(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
                 continue;
@@ -495,6 +673,17 @@ fn pad(rows: u32) u32 {
     return (rows + gpu.tile_rows - 1) / gpu.tile_rows * gpu.tile_rows;
 }
 
+fn pad4(words: usize) usize {
+    return (words + 3) & ~@as(usize, 3);
+}
+
+fn isTgMode(mode: gpu.TileMode) bool {
+    return switch (mode) {
+        .t_tg_auto, .t_xs_16x32, .t_hx_8x32 => true,
+        else => false,
+    };
+}
+
 fn take(at: *usize, words: usize) usize {
     const start = at.*;
     at.* += words;
@@ -546,14 +735,14 @@ const Schedule = struct {
         const kernel: [:0]const u8 = switch (mode) {
             .t8x32 => "co_linear_q8_8x32",
             .t16x32 => "co_linear_q8_16x32",
-            .t16x32h, .t16x32hx => "co_linear_q8_half_16x32",
+            .t16x32h, .t16x32hx, .t_tg_auto, .t_xs_16x32, .t_hx_8x32 => "co_linear_q8_half_16x32",
             .t32x32 => "co_linear_q8",
             .t32x64 => if (l.m % 64 == 0) "co_linear_q8_32x64" else "co_linear_q8",
             .t32x64h => if (can_h32) "co_linear_q8_half_32x32" else "co_linear_q8_16x32",
         };
         const tiles = switch (mode) {
             .t8x32 => gpu.q8Tiles8x32(rows, l.m),
-            .t16x32, .t16x32h, .t16x32hx => gpu.q8Tiles16x32(rows, l.m),
+            .t16x32, .t16x32h, .t16x32hx, .t_tg_auto, .t_xs_16x32, .t_hx_8x32 => gpu.q8Tiles16x32(rows, l.m),
             .t32x32 => gpu.q8Tiles32x32(rows, l.m),
             .t32x64 => if (l.m % 64 == 0) gpu.q8Tiles32x64(rows, l.m) else gpu.q8Tiles32x32(rows, l.m),
             .t32x64h => if (can_h32) gpu.q8Tiles32x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m),
@@ -562,6 +751,107 @@ const Schedule = struct {
             .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
             .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
             .group_size = l.group_size, .flags = flags | (if (l.biased) gpu.flag_bias else 0), .scale = scale,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn rmsnormHalf64(s: Schedule, weight: u64, x: usize, y: usize, d: u32) !void {
+        try s.launch("co_rmsnorm_half_64", .{
+            .bias = weight,
+            .rows = s.rows,
+            .x = @intCast(x),
+            .xs = d,
+            .y = @intCast(y),
+            .ys = d,
+            .n = d,
+            .eps = s.e.c.enc_rms_eps,
+        }, @as(usize, s.rows) * 64, 64);
+    }
+
+    fn linearF32Half(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
+        const tiles = gpu.q8Tiles32x64(rows, l.m);
+        try s.launch("co_linear_f32_half", .{
+            .w = l.w,
+            .bias = l.bias,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = l.n,
+            .y = @intCast(y),
+            .ys = l.m,
+            .n = l.n,
+            .m = l.m,
+            .flags = flags | (if (l.biased) gpu.flag_bias else 0),
+            .scale = scale,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn useBk64(n: u32, group_size: u32) bool {
+        return group_size == 64 and (n & 63) == 0;
+    }
+
+    fn linearQ8TgHx(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
+        const use_xs = s.e.tile_mode == .t_xs_16x32 or (s.e.tile_mode == .t_tg_auto and rows > 128);
+        const use_8x32 = !use_xs and (s.e.tile_mode == .t_hx_8x32 or l.n >= 2048);
+        const kernel: [:0]const u8 = if (use_xs)
+            (if (useBk64(l.n, l.group_size)) "co_linear_q8_xs_16x32_64" else "co_linear_q8_xs_16x32_32")
+        else if (use_8x32)
+            "co_linear_q8_hx_8x32"
+        else
+            "co_linear_q8_hx_16x32";
+        const tiles = if (use_8x32) gpu.q8Tiles8x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m);
+        try s.launch(kernel, .{
+            .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
+            .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
+            .group_size = l.group_size, .flags = flags | (if (l.biased) gpu.flag_bias else 0), .scale = scale,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn qkvTgHx(s: Schedule, q: gpu.Lin, k: gpu.Lin, v: gpu.Lin, x: usize, yq: usize, yk: usize, yv: usize, rows: u32) !void {
+        const flags: u32 = (if (q.biased) @as(u32, 1) else 0) |
+            (if (k.biased) @as(u32, 2) else 0) |
+            (if (v.biased) @as(u32, 4) else 0);
+        const use_xs = s.e.tile_mode == .t_xs_16x32 or (s.e.tile_mode == .t_tg_auto and rows > 128);
+        const kernel: [:0]const u8 = if (use_xs)
+            (if (useBk64(q.n, q.group_size)) "co_linear_q8_xs_qkv_16x32_64" else "co_linear_q8_xs_qkv_16x32_32")
+        else
+            "co_linear_q8_qkv_hx_16x32";
+        try s.launch(kernel, .{
+            .w = q.w, .s = q.s, .b = q.b, .bias = q.bias,
+            .w2 = k.w, .s2 = k.s, .b2 = k.b, .bias2 = k.bias,
+            .w3 = v.w, .s3 = v.s, .b3 = v.b, .bias3 = v.bias,
+            .rows = rows, .x = @intCast(x), .xs = q.n,
+            .y = @intCast(yq), .y2 = @intCast(yk), .y3 = @intCast(yv),
+            .ys = q.m, .n = q.n, .m = q.m,
+            .group_size = q.group_size, .flags = flags,
+        }, gpu.q8Tiles16x32(rows, q.m) * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn swigluTgHx(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
+        const use_xs = s.e.tile_mode == .t_xs_16x32;
+        const kernel: [:0]const u8 = if (use_xs)
+            (if (useBk64(gate.n, gate.group_size)) "co_linear_q8_xs_swiglu_16x32_64" else "co_linear_q8_xs_swiglu_16x32_32")
+        else
+            "co_linear_q8_swiglu_hx_8x32";
+        const tiles = if (use_xs) gpu.q8Tiles16x32(rows, gate.m) else gpu.q8Tiles8x32(rows, gate.m);
+        try s.launch(kernel, .{
+            .w = gate.w, .s = gate.s, .b = gate.b, .bias = gate.bias,
+            .w2 = up.w, .s2 = up.s, .b2 = up.b, .bias2 = up.bias,
+            .rows = rows, .x = @intCast(x), .xs = gate.n, .y = @intCast(y), .ys = gate.m,
+            .n = gate.n, .m = gate.m, .group_size = gate.group_size,
+            .flags = if (gate.biased) gpu.flag_bias else 0,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn pw1GluTgHx(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
+        const use_xs = s.e.tile_mode == .t_xs_16x32 or (s.e.tile_mode == .t_tg_auto and rows > 128);
+        const kernel: [:0]const u8 = if (use_xs)
+            (if (useBk64(pw1.n, pw1.group_size)) "co_linear_q8_xs_glu_16x32_64" else "co_linear_q8_xs_glu_16x32_32")
+        else
+            "co_linear_q8_glu_hx_8x32";
+        const tiles = if (use_xs) gpu.q8Tiles16x32(rows, d) else gpu.q8Tiles8x32(rows, d);
+        try s.launch(kernel, .{
+            .w = pw1.w, .s = pw1.s, .b = pw1.b, .bias = pw1.bias,
+            .rows = rows, .x = @intCast(x), .xs = pw1.n, .y = @intCast(y), .ys = d,
+            .n = pw1.n, .m = d, .group_size = pw1.group_size,
         }, tiles * gpu.tile_threads, gpu.tile_threads);
     }
 
@@ -684,9 +974,13 @@ const Schedule = struct {
 };
 
 fn transposeConv3x3(wbuf: metal.Buffer, src_off: u64, dst: []f32, channels: usize) void {
+    transposeConvK(wbuf, src_off, dst, channels, 9);
+}
+
+fn transposeConvK(wbuf: metal.Buffer, src_off: u64, dst: []f32, channels: usize, kernel_len: usize) void {
     const base: [*]const u8 = @ptrCast(wbuf.floats().ptr);
     const src: [*]const f32 = @ptrCast(@alignCast(base + src_off));
-    for (0..9) |k| {
-        for (0..channels) |ch| dst[k * channels + ch] = src[ch * 9 + k];
+    for (0..kernel_len) |k| {
+        for (0..channels) |ch| dst[k * channels + ch] = src[ch * kernel_len + k];
     }
 }

@@ -648,14 +648,14 @@ const DecSchedule = struct {
         const kernel: [:0]const u8 = switch (mode) {
             .t8x32 => "co_linear_q8_8x32",
             .t16x32 => "co_linear_q8_16x32",
-            .t16x32h, .t16x32hx => "co_linear_q8_half_16x32",
+            .t16x32h, .t16x32hx, .t_tg_auto, .t_xs_16x32, .t_hx_8x32 => "co_linear_q8_half_16x32",
             .t32x32 => "co_linear_q8",
             .t32x64 => if (l.m % 64 == 0) "co_linear_q8_32x64" else "co_linear_q8",
             .t32x64h => if (can_h32) "co_linear_q8_half_32x32" else "co_linear_q8_16x32",
         };
         const tiles = switch (mode) {
             .t8x32 => gpu.q8Tiles8x32(rows, l.m),
-            .t16x32, .t16x32h, .t16x32hx => gpu.q8Tiles16x32(rows, l.m),
+            .t16x32, .t16x32h, .t16x32hx, .t_tg_auto, .t_xs_16x32, .t_hx_8x32 => gpu.q8Tiles16x32(rows, l.m),
             .t32x32 => gpu.q8Tiles32x32(rows, l.m),
             .t32x64 => if (l.m % 64 == 0) gpu.q8Tiles32x64(rows, l.m) else gpu.q8Tiles32x32(rows, l.m),
             .t32x64h => if (can_h32) gpu.q8Tiles32x32(rows, l.m) else gpu.q8Tiles16x32(rows, l.m),

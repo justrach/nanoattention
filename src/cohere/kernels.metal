@@ -1684,6 +1684,490 @@ kernel void co_linear_q8_glu_half_32x32(const device uchar *wbuf [[buffer(0)]], 
     }
 }
 
+// ---- Stage 4B: Optimized encoder native-half Q8 MMA kernels (<= 2,304 B <= 16 KB, Apple7+ safe) ----
+constant uint CO_EPI_LINEAR = 0;
+constant uint CO_EPI_SWIGLU = 1;
+constant uint CO_EPI_GLU = 2;
+
+template <uint TM, uint LD, uint BK>
+inline void co_stage_hx_tile(device float *arena, constant CK &p, uint tile_row, uint k,
+                             threadgroup half *xs, uint tid, bool vec_x) {
+    const device half *hx = reinterpret_cast<const device half *>(arena + p.x);
+    constexpr uint CHUNKS8 = TM * (BK / 8u);
+    if (vec_x) {
+        for (uint idx8 = tid; idx8 < CHUNKS8; idx8 += 128u) {
+            const uint xr = idx8 / (BK / 8u);
+            const uint xc = (idx8 % (BK / 8u)) * 8u;
+            const uint row = tile_row + xr;
+            const uint4 xh = (row < p.rows)
+                ? *(reinterpret_cast<const device uint4 *>(hx + ulong(row) * p.xs + k + xc))
+                : uint4(0);
+            *(reinterpret_cast<threadgroup uint4 *>(xs + xr * LD + xc)) = xh;
+        }
+    } else {
+        constexpr uint CHUNKS4 = TM * (BK / 4u);
+        for (uint idx4 = tid; idx4 < CHUNKS4; idx4 += 128u) {
+            const uint xr = idx4 / (BK / 4u);
+            const uint xc = (idx4 % (BK / 4u)) * 4u;
+            const uint row = tile_row + xr;
+            threadgroup half *xdst = xs + xr * LD + xc;
+            if (row < p.rows) {
+                const device half *src = hx + ulong(row) * p.xs + k + xc;
+                xdst[0] = src[0]; xdst[1] = src[1]; xdst[2] = src[2]; xdst[3] = src[3];
+            } else {
+                *(reinterpret_cast<threadgroup half4 *>(xdst)) = half4(0);
+            }
+        }
+    }
+}
+
+template <uint BK, uint EPI>
+kernel void co_linear_q8_xs_16x32(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                  constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint simd [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint TM = 16u;
+    constexpr uint LD = BK + 8u;
+    constexpr bool PAIRED = (EPI == CO_EPI_SWIGLU || EPI == CO_EPI_GLU);
+    threadgroup half xs[TM * LD]; // 2,304 B for BK=64, 1,280 B for BK=32
+
+    const uint rtiles = (p.rows + 15u) / 16u;
+    const uint tile_row = (group.x % rtiles) * 16u;
+    const uint tile_col = (group.x / rtiles) * 32u + simd * 8u;
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    const uint col = tile_col + fc;
+    const uint gshift = (p.group_size == 32u) ? 5u : 6u;
+    const uint groups_per_row = p.n >> gshift;
+    const bool vec_x = (((p.x & 3u) | (p.xs & 7u)) == 0u);
+
+    const device uchar *c0 = wbuf + p.w + ulong(col) * p.n;
+    const device half *s0 = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(col) * groups_per_row;
+    const device half *b0 = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(col) * groups_per_row;
+
+    const ulong w2_col = (EPI == CO_EPI_GLU) ? ulong(col + p.m) : ulong(col);
+    const ulong w2_off = (EPI == CO_EPI_GLU) ? p.w : p.w2;
+    const ulong s2_off = (EPI == CO_EPI_GLU) ? p.s : p.s2;
+    const ulong b2_off = (EPI == CO_EPI_GLU) ? p.b : p.b2;
+    const device uchar *c1 = wbuf + w2_off + w2_col * p.n;
+    const device half *s1 = reinterpret_cast<const device half *>(wbuf + s2_off) + w2_col * groups_per_row;
+    const device half *b1 = reinterpret_cast<const device half *>(wbuf + b2_off) + w2_col * groups_per_row;
+
+    simdgroup_float8x8 acc0[2], acc1[PAIRED ? 2 : 1];
+    acc0[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc0[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if (PAIRED) {
+        acc1[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (uint k = 0; k < p.n; k += BK) {
+        co_stage_hx_tile<TM, LD, BK>(arena, p, tile_row, k, xs, tid, vec_x);
+        const uint g = k >> gshift;
+        const half2 sc0(s0[g], s0[g + groups_per_row]);
+        const half2 bi0(b0[g], b0[g + groups_per_row]);
+        half2 sc1(0), bi1(0);
+        if (PAIRED) {
+            sc1 = half2(s1[g], s1[g + groups_per_row]);
+            bi1 = half2(b1[g], b1[g + groups_per_row]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0; kk < BK; kk += 8u) {
+            simdgroup_half8x8 x0, x1, w0;
+            simdgroup_load(x0, xs + 0u * LD + kk, LD);
+            simdgroup_load(x1, xs + 8u * LD + kk, LD);
+            const uint offset = k + kk + fr;
+            const half2 v0 = half2(c0[offset], c0[p.n + offset]) * sc0 + bi0;
+            w0.thread_elements()[0] = v0.x;
+            w0.thread_elements()[1] = v0.y;
+            simdgroup_multiply_accumulate(acc0[0], x0, w0, acc0[0]);
+            simdgroup_multiply_accumulate(acc0[1], x1, w0, acc0[1]);
+            if (PAIRED) {
+                simdgroup_half8x8 w1;
+                const half2 v1 = half2(c1[offset], c1[p.n + offset]) * sc1 + bi1;
+                w1.thread_elements()[0] = v1.x;
+                w1.thread_elements()[1] = v1.y;
+                simdgroup_multiply_accumulate(acc1[0], x0, w1, acc1[0]);
+                simdgroup_multiply_accumulate(acc1[1], x1, w1, acc1[1]);
+            }
+        }
+        if (k + BK < p.n) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const device float *bias0 = reinterpret_cast<const device float *>(wbuf + p.bias);
+    if (EPI == CO_EPI_SWIGLU) {
+        const device float *bias1 = reinterpret_cast<const device float *>(wbuf + p.bias2);
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        #pragma unroll
+        for (uint i = 0; i < 2u; ++i) {
+            const uint row = tile_row + i * 8u + fr;
+            if (row >= p.rows) continue;
+            float g0 = acc0[i].thread_elements()[0], g1 = acc0[i].thread_elements()[1];
+            float u0 = acc1[i].thread_elements()[0], u1 = acc1[i].thread_elements()[1];
+            if (p.flags & CO_BIAS) {
+                g0 += bias0[col + 0]; g1 += bias0[col + 1];
+                u0 += bias1[col + 0]; u1 += bias1[col + 1];
+            }
+            *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(co_silu(g0) * u0, co_silu(g1) * u1);
+        }
+        return;
+    }
+    if (EPI == CO_EPI_GLU) {
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        #pragma unroll
+        for (uint i = 0; i < 2u; ++i) {
+            const uint row = tile_row + i * 8u + fr;
+            if (row >= p.rows) continue;
+            const float v0 = acc0[i].thread_elements()[0] + bias0[col + 0];
+            const float v1 = acc0[i].thread_elements()[1] + bias0[col + 1];
+            const float g0 = acc1[i].thread_elements()[0] + bias0[col + p.m + 0];
+            const float g1 = acc1[i].thread_elements()[1] + bias0[col + p.m + 1];
+            *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(v0 * co_sigmoid(g0), v1 * co_sigmoid(g1));
+        }
+        return;
+    }
+    if (p.flags & CO_HALF_OUT) {
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        #pragma unroll
+        for (uint i = 0; i < 2u; ++i) {
+            const uint row = tile_row + i * 8u + fr;
+            if (row >= p.rows) continue;
+            float v0 = acc0[i].thread_elements()[0], v1 = acc0[i].thread_elements()[1];
+            if (p.flags & CO_BIAS) { v0 += bias0[col + 0]; v1 += bias0[col + 1]; }
+            if (p.flags & CO_SILU) { v0 = co_silu(v0); v1 = co_silu(v1); }
+            if (p.flags & CO_SCALE) { v0 *= p.scale; v1 *= p.scale; }
+            *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(v0, v1);
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) {
+        const uint row = tile_row + i * 8u + fr;
+        if (row >= p.rows) continue;
+        #pragma unroll
+        for (uint e = 0; e < 2u; ++e) {
+            float v = acc0[i].thread_elements()[e];
+            if (p.flags & CO_BIAS) v += bias0[col + e];
+            if (p.flags & CO_SILU) v = co_silu(v);
+            device float *out = arena + p.y + ulong(row) * p.ys + col + e;
+            if (p.flags & CO_ADD) *out += p.scale * v;
+            else *out = (p.flags & CO_SCALE) ? (v * p.scale) : v;
+        }
+    }
+}
+
+template <uint BK>
+kernel void co_linear_q8_xs_qkv_16x32(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                      constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint TM = 16u;
+    constexpr uint LD = BK + 8u;
+    threadgroup half xs[TM * LD]; // 2,304 B for BK=64, 1,280 B for BK=32
+
+    const uint rtiles = (p.rows + 15u) / 16u;
+    const uint tile_row = (group.x % rtiles) * 16u;
+    const uint tile_col = (group.x / rtiles) * 32u + simd * 8u;
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    const uint col = tile_col + fc;
+    const uint gshift = (p.group_size == 32u) ? 5u : 6u;
+    const uint groups_per_row = p.n >> gshift;
+    const bool vec_x = (((p.x & 3u) | (p.xs & 7u)) == 0u);
+
+    const device uchar *qc = wbuf + p.w + ulong(col) * p.n;
+    const device half *qs = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(col) * groups_per_row;
+    const device half *qb = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(col) * groups_per_row;
+    const device uchar *kc = wbuf + p.w2 + ulong(col) * p.n;
+    const device half *ks = reinterpret_cast<const device half *>(wbuf + p.s2) + ulong(col) * groups_per_row;
+    const device half *kb = reinterpret_cast<const device half *>(wbuf + p.b2) + ulong(col) * groups_per_row;
+    const device uchar *vc = wbuf + p.w3 + ulong(col) * p.n;
+    const device half *vs = reinterpret_cast<const device half *>(wbuf + p.s3) + ulong(col) * groups_per_row;
+    const device half *vb = reinterpret_cast<const device half *>(wbuf + p.b3) + ulong(col) * groups_per_row;
+
+    simdgroup_float8x8 aq[2], ak[2], av[2];
+    aq[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); aq[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    ak[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); ak[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    av[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); av[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k = 0; k < p.n; k += BK) {
+        co_stage_hx_tile<TM, LD, BK>(arena, p, tile_row, k, xs, tid, vec_x);
+        const uint g = k >> gshift;
+        const half2 qsc(qs[g], qs[g + groups_per_row]), qbi(qb[g], qb[g + groups_per_row]);
+        const half2 ksc(ks[g], ks[g + groups_per_row]), kbi(kb[g], kb[g + groups_per_row]);
+        const half2 vsc(vs[g], vs[g + groups_per_row]), vbi(vb[g], vb[g + groups_per_row]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0; kk < BK; kk += 8u) {
+            simdgroup_half8x8 x0, x1, wq, wk, wv;
+            simdgroup_load(x0, xs + 0u * LD + kk, LD);
+            simdgroup_load(x1, xs + 8u * LD + kk, LD);
+            const uint offset = k + kk + fr;
+            const half2 qval = half2(qc[offset], qc[p.n + offset]) * qsc + qbi;
+            const half2 kval = half2(kc[offset], kc[p.n + offset]) * ksc + kbi;
+            const half2 vval = half2(vc[offset], vc[p.n + offset]) * vsc + vbi;
+            wq.thread_elements()[0] = qval.x; wq.thread_elements()[1] = qval.y;
+            wk.thread_elements()[0] = kval.x; wk.thread_elements()[1] = kval.y;
+            wv.thread_elements()[0] = vval.x; wv.thread_elements()[1] = vval.y;
+            simdgroup_multiply_accumulate(aq[0], x0, wq, aq[0]);
+            simdgroup_multiply_accumulate(aq[1], x1, wq, aq[1]);
+            simdgroup_multiply_accumulate(ak[0], x0, wk, ak[0]);
+            simdgroup_multiply_accumulate(ak[1], x1, wk, ak[1]);
+            simdgroup_multiply_accumulate(av[0], x0, wv, av[0]);
+            simdgroup_multiply_accumulate(av[1], x1, wv, av[1]);
+        }
+        if (k + BK < p.n) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device half *hq = reinterpret_cast<device half *>(arena + p.y);
+    device half *hk = reinterpret_cast<device half *>(arena + p.y2);
+    device half *hv = reinterpret_cast<device half *>(arena + p.y3);
+    const device float *qb_f = reinterpret_cast<const device float *>(wbuf + p.bias);
+    const device float *kb_f = reinterpret_cast<const device float *>(wbuf + p.bias2);
+    const device float *vb_f = reinterpret_cast<const device float *>(wbuf + p.bias3);
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) {
+        const uint row = tile_row + i * 8u + fr;
+        if (row >= p.rows) continue;
+        float q0 = aq[i].thread_elements()[0], q1 = aq[i].thread_elements()[1];
+        float k0 = ak[i].thread_elements()[0], k1 = ak[i].thread_elements()[1];
+        float v0 = av[i].thread_elements()[0], v1 = av[i].thread_elements()[1];
+        if (p.flags & 1u) { q0 += qb_f[col]; q1 += qb_f[col + 1]; }
+        if (p.flags & 2u) { k0 += kb_f[col]; k1 += kb_f[col + 1]; }
+        if (p.flags & 4u) { v0 += vb_f[col]; v1 += vb_f[col + 1]; }
+        const ulong roff = ulong(row) * p.ys + col;
+        *(reinterpret_cast<device half2 *>(hq + roff)) = half2(q0, q1);
+        *(reinterpret_cast<device half2 *>(hk + roff)) = half2(k0, k1);
+        *(reinterpret_cast<device half2 *>(hv + roff)) = half2(v0, v1);
+    }
+}
+
+// 0-barrier 8x32 native-half kernels (0 B TG SRAM, 2x wave count vs 16x32, fast k+=64 path)
+template <uint EPI>
+kernel void co_linear_q8_hx_8x32_t(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                   constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    constexpr bool PAIRED = (EPI == CO_EPI_SWIGLU || EPI == CO_EPI_GLU);
+    const uint rtiles = (p.rows + 7u) / 8u;
+    const uint tile_row = (group.x % rtiles) * 8u;
+    const uint tile_col = (group.x / rtiles) * 32u + simd * 8u;
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    const uint col = tile_col + fc;
+    const uint gshift = (p.group_size == 32u) ? 5u : 6u;
+    const uint groups_per_row = p.n >> gshift;
+    const device half *hx = reinterpret_cast<const device half *>(arena + p.x) + ulong(tile_row) * p.xs;
+
+    const device uchar *c0 = wbuf + p.w + ulong(col) * p.n;
+    const device half *s0 = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(col) * groups_per_row;
+    const device half *b0 = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(col) * groups_per_row;
+
+    const ulong w2_col = (EPI == CO_EPI_GLU) ? ulong(col + p.m) : ulong(col);
+    const ulong w2_off = (EPI == CO_EPI_GLU) ? p.w : p.w2;
+    const ulong s2_off = (EPI == CO_EPI_GLU) ? p.s : p.s2;
+    const ulong b2_off = (EPI == CO_EPI_GLU) ? p.b : p.b2;
+    const device uchar *c1 = wbuf + w2_off + w2_col * p.n;
+    const device half *s1 = reinterpret_cast<const device half *>(wbuf + s2_off) + w2_col * groups_per_row;
+    const device half *b1 = reinterpret_cast<const device half *>(wbuf + b2_off) + w2_col * groups_per_row;
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    if (p.group_size == 64u && (p.n & 63u) == 0u) {
+        for (uint k = 0; k < p.n; k += 64u) {
+            const uint g = k >> 6u;
+            const half2 sc0(s0[g], s0[g + groups_per_row]);
+            const half2 bi0(b0[g], b0[g + groups_per_row]);
+            half2 sc1(0), bi1(0);
+            if (PAIRED) {
+                sc1 = half2(s1[g], s1[g + groups_per_row]);
+                bi1 = half2(b1[g], b1[g + groups_per_row]);
+            }
+            #pragma unroll
+            for (uint kk = 0; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 x0, w0;
+                simdgroup_load(x0, hx + k + kk, p.xs);
+                const uint offset = k + kk + fr;
+                const half2 v0 = half2(c0[offset], c0[p.n + offset]) * sc0 + bi0;
+                w0.thread_elements()[0] = v0.x; w0.thread_elements()[1] = v0.y;
+                simdgroup_multiply_accumulate(acc0, x0, w0, acc0);
+                if (PAIRED) {
+                    simdgroup_half8x8 w1;
+                    const half2 v1 = half2(c1[offset], c1[p.n + offset]) * sc1 + bi1;
+                    w1.thread_elements()[0] = v1.x; w1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(acc1, x0, w1, acc1);
+                }
+            }
+        }
+    } else {
+        for (uint k = 0; k < p.n; k += 32u) {
+            const uint g = k >> gshift;
+            const half2 sc0(s0[g], s0[g + groups_per_row]);
+            const half2 bi0(b0[g], b0[g + groups_per_row]);
+            half2 sc1(0), bi1(0);
+            if (PAIRED) {
+                sc1 = half2(s1[g], s1[g + groups_per_row]);
+                bi1 = half2(b1[g], b1[g + groups_per_row]);
+            }
+            #pragma unroll
+            for (uint kk = 0; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 x0, w0;
+                simdgroup_load(x0, hx + k + kk, p.xs);
+                const uint offset = k + kk + fr;
+                const half2 v0 = half2(c0[offset], c0[p.n + offset]) * sc0 + bi0;
+                w0.thread_elements()[0] = v0.x; w0.thread_elements()[1] = v0.y;
+                simdgroup_multiply_accumulate(acc0, x0, w0, acc0);
+                if (PAIRED) {
+                    simdgroup_half8x8 w1;
+                    const half2 v1 = half2(c1[offset], c1[p.n + offset]) * sc1 + bi1;
+                    w1.thread_elements()[0] = v1.x; w1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(acc1, x0, w1, acc1);
+                }
+            }
+        }
+    }
+
+    const uint row = tile_row + fr;
+    if (row >= p.rows) return;
+    const device float *bias0 = reinterpret_cast<const device float *>(wbuf + p.bias);
+    if (EPI == CO_EPI_SWIGLU) {
+        const device float *bias1 = reinterpret_cast<const device float *>(wbuf + p.bias2);
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        float g0 = acc0.thread_elements()[0], g1 = acc0.thread_elements()[1];
+        float u0 = acc1.thread_elements()[0], u1 = acc1.thread_elements()[1];
+        if (p.flags & CO_BIAS) {
+            g0 += bias0[col + 0]; g1 += bias0[col + 1];
+            u0 += bias1[col + 0]; u1 += bias1[col + 1];
+        }
+        *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(co_silu(g0) * u0, co_silu(g1) * u1);
+        return;
+    }
+    if (EPI == CO_EPI_GLU) {
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        const float v0 = acc0.thread_elements()[0] + bias0[col + 0];
+        const float v1 = acc0.thread_elements()[1] + bias0[col + 1];
+        const float g0 = acc1.thread_elements()[0] + bias0[col + p.m + 0];
+        const float g1 = acc1.thread_elements()[1] + bias0[col + p.m + 1];
+        *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(v0 * co_sigmoid(g0), v1 * co_sigmoid(g1));
+        return;
+    }
+    if (p.flags & CO_HALF_OUT) {
+        device half *hy = reinterpret_cast<device half *>(arena + p.y);
+        float v0 = acc0.thread_elements()[0], v1 = acc0.thread_elements()[1];
+        if (p.flags & CO_BIAS) { v0 += bias0[col + 0]; v1 += bias0[col + 1]; }
+        if (p.flags & CO_SILU) { v0 = co_silu(v0); v1 = co_silu(v1); }
+        if (p.flags & CO_SCALE) { v0 *= p.scale; v1 *= p.scale; }
+        *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(v0, v1);
+        return;
+    }
+    #pragma unroll
+    for (uint e = 0; e < 2u; ++e) {
+        float v = acc0.thread_elements()[e];
+        if (p.flags & CO_BIAS) v += bias0[col + e];
+        if (p.flags & CO_SILU) v = co_silu(v);
+        device float *out = arena + p.y + ulong(row) * p.ys + col + e;
+        if (p.flags & CO_ADD) *out += p.scale * v;
+        else *out = (p.flags & CO_SCALE) ? (v * p.scale) : v;
+    }
+}
+
+#define INST_CO_XS_16x32(BK, SUF) \
+    template [[host_name("co_linear_q8_xs_16x32_" SUF)]] kernel void co_linear_q8_xs_16x32<BK, CO_EPI_LINEAR>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint); \
+    template [[host_name("co_linear_q8_xs_swiglu_16x32_" SUF)]] kernel void co_linear_q8_xs_16x32<BK, CO_EPI_SWIGLU>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint); \
+    template [[host_name("co_linear_q8_xs_glu_16x32_" SUF)]] kernel void co_linear_q8_xs_16x32<BK, CO_EPI_GLU>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint); \
+    template [[host_name("co_linear_q8_xs_qkv_16x32_" SUF)]] kernel void co_linear_q8_xs_qkv_16x32<BK>(const device uchar *, device float *, constant CK &, uint3, uint, uint, uint);
+
+INST_CO_XS_16x32(64, "64")
+INST_CO_XS_16x32(32, "32")
+
+template [[host_name("co_linear_q8_hx_8x32")]] kernel void co_linear_q8_hx_8x32_t<CO_EPI_LINEAR>(const device uchar *, device float *, constant CK &, uint3, uint, uint);
+template [[host_name("co_linear_q8_swiglu_hx_8x32")]] kernel void co_linear_q8_hx_8x32_t<CO_EPI_SWIGLU>(const device uchar *, device float *, constant CK &, uint3, uint, uint);
+template [[host_name("co_linear_q8_glu_hx_8x32")]] kernel void co_linear_q8_hx_8x32_t<CO_EPI_GLU>(const device uchar *, device float *, constant CK &, uint3, uint, uint);
+
+// Dense F32-weight, native-half-activation 32x64 linear (simdgroup_half8x8, 7,680 B <= 16 KB, Apple7+ safe).
+kernel void co_linear_f32_half(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                               constant CK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint LD = 40;
+    threadgroup half xs[32 * LD]; // 2,560 B
+    threadgroup half ws[64 * LD]; // 5,120 B -> 7,680 B total
+    const uint rtiles = (p.rows + 31u) / 32u;
+    const uint r0 = (group.x % rtiles) * 32u;
+    const uint c0 = (group.x / rtiles) * 64u;
+
+    const bool vec_x = (((p.x & 3u) | (p.xs & 7u)) == 0u);
+    const bool vec4_w = (((p.w & 15u) == 0u) && ((p.n & 3u) == 0u));
+    const uint wr = tid >> 1u;
+    const uint wk = (tid & 1u) << 4u;
+    const device float *w_base = reinterpret_cast<const device float *>(wbuf + p.w) + ulong(c0 + wr) * p.n + wk;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 4; ++j)
+        acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint sg_r = (simd >> 1u) * 16u;
+    const uint sg_c = (simd & 1u) * 32u;
+
+    for (uint k = 0; k < p.n; k += 32u) {
+        co_stage_hx_tile<32, LD, 32>(arena, p, r0, k, xs, tid, vec_x);
+        const device float *wf = w_base + k;
+        threadgroup half4 *wdst = reinterpret_cast<threadgroup half4 *>(ws + wr * LD + wk);
+        if (vec4_w) {
+            const device float4 *fw4 = reinterpret_cast<const device float4 *>(wf);
+            wdst[0] = half4(fw4[0]);
+            wdst[1] = half4(fw4[1]);
+            wdst[2] = half4(fw4[2]);
+            wdst[3] = half4(fw4[3]);
+        } else {
+            wdst[0] = half4(wf[0], wf[1], wf[2], wf[3]);
+            wdst[1] = half4(wf[4], wf[5], wf[6], wf[7]);
+            wdst[2] = half4(wf[8], wf[9], wf[10], wf[11]);
+            wdst[3] = half4(wf[12], wf[13], wf[14], wf[15]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 xf[2], wf4[4];
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) simdgroup_load(xf[i], xs + (sg_r + i * 8u) * LD + kk, LD);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) simdgroup_load(wf4[j], ws + (sg_c + j * 8u) * LD + kk, LD, ulong2(0), true);
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 4; ++j)
+                simdgroup_multiply_accumulate(acc[i][j], xf[i], wf4[j], acc[i][j]);
+        }
+        if (k + 32u < p.n) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    const device float *bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    device half *hy = reinterpret_cast<device half *>(arena + p.y);
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const uint row = r0 + sg_r + i * 8u + fr;
+        if (row >= p.rows) continue;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = c0 + sg_c + j * 8u + fc;
+            float2 v = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (p.flags & CO_BIAS) v += *(reinterpret_cast<const device float2 *>(bias + col));
+            if (p.flags & CO_SILU) v = float2(co_silu(v.x), co_silu(v.y));
+            if (p.flags & CO_SCALE) v *= p.scale;
+            *(reinterpret_cast<device half2 *>(hy + ulong(row) * p.ys + col)) = half2(v);
+        }
+    }
+}
+
 // ---- GPU Mel Spectrogram (512-pt real FFT + Slaney mel + per-bin stats) -----
 // Mirrors src/cohere/mel.zig: 0.97 preemphasis, 400-pt Hann centered in 512,
 // power spectrum [0..256], sparse Slaney filterbank, log(m + 2^-24).
@@ -1849,6 +2333,104 @@ kernel void co_mel_stats(device float *arena [[buffer(0)]], constant CK &p [[buf
         for (uint g = 0; g < 8; ++g) var += part[g][lane];
         const float denom = float(max(int(T) - 1, 1));
         stats[b] = float2(mean, 1.0f / (sqrt(var / denom) + p.eps));
+    }
+}
+
+// Native-half coalesced conv0 + SiLU (with optional inline mel normalization via CO_MEL_NORM).
+// Reads transposed conv0 weights [9][C] from buffer(0), bias [C] from buffer(1),
+// mel [T0][F0] + optional stats [F0] -> half out [T1][F1][C] in arena (buffer(2)).
+kernel void co_sub_conv0_half(const device uchar *conv_w [[buffer(0)]], const device uchar *wbuf [[buffer(1)]],
+                              device float *arena [[buffer(2)]], constant CK &p [[buffer(8)]],
+                              uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float patch[3][9];
+    const uint f_tiles = (p.n + 3u) / 4u;
+    const uint t = tg / f_tiles;
+    const uint f0 = (tg % f_tiles) * 4u;
+    const int T0 = int(p.zs), F0 = int(p.vs);
+    const device float2 *stats = reinterpret_cast<const device float2 *>(arena + p.z);
+    if (t < p.rows && tid < 27u) {
+        const uint dt = tid / 9u, df = tid % 9u;
+        const int ti = 2 * int(t) + int(dt) - 1;
+        const int fi = 2 * int(f0) + int(df) - 1;
+        float val = 0.0f;
+        if (ti >= 0 && ti < T0 && fi >= 0 && fi < F0) {
+            val = arena[p.x + ulong(ti) * uint(F0) + uint(fi)];
+            if (p.flags & CO_MEL_NORM) {
+                const float2 st = stats[fi];
+                val = (val - st.x) * st.y;
+            }
+        }
+        patch[dt][df] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t >= p.rows) return;
+
+    const device float *w = reinterpret_cast<const device float *>(conv_w + p.w);
+    const device float *bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    device half *hy = reinterpret_cast<device half *>(arena + p.y);
+    for (uint c = tid; c < p.m; c += 256u) {
+        const float bc = bias[c];
+        float wk[9];
+        #pragma unroll
+        for (uint k = 0; k < 9u; ++k) wk[k] = w[ulong(k) * p.m + c];
+
+        #pragma unroll
+        for (uint u = 0; u < 4u; ++u) {
+            const uint f = f0 + u;
+            if (f >= p.n) break;
+            float acc = bc;
+            #pragma unroll
+            for (uint dt = 0; dt < 3u; ++dt) {
+                #pragma unroll
+                for (uint df = 0; df < 3u; ++df) acc += wk[dt * 3u + df] * patch[dt][2u * u + df];
+            }
+            hy[(ulong(t) * p.n + f) * p.m + c] = half(co_silu(acc));
+        }
+    }
+}
+
+// Native-half coalesced depthwise 3x3 stride-2 conv: half x [Ti][Fi][C] -> half y [To][Fo][C].
+kernel void co_sub_dw_half(const device uchar *conv_w [[buffer(0)]], const device uchar *wbuf [[buffer(1)]],
+                           device float *arena [[buffer(2)]], constant CK &p [[buffer(8)]],
+                           uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint f_tiles = (p.n + 3u) / 4u;
+    const uint t = tg / f_tiles;
+    const uint f0 = (tg % f_tiles) * 4u;
+    if (t >= p.rows) return;
+    const int Ti = int(p.zs), Fi = int(p.vs);
+    const device float *w = reinterpret_cast<const device float *>(conv_w + p.w);
+    const device float *bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    const device half *hx = reinterpret_cast<const device half *>(arena + p.x);
+    device half *hy = reinterpret_cast<device half *>(arena + p.y);
+    for (uint c = tid; c < p.m; c += 256u) {
+        const float bc = bias[c];
+        float wk[9];
+        #pragma unroll
+        for (uint k = 0; k < 9u; ++k) wk[k] = w[ulong(k) * p.m + c];
+        float acc[4] = { bc, bc, bc, bc };
+        #pragma unroll
+        for (uint dt = 0; dt < 3u; ++dt) {
+            const int ti = 2 * int(t) + int(dt) - 1;
+            if (ti < 0 || ti >= Ti) continue;
+            float row[9];
+            #pragma unroll
+            for (uint df = 0; df < 9u; ++df) {
+                const int fi = 2 * int(f0) + int(df) - 1;
+                row[df] = (fi >= 0 && fi < Fi) ? float(hx[(ulong(ti) * uint(Fi) + uint(fi)) * p.m + c]) : 0.0f;
+            }
+            #pragma unroll
+            for (uint u = 0; u < 4u; ++u) {
+                acc[u] += wk[dt * 3u + 0u] * row[2u * u + 0u]
+                        + wk[dt * 3u + 1u] * row[2u * u + 1u]
+                        + wk[dt * 3u + 2u] * row[2u * u + 2u];
+            }
+        }
+        #pragma unroll
+        for (uint u = 0; u < 4u; ++u) {
+            const uint f = f0 + u;
+            if (f >= p.n) break;
+            hy[(ulong(t) * p.n + f) * p.m + c] = half(acc[u]);
+        }
     }
 }
 
@@ -2020,6 +2602,32 @@ kernel void co_flatten(device float *arena [[buffer(1)]], constant CK &p [[buffe
     arena[p.y + ulong(t) * p.ys + at] = arena[p.x + (ulong(t) * p.n + f) * p.m + ch];
 }
 
+// Native-half [T, F3, C] -> [T, C, F3] transpose with coalesced uint4 writes for F3=16, C=256.
+kernel void co_flatten_half(device float *arena [[buffer(1)]], constant CK &p [[buffer(8)]],
+                            uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const device half *hx = reinterpret_cast<const device half *>(arena + p.x);
+    device half *hy = reinterpret_cast<device half *>(arena + p.y);
+    if (p.n == 16u && p.m == 256u && (((p.x | p.y) & 3u) == 0u) && (p.ys & 7u) == 0u) {
+        if (tg >= p.rows) return;
+        const device half *src = hx + ulong(tg) * 4096u + tid;
+        half v[16];
+        #pragma unroll
+        for (uint f = 0; f < 16u; ++f) v[f] = src[f * 256u];
+        device half4 *dst4 = reinterpret_cast<device half4 *>(hy + ulong(tg) * p.ys + tid * 16u);
+        dst4[0] = half4(v[0], v[1], v[2], v[3]);
+        dst4[1] = half4(v[4], v[5], v[6], v[7]);
+        dst4[2] = half4(v[8], v[9], v[10], v[11]);
+        dst4[3] = half4(v[12], v[13], v[14], v[15]);
+        return;
+    }
+    const uint id = tg * 256u + tid;
+    const uint width = p.n * p.m;
+    const uint t = id / width, at = id % width;
+    if (t >= p.rows) return;
+    const uint ch = at / p.n, f = at % p.n;
+    hy[ulong(t) * p.ys + at] = hx[(ulong(t) * p.n + f) * p.m + ch];
+}
+
 // ---- RMSNorm (1 simdgroup per row, float4 register-cached; + 1-row 256-thread)
 kernel void co_rmsnorm(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
                        constant CK &p [[buffer(8)]], uint id [[thread_position_in_grid]],
@@ -2088,6 +2696,54 @@ kernel void co_rmsnorm_half(const device uchar *wbuf [[buffer(0)]], device float
     }
     const float inv = rsqrt(simd_sum(ss) / float(p.n) + p.eps);
     for (uint i = lane; i < p.n; i += 32) y[i] = half((x[i] * inv) * w[i]);
+}
+
+// Fast 2-simdgroup (64 threads/row) RMSNorm reading float X and writing half Y (8 B TG SRAM, Apple7+ safe).
+kernel void co_rmsnorm_half_64(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                               constant CK &p [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    if (tg >= p.rows) return;
+    const device float4 *x4 = reinterpret_cast<const device float4 *>(arena + p.x + ulong(tg) * p.xs);
+    const device float4 *w4 = reinterpret_cast<const device float4 *>(wbuf + p.bias);
+    device half4 *y4 = reinterpret_cast<device half4 *>(reinterpret_cast<device half *>(arena + p.y) + ulong(tg) * p.ys);
+    threadgroup float part[2];
+    if (p.n == 768u && (((p.x | p.xs | p.y | p.ys) & 3u) == 0u) && ((p.bias & 15u) == 0u)) {
+        float4 xv[3];
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 3u; ++i) {
+            xv[i] = x4[tid + 64u * i];
+            ss += dot(xv[i], xv[i]);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = rsqrt((part[0] + part[1]) / 768.0f + p.eps);
+        #pragma unroll
+        for (uint i = 0; i < 3u; ++i) {
+            const uint idx = tid + 64u * i;
+            y4[idx] = half4(xv[i] * (inv * w4[idx]));
+        }
+        return;
+    }
+    const uint n4 = p.n >> 2u;
+    float ss = 0.0f;
+    for (uint i = tid; i < n4; i += 64u) {
+        const float4 v = x4[i];
+        ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt((part[0] + part[1]) / float(p.n) + p.eps);
+    const device float *w = reinterpret_cast<const device float *>(wbuf + p.bias);
+    for (uint i = tid; i < n4; i += 64u) {
+        const uint idx = i * 4u;
+        const float4 wv(w[idx], w[idx + 1], w[idx + 2], w[idx + 3]);
+        y4[i] = half4(x4[i] * (inv * wv));
+    }
 }
 
 // Fast 1-row RMSNorm (n <= 1024, n % 4 == 0, x/y 4-float aligned): 1 TG of 256 threads (32B TG SRAM).
@@ -2204,6 +2860,59 @@ kernel void co_qknorm_rope_half(const device uchar *wbuf [[buffer(0)]], device f
             vec[i + half_d] = half(b);
         }
     }
+}
+
+// Zero-TG-SRAM per-head RMSNorm + precomputed-table RoPE (D=96, 4 simdgroups/TG = 128 threads, Apple7+ safe).
+kernel void co_qknorm_rope96_half(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                                  const device float2 *cos_sin [[buffer(2)]], constant CK &p [[buffer(8)]],
+                                  uint3 group [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint HD = 96u, PER = 3u, HALF = 48u;
+    const uint h_tiles = (2u * p.heads + 3u) / 4u;
+    const uint row = group.x / h_tiles;
+    const uint h_tot = (group.x % h_tiles) * 4u + sg;
+    if (row >= p.rows || h_tot >= 2u * p.heads) return;
+
+    const bool is_k = (h_tot >= p.heads);
+    const uint h = is_k ? (h_tot - p.heads) : h_tot;
+    const uint base_off = is_k ? p.z : p.x;
+    const uint stride = is_k ? p.zs : p.xs;
+    const ulong weight_off = is_k ? p.w : p.bias;
+    device half *vec = reinterpret_cast<device half *>(arena + base_off) + ulong(row) * stride + h * HD;
+    const device float *w = reinterpret_cast<const device float *>(wbuf + weight_off);
+
+    float x[PER];
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < PER; ++i) {
+        x[i] = float(vec[lane + 32u * i]);
+        ss += x[i] * x[i];
+    }
+    const float inv = rsqrt(simd_sum(ss) / float(HD) + p.eps);
+    #pragma unroll
+    for (uint i = 0; i < PER; ++i) x[i] *= inv * w[lane + 32u * i];
+
+    if ((p.flags & CO_NO_ROPE) == 0u) {
+        const float p0 = simd_shuffle_xor(x[0], 16);
+        const float p1 = simd_shuffle_xor(x[1], 16);
+        const float p2 = simd_shuffle_xor(x[2], 16);
+        const device float2 *cs = cos_sin + ulong(p.pos + row) * HALF;
+        const float2 cs0 = cs[lane];
+        const float2 cs1 = cs[lane < 16u ? (lane + 32u) : (lane - 16u)];
+        const float2 cs2 = cs[lane + 16u];
+        if (lane < 16u) {
+            x[0] = x[0] * cs0.x - p1 * cs0.y;
+            x[1] = x[1] * cs1.x - p2 * cs1.y;
+            x[2] = x[2] * cs2.x + p0 * cs2.y;
+        } else {
+            x[0] = x[0] * cs0.x - p2 * cs0.y;
+            x[1] = x[1] * cs1.x + p0 * cs1.y;
+            x[2] = x[2] * cs2.x + p1 * cs2.y;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < PER; ++i) vec[lane + 32u * i] = half(x[i]);
 }
 
 // ---- Bidirectional FlashAttention for Encoder (D=96, 128 threads, 14,464 B <= 16 KB) --
@@ -2626,6 +3335,164 @@ kernel void co_flash_attn_half(device float *arena [[buffer(0)]], constant CK &p
     }
 }
 
+// 2-barrier 8 KiB BK=16 Native-half Bidirectional FlashAttention (Apple7+ safe, 8,192 B TG SRAM).
+kernel void co_flash_attn_half_8k(device float *arena [[buffer(0)]], constant CK &p [[buffer(8)]],
+                                   uint3 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BR = 32u, BK = 16u, HD = 96u, DT = 12u, PER = 4u;
+    const uint row_tiles = (p.rows + BR - 1u) / BR;
+    const uint h = group.x / row_tiles;
+    const uint rtile = group.x % row_tiles;
+    if (h >= p.heads) return;
+    const uint r0 = rtile * BR;
+
+    threadgroup half kv[32u * HD];       // 6,144 B (Ks[16*96] + Vs[16*96])
+    threadgroup float sp[4][8u * BK];    // 2,048 B -> 8,192 B total
+    threadgroup half *Ks = kv;
+    threadgroup half *Vs = kv + BK * HD;
+
+    const device half *q_base = reinterpret_cast<const device half *>(arena + p.x) + ulong(r0 + simd * 8u) * p.xs + h * HD;
+    simdgroup_half8x8 Q[DT];
+    simdgroup_float8x8 O[DT];
+    #pragma unroll
+    for (uint d = 0; d < DT; ++d) {
+        simdgroup_load(Q[d], q_base + d * 8u, p.xs);
+        O[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const float scale_log2 = p.scale * M_LOG2E_F;
+    const uint r = lane / 4u;
+    const uint c0 = (lane % 4u) * PER;
+    const uint mat_row = ((lane & 16u) >> 2u) | ((lane >> 1u) & 3u);
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const device half *k_base = reinterpret_cast<const device half *>(arena + p.z) + h * HD;
+    const device half *v_base = reinterpret_cast<const device half *>(arena + p.v) + h * HD;
+    const uint total_keys = p.rows;
+    const bool vec8_ok = (((p.zs | p.vs) & 7u) == 0u);
+    const bool vec4_ok = (((p.zs | p.vs) & 3u) == 0u);
+
+    const uint kr0 = tid / 12u, kc0 = (tid % 12u) * 8u;
+    const uint idx1_k = tid + 128u;
+    const uint idx1_v = tid - 64u;
+    const uint kr1_k = idx1_k / 12u, kc1_k = (idx1_k % 12u) * 8u;
+    const uint vr1_v = idx1_v / 12u, vc1_v = (idx1_v % 12u) * 8u;
+    const uint vr2 = (tid + 64u) / 12u, vc2 = ((tid + 64u) % 12u) * 8u;
+
+    for (uint k0 = 0; k0 < total_keys; k0 += BK) {
+        const uint k_end = min(BK, total_keys - k0);
+        const bool full_tile = (k_end == BK);
+
+        if (vec8_ok && full_tile) {
+            *(reinterpret_cast<threadgroup uint4 *>(Ks + kr0 * HD + kc0)) =
+                *(reinterpret_cast<const device uint4 *>(k_base + ulong(k0 + kr0) * p.zs + kc0));
+            if (tid < 64u) {
+                *(reinterpret_cast<threadgroup uint4 *>(Ks + kr1_k * HD + kc1_k)) =
+                    *(reinterpret_cast<const device uint4 *>(k_base + ulong(k0 + kr1_k) * p.zs + kc1_k));
+            } else {
+                *(reinterpret_cast<threadgroup uint4 *>(Vs + vr1_v * HD + vc1_v)) =
+                    *(reinterpret_cast<const device uint4 *>(v_base + ulong(k0 + vr1_v) * p.vs + vc1_v));
+            }
+            *(reinterpret_cast<threadgroup uint4 *>(Vs + vr2 * HD + vc2)) =
+                *(reinterpret_cast<const device uint4 *>(v_base + ulong(k0 + vr2) * p.vs + vc2));
+        } else if (vec8_ok) {
+            for (uint i = tid; i < 192u; i += 128u) {
+                const uint row = i / 12u, col = (i % 12u) * 8u;
+                const bool valid = (row < k_end);
+                *(reinterpret_cast<threadgroup uint4 *>(Ks + row * HD + col)) = valid
+                    ? *(reinterpret_cast<const device uint4 *>(k_base + ulong(k0 + row) * p.zs + col))
+                    : uint4(0);
+                *(reinterpret_cast<threadgroup uint4 *>(Vs + row * HD + col)) = valid
+                    ? *(reinterpret_cast<const device uint4 *>(v_base + ulong(k0 + row) * p.vs + col))
+                    : uint4(0);
+            }
+        } else if (vec4_ok) {
+            for (uint i = tid; i < 384u; i += 128u) {
+                const uint row = i / 24u, col = (i % 24u) * 4u;
+                const bool valid = (row < k_end);
+                *(reinterpret_cast<threadgroup half4 *>(Ks + row * HD + col)) = valid
+                    ? *(reinterpret_cast<const device half4 *>(k_base + ulong(k0 + row) * p.zs + col))
+                    : half4(0);
+                *(reinterpret_cast<threadgroup half4 *>(Vs + row * HD + col)) = valid
+                    ? *(reinterpret_cast<const device half4 *>(v_base + ulong(k0 + row) * p.vs + col))
+                    : half4(0);
+            }
+        } else {
+            for (uint i = tid; i < BK * HD; i += 128u) {
+                const uint row = i / HD, col = i % HD;
+                const bool valid = (row < k_end);
+                Ks[row * HD + col] = valid ? k_base[ulong(k0 + row) * p.zs + col] : half(0);
+                Vs[row * HD + col] = valid ? v_base[ulong(k0 + row) * p.vs + col] : half(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint jt = 0; jt < 2u; ++jt) {
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint d = 0; d < DT; ++d) {
+                simdgroup_half8x8 kt;
+                simdgroup_load(kt, Ks + jt * 8u * HD + d * 8u, HD, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc, Q[d], kt, acc);
+            }
+            simdgroup_store(acc, sp[simd] + jt * 8u, BK);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 s4 = *(reinterpret_cast<const threadgroup float4 *>(sp[simd] + r * BK + c0)) * scale_log2;
+        const float4 sv = full_tile ? s4 : select(float4(-1e30f), s4, uint4(c0 + 0u, c0 + 1u, c0 + 2u, c0 + 3u) < k_end);
+        float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 2));
+        const float mn = max(m, mx);
+        const float corr = (l == 0.0f) ? 0.0f : exp2(m - mn);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half *pr = reinterpret_cast<threadgroup half *>(sp[simd]);
+        const float4 pk = full_tile ? exp2(sv - mn) : select(float4(0.0f), exp2(sv - mn), uint4(c0 + 0u, c0 + 1u, c0 + 2u, c0 + 3u) < k_end);
+        *(reinterpret_cast<threadgroup half4 *>(pr + r * BK + c0)) = half4(pk);
+        float sum = pk.x + pk.y + pk.z + pk.w;
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        l = l * corr + sum;
+        m = mn;
+        const float o_corr = simd_shuffle(corr, mat_row * 4u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 P0, P1;
+        simdgroup_load(P0, pr + 0u, BK);
+        simdgroup_load(P1, pr + 8u, BK);
+        #pragma unroll
+        for (uint d = 0; d < DT; ++d) {
+            O[d].thread_elements()[0] *= o_corr;
+            O[d].thread_elements()[1] *= o_corr;
+            simdgroup_half8x8 v0, v1;
+            simdgroup_load(v0, Vs + 0u * HD + d * 8u, HD);
+            simdgroup_load(v1, Vs + 8u * HD + d * 8u, HD);
+            simdgroup_multiply_accumulate(O[d], P0, v0, O[d]);
+            simdgroup_multiply_accumulate(O[d], P1, v1, O[d]);
+        }
+        if (k0 + BK < total_keys) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const float o_inv_l = simd_shuffle(inv_l, mat_row * 4u);
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    const uint global_row = r0 + simd * 8u + mat_row;
+    if (global_row < p.rows) {
+        device half *out = reinterpret_cast<device half *>(arena + p.y) + ulong(global_row) * p.ys + h * HD;
+        #pragma unroll
+        for (uint d = 0; d < DT; ++d) {
+            *(reinterpret_cast<device half2 *>(out + d * 8u + fc)) =
+                half2(float2(O[d].thread_elements()[0], O[d].thread_elements()[1]) * o_inv_l);
+        }
+    }
+}
+
 // ---- Conformer conv module: depthwise kernel=9 (folded BN in wbuf) + SiLU -
 kernel void co_dwconv_silu(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
                            constant CK &p [[buffer(8)]], uint id [[thread_position_in_grid]]) {
@@ -2655,6 +3522,49 @@ kernel void co_dwconv_silu_half(const device uchar *wbuf [[buffer(0)]], device f
         sum += taps[k] * float(hx[ulong(src) * p.xs + col]);
     }
     reinterpret_cast<device half *>(arena + p.y)[ulong(row) * p.ys + col] = half(co_silu(sum));
+}
+
+// Transposed [9][C] TW=4 sliding-window Conformer depthwise conv1d + SiLU (half X -> half Y, 0 B TG SRAM).
+kernel void co_dwconv_silu_half_t(const device uchar *enc_conv_w [[buffer(0)]], const device uchar *wbuf [[buffer(1)]],
+                                  device float *arena [[buffer(2)]], constant CK &p [[buffer(8)]],
+                                  uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int KS = 9, PAD = 4, TW = 4;
+    const uint c_tiles = (p.n + 255u) / 256u;
+    const uint t0 = (group.x / c_tiles) * uint(TW);
+    const uint c = (group.x % c_tiles) * 256u + tid;
+    const int T = int(p.rows);
+    if (c >= p.n || int(t0) >= T) return;
+
+    const device float *w = reinterpret_cast<const device float *>(enc_conv_w + p.w);
+    const float bc = reinterpret_cast<const device float *>(wbuf + p.bias)[c];
+    const device half *hx = reinterpret_cast<const device half *>(arena + p.x);
+    device half *hy = reinterpret_cast<device half *>(arena + p.y);
+
+    float wk[KS];
+    #pragma unroll
+    for (int k = 0; k < KS; ++k) wk[k] = w[ulong(k) * p.n + c];
+
+    float win[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int s = int(t0) - PAD + i;
+        win[i] = (s >= 0 && s < T) ? float(hx[ulong(s) * p.xs + c]) : 0.0f;
+    }
+
+    for (int u = 0; u < TW; ++u) {
+        const int t = int(t0) + u;
+        if (t >= T) break;
+        const int s_in = t + PAD;
+        const float newest = (s_in < T) ? float(hx[ulong(s_in) * p.xs + c]) : 0.0f;
+        const float acc = bc
+            + wk[0] * win[0] + wk[1] * win[1] + wk[2] * win[2] + wk[3] * win[3]
+            + wk[4] * win[4] + wk[5] * win[5] + wk[6] * win[6] + wk[7] * win[7]
+            + wk[8] * newest;
+        hy[ulong(t) * p.ys + c] = half(co_silu(acc));
+        #pragma unroll
+        for (int i = 0; i < 7; ++i) win[i] = win[i + 1];
+        win[7] = newest;
+    }
 }
 
 // ---- Decoder M=1 kernels ---------------------------------------------------

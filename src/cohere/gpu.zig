@@ -74,7 +74,7 @@ pub const tile_rows = 32;
 pub const tile_outputs = 64;
 pub const tile_threads = 128;
 
-pub const TileMode = enum { t16x32, t8x32, t32x32, t32x64, t32x64h, t16x32h, t16x32hx };
+pub const TileMode = enum { t16x32, t8x32, t32x32, t32x64, t32x64h, t16x32h, t16x32hx, t_tg_auto, t_xs_16x32, t_hx_8x32 };
 
 pub fn q8Tiles8x32(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 7) / 8) * (outputs / 32);
@@ -84,12 +84,20 @@ pub fn q8Tiles16x32(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 15) / 16) * (outputs / 32);
 }
 
+pub fn q8Tiles16x64(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 15) / 16) * (outputs / 64);
+}
+
 pub fn q8Tiles32x32(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 31) / 32) * (outputs / 32);
 }
 
 pub fn q8Tiles32x64(rows: u32, outputs: u32) usize {
     return @as(usize, (rows + 31) / 32) * (outputs / 64);
+}
+
+pub fn q8Tiles64x32(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 63) / 64) * (outputs / 32);
 }
 
 fn failure() error{MetalFailure} {
