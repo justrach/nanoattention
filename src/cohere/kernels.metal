@@ -4913,56 +4913,25 @@ inline void co_attend_half_kv_reduce(threadgroup const float *q, const device ha
     float l = init_l;
     float4 o = init_o;
 
-    uint j0 = sg * 4;
-    if (dim == 128u) {
-        for (; j0 + 3 < nkeys; j0 += NSG * 4) {
-            const float4 k0 = float4(*(reinterpret_cast<const device half4 *>(K + ulong(j0 + 0) * 128u + base_d)));
-            const float4 k1 = float4(*(reinterpret_cast<const device half4 *>(K + ulong(j0 + 1) * 128u + base_d)));
-            const float4 k2 = float4(*(reinterpret_cast<const device half4 *>(K + ulong(j0 + 2) * 128u + base_d)));
-            const float4 k3 = float4(*(reinterpret_cast<const device half4 *>(K + ulong(j0 + 3) * 128u + base_d)));
-            const half4 v0 = *(reinterpret_cast<const device half4 *>(V + ulong(j0 + 0) * 128u + base_d));
-            const half4 v1 = *(reinterpret_cast<const device half4 *>(V + ulong(j0 + 1) * 128u + base_d));
-            const half4 v2 = *(reinterpret_cast<const device half4 *>(V + ulong(j0 + 2) * 128u + base_d));
-            const half4 v3 = *(reinterpret_cast<const device half4 *>(V + ulong(j0 + 3) * 128u + base_d));
-            const float ss0 = simd_sum(dot(k0, qv));
-            const float ss1 = simd_sum(dot(k1, qv));
-            const float ss2 = simd_sum(dot(k2, qv));
-            const float ss3 = simd_sum(dot(k3, qv));
-            const float mn = max(m, max(max(ss0, ss1), max(ss2, ss3)));
-            const float corr = (l > 0.0f) ? exp2(m - mn) : 0.0f;
-            const float p0 = exp2(ss0 - mn), p1 = exp2(ss1 - mn), p2 = exp2(ss2 - mn), p3 = exp2(ss3 - mn);
-            o = o * corr + p0 * float4(v0) + p1 * float4(v1) + p2 * float4(v2) + p3 * float4(v3);
-            l = l * corr + p0 + p1 + p2 + p3;
-            m = mn;
-        }
-    }
-    for (; j0 < nkeys; j0 += NSG * 4) {
+    for (uint j0 = sg * 4u; j0 < nkeys; j0 += NSG * 4u) {
         float s[4];
         half4 v[4];
         #pragma unroll
-        for (uint u = 0; u < 4; ++u) {
-            const uint j = j0 + u;
-            if (j < nkeys && valid_d) {
-                const float4 kv = float4(*(reinterpret_cast<const device half4 *>(K + ulong(j) * dim + base_d)));
-                s[u] = dot(kv, qv);
-                v[u] = *(reinterpret_cast<const device half4 *>(V + ulong(j) * dim + base_d));
-            } else {
-                s[u] = 0.0f;
-                v[u] = half4(0);
-            }
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint j = min(j0 + u, nkeys - 1u);
+            const float4 kv = valid_d ? float4(*(reinterpret_cast<const device half4 *>(K + ulong(j) * dim + base_d))) : float4(0.0f);
+            s[u] = dot(kv, qv);
+            v[u] = valid_d ? *(reinterpret_cast<const device half4 *>(V + ulong(j) * dim + base_d)) : half4(0);
         }
-        const float ss0 = simd_sum(s[0]), ss1 = simd_sum(s[1]), ss2 = simd_sum(s[2]), ss3 = simd_sum(s[3]);
-        s[0] = (j0 + 0 < nkeys) ? ss0 : -1e30f;
-        s[1] = (j0 + 1 < nkeys) ? ss1 : -1e30f;
-        s[2] = (j0 + 2 < nkeys) ? ss2 : -1e30f;
-        s[3] = (j0 + 3 < nkeys) ? ss3 : -1e30f;
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) s[u] = (j0 + u < nkeys) ? simd_sum(s[u]) : -1e30f;
         const float mn = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
-        const float corr = (l > 0.0f) ? exp2(m - mn) : 0.0f;
+        const float corr = exp2(m - mn);
         l *= corr;
         o *= corr;
         #pragma unroll
-        for (uint u = 0; u < 4; ++u) {
-            const float pk = (j0 + u < nkeys) ? exp2(s[u] - mn) : 0.0f;
+        for (uint u = 0u; u < 4u; ++u) {
+            const float pk = exp2(s[u] - mn);
             l += pk;
             o += pk * float4(v[u]);
         }
