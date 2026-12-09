@@ -5429,6 +5429,19 @@ kernel void co_dec_lm_head_argmax_fast_q8(const device uchar *wbuf [[buffer(0)]]
 // 6) Half-IO Q/K norm+RoPE & Decoder Self/Cross Attention + Batch Prompt Kernels
 inline void co_norm_rope_head_h(const device half *src, const device float *nw, const device float2 *cs,
                                 uint dim, float eps, uint lane, thread float (&lo)[2], thread float (&hi)[2]) {
+    if (dim == 128u) {
+        const float a0 = float(src[lane + 0u]), b0 = float(src[lane + 64u]);
+        const float a1 = float(src[lane + 32u]), b1 = float(src[lane + 96u]);
+        const float inv = rsqrt(simd_sum(fma(a0, a0, b0 * b0) + fma(a1, a1, b1 * b1)) / 128.0f + eps);
+        const float na0 = (a0 * inv) * nw[lane + 0u], nb0 = (b0 * inv) * nw[lane + 64u];
+        const float na1 = (a1 * inv) * nw[lane + 32u], nb1 = (b1 * inv) * nw[lane + 96u];
+        const float2 c0 = cs[lane], c1 = cs[lane + 32u];
+        lo[0] = na0 * c0.x - nb0 * c0.y;
+        hi[0] = nb0 * c0.x + na0 * c0.y;
+        lo[1] = na1 * c1.x - nb1 * c1.y;
+        hi[1] = nb1 * c1.x + na1 * c1.y;
+        return;
+    }
     const uint half_d = dim / 2u;
     float ss = 0.0f;
     for (uint i = lane; i < half_d; i += 32u) {
