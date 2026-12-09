@@ -41,9 +41,10 @@ const usage =
 ;
 
 const macos_usage =
-    \\  nano transcribe [CHECKPOINT] FILE.wav   transcribe speech with Parakeet
+    \\  nano transcribe [CHECKPOINT] FILE.wav   transcribe speech (Parakeet or Cohere Transcribe 2.0)
     \\  nano convert MODEL.gguf OUT_DIR        convert a Parakeet GGUF checkpoint
     \\  nano parakeet inspect CHECKPOINT       show Parakeet checkpoint details
+    \\  nano cohere COMMAND ...                Cohere Transcribe 2.0 Nano (convert/inspect/transcribe)
     \\  nano flint COMMAND ...                 run Recursive Flint
     \\Transcription uses $NANO_PARAKEET_MODEL or ./checkpoint when CHECKPOINT is omitted.
     \\
@@ -121,7 +122,7 @@ const detokenize_help =
 ;
 
 const Command = enum { run, chat, tokenize, detokenize };
-const SpeechCommand = enum { transcribe, convert, parakeet };
+const SpeechCommand = enum { transcribe, convert, parakeet, cohere };
 
 /// Called by main.zig before its own commands; true when the command was handled here.
 pub fn dispatch(init: std.process.Init, args_in: std.process.Args.Iterator, engine_usage: []const u8) !bool {
@@ -141,13 +142,30 @@ pub fn dispatch(init: std.process.Init, args_in: std.process.Args.Iterator, engi
         }
         if (std.meta.stringToEnum(SpeechCommand, first)) |command| {
             const speech = @import("parakeet_cli");
+            const cohere = @import("cohere_cli");
             var rest: std.ArrayList([]const u8) = .empty;
             const a = init.arena.allocator();
             while (args.next()) |arg| try rest.append(a, arg);
             switch (command) {
-                .transcribe => try speech.transcribe(init, rest.items),
+                .transcribe => {
+                    var pos_count: usize = 0;
+                    var first_pos: []const u8 = "";
+                    for (rest.items) |arg| {
+                        if (!std.mem.startsWith(u8, arg, "-")) {
+                            if (pos_count == 0) first_pos = arg;
+                            pos_count += 1;
+                        }
+                    }
+                    const ckpt = if (pos_count >= 2) first_pos else (init.environ_map.get("NANO_PARAKEET_MODEL") orelse "./checkpoint");
+                    if (cohere.isCohereCheckpoint(init.gpa, ckpt)) {
+                        try cohere.transcribeFromNano(init, rest.items);
+                    } else {
+                        try speech.transcribe(init, rest.items);
+                    }
+                },
                 .convert => try speech.convert(init, rest.items),
                 .parakeet => try speech.compatibility(init, rest.items),
+                .cohere => try cohere.compatibility(init, rest.items),
             }
             return true;
         }

@@ -1,0 +1,241 @@
+//! `cohere`: Cohere Transcribe 2.0 Nano speech-to-text CLI (14 languages + auto LID).
+//!
+//!   cohere transcribe CHECKPOINT FILE.wav [--lang=auto|en|...] [--mode=clean|verbatim] [--no-pnc] [--reference] [--compare] [--repeats=N] [--json]
+//!   cohere inspect CHECKPOINT
+//!   cohere convert HF_DIR OUT_DIR [--group-size=64|32] [--revision=SHA]
+const std = @import("std");
+const builtin = @import("builtin");
+const asr = @import("asr.zig");
+const ios_io = @import("io.zig");
+
+const transcribe_options =
+    \\
+    \\  --lang=CODE      auto (default), ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh
+    \\  --mode=MODE      clean (default) or verbatim
+    \\  --no-pnc         disable automatic punctuation
+    \\  --reference      run on host CPU in float32
+    \\  --compare        compare Metal encoder against host reference (outputs JSON)
+    \\  --batch=N        decoder steps per GPU sync (default 8)
+    \\  --sync-encode    synchronize after encoder to separate encode_s/decode_s
+    \\  --use-8x32       use 8x32 encoder GEMM
+    \\  --use-16x32      use 16x32 encoder GEMM (default)
+    \\  --use-32x32      use 32x32 encoder GEMM
+    \\  --use-32x64      use 32x64 shared-X encoder GEMM
+    \\  --no-gemv-multi  use single-row decoder GEMV
+    \\  --no-split-attn  use single-simdgroup decoder attention
+    \\  --no-fast-dec    disable 256-thread rmsnorm_1d and fused decoder QKV
+    \\  --repeats=N      transcribe N times and report the last run in JSON (N >= 1)
+    \\  --json           one JSON line with text, tokens, frames and timings
+    \\  --help           show this help
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    return dispatch(init, if (args.len == 0) args else args[1..], "cohere");
+}
+
+pub fn compatibility(init: std.process.Init, args: []const []const u8) !void {
+    return dispatch(init, args, "nano cohere");
+}
+
+pub fn transcribeFromNano(init: std.process.Init, args: []const []const u8) !void {
+    return runTranscribe(init, args, "nano transcribe");
+}
+
+pub fn isCohereCheckpoint(gpa: std.mem.Allocator, dir: []const u8) bool {
+    const cfg_path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return false;
+    defer gpa.free(cfg_path);
+    const map = @import("weights").metal.Mapping.open(gpa, cfg_path) catch return false;
+    defer map.deinit();
+    return std.mem.indexOf(u8, map.bytes, "\"cohere_asr_v2\"") != null;
+}
+
+fn dispatch(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
+    const usage = "usage: " ++ program ++ " transcribe CHECKPOINT FILE.wav [options]\n" ++
+        "       " ++ program ++ " inspect CHECKPOINT\n" ++
+        "       " ++ program ++ " convert HF_DIR OUT_DIR [--group-size=64|32]\n";
+    if (args.len == 0) return fail("{s}", .{usage});
+    if (args.len == 1 and isHelp(args[0])) return print(init.io, "{s}{s}", .{ usage, transcribe_options });
+    const command = args[0];
+    const rest = args[1..];
+    if (std.mem.eql(u8, command, "inspect")) return inspect(init, rest, program);
+    if (std.mem.eql(u8, command, "convert")) return runConvert(init, rest, program);
+    if (std.mem.eql(u8, command, "transcribe")) return runTranscribe(init, rest, program);
+    return fail("{s}", .{usage});
+}
+
+fn inspect(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
+    const help = "usage: " ++ program ++ " inspect CHECKPOINT\n";
+    if (args.len == 1 and isHelp(args[0])) return print(init.io, "{s}", .{help});
+    if (args.len != 1) return fail("{s}", .{help});
+    const model = asr.Model.load(init.gpa, args[0]) catch |err|
+        return fail(program ++ ": {s}: {s}\n", .{ args[0], @errorName(err) });
+    defer model.deinit();
+    const c = &model.config;
+    try print(init.io, "cohere_asr_v2: enc {d}x{d} ({d}h/{d}d, ff {d}, k {d}), dec {d}x{d} ({d}q/{d}kv, ff {d}), vocab {d}, q{d}_g{d}, {d} MB\n", .{
+        c.enc_layers, c.enc_hidden, c.enc_heads, c.enc_head_dim, c.enc_ff, c.conv_kernel,
+        c.dec_layers, c.dec_hidden, c.dec_heads, c.dec_kv_heads, c.dec_ff,
+        c.vocab_size, c.bits, c.group_size, model.store.bytes >> 20,
+    });
+}
+
+fn runConvert(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
+    const help = "usage: " ++ program ++ " convert HF_DIR OUT_DIR [--group-size=64|32] [--revision=SHA]\n";
+    for (args) |arg| if (isHelp(arg)) return print(init.io, "{s}", .{help});
+    var paths: [2][]const u8 = undefined;
+    var path_count: usize = 0;
+    var conv_opts: asr.ConvertOptions = .{};
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "--group-size=")) {
+            conv_opts.group_size = std.fmt.parseInt(u32, arg["--group-size=".len..], 10) catch
+                return fail("{s}: invalid --group-size\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--revision=")) {
+            conv_opts.source_revision = arg["--revision=".len..];
+        } else if (std.mem.startsWith(u8, arg, "-") or path_count == paths.len) {
+            return fail("{s}", .{help});
+        } else {
+            paths[path_count] = arg;
+            path_count += 1;
+        }
+    }
+    if (path_count != 2) return fail("{s}", .{help});
+
+    // Try reading HF_DIR/.hf_revision if --revision= not passed
+    var rev_buf: [128]u8 = undefined;
+    if (conv_opts.source_revision.len == 0) {
+        if (std.fs.path.join(init.gpa, &.{ paths[0], ".hf_revision" })) |rev_path| {
+            defer init.gpa.free(rev_path);
+            if (std.Io.Dir.cwd().readFileAlloc(init.io, rev_path, init.gpa, .limited(256))) |rev| {
+                defer init.gpa.free(rev);
+                const trimmed = std.mem.trim(u8, rev, " \r\n\t");
+                if (trimmed.len <= rev_buf.len) {
+                    @memcpy(rev_buf[0..trimmed.len], trimmed);
+                    conv_opts.source_revision = rev_buf[0..trimmed.len];
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    asr.convert(init.gpa, init.io, paths[0], paths[1], conv_opts) catch |err|
+        return fail(program ++ ": {s}: {s}\n", .{ paths[0], @errorName(err) });
+}
+
+fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
+    const help = "usage: " ++ program ++ " transcribe CHECKPOINT FILE.wav [options]\n";
+    for (args) |arg| if (isHelp(arg)) return print(init.io, "{s}{s}", .{ help, transcribe_options });
+
+    const gpa = init.gpa;
+    const io = init.io;
+    var paths: [2][]const u8 = undefined;
+    var path_count: usize = 0;
+    var opts: asr.Options = .{};
+    var json = false;
+    var repeats: usize = 1;
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "--lang=")) {
+            opts.language = asr.Language.fromCode(arg["--lang=".len..]) orelse
+                return fail("{s}: unsupported --lang\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--mode=")) {
+            opts.mode = asr.TranscriptMode.fromStr(arg["--mode=".len..]) orelse
+                return fail("{s}: --mode must be clean or verbatim\n", .{program});
+        } else if (std.mem.eql(u8, arg, "--no-pnc")) {
+            opts.punctuation = false;
+        } else if (std.mem.startsWith(u8, arg, "--repeats=")) {
+            repeats = std.fmt.parseInt(usize, arg["--repeats=".len..], 10) catch
+                return fail("{s}: --repeats requires a positive integer\n", .{program});
+            if (repeats == 0) return fail("{s}: --repeats requires a positive integer\n", .{program});
+            json = true;
+        } else if (std.mem.startsWith(u8, arg, "--batch=")) {
+            opts.decode_batch = std.fmt.parseInt(usize, arg["--batch=".len..], 10) catch
+                return fail("{s}: invalid --batch\n", .{program});
+            if (opts.decode_batch == 0) return fail("{s}: --batch must be >= 1\n", .{program});
+        } else if (std.mem.eql(u8, arg, "--sync-encode")) {
+            opts.sync_encode = true;
+        } else if (std.mem.eql(u8, arg, "--use-8x32")) {
+            opts.tile_mode = .t8x32;
+        } else if (std.mem.eql(u8, arg, "--use-16x32")) {
+            opts.tile_mode = .t16x32;
+        } else if (std.mem.eql(u8, arg, "--use-32x32")) {
+            opts.tile_mode = .t32x32;
+        } else if (std.mem.eql(u8, arg, "--use-32x64")) {
+            opts.tile_mode = .t32x64;
+        } else if (std.mem.eql(u8, arg, "--no-gemv-multi")) {
+            opts.use_gemv_multi = false;
+        } else if (std.mem.eql(u8, arg, "--no-split-attn")) {
+            opts.use_split_attn = false;
+        } else if (std.mem.eql(u8, arg, "--no-fast-dec")) {
+            opts.use_fast_norm_qkv = false;
+        } else if (std.mem.eql(u8, arg, "--reference")) {
+            opts.reference = true;
+        } else if (std.mem.eql(u8, arg, "--compare")) {
+            opts.compare = true;
+            json = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+        } else if (std.mem.startsWith(u8, arg, "-") or path_count == paths.len) {
+            return fail("{s}{s}", .{ help, transcribe_options });
+        } else {
+            paths[path_count] = arg;
+            path_count += 1;
+        }
+    }
+    if (path_count != 2) return fail("{s}{s}", .{ help, transcribe_options });
+    const checkpoint = paths[0];
+    const wav_path = paths[1];
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(1 << 30)) catch |err|
+        return fail(program ++ ": {s}: {s}\n", .{ wav_path, @errorName(err) });
+    defer gpa.free(bytes);
+    const pcm = asr.wav.decode(gpa, bytes) catch |err|
+        return fail(program ++ ": {s}: {s}\n", .{ wav_path, @errorName(err) });
+    defer gpa.free(pcm);
+
+    const t0 = ios_io.now() catch 0;
+    const model = asr.Model.load(gpa, checkpoint) catch |err|
+        return fail(program ++ ": {s}: {s}\n", .{ checkpoint, @errorName(err) });
+    defer model.deinit();
+    const load_s = @max(0, (ios_io.now() catch t0) - t0);
+
+    for (1..repeats) |_| (try model.transcribe(gpa, pcm, opts)).deinit(gpa);
+    const result = try model.transcribe(gpa, pcm, opts);
+    defer result.deinit(gpa);
+    if (!json) return print(io, "{s}\n", .{result.text});
+    const audio_s = @as(f64, @floatFromInt(pcm.len)) / asr.sample_rate;
+    const total = result.mel_s + result.encode_s + result.decode_s;
+    try print(io, "{f}\n", .{std.json.fmt(.{
+        .text = result.text,
+        .tokens = result.tokens,
+        .frames = result.frames,
+        .audio_s = audio_s,
+        .load_s = load_s,
+        .mel_s = result.mel_s,
+        .encode_s = result.encode_s,
+        .decode_s = result.decode_s,
+        .total_s = total,
+        .realtime_factor = if (total > 0) audio_s / total else 0,
+        .reference = opts.reference,
+        .encoder_error = result.encoder_error,
+        .encoder_peak = result.encoder_peak,
+    }, .{})});
+}
+
+fn isHelp(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
+}
+
+fn print(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    var buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &buf);
+    try out.interface.print(fmt, args);
+    try out.interface.flush();
+}
+
+fn fail(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print(fmt, args);
+    std.process.exit(2);
+}
+
+test {
+    _ = asr;
+}

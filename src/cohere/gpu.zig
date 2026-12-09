@@ -1,0 +1,163 @@
+//! Cohere Transcribe 2.0 Nano Metal bridge wrapper over shared `src/metal.m`.
+const std = @import("std");
+const weights = @import("weights");
+const metal = weights.metal;
+
+extern fn fm_open([*:0]const u8) ?*anyopaque;
+extern fn fm_error() [*:0]const u8;
+extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+
+const source = @embedFile("kernels.metal");
+
+/// Mirror of `CK` in `kernels.metal`.
+pub const Params = extern struct {
+    w: u64 = 0,
+    s: u64 = 0,
+    b: u64 = 0,
+    bias: u64 = 0,
+    w2: u64 = 0,
+    s2: u64 = 0,
+    b2: u64 = 0,
+    bias2: u64 = 0,
+    w3: u64 = 0,
+    s3: u64 = 0,
+    b3: u64 = 0,
+    rows: u32 = 0,
+    x: u32 = 0,
+    xs: u32 = 0,
+    y: u32 = 0,
+    ys: u32 = 0,
+    n: u32 = 0,
+    m: u32 = 0,
+    flags: u32 = 0,
+    z: u32 = 0,
+    zs: u32 = 0,
+    v: u32 = 0,
+    vs: u32 = 0,
+    heads: u32 = 0,
+    kv_heads: u32 = 0,
+    dim: u32 = 0,
+    group_size: u32 = 64,
+    pos: u32 = 0,
+    y2: u32 = 0,
+    y3: u32 = 0,
+    m2: u32 = 0,
+    m3: u32 = 0,
+    scale: f32 = 0,
+    eps: f32 = 0,
+    theta: f32 = 10000.0,
+};
+
+comptime {
+    if (@sizeOf(Params) != 184) @compileError("CK / gpu.Params size mismatch");
+}
+
+pub const flag_bias: u32 = 1;
+pub const flag_silu: u32 = 2;
+pub const flag_add: u32 = 4;
+pub const flag_scale: u32 = 8;
+pub const flag_no_rope: u32 = 16;
+pub const flag_indirect_tok: u32 = 32;
+
+pub const tile_rows = 32;
+pub const tile_outputs = 64;
+pub const tile_threads = 128;
+
+pub const TileMode = enum { t16x32, t8x32, t32x32, t32x64 };
+
+pub fn q8Tiles8x32(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 7) / 8) * (outputs / 32);
+}
+
+pub fn q8Tiles16x32(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 15) / 16) * (outputs / 32);
+}
+
+pub fn q8Tiles32x32(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 31) / 32) * (outputs / 32);
+}
+
+pub fn q8Tiles32x64(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 31) / 32) * (outputs / 64);
+}
+
+fn failure() error{MetalFailure} {
+    std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
+    return error.MetalFailure;
+}
+
+pub fn open() !metal.Context {
+    return .{ .handle = fm_open(source) orelse return failure() };
+}
+
+pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: *const Params, threads: usize, group: usize) !void {
+    if (buffers.len > 8 or threads == 0) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    if (fm_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(Params), threads, group) == 0) return failure();
+}
+
+pub const Lin = struct {
+    w: u64,
+    s: u64 = 0,
+    b: u64 = 0,
+    bias: u64 = 0,
+    n: u32,
+    m: u32,
+    group_size: u32 = 0,
+    biased: bool = false,
+};
+
+pub const Binder = struct {
+    store: *const weights.Store,
+
+    pub fn f32s(self: Binder, tensor: []const u8, shape: []const usize) !u64 {
+        const w = try self.store.get(tensor, shape);
+        if (w.tensor.dtype != .f32 or w.tensor.offset % 4 != 0) return error.UnsupportedTensorLayout;
+        return w.tensor.offset;
+    }
+
+    pub fn linearQ8(self: Binder, prefix: []const u8, n: usize, m: usize, biased: bool) !Lin {
+        var buf: [160]u8 = undefined;
+        const w = try self.store.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}), &.{ m, n });
+        defer if (w.quant != null) self.store.allocator.free(w.tensor.shape);
+        const q = w.quant orelse return error.UnsupportedTensorLayout;
+        if (q.bits != 8 or (q.group_size != 32 and q.group_size != 64) or q.scale_dtype != 1 or q.bias_dtype != 1 or
+            w.tensor.dtype != .u8 or q.scale_offset % 2 != 0 or q.bias_offset % 2 != 0) return error.UnsupportedTensorLayout;
+        var l: Lin = .{
+            .w = w.tensor.offset,
+            .s = q.scale_offset,
+            .b = q.bias_offset,
+            .n = @intCast(n),
+            .m = @intCast(m),
+            .group_size = q.group_size,
+            .biased = biased,
+        };
+        if (biased) l.bias = try self.f32s(try std.fmt.bufPrint(&buf, "{s}.bias", .{prefix}), &.{m});
+        return l;
+    }
+
+    pub fn linearF32(self: Binder, prefix: []const u8, n: usize, m: usize, biased: bool) !Lin {
+        var buf: [160]u8 = undefined;
+        const w_off = try self.f32s(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}), &.{ m, n });
+        return .{
+            .w = w_off,
+            .n = @intCast(n),
+            .m = @intCast(m),
+            .biased = biased,
+            .bias = if (biased) try self.f32s(try std.fmt.bufPrint(&buf, "{s}.bias", .{prefix}), &.{m}) else 0,
+        };
+    }
+};
+
+test "cohere Metal kernel library compiles and executes probe" {
+    const ctx = try open();
+    defer ctx.deinit();
+    const arena = try ctx.alloc(64);
+    defer arena.deinit();
+    @memset(arena.floats(), -1);
+    try dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 16, .scale = 0.5 }, 32, 32);
+    try ctx.finish();
+    try std.testing.expectEqual(@as(f32, 3.5), arena.floats()[16 + 7]);
+    try std.testing.expectEqual(@as(f32, -1), arena.floats()[16 + 8]);
+}

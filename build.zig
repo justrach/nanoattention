@@ -21,10 +21,11 @@ fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void 
 fn addSmokeExe(
     b: *std.Build,
     name: []const u8,
+    src_path: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     sdk: ?[]const u8,
-    nano_lib: *std.Build.Step.Compile,
+    lib: *std.Build.Step.Compile,
 ) *std.Build.Step.Compile {
     const smoke_mod = b.createModule(.{
         .target = target,
@@ -35,9 +36,9 @@ fn addSmokeExe(
         b.allocator.dupe([]const u8, &.{ "-std=c99", "-Wall", "-Wextra", "-isysroot", dir }) catch @panic("OOM")
     else
         &.{ "-std=c99", "-Wall", "-Wextra" };
-    smoke_mod.addCSourceFile(.{ .file = b.path("tools/ios_c_api_smoke.c"), .flags = flags });
+    smoke_mod.addCSourceFile(.{ .file = b.path(src_path), .flags = flags });
     smoke_mod.addIncludePath(b.path("include"));
-    smoke_mod.linkLibrary(nano_lib);
+    smoke_mod.linkLibrary(lib);
     if (sdk) |dir| {
         smoke_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "System/Library/Frameworks" }) });
         smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/lib" }) });
@@ -89,6 +90,36 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(nano_lib);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("include/nano.h"), "include/nano.h").step);
 
+    const wav_mod = b.createModule(.{
+        .root_source_file = b.path("src/parakeet/wav.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const cohere_lib_module = b.createModule(.{
+        .root_source_file = b.path("src/cohere/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
+    });
+    const cohere_lib = b.addLibrary(.{ .linkage = .static, .name = "cohere", .root_module = cohere_lib_module });
+    b.installArtifact(cohere_lib);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("include/cohere_asr.h"), "include/cohere_asr.h").step);
+    _ = b.addModule("cohere", .{
+        .root_source_file = b.path("src/cohere/asr.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
+    });
+
     const nano_module = b.createModule(.{
         .root_source_file = b.path("src/mega/main.zig"),
         .target = target,
@@ -102,9 +133,11 @@ pub fn build(b: *std.Build) void {
             const nano_sim = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
             nano_sim.step.dependOn(&proofs.step);
             b.installArtifact(nano_sim);
-            const smoke_sim = addSmokeExe(b, "nano-ios-smoke", target, optimize, sdk, nano_lib);
+            const smoke_sim = addSmokeExe(b, "nano-ios-smoke", "tools/ios_c_api_smoke.c", target, optimize, sdk, nano_lib);
             smoke_sim.step.dependOn(&proofs.step);
             b.installArtifact(smoke_sim);
+            const cohere_smoke_sim = addSmokeExe(b, "cohere-ios-smoke", "tools/cohere_ios_smoke.c", target, optimize, sdk, cohere_lib);
+            b.installArtifact(cohere_smoke_sim);
         }
         return;
     }
@@ -114,10 +147,23 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/parakeet/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
     });
     nano_module.addImport("parakeet_cli", parakeet_cli);
     nano_module.linkFramework("Accelerate", .{});
+    const cohere_cli = b.createModule(.{
+        .root_source_file = b.path("src/cohere/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
+    });
+    nano_module.addImport("cohere_cli", cohere_cli);
 
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -155,9 +201,11 @@ pub fn build(b: *std.Build) void {
     const install_nano = b.addInstallArtifact(nano, .{});
     b.getInstallStep().dependOn(&install_nano.step);
     b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
-    const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib);
+    const smoke_mac = addSmokeExe(b, "nano-c-smoke", "tools/ios_c_api_smoke.c", target, optimize, sdk, nano_lib);
     smoke_mac.step.dependOn(&proofs.step);
     b.step("c-smoke", "Build native macOS C API smoke test").dependOn(&b.addInstallArtifact(smoke_mac, .{}).step);
+    const cohere_smoke_mac = addSmokeExe(b, "cohere-c-smoke", "tools/cohere_ios_smoke.c", target, optimize, sdk, cohere_lib);
+    b.step("cohere-c-smoke", "Build native macOS Cohere ASR C API smoke test").dependOn(&b.addInstallArtifact(cohere_smoke_mac, .{}).step);
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the megakernel tests whose names contain this") orelse &.{};
     const nano_tests = b.addTest(.{ .root_module = nano_module, .filters = test_filters });
     nano_tests.step.dependOn(&proofs.step);
@@ -171,7 +219,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
     });
     parakeet_module.linkFramework("Accelerate", .{});
     // The same engine as a module for other packages: `b.dependency("nanoattention", ...)
@@ -181,7 +232,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
     });
     parakeet_lib.linkFramework("Accelerate", .{});
     // And the language engine: `.module("nano")` is src/mega/api.zig, a
@@ -223,6 +277,25 @@ pub fn build(b: *std.Build) void {
     const parakeet_tests = b.addTest(.{ .root_module = parakeet_module });
     const run_parakeet_tests = b.addRunArtifact(parakeet_tests);
     b.step("test-parakeet", "Run the Parakeet front end, decoder and headless Metal kernel tests").dependOn(&run_parakeet_tests.step);
+
+    // cohere: Cohere Transcribe 2.0 Nano (src/cohere), 14-language FastConformer+Transformer ASR.
+    const cohere_module = b.createModule(.{
+        .root_source_file = b.path("src/cohere/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+        },
+    });
+    const cohere = b.addExecutable(.{ .name = "cohere", .root_module = cohere_module });
+    b.installArtifact(cohere);
+    b.step("cohere", "Build only zig-out/bin/cohere").dependOn(&b.addInstallArtifact(cohere, .{}).step);
+    const cohere_tests = b.addTest(.{ .root_module = cohere_module });
+    const run_cohere_tests = b.addRunArtifact(cohere_tests);
+    b.step("test-cohere", "Run the Cohere Transcribe 2.0 Nano frontend, converter, reference and Metal kernel tests").dependOn(&run_cohere_tests.step);
+
     const tests = b.addTest(.{ .root_module = module });
     tests.step.dependOn(&proofs.step);
     const run_tests = b.addRunArtifact(tests);
@@ -230,6 +303,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_nano_tests.step);
     test_step.dependOn(&run_parakeet_tests.step);
+    test_step.dependOn(&run_cohere_tests.step);
     const parity = b.addSystemCommand(&.{"python3"});
     parity.addFileArg(b.path("tools/verify.py"));
     parity.addArtifactArg(exe);

@@ -112,3 +112,27 @@ The native DFlash 2 speculative drafting engine and Metal kernels in
 `nano`'s implementation is written natively in Zig + Metal (`df_bf16_linear`,
 `df_bf16_linear_tile`, `df_grouped_dyn_conv`, `df_attention`, `df_top16_*`,
 `df_select_path`) using `exec.Capture` and zero-copy target `Engine.rewind()`.
+
+## Cohere Transcribe 2.0 Nano (`cohere`, `nano transcribe`)
+
+The native Cohere Transcribe 2.0 Nano engine and Metal kernels in `src/cohere/`
+(`src/cohere/kernels.metal`, `src/cohere/encoder.zig`, `src/cohere/decoder.zig`,
+`src/cohere/mel.zig`, `src/cohere/tokenizer.zig`, `src/cohere/convert.zig`,
+`src/cohere/reference.zig`, `src/cohere/asr.zig`, `src/cohere/c_api.zig`) implement
+inference and checkpoint conversion for:
+
+- **Cohere Labs** ([`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano),
+  revision `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`; Apache License, Version 2.0 — see
+  `licenses/cohere-APACHE-2.0.txt`) and the corresponding `transformers` modeling and
+  feature-extraction specification (`cohere_asr_v2`, Copyright Cohere Labs / HuggingFace,
+  Apache-2.0): the 14-language FastConformer-RoPE encoder (`24 x 768`, 8 heads, half-split
+  RoPE + QK-norm, SwiGLU Macaron FFNs, GLU depthwise conv module with folded
+  BatchNorm) and 4-layer GQA Transformer decoder (`4 x 1024`, 8Q/4KV, shared encoder bridge
+  + cross-attention, 16,384-token SentencePiece vocabulary, energy-based chunking, and
+  16 kHz Slaney/NeMo log-mel frontend).
+
+All Zig host/frontend/converter logic, C ABI (`include/cohere_asr.h`), and iOS/macOS
+Metal kernels (`co_linear_q8*`, `co_flash_attn`, `co_dec_attn_split`, `co_dec_qkv_q8`,
+`co_rmsnorm_1d`, `co_qknorm_rope`, `co_dwconv_silu`, `co_argmax`) are original native
+implementations written for `nanoattention`, preserving upstream Apache-2.0 licensing and
+attribution.

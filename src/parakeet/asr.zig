@@ -18,7 +18,7 @@ const Decoder = @import("decoder.zig").Decoder;
 const reference = @import("reference.zig");
 const gpu = @import("gpu.zig");
 const Encoder = @import("encoder.zig").Encoder;
-pub const wav = @import("wav.zig");
+pub const wav = @import("wav");
 /// Makes a checkpoint from a published transcribe.cpp Parakeet GGUF.
 pub const convert = @import("convert.zig").convert;
 
@@ -183,5 +183,5 @@ test {
     _ = @import("encoder.zig");
     _ = @import("convert.zig");
     _ = @import("kernel_tests.zig");
-    _ = @import("wav.zig");
+    _ = @import("wav");
 }

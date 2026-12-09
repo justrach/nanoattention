@@ -1,0 +1,443 @@
+//! Cohere Transcribe 2.0 Nano FastConformer encoder on Metal.
+//! Runs subsampling + 24 Conformer blocks + final_norm in one command buffer,
+//! leaving `enc_out` [T, 768] at word offset `0` in the shared `arena`.
+const std = @import("std");
+const weights = @import("weights");
+const metal = weights.metal;
+const Config = @import("config.zig").Config;
+const gpu = @import("gpu.zig");
+const reference = @import("reference.zig");
+
+pub const max_frames = 512; // max 35s chunk emits ~438 frames
+
+const Subsample = struct {
+    conv0_w: u64,
+    conv0_b: u64,
+    dw2_w: u64,
+    dw2_b: u64,
+    pw3: gpu.Lin,
+    dw5_w: u64,
+    dw5_b: u64,
+    pw6: gpu.Lin,
+    out: gpu.Lin,
+};
+
+const Layer = struct {
+    norm_ff1: u64,
+    ff1_gate: gpu.Lin,
+    ff1_up: gpu.Lin,
+    ff1_down: gpu.Lin,
+    norm_attn: u64,
+    q: gpu.Lin,
+    k: gpu.Lin,
+    v: gpu.Lin,
+    q_norm: u64,
+    k_norm: u64,
+    out: gpu.Lin,
+    norm_conv: u64,
+    pw1: gpu.Lin,
+    dw_w: u64,
+    dw_b: u64,
+    pw2: gpu.Lin,
+    norm_ff2: u64,
+    ff2_gate: gpu.Lin,
+    ff2_up: gpu.Lin,
+    ff2_down: gpu.Lin,
+};
+
+pub const Encoder = struct {
+    gpa: std.mem.Allocator,
+    ctx: metal.Context,
+    c: *const Config,
+    wbuf: metal.Buffer,
+    sub: Subsample,
+    layers: []Layer,
+    final_norm: u64,
+    // Configurable dispatch strategy for hill-climbing
+    tile_mode: gpu.TileMode = .t16x32,
+    use_fused_swiglu: bool = true,
+    use_fused_glu: bool = true,
+
+    pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, store: *const weights.Store, c: *const Config) !Encoder {
+        if (store.shards.items.len != 1) return error.UnsupportedCheckpointLayout;
+        if (c.enc_head_dim != 96) return error.UnsupportedEncoder;
+        const d: usize = c.enc_hidden;
+        const ff: usize = c.enc_ff;
+        const D: usize = c.enc_head_dim;
+        const C: usize = c.sub_channels;
+        const K: usize = c.conv_kernel;
+        const b: gpu.Binder = .{ .store = store };
+
+        const e: Encoder = .{
+            .gpa = gpa,
+            .ctx = ctx,
+            .c = c,
+            .wbuf = store.shards.items[0].buffer,
+            .layers = try gpa.alloc(Layer, c.enc_layers),
+            .final_norm = try b.f32s("encoder.final_norm.weight", &.{d}),
+            .sub = .{
+                .conv0_w = try b.f32s("encoder.pre_encode.conv.0.weight", &.{ C, 1, 3, 3 }),
+                .conv0_b = try b.f32s("encoder.pre_encode.conv.0.bias", &.{C}),
+                .dw2_w = try b.f32s("encoder.pre_encode.conv.2.weight", &.{ C, 1, 3, 3 }),
+                .dw2_b = try b.f32s("encoder.pre_encode.conv.2.bias", &.{C}),
+                .pw3 = try b.linearF32("encoder.pre_encode.conv.3", C, C, true),
+                .dw5_w = try b.f32s("encoder.pre_encode.conv.5.weight", &.{ C, 1, 3, 3 }),
+                .dw5_b = try b.f32s("encoder.pre_encode.conv.5.bias", &.{C}),
+                .pw6 = try b.linearF32("encoder.pre_encode.conv.6", C, C, true),
+                .out = try b.linearQ8("encoder.pre_encode.out", C * (c.mels / 8), d, true),
+            },
+        };
+        errdefer gpa.free(e.layers);
+
+        var buf: [160]u8 = undefined;
+        for (e.layers, 0..) |*l, i| {
+            const p = try std.fmt.bufPrint(&buf, "encoder.layers.{d}", .{i});
+            var name_buf: [192]u8 = undefined;
+            l.* = .{
+                .norm_ff1 = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_feed_forward1.weight", .{p}), &.{d}),
+                .ff1_gate = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward1.gate_proj", .{p}), d, ff, true),
+                .ff1_up = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward1.up_proj", .{p}), d, ff, true),
+                .ff1_down = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward1.down_proj", .{p}), ff, d, true),
+                .norm_attn = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_self_att.weight", .{p}), &.{d}),
+                .q = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.linear_q", .{p}), d, d, false),
+                .k = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.linear_k", .{p}), d, d, false),
+                .v = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.linear_v", .{p}), d, d, false),
+                .q_norm = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.q_norm.weight", .{p}), &.{D}),
+                .k_norm = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.k_norm.weight", .{p}), &.{D}),
+                .out = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.self_attn.linear_out", .{p}), d, d, true),
+                .norm_conv = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_conv.weight", .{p}), &.{d}),
+                .pw1 = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.conv.pointwise_conv1", .{p}), d, 2 * d, true),
+                .dw_w = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.conv.depthwise_conv.weight", .{p}), &.{ d, K }),
+                .dw_b = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.conv.depthwise_conv.bias", .{p}), &.{d}),
+                .pw2 = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.conv.pointwise_conv2", .{p}), d, d, true),
+                .norm_ff2 = try b.f32s(try std.fmt.bufPrint(&name_buf, "{s}.norm_feed_forward2.weight", .{p}), &.{d}),
+                .ff2_gate = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward2.gate_proj", .{p}), d, ff, true),
+                .ff2_up = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward2.up_proj", .{p}), d, ff, true),
+                .ff2_down = try b.linearQ8(try std.fmt.bufPrint(&name_buf, "{s}.feed_forward2.down_proj", .{p}), ff, d, true),
+            };
+        }
+        return e;
+    }
+
+    pub fn deinit(e: *Encoder) void {
+        e.gpa.free(e.layers);
+    }
+
+    pub fn requiredWords(c: *const Config, frames: usize) usize {
+        const T = reference.encodedFrames(frames);
+        const Tp = pad(@intCast(T));
+        const t1 = reference.halved(frames);
+        const t2 = reference.halved(t1);
+        const f0: usize = c.mels;
+        const f1 = reference.halved(f0);
+        const f2 = reference.halved(f1);
+        const f3 = reference.halved(f2);
+        const px1 = t1 * f1;
+        const px2 = t2 * f2;
+        const px3 = T * f3;
+        const d: usize = c.enc_hidden;
+        const ff: usize = c.enc_ff;
+        const C: usize = c.sub_channels;
+        return Tp * d + // X (at offset 0!)
+            Tp * d + // Hn
+            Tp * ff + // MID
+            Tp * d + // Q
+            Tp * d + // Kk
+            Tp * d + // Vv
+            Tp * d + // MIX
+            Tp * d + // CO
+            frames * f0 + // MEL
+            px1 * C + // A0
+            @as(usize, pad(@intCast(px2))) * C + // A1
+            @as(usize, pad(@intCast(px2))) * C + // A2
+            @as(usize, pad(@intCast(px3))) * C + // A3
+            @as(usize, pad(@intCast(px3))) * C + // A4
+            Tp * C * f3; // FLAT
+    }
+
+    /// Runs encoder on `arena` leaving `enc_out` [T, 768] at word offset 0.
+    /// Does NOT call `ctx.finish()` unless `sync` is true.
+    pub fn encodeIntoArena(e: *const Encoder, arena: metal.Buffer, mel: []const f32, frames: usize, sync: bool) !usize {
+        const T = reference.encodedFrames(frames);
+        if (frames < 2 or T > max_frames) return error.UtteranceTooLong;
+        const c = e.c;
+        const d: u32 = c.enc_hidden;
+        const ff: u32 = c.enc_ff;
+        const H: u32 = c.enc_heads;
+        const D: u32 = c.enc_head_dim;
+        const C: u32 = c.sub_channels;
+        const rows: u32 = @intCast(T);
+        const Tp = pad(rows);
+        const t0: u32 = @intCast(frames);
+        const f0: u32 = c.mels;
+        const t1: u32 = @intCast(reference.halved(frames));
+        const f1: u32 = @intCast(reference.halved(f0));
+        const t2: u32 = @intCast(reference.halved(t1));
+        const f2: u32 = @intCast(reference.halved(f1));
+        const f3: u32 = @intCast(reference.halved(f2));
+        const px1 = t1 * f1;
+        const px2 = t2 * f2;
+        const px3 = rows * f3;
+
+        var at: usize = 0;
+        const X = take(&at, Tp * d);
+        const Hn = take(&at, Tp * d);
+        const MID = take(&at, Tp * ff);
+        const Q = take(&at, Tp * d);
+        const Kk = take(&at, Tp * d);
+        const Vv = take(&at, Tp * d);
+        const MIX = take(&at, Tp * d);
+        const CO = take(&at, Tp * d);
+        const MEL = take(&at, @as(usize, t0) * f0);
+        const A0 = take(&at, @as(usize, px1) * C);
+        const A1 = take(&at, @as(usize, pad(px2)) * C);
+        const A2 = take(&at, @as(usize, pad(px2)) * C);
+        const A3 = take(&at, @as(usize, pad(px3)) * C);
+        const A4 = take(&at, @as(usize, pad(px3)) * C);
+        const FLAT = take(&at, @as(usize, Tp) * C * f3);
+
+        const mem = arena.floats();
+        @memcpy(mem[MEL..][0 .. frames * f0], mel[0 .. frames * f0]);
+        @memset(mem[A1 + @as(usize, px2) * C ..][0 .. @as(usize, pad(px2) - px2) * C], 0);
+        @memset(mem[A3 + @as(usize, px3) * C ..][0 .. @as(usize, pad(px3) - px3) * C], 0);
+        @memset(mem[FLAT + T * C * f3 ..][0 .. (Tp - T) * C * f3], 0);
+        @memset(mem[MID + T * ff ..][0 .. (Tp - T) * ff], 0);
+        for ([_]usize{ X, Hn, Q, Kk, Vv, MIX, CO }) |array| {
+            @memset(mem[array + T * d ..][0 .. (Tp - T) * d], 0);
+        }
+
+        const s: Schedule = .{ .e = e, .arena = arena, .rows = rows };
+        const u = &e.sub;
+        try s.launch("co_conv0_silu", .{
+            .w = u.conv0_w,
+            .bias = u.conv0_b,
+            .rows = t1,
+            .n = f1,
+            .m = C,
+            .x = @intCast(MEL),
+            .zs = t0,
+            .vs = f0,
+            .y = @intCast(A0),
+        }, @as(usize, px1) * C, 64);
+        try s.launch("co_dwconv2d", .{
+            .w = u.dw2_w,
+            .bias = u.dw2_b,
+            .rows = t2,
+            .n = f2,
+            .m = C,
+            .x = @intCast(A0),
+            .zs = t1,
+            .vs = f1,
+            .y = @intCast(A1),
+        }, @as(usize, px2) * C, 64);
+        try s.linearF32(u.pw3, A1, A2, px2, gpu.flag_silu, 0);
+        try s.launch("co_dwconv2d", .{
+            .w = u.dw5_w,
+            .bias = u.dw5_b,
+            .rows = rows,
+            .n = f3,
+            .m = C,
+            .x = @intCast(A2),
+            .zs = t2,
+            .vs = f2,
+            .y = @intCast(A3),
+        }, @as(usize, px3) * C, 64);
+        try s.linearF32(u.pw6, A3, A4, px3, gpu.flag_silu, 0);
+        try s.launch("co_flatten", .{
+            .rows = rows,
+            .n = f3,
+            .m = C,
+            .x = @intCast(A4),
+            .y = @intCast(FLAT),
+            .ys = C * f3,
+        }, @as(usize, rows) * C * f3, 64);
+        try s.linearQ8(u.out, FLAT, X, rows, 0, 0);
+
+        const attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        const fa_groups: usize = @as(usize, H) * ((T + 31) / 32);
+
+        for (e.layers) |*l| {
+            // FFN 1
+            try s.rmsnorm(l.norm_ff1, X, Hn, d);
+            try s.swiglu(l.ff1_gate, l.ff1_up, Hn, MID, rows);
+            try s.linearQ8(l.ff1_down, MID, X, rows, gpu.flag_add, 0.5);
+
+            // Bidirectional Self-Attention with QK-norm + half-split RoPE
+            try s.rmsnorm(l.norm_attn, X, Hn, d);
+            try s.linearQ8(l.q, Hn, Q, rows, 0, 0);
+            try s.linearQ8(l.k, Hn, Kk, rows, 0, 0);
+            try s.linearQ8(l.v, Hn, Vv, rows, 0, 0);
+            try s.launch("co_qknorm_rope", .{
+                .bias = l.q_norm,
+                .w = l.k_norm,
+                .rows = rows,
+                .x = @intCast(Q),
+                .xs = d,
+                .z = @intCast(Kk),
+                .zs = d,
+                .heads = H,
+                .dim = D,
+                .pos = 0,
+                .eps = c.enc_rms_eps,
+                .theta = c.enc_rope_theta,
+            }, @as(usize, rows) * H * 2 * 32, 32);
+            try gpu.dispatch(e.ctx, "co_flash_attn", &.{arena}, &.{
+                .rows = rows,
+                .x = @intCast(Q),
+                .xs = d,
+                .z = @intCast(Kk),
+                .zs = d,
+                .v = @intCast(Vv),
+                .vs = d,
+                .y = @intCast(MIX),
+                .ys = d,
+                .heads = H,
+                .dim = D,
+                .scale = attn_scale,
+            }, fa_groups * 128, 128);
+            try s.linearQ8(l.out, MIX, X, rows, gpu.flag_add, 1.0);
+
+            // Conformer Conv Module: fused pw1 + GLU -> dwconv9 + silu -> pw2 + residual
+            try s.rmsnorm(l.norm_conv, X, Hn, d);
+            try s.pw1Glu(l.pw1, Hn, CO, rows, d);
+            try s.launch("co_dwconv_silu", .{
+                .w = l.dw_w,
+                .bias = l.dw_b,
+                .rows = rows,
+                .x = @intCast(CO),
+                .xs = d,
+                .y = @intCast(Hn),
+                .ys = d,
+                .n = d,
+                .m = c.conv_kernel,
+            }, @as(usize, rows) * d, 64);
+            try s.linearQ8(l.pw2, Hn, X, rows, gpu.flag_add, 1.0);
+
+            // FFN 2
+            try s.rmsnorm(l.norm_ff2, X, Hn, d);
+            try s.swiglu(l.ff2_gate, l.ff2_up, Hn, MID, rows);
+            try s.linearQ8(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
+        }
+        try s.rmsnorm(e.final_norm, X, X, d);
+        if (sync) try e.ctx.finish();
+        return T;
+    }
+};
+
+fn pad(rows: u32) u32 {
+    return (rows + gpu.tile_rows - 1) / gpu.tile_rows * gpu.tile_rows;
+}
+
+fn take(at: *usize, words: usize) usize {
+    const start = at.*;
+    at.* += words;
+    return start;
+}
+
+const Schedule = struct {
+    e: *const Encoder,
+    arena: metal.Buffer,
+    rows: u32,
+
+    fn launch(s: Schedule, kernel: [:0]const u8, p: gpu.Params, threads: usize, group: usize) !void {
+        try gpu.dispatch(s.e.ctx, kernel, &.{ s.e.wbuf, s.arena }, &p, threads, group);
+    }
+
+    fn rmsnorm(s: Schedule, weight: u64, x: usize, y: usize, d: u32) !void {
+        try s.launch("co_rmsnorm", .{
+            .bias = weight,
+            .rows = s.rows,
+            .x = @intCast(x),
+            .xs = d,
+            .y = @intCast(y),
+            .ys = d,
+            .n = d,
+            .eps = s.e.c.enc_rms_eps,
+        }, @as(usize, s.rows) * 32, 32);
+    }
+
+    fn linearF32(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
+        const tiles = @as(usize, pad(rows) / gpu.tile_rows) * (l.m / gpu.tile_outputs);
+        try s.launch("co_linear_f32", .{
+            .w = l.w,
+            .bias = l.bias,
+            .rows = rows,
+            .x = @intCast(x),
+            .xs = l.n,
+            .y = @intCast(y),
+            .ys = l.m,
+            .n = l.n,
+            .m = l.m,
+            .flags = flags | (if (l.biased) gpu.flag_bias else 0),
+            .scale = scale,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn linearQ8(s: Schedule, l: gpu.Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
+        const mode: gpu.TileMode = if (rows <= 8) .t8x32 else s.e.tile_mode;
+        const kernel: [:0]const u8 = switch (mode) {
+            .t8x32 => "co_linear_q8_8x32",
+            .t16x32 => "co_linear_q8_16x32",
+            .t32x32 => "co_linear_q8",
+            .t32x64 => if (l.m % 64 == 0) "co_linear_q8_32x64" else "co_linear_q8",
+        };
+        const tiles = switch (mode) {
+            .t8x32 => gpu.q8Tiles8x32(rows, l.m),
+            .t16x32 => gpu.q8Tiles16x32(rows, l.m),
+            .t32x32 => gpu.q8Tiles32x32(rows, l.m),
+            .t32x64 => if (l.m % 64 == 0) gpu.q8Tiles32x64(rows, l.m) else gpu.q8Tiles32x32(rows, l.m),
+        };
+        try s.launch(kernel, .{
+            .w = l.w, .s = l.s, .b = l.b, .bias = l.bias, .rows = rows,
+            .x = @intCast(x), .xs = l.n, .y = @intCast(y), .ys = l.m, .n = l.n, .m = l.m,
+            .group_size = l.group_size, .flags = flags | (if (l.biased) gpu.flag_bias else 0), .scale = scale,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn swiglu(s: Schedule, gate: gpu.Lin, up: gpu.Lin, x: usize, y: usize, rows: u32) !void {
+        const use_wide = s.e.tile_mode == .t32x64 and rows > 8 and gate.m % 64 == 0;
+        const use_16 = s.e.tile_mode == .t16x32 and rows > 8;
+        const kernel: [:0]const u8 = if (use_wide)
+            "co_linear_q8_swiglu_32x64"
+        else if (use_16)
+            "co_linear_q8_swiglu_16x32"
+        else
+            "co_linear_q8_swiglu";
+        const tiles = if (use_wide)
+            gpu.q8Tiles32x64(rows, gate.m)
+        else if (use_16)
+            gpu.q8Tiles16x32(rows, gate.m)
+        else
+            gpu.q8Tiles32x32(rows, gate.m);
+        try s.launch(kernel, .{
+            .w = gate.w, .s = gate.s, .b = gate.b, .bias = gate.bias,
+            .w2 = up.w, .s2 = up.s, .b2 = up.b, .bias2 = up.bias,
+            .rows = rows, .x = @intCast(x), .xs = gate.n, .y = @intCast(y), .ys = gate.m,
+            .n = gate.n, .m = gate.m, .group_size = gate.group_size,
+            .flags = if (gate.biased) gpu.flag_bias else 0,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+
+    fn pw1Glu(s: Schedule, pw1: gpu.Lin, x: usize, y: usize, rows: u32, d: u32) !void {
+        const use_wide = s.e.tile_mode == .t32x64 and rows > 8 and d % 64 == 0;
+        const use_16 = s.e.tile_mode == .t16x32 and rows > 8;
+        const kernel: [:0]const u8 = if (use_wide)
+            "co_linear_q8_glu_32x64"
+        else if (use_16)
+            "co_linear_q8_glu_16x32"
+        else
+            "co_linear_q8_glu";
+        const tiles = if (use_wide)
+            gpu.q8Tiles32x64(rows, d)
+        else if (use_16)
+            gpu.q8Tiles16x32(rows, d)
+        else
+            gpu.q8Tiles32x32(rows, d);
+        try s.launch(kernel, .{
+            .w = pw1.w, .s = pw1.s, .b = pw1.b, .bias = pw1.bias,
+            .rows = rows, .x = @intCast(x), .xs = pw1.n, .y = @intCast(y), .ys = d,
+            .n = pw1.n, .m = d, .group_size = pw1.group_size,
+            .flags = if (pw1.biased) gpu.flag_bias else 0,
+        }, tiles * gpu.tile_threads, gpu.tile_threads);
+    }
+};
