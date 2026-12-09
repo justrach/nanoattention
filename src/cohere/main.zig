@@ -15,7 +15,7 @@ const transcribe_options =
     \\  --no-pnc         disable automatic punctuation
     \\  --reference      run on host CPU in float32
     \\  --compare        compare Metal encoder against host reference (outputs JSON)
-    \\  --batch=N        decoder steps per GPU sync (default 8)
+    \\  --batch=N        decoder steps per GPU sync (default 12)
     \\  --sync-encode    synchronize after encoder to separate encode_s/decode_s
     \\  --use-8x32       use 8x32 encoder GEMM
     \\  --use-16x32      use 16x32 encoder GEMM (default)

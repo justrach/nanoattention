@@ -46,7 +46,7 @@ pub const Decoder = struct {
     bridge: gpu.Lin,
     final_norm: u64,
     layers: []Layer,
-    decode_batch: usize = 8,
+    decode_batch: usize = 12,
     use_gemv_multi: bool = true,
     use_split_attn: bool = true,
     use_fast_norm_qkv: bool = true,
@@ -135,14 +135,20 @@ pub const Decoder = struct {
         const kv_w: usize = c.dec_kv_heads * c.dec_head_dim;
         const L: usize = c.dec_layers;
         const enc_out_words = Tp * c.enc_hidden;
-        const cross_half_words = (Tp * dh + 1) / 2;
-        const self_half_words = (max_steps * kv_w + 1) / 2;
+        const cross_half_words = pad4((Tp * dh + 1) / 2);
+        const self_half_words = pad4((max_steps * kv_w + 1) / 2);
         const lm_pairs = ((c.vocab_size + 31) / 32) * 2;
+        const half_q = pad4((max_prompt_batch * dh + 1) / 2);
+        const half_kv = pad4((max_prompt_batch * kv_w + 1) / 2);
+        const half_mid = pad4((max_prompt_batch * c.dec_ff + 1) / 2);
         return enc_out_words +
             Tp * dh * 3 + // enc_proj, tmp_ck, tmp_cv
             L * cross_half_words * 2 + // half cross_K, cross_V
             L * self_half_words * 2 + // half self_K, self_V
-            max_prompt_batch * (dh * 4 + kv_w * 2 + c.dec_ff) + // X, Q, ATT, K, Vb, MID
+            max_prompt_batch * dh + // X (float)
+            half_q * 2 + // Q, ATT (half)
+            half_kv * 2 + // K, Vb (half)
+            half_mid + // MID (half)
             lm_pairs;
     }
 
@@ -167,8 +173,8 @@ pub const Decoder = struct {
         const enc_proj = take(&at, Tp * dh);
         const tmp_ck = take(&at, Tp * dh);
         const tmp_cv = take(&at, Tp * dh);
-        const cross_half_words = (Tp * dh + 1) / 2;
-        const self_half_words = (max_steps * kv_w + 1) / 2;
+        const cross_half_words = pad4((Tp * dh + 1) / 2);
+        const self_half_words = pad4((max_steps * kv_w + 1) / 2);
         var cross_k: [8]usize = undefined;
         var cross_v: [8]usize = undefined;
         var self_k: [8]usize = undefined;
@@ -181,11 +187,11 @@ pub const Decoder = struct {
             self_v[l] = take(&at, self_half_words);
         }
         const X = take(&at, max_prompt_batch * dh);
-        const Q = take(&at, max_prompt_batch * dh);
-        const K = take(&at, max_prompt_batch * kv_w);
-        const Vb = take(&at, max_prompt_batch * kv_w);
-        const ATT = take(&at, max_prompt_batch * dh);
-        const MID = take(&at, max_prompt_batch * ff);
+        const Q = take(&at, pad4((max_prompt_batch * dh + 1) / 2));
+        const K = take(&at, pad4((max_prompt_batch * kv_w + 1) / 2));
+        const Vb = take(&at, pad4((max_prompt_batch * kv_w + 1) / 2));
+        const ATT = take(&at, pad4((max_prompt_batch * dh + 1) / 2));
+        const MID = take(&at, pad4((max_prompt_batch * ff + 1) / 2));
         const num_lm_pairs: u32 = (V + 31) / 32;
         const LOGITS_PARTIALS = take(&at, @as(usize, num_lm_pairs) * 2);
 
@@ -287,17 +293,17 @@ pub const Decoder = struct {
 
     fn initIndirectArgs(d: *const Decoder, dh: u32, kv_w: u32, ff: u32, H: u32, num_lm_pairs: u32) void {
         const args: [*]u32 = @ptrCast(d.ctrl_buf.floats().ptr);
-        const qkv_n = dh + 2 * kv_w;
+        const qkv_sgs = (dh + 1) / 2 + ((kv_w + 1) / 2) * 2;
         const widths = [num_indirect_slots]u32{
-            (qkv_n + 3) / 4, // 0: co_dec_qkv_norm_q8 (2r * 2 sg = 4 rows/TG, 64 thr/TG)
-            H, // 1: co_dec_self_attn_one
-            (dh + 3) / 4, // 2: co_gemv_q8_2r (self.o, 4 rows/TG, 64 thr/TG)
-            (dh + 3) / 4, // 3: co_gemv_q8_norm_2r (cross.q, 4 rows/TG, 64 thr/TG)
-            H, // 4: co_dec_cross_attn
-            (dh + 3) / 4, // 5: co_gemv_q8_2r (cross.o, 4 rows/TG, 64 thr/TG)
-            (ff + 1) / 2, // 6: co_gemv_q8_swiglu_norm_1r (gate_up, 2 rows/TG, 64 thr/TG)
-            (dh + 3) / 4, // 7: co_gemv_q8_2r (down, 4 rows/TG, 64 thr/TG)
-            num_lm_pairs, // 8: co_dec_lm_head_argmax_q8
+            (qkv_sgs + 3) / 4, // 0: co_dec_qkv_norm_h_q8 (4 SG/TG, 2 rows/sg = 8 rows/TG, 128 thr/TG)
+            H, // 1: co_dec_self_attn_one_h
+            (dh + 1) / 2, // 2: co_gemv_q8_h2f_add_2r (self.o, 2 rows/TG, 32 thr/TG)
+            (dh + 7) / 8, // 3: co_gemv_q8_norm_h_2r (cross.q, 4 SG/TG, 8 rows/TG, 128 thr/TG)
+            H, // 4: co_dec_cross_attn_h
+            (dh + 1) / 2, // 5: co_gemv_q8_h2f_add_2r (cross.o, 2 rows/TG, 32 thr/TG)
+            (ff + 3) / 4, // 6: co_gemv_q8_swiglu_norm_h_2r (gate_up, 2 SG/TG, 4 rows/TG, 64 thr/TG)
+            (dh + 1) / 2, // 7: co_gemv_q8_h2f_add_2r (down, 2 rows/TG, 32 thr/TG)
+            num_lm_pairs, // 8: co_dec_lm_head_argmax_fast_q8 (8 SG/TG, 32 rows/TG, 256 thr/TG)
             1, // 9: co_dec_next
         };
         for (widths, 0..) |w, i| {
@@ -353,7 +359,7 @@ pub const Decoder = struct {
         }, @as(usize, nrows) * dh, 64);
 
         for (d.layers, 0..) |*l, li| {
-            try s.launch("co_dec_qkv_norm_batch_q8", .{
+            try s.launch("co_dec_qkv_norm_batch_h_q8", .{
                 .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
                 .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
                 .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
@@ -366,7 +372,7 @@ pub const Decoder = struct {
                 .eps = c.dec_rms_eps,
             }, (@as(usize, dh) + 2 * kv_w) * 32, 128);
 
-            try gpu.dispatch(d.ctx, "co_dec_kv_prep_batch", &.{ d.wbuf, s.arena, d.rope_cs }, &.{
+            try gpu.dispatch(d.ctx, "co_dec_kv_prep_batch_h", &.{ d.wbuf, s.arena, d.rope_cs }, &.{
                 .bias = l.sq_norm,
                 .w = l.sk_norm,
                 .rows = nrows,
@@ -381,7 +387,7 @@ pub const Decoder = struct {
                 .eps = c.dec_rms_eps,
             }, @as(usize, nrows) * (H + Hkv) * 32, 32);
 
-            try gpu.dispatch(d.ctx, "co_dec_self_attn_batch", &.{ d.wbuf, s.arena }, &.{
+            try gpu.dispatch(d.ctx, "co_dec_self_attn_batch_h", &.{ d.wbuf, s.arena }, &.{
                 .rows = nrows,
                 .x = @intCast(Q), .xs = dh,
                 .z = @intCast(self_k[li]), .zs = max_steps,
@@ -392,7 +398,7 @@ pub const Decoder = struct {
                 .scale = attn_scale,
             }, @as(usize, nrows) * H * 128, 128);
 
-            try s.launch("co_gemv_q8_batch", .{
+            try s.launch("co_gemv_q8_batch_h", .{
                 .w = l.so.w, .s = l.so.s, .b = l.so.b,
                 .rows = nrows,
                 .x = @intCast(ATT), .y = @intCast(X),
@@ -401,7 +407,7 @@ pub const Decoder = struct {
                 .flags = gpu.flag_add,
             }, @as(usize, dh) * 32, 128);
 
-            try s.launch("co_gemv_q8_batch", .{
+            try s.launch("co_gemv_q8_batch_h", .{
                 .w = l.cq.w, .s = l.cq.s, .b = l.cq.b,
                 .bias = l.cross_norm,
                 .rows = nrows,
@@ -409,10 +415,10 @@ pub const Decoder = struct {
                 .n = dh, .m = dh,
                 .group_size = l.cq.group_size,
                 .eps = c.dec_rms_eps,
-                .flags = gpu.flag_norm,
+                .flags = gpu.flag_norm | gpu.flag_half_out,
             }, @as(usize, dh) * 32, 128);
 
-            try s.launch("co_dec_cross_attn", .{
+            try s.launch("co_dec_cross_attn_h", .{
                 .bias = l.cq_norm,
                 .rows = enc_rows,
                 .x = @intCast(Q), .xs = dh,
@@ -425,7 +431,7 @@ pub const Decoder = struct {
                 .flags = gpu.flag_bias,
             }, @as(usize, nrows) * H * 512, 512);
 
-            try s.launch("co_gemv_q8_batch", .{
+            try s.launch("co_gemv_q8_batch_h", .{
                 .w = l.co.w, .s = l.co.s, .b = l.co.b,
                 .rows = nrows,
                 .x = @intCast(ATT), .y = @intCast(X),
@@ -434,7 +440,7 @@ pub const Decoder = struct {
                 .flags = gpu.flag_add,
             }, @as(usize, dh) * 32, 128);
 
-            try s.launch("co_gemv_q8_swiglu_norm_batch", .{
+            try s.launch("co_gemv_q8_swiglu_norm_batch_h", .{
                 .w = l.fg.w, .s = l.fg.s, .b = l.fg.b,
                 .w2 = l.fu.w, .s2 = l.fu.s, .b2 = l.fu.b,
                 .bias = l.ffn_norm,
@@ -445,7 +451,7 @@ pub const Decoder = struct {
                 .eps = c.dec_rms_eps,
             }, @as(usize, ff) * 32, 128);
 
-            try s.launch("co_gemv_q8_batch", .{
+            try s.launch("co_gemv_q8_batch_h", .{
                 .w = l.fd.w, .s = l.fd.s, .b = l.fd.b,
                 .rows = nrows,
                 .x = @intCast(MID), .y = @intCast(X),
@@ -456,7 +462,7 @@ pub const Decoder = struct {
         }
 
         if (emit_next) {
-            try s.launch("co_dec_lm_head_argmax_q8", .{
+            try s.launch("co_dec_lm_head_argmax_fast_q8", .{
                 .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
                 .bias = d.final_norm,
                 .x = @intCast(X + @as(usize, nrows - 1) * dh),
@@ -512,7 +518,7 @@ pub const Decoder = struct {
 
         for (d.layers, 0..) |*l, li| {
             if (li == 0) {
-                try gpu.dispatchIndirectWithBarrier(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
+                try gpu.dispatchIndirectWithBarrier(d.ctx, "co_dec_qkv_norm_h_q8", &bufs2, &.{
                     .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
                     .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
                     .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
@@ -522,9 +528,9 @@ pub const Decoder = struct {
                     .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
                     .group_size = l.sq.group_size,
                     .eps = c.dec_rms_eps,
-                }, ib, 0 * 12, 64);
+                }, ib, 0 * 12, 128);
             } else {
-                try gpu.dispatchIndirect(d.ctx, "co_dec_qkv_norm_q8", &bufs2, &.{
+                try gpu.dispatchIndirect(d.ctx, "co_dec_qkv_norm_h_q8", &bufs2, &.{
                     .w = l.sq.w, .s = l.sq.s, .b = l.sq.b,
                     .w2 = l.sk.w, .s2 = l.sk.s, .b2 = l.sk.b,
                     .w3 = l.sv.w, .s3 = l.sv.s, .b3 = l.sv.b,
@@ -534,10 +540,10 @@ pub const Decoder = struct {
                     .n = dh, .m = dh, .m2 = kv_w, .m3 = kv_w,
                     .group_size = l.sq.group_size,
                     .eps = c.dec_rms_eps,
-                }, ib, 0 * 12, 64);
+                }, ib, 0 * 12, 128);
             }
 
-            try gpu.dispatchIndirect(d.ctx, "co_dec_self_attn_one", &.{ d.wbuf, arena, d.rope_cs, d.ctrl_buf }, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_dec_self_attn_one_h", &.{ d.wbuf, arena, d.rope_cs, d.ctrl_buf }, &.{
                 .bias = l.sq_norm,
                 .w = l.sk_norm,
                 .x = @intCast(Q),
@@ -554,24 +560,24 @@ pub const Decoder = struct {
                 .flags = gpu.flag_indirect_tok,
             }, ib, 1 * 12, 256);
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_h2f_add_2r", &bufs2, &.{
                 .w = l.so.w, .s = l.so.s, .b = l.so.b,
                 .x = @intCast(ATT), .y = @intCast(X),
                 .n = dh, .m = dh,
                 .group_size = l.so.group_size,
                 .flags = gpu.flag_add,
-            }, ib, 2 * 12, 64);
+            }, ib, 2 * 12, 32);
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_norm_2r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_norm_h_2r", &bufs2, &.{
                 .w = l.cq.w, .s = l.cq.s, .b = l.cq.b,
                 .bias = l.cross_norm,
                 .x = @intCast(X), .y = @intCast(Q),
                 .n = dh, .m = dh,
                 .group_size = l.cq.group_size,
                 .eps = c.dec_rms_eps,
-            }, ib, 3 * 12, 64);
+            }, ib, 3 * 12, 128);
 
-            try gpu.dispatchIndirect(d.ctx, "co_dec_cross_attn", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_dec_cross_attn_h", &bufs2, &.{
                 .bias = l.cq_norm,
                 .rows = enc_rows,
                 .x = @intCast(Q), .xs = dh,
@@ -584,15 +590,15 @@ pub const Decoder = struct {
                 .flags = gpu.flag_bias,
             }, ib, 4 * 12, 512);
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_h2f_add_2r", &bufs2, &.{
                 .w = l.co.w, .s = l.co.s, .b = l.co.b,
                 .x = @intCast(ATT), .y = @intCast(X),
                 .n = dh, .m = dh,
                 .group_size = l.co.group_size,
                 .flags = gpu.flag_add,
-            }, ib, 5 * 12, 64);
+            }, ib, 5 * 12, 32);
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_swiglu_norm_1r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_swiglu_norm_h_2r", &bufs2, &.{
                 .w = l.fg.w, .s = l.fg.s, .b = l.fg.b,
                 .w2 = l.fu.w, .s2 = l.fu.s, .b2 = l.fu.b,
                 .bias = l.ffn_norm,
@@ -602,16 +608,16 @@ pub const Decoder = struct {
                 .eps = c.dec_rms_eps,
             }, ib, 6 * 12, 64);
 
-            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_2r", &bufs2, &.{
+            try gpu.dispatchIndirect(d.ctx, "co_gemv_q8_h2f_add_2r", &bufs2, &.{
                 .w = l.fd.w, .s = l.fd.s, .b = l.fd.b,
                 .x = @intCast(MID), .y = @intCast(X),
                 .n = ff, .m = dh,
                 .group_size = l.fd.group_size,
                 .flags = gpu.flag_add,
-            }, ib, 7 * 12, 64);
+            }, ib, 7 * 12, 32);
         }
 
-        try gpu.dispatchIndirect(d.ctx, "co_dec_lm_head_argmax_q8", &bufs2, &.{
+        try gpu.dispatchIndirect(d.ctx, "co_dec_lm_head_argmax_fast_q8", &bufs2, &.{
             .w = d.embed.w, .s = d.embed.s, .b = d.embed.b,
             .bias = d.final_norm,
             .x = @intCast(X),
@@ -678,6 +684,10 @@ const DecSchedule = struct {
 
 fn pad32(rows: u32) u32 {
     return (rows + gpu.tile_rows - 1) / gpu.tile_rows * gpu.tile_rows;
+}
+
+fn pad4(words: usize) usize {
+    return (words + 3) & ~@as(usize, 3);
 }
 
 fn take(at: *usize, words: usize) usize {

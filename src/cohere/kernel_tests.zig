@@ -1932,3 +1932,401 @@ test "Stage 4B TG-staged Q8 GEMMs, 8KiB FlashAttn, rmsnorm64, rope96, dwconv_t, 
         };
     }
 }
+
+test "Stage 4C half-IO decoder GEMVs, LM head, self/cross attn, and batch prompt kernels match CPU" {
+    const gpa = testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(443);
+    const random = prng.random();
+    const eps: f32 = 2.44140625e-10;
+    const theta: f32 = 10000.0;
+
+    // 1. M=1 and M=3 half-IO GEMVs (norm_h, qkv_norm_h, swiglu_norm_h, h2f_add, lm_head_argmax_fast, batch_h)
+    {
+        const n = 1024; // exercises both uint4 Q8 fast path and TG-cached LM head
+        const m_q = 64;
+        const m_k = 32;
+        const m_v = 32;
+        const m_ff = 64;
+        const V = 96;
+        const M_b = 3;
+        const group_size = 64;
+        const groups = n / group_size;
+
+        const q_off = 0;
+        const q_sc = q_off + V * n;
+        const q_bi = q_sc + V * groups * 2;
+        const u_off = (q_bi + V * groups * 2 + 15) & ~@as(usize, 15);
+        const u_sc = u_off + m_ff * n;
+        const u_bi = u_sc + m_ff * groups * 2;
+        const nw_off = (u_bi + m_ff * groups * 2 + 15) & ~@as(usize, 15);
+        const wbuf = try ctx.alloc((nw_off + n * 4 + 3) / 4);
+        defer wbuf.deinit();
+        const wb = bytesOf(wbuf);
+        const w_main = try gpa.alloc(f32, V * n);
+        defer gpa.free(w_main);
+        const w_up = try gpa.alloc(f32, m_ff * n);
+        defer gpa.free(w_up);
+        const nw = try gpa.alloc(f32, n);
+        defer gpa.free(nw);
+        fillQ8Matrix(random, wb, q_off, q_sc, q_bi, V, n, group_size, w_main);
+        fillQ8Matrix(random, wb, u_off, u_sc, u_bi, m_ff, n, group_size, w_up);
+        fill(random, nw, 1.1);
+        @memcpy(wbuf.floats()[nw_off / 4 ..][0..n], nw);
+
+        const X = 0;
+        const Y_OUT = X + M_b * n;
+        const YQ = (Y_OUT + M_b * m_q + 3) & ~@as(usize, 3);
+        const YK = (YQ + (M_b * m_q + 1) / 2 + 3) & ~@as(usize, 3);
+        const YV = (YK + (M_b * m_k + 1) / 2 + 3) & ~@as(usize, 3);
+        const YN = (YV + (M_b * m_v + 1) / 2 + 3) & ~@as(usize, 3);
+        const YS = (YN + (M_b * m_q + 1) / 2 + 3) & ~@as(usize, 3);
+        const LP = (YS + (M_b * m_ff + 1) / 2 + 3) & ~@as(usize, 3);
+        const arena = try ctx.alloc(LP + ((V + 7) / 8) * 2 + 4);
+        defer arena.deinit();
+        const mem = arena.floats();
+        @memset(mem, 0);
+        fill(random, mem[X..][0 .. M_b * n], 1.2);
+
+        const xn = try gpa.dupe(f32, mem[X..][0 .. M_b * n]);
+        defer gpa.free(xn);
+        host.rmsNorm(xn, n, nw, eps);
+
+        for ([_][5][:0]const u8{
+            .{ "co_dec_qkv_norm_h_q8", "co_gemv_q8_norm_h_2r", "co_gemv_q8_swiglu_norm_h_2r", "co_gemv_q8_h2f_add_2r", "co_dec_lm_head_argmax_fast_q8" },
+        }) |kset| {
+            const tol: f32 = 1.5e-2;
+            const qkv_sgs = (m_q + 1) / 2 + ((m_k + 1) / 2) + ((m_v + 1) / 2);
+            try gpu.dispatch(ctx, kset[0], &.{ wbuf, arena }, &.{
+                .w = q_off, .s = q_sc, .b = q_bi,
+                .w2 = q_off, .s2 = q_sc, .b2 = q_bi,
+                .w3 = q_off, .s3 = q_sc, .b3 = q_bi,
+                .bias = nw_off, .x = X, .y = YQ, .y2 = YK, .y3 = YV,
+                .n = n, .m = m_q, .m2 = m_k, .m3 = m_v, .group_size = group_size, .eps = eps,
+            }, ((qkv_sgs + 3) / 4) * 128, 128);
+
+            try gpu.dispatch(ctx, kset[1], &.{ wbuf, arena }, &.{
+                .w = q_off, .s = q_sc, .b = q_bi, .bias = nw_off,
+                .x = X, .y = YN, .n = n, .m = m_q, .group_size = group_size, .eps = eps,
+            }, ((m_q + 7) / 8) * 128, 128);
+
+            try gpu.dispatch(ctx, kset[2], &.{ wbuf, arena }, &.{
+                .w = q_off, .s = q_sc, .b = q_bi,
+                .w2 = u_off, .s2 = u_sc, .b2 = u_bi,
+                .bias = nw_off, .x = X, .y = YS, .n = n, .m = m_ff, .group_size = group_size, .eps = eps,
+            }, ((m_ff + 3) / 4) * 64, 64);
+            try ctx.finish();
+
+            const yqh: [*]const f16 = @ptrCast(@alignCast(mem[YQ..].ptr));
+            const ykh: [*]const f16 = @ptrCast(@alignCast(mem[YK..].ptr));
+            const yvh: [*]const f16 = @ptrCast(@alignCast(mem[YV..].ptr));
+            const ynh: [*]const f16 = @ptrCast(@alignCast(mem[YN..].ptr));
+            const ysh: [*]const f16 = @ptrCast(@alignCast(mem[YS..].ptr));
+            for (0..m_q) |r| {
+                const want = host.dot(w_main[r * n ..][0..n], xn[0..n]);
+                try testing.expectApproxEqAbs(want, @as(f32, yqh[r]), tol + 2e-3 * @abs(want));
+                try testing.expectApproxEqAbs(want, @as(f32, ynh[r]), tol + 2e-3 * @abs(want));
+            }
+            for (0..m_k) |r| try testing.expectApproxEqAbs(host.dot(w_main[r * n ..][0..n], xn[0..n]), @as(f32, ykh[r]), tol + 2e-3 * @abs(ykh[r]));
+            for (0..m_v) |r| try testing.expectApproxEqAbs(host.dot(w_main[r * n ..][0..n], xn[0..n]), @as(f32, yvh[r]), tol + 2e-3 * @abs(yvh[r]));
+            for (0..m_ff) |r| {
+                const g = host.dot(w_main[r * n ..][0..n], xn[0..n]);
+                const u = host.dot(w_up[r * n ..][0..n], xn[0..n]);
+                const want_sw = host.silu(g) * u;
+                try testing.expectApproxEqAbs(want_sw, @as(f32, ysh[r]), 4e-2 + 3e-3 * @abs(want_sw));
+            }
+
+            // Test h2f_add reading half X[0..n] (borrow mem[YQ..]) -> Y_OUT with CO_ADD
+            const hx_ptr: [*]f16 = @ptrCast(@alignCast(mem[YQ..].ptr));
+            for (0..n) |i| hx_ptr[i] = @floatCast(xn[i]);
+            for (0..m_q) |r| mem[Y_OUT + r] = 0.25;
+            try gpu.dispatch(ctx, kset[3], &.{ wbuf, arena }, &.{
+                .w = q_off, .s = q_sc, .b = q_bi,
+                .x = YQ, .y = Y_OUT, .n = n, .m = m_q, .group_size = group_size, .flags = gpu.flag_add,
+            }, ((m_q + 1) / 2) * 32, 32);
+
+            // LM head fast argmax
+            var best_v: f32 = -std.math.inf(f32);
+            var best_idx: u32 = 0;
+            for (0..V) |vi| {
+                const d_v = host.dot(w_main[vi * n ..][0..n], xn[0..n]);
+                if (d_v > best_v) {
+                    best_v = d_v;
+                    best_idx = @intCast(vi);
+                }
+            }
+            const num_pairs: u32 = (V + 31) / 32;
+            try gpu.dispatch(ctx, kset[4], &.{ wbuf, arena }, &.{
+                .w = q_off, .s = q_sc, .b = q_bi, .bias = nw_off,
+                .x = X, .y = LP, .n = n, .m = V, .group_size = group_size,
+            }, num_pairs * 256, 256);
+            try ctx.finish();
+
+            for (0..m_q) |r| {
+                const want = 0.25 + host.dot(w_main[r * n ..][0..n], xn[0..n]);
+                try testing.expectApproxEqAbs(want, mem[Y_OUT + r], tol + 2e-3 * @abs(want));
+            }
+            const lp_u32: [*]const u32 = @ptrCast(mem[LP..].ptr);
+            var best_pair_v = mem[LP];
+            var best_pair_i = lp_u32[1];
+            for (1..num_pairs) |pi| {
+                if (mem[LP + pi * 2] > best_pair_v) {
+                    best_pair_v = mem[LP + pi * 2];
+                    best_pair_i = lp_u32[pi * 2 + 1];
+                }
+            }
+            try testing.expectEqual(best_idx, best_pair_i);
+        }
+
+        // Batched M=3 half-IO kernels
+        try gpu.dispatch(ctx, "co_dec_qkv_norm_batch_h_q8", &.{ wbuf, arena }, &.{
+            .w = q_off, .s = q_sc, .b = q_bi,
+            .w2 = q_off, .s2 = q_sc, .b2 = q_bi,
+            .w3 = q_off, .s3 = q_sc, .b3 = q_bi,
+            .bias = nw_off, .rows = M_b, .x = X, .y = YQ, .y2 = YK, .y3 = YV,
+            .n = n, .m = m_q, .m2 = m_k, .m3 = m_v, .group_size = group_size, .eps = eps,
+        }, (m_q + m_k + m_v) * 32, 128);
+        try gpu.dispatch(ctx, "co_gemv_q8_batch_h", &.{ wbuf, arena }, &.{
+            .w = q_off, .s = q_sc, .b = q_bi, .bias = nw_off,
+            .rows = M_b, .x = X, .y = YN, .n = n, .m = m_q, .group_size = group_size, .eps = eps,
+            .flags = gpu.flag_norm | gpu.flag_half_out,
+        }, m_q * 32, 128);
+        try gpu.dispatch(ctx, "co_gemv_q8_swiglu_norm_batch_h", &.{ wbuf, arena }, &.{
+            .w = q_off, .s = q_sc, .b = q_bi,
+            .w2 = u_off, .s2 = u_sc, .b2 = u_bi,
+            .bias = nw_off, .rows = M_b, .x = X, .y = YS, .n = n, .m = m_ff, .group_size = group_size, .eps = eps,
+        }, m_ff * 32, 128);
+        try ctx.finish();
+
+        const yqh: [*]const f16 = @ptrCast(@alignCast(mem[YQ..].ptr));
+        const ynh: [*]const f16 = @ptrCast(@alignCast(mem[YN..].ptr));
+        const ysh: [*]const f16 = @ptrCast(@alignCast(mem[YS..].ptr));
+        for (0..M_b) |row| {
+            const xr = xn[row * n ..][0..n];
+            for (0..m_q) |r| {
+                const want = host.dot(w_main[r * n ..][0..n], xr);
+                try testing.expectApproxEqAbs(want, @as(f32, yqh[row * m_q + r]), 1.5e-2 + 2e-3 * @abs(want));
+                try testing.expectApproxEqAbs(want, @as(f32, ynh[row * m_q + r]), 1.5e-2 + 2e-3 * @abs(want));
+            }
+            for (0..m_ff) |r| {
+                const g = host.dot(w_main[r * n ..][0..n], xr);
+                const u = host.dot(w_up[r * n ..][0..n], xr);
+                const want_sw = host.silu(g) * u;
+                try testing.expectApproxEqAbs(want_sw, @as(f32, ysh[row * m_ff + r]), 2e-2 + 3e-3 * @abs(want_sw));
+            }
+        }
+    }
+
+    // 2. Half-IO self-attn (batch + single step indirect) and cross-attn
+    {
+        const H = 8;
+        const Hkv = 4;
+        const D = 128;
+        const dh = H * D;
+        const kv_w = Hkv * D;
+        const max_steps = 16;
+        const enc_T = 17;
+        const enc_Tp = 32;
+        const M_p = 3;
+
+        const wbuf = try ctx.alloc(D * 4);
+        defer wbuf.deinit();
+        fill(random, wbuf.floats(), 1.1);
+        const qn_at = 0;
+        const kn_at = D * 4;
+        const cqn_at = 2 * D * 4;
+        const ckn_at = 3 * D * 4;
+
+        const rope_cs = try ctx.alloc(max_steps * D);
+        defer rope_cs.deinit();
+        for (0..max_steps) |p_i| for (0..D / 2) |i| {
+            const inv = 1.0 / std.math.pow(f64, @floatCast(theta), @as(f64, @floatFromInt(2 * i)) / @as(f64, D));
+            const a = @as(f64, @floatFromInt(p_i)) * inv;
+            rope_cs.floats()[(p_i * (D / 2) + i) * 2] = @floatCast(@cos(a));
+            rope_cs.floats()[(p_i * (D / 2) + i) * 2 + 1] = @floatCast(@sin(a));
+        };
+
+        const tmp_ck = 0;
+        const tmp_cv = tmp_ck + enc_Tp * dh;
+        const cross_k = tmp_cv + enc_Tp * dh;
+        const cross_v = cross_k + (enc_Tp * dh) / 2;
+        const self_k = cross_v + (enc_Tp * dh) / 2;
+        const self_v = self_k + (max_steps * kv_w) / 2;
+        const Q = (self_v + (max_steps * kv_w) / 2 + 3) & ~@as(usize, 3);
+        const K = (Q + (M_p * dh + 1) / 2 + 3) & ~@as(usize, 3);
+        const Vb = (K + (M_p * kv_w + 1) / 2 + 3) & ~@as(usize, 3);
+        const ATT_S = (Vb + (M_p * kv_w + 1) / 2 + 3) & ~@as(usize, 3);
+        const ATT_C = (ATT_S + (M_p * dh + 1) / 2 + 3) & ~@as(usize, 3);
+        const arena = try ctx.alloc(ATT_C + (M_p * dh + 1) / 2 + 4);
+        defer arena.deinit();
+        const mem = arena.floats();
+        @memset(mem, 0);
+
+        fill(random, mem[tmp_ck..][0 .. enc_T * dh], 1.0);
+        fill(random, mem[tmp_cv..][0 .. enc_T * dh], 1.0);
+        const q_h: [*]f16 = @ptrCast(@alignCast(mem[Q..].ptr));
+        const k_h: [*]f16 = @ptrCast(@alignCast(mem[K..].ptr));
+        const v_h: [*]f16 = @ptrCast(@alignCast(mem[Vb..].ptr));
+        const cpu_q = try gpa.alloc(f32, M_p * dh);
+        defer gpa.free(cpu_q);
+        const cpu_k = try gpa.alloc(f32, M_p * kv_w);
+        defer gpa.free(cpu_k);
+        const cpu_v = try gpa.alloc(f32, M_p * kv_w);
+        defer gpa.free(cpu_v);
+        for (0 .. M_p * dh) |i| {
+            const val: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            q_h[i] = val;
+            cpu_q[i] = @floatCast(val);
+        }
+        for (0 .. M_p * kv_w) |i| {
+            const kv_val: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            k_h[i] = kv_val;
+            cpu_k[i] = @floatCast(kv_val);
+            const vv_val: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            v_h[i] = vv_val;
+            cpu_v[i] = @floatCast(vv_val);
+        }
+
+        const cpu_ck = try gpa.dupe(f32, mem[tmp_ck..][0 .. enc_T * dh]);
+        defer gpa.free(cpu_ck);
+        const cpu_cv = try gpa.dupe(f32, mem[tmp_cv..][0 .. enc_T * dh]);
+        defer gpa.free(cpu_cv);
+        const scale = 1.0 / @sqrt(@as(f32, D));
+
+        try gpu.dispatch(ctx, "co_cross_kv_norm_transpose", &.{ wbuf, arena }, &.{
+            .bias = ckn_at, .rows = enc_T, .x = tmp_ck, .xs = dh, .z = tmp_cv, .zs = dh,
+            .y = cross_k, .v = cross_v, .ys = enc_Tp, .heads = H, .dim = D, .eps = eps,
+        }, enc_T * H * 32, H * 32);
+
+        try gpu.dispatch(ctx, "co_dec_cross_attn_h", &.{ wbuf, arena }, &.{
+            .bias = cqn_at, .rows = enc_T, .x = Q, .xs = dh,
+            .z = cross_k, .zs = enc_Tp, .v = cross_v, .vs = enc_Tp,
+            .y = ATT_C, .ys = dh, .heads = H, .dim = D, .scale = scale, .eps = eps, .flags = gpu.flag_bias,
+        }, M_p * H * 512, 512);
+
+        try gpu.dispatch(ctx, "co_dec_kv_prep_batch_h", &.{ wbuf, arena, rope_cs }, &.{
+            .bias = qn_at, .w = kn_at, .rows = M_p,
+            .x = Q, .xs = dh, .z = K, .zs = kv_w, .v = Vb, .vs = kv_w,
+            .w2 = self_k, .s2 = self_v, .ys = max_steps,
+            .heads = H, .kv_heads = Hkv, .dim = D, .pos = 0, .eps = eps,
+        }, M_p * (H + Hkv) * 32, 32);
+
+        try gpu.dispatch(ctx, "co_dec_self_attn_batch_h", &.{ wbuf, arena }, &.{
+            .rows = M_p, .x = Q, .xs = dh,
+            .z = self_k, .zs = max_steps, .v = self_v, .vs = max_steps,
+            .y = ATT_S, .ys = dh, .heads = H, .kv_heads = Hkv, .dim = D, .pos = 0, .scale = scale,
+        }, M_p * H * 128, 128);
+        try ctx.finish();
+
+        host.rmsNorm(cpu_ck, D, wbuf.floats()[3 * D ..][0..D], eps);
+        const cpu_cq = try gpa.dupe(f32, cpu_q);
+        defer gpa.free(cpu_cq);
+        host.rmsNorm(cpu_cq, D, wbuf.floats()[2 * D ..][0..D], eps);
+        const att_ch: [*]const f16 = @ptrCast(@alignCast(mem[ATT_C..].ptr));
+        var sc_c: [enc_T]f32 = undefined;
+        for (0..M_p) |r| for (0..H) |h| {
+            var top: f32 = -std.math.inf(f32);
+            for (0..enc_T) |s| {
+                sc_c[s] = host.dot(cpu_cq[r * dh + h * D ..][0..D], cpu_ck[s * dh + h * D ..][0..D]) * scale;
+                top = @max(top, sc_c[s]);
+            }
+            var sum_e: f32 = 0;
+            for (&sc_c) |*v| {
+                v.* = @exp(v.* - top);
+                sum_e += v.*;
+            }
+            for (0..D) |di| {
+                var acc: f32 = 0;
+                for (0..enc_T) |s| acc += (sc_c[s] / sum_e) * cpu_cv[s * dh + h * D + di];
+                try testing.expectApproxEqAbs(acc, @as(f32, att_ch[r * dh + h * D + di]), 2e-3);
+            }
+        };
+
+        host.rmsNorm(cpu_q, D, wbuf.floats()[0..D], eps);
+        host.rmsNorm(cpu_k, D, wbuf.floats()[D..][0..D], eps);
+        for (0..M_p) |r| {
+            host.ropeHalfSplit(cpu_q[r * dh ..][0..dh], H, D, r, theta);
+            host.ropeHalfSplit(cpu_k[r * kv_w ..][0..kv_w], Hkv, D, r, theta);
+        }
+        const att_sh: [*]const f16 = @ptrCast(@alignCast(mem[ATT_S..].ptr));
+        var sc_s: [M_p + 1]f32 = undefined;
+        for (0..M_p) |r| for (0..H) |h| {
+            const kvh = h / 2;
+            var top: f32 = -std.math.inf(f32);
+            for (0..r + 1) |s| {
+                sc_s[s] = host.dot(cpu_q[r * dh + h * D ..][0..D], cpu_k[s * kv_w + kvh * D ..][0..D]) * scale;
+                top = @max(top, sc_s[s]);
+            }
+            var sum_e: f32 = 0;
+            for (sc_s[0 .. r + 1]) |*v| {
+                v.* = @exp(v.* - top);
+                sum_e += v.*;
+            }
+            for (0..D) |di| {
+                var acc: f32 = 0;
+                for (0..r + 1) |s| acc += (sc_s[s] / sum_e) * cpu_v[s * kv_w + kvh * D + di];
+                try testing.expectApproxEqAbs(acc, @as(f32, att_sh[r * dh + h * D + di]), 2e-3);
+            }
+        };
+
+        // Single-step co_dec_self_attn_one_h at pos = M_p
+        const q_step = try gpa.alloc(f32, dh);
+        defer gpa.free(q_step);
+        const k_step = try gpa.alloc(f32, kv_w);
+        defer gpa.free(k_step);
+        const v_step = try gpa.alloc(f32, kv_w);
+        defer gpa.free(v_step);
+        for (0..dh) |i| {
+            const hv: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            q_h[i] = hv;
+            q_step[i] = @floatCast(hv);
+        }
+        for (0..kv_w) |i| {
+            const hk: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            k_h[i] = hk;
+            k_step[i] = @floatCast(hk);
+            const hv: f16 = @floatCast((random.float(f32) - 0.5) * 1.5);
+            v_h[i] = hv;
+            v_step[i] = @floatCast(hv);
+        }
+        const ctrl_pos_buf = try ctx.alloc(4);
+        defer ctrl_pos_buf.deinit();
+        @as([*]u32, @ptrCast(ctrl_pos_buf.floats().ptr))[0] = M_p;
+        try gpu.dispatch(ctx, "co_dec_self_attn_one_h", &.{ wbuf, arena, rope_cs, ctrl_pos_buf }, &.{
+            .bias = qn_at, .w = kn_at, .x = Q, .z = K, .v = Vb,
+            .w2 = self_k, .s2 = self_v, .y = ATT_S, .ys = max_steps,
+            .heads = H, .kv_heads = Hkv, .dim = D, .pos = 0, .scale = scale, .eps = eps,
+            .flags = gpu.flag_indirect_tok,
+        }, H * 256, 256);
+        try ctx.finish();
+
+        host.rmsNorm(q_step, D, wbuf.floats()[0..D], eps);
+        host.rmsNorm(k_step, D, wbuf.floats()[D..][0..D], eps);
+        host.ropeHalfSplit(q_step, H, D, M_p, theta);
+        host.ropeHalfSplit(k_step, Hkv, D, M_p, theta);
+        for (0..H) |h| {
+            const kvh = h / 2;
+            var top: f32 = -std.math.inf(f32);
+            for (0..M_p + 1) |s| {
+                const kh = if (s < M_p) cpu_k[s * kv_w + kvh * D ..][0..D] else k_step[kvh * D ..][0..D];
+                sc_s[s] = host.dot(q_step[h * D ..][0..D], kh) * scale;
+                top = @max(top, sc_s[s]);
+            }
+            var sum_e: f32 = 0;
+            for (sc_s[0 .. M_p + 1]) |*v| {
+                v.* = @exp(v.* - top);
+                sum_e += v.*;
+            }
+            for (0..D) |di| {
+                var acc: f32 = 0;
+                for (0..M_p + 1) |s| {
+                    const vh = if (s < M_p) cpu_v[s * kv_w + kvh * D + di] else v_step[kvh * D + di];
+                    acc += (sc_s[s] / sum_e) * vh;
+                }
+                try testing.expectApproxEqAbs(acc, @as(f32, att_sh[h * D + di]), 2e-3);
+            }
+        }
+    }
+}
