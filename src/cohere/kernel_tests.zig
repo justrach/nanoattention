@@ -4093,3 +4093,163 @@ test "Hybrid Metal 3/Metal 4 backend selection matches hardware and overrides" {
     const name = gpu.backendName(ctx);
     try testing.expect(name.len > 0);
 }
+
+test "Cohere 2B (D=160, d=1280) rmsnorm, qknorm_rope160, and flash_attn160 kernels match CPU" {
+    const gpa = testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng: std.Random.DefaultPrng = .init(9442);
+    const random = prng.random();
+    const eps: f32 = 2.44140625e-10;
+    const theta: f32 = 10000.0;
+    const H: usize = 8;
+    const D: usize = 160;
+    const d: usize = H * D; // 1280
+
+    for ([_]usize{ 5, 37 }) |T| {
+        const Tp: usize = ((T + 31) / 32) * 32;
+
+        // 1. co_rmsnorm_half_64 and co_rmsnorm_dual_64 at n = 1280
+        {
+            const wbuf = try ctx.alloc(d);
+            defer wbuf.deinit();
+            fill(random, wbuf.floats(), 1.1);
+            const arena = try ctx.alloc(T * d * 3);
+            defer arena.deinit();
+            fill(random, arena.floats()[0 .. T * d], 1.4);
+            const cpu_x = try gpa.dupe(f32, arena.floats()[0 .. T * d]);
+            defer gpa.free(cpu_x);
+            host.rmsNorm(cpu_x, d, wbuf.floats(), eps);
+
+            const YF = T * d;
+            const YH = YF + T * d;
+            const YH2 = YH + (T * d) / 2;
+            try gpu.dispatch(ctx, "co_rmsnorm_dual_64", &.{ wbuf, arena }, &.{
+                .bias = 0, .rows = @intCast(T), .x = 0, .xs = @intCast(d),
+                .y = @intCast(YF), .y2 = @intCast(YH), .ys = @intCast(d),
+                .n = @intCast(d), .eps = eps,
+            }, T * 64, 64);
+            try gpu.dispatch(ctx, "co_rmsnorm_half_64", &.{ wbuf, arena }, &.{
+                .bias = 0, .rows = @intCast(T), .x = 0, .xs = @intCast(d),
+                .y = @intCast(YH2), .ys = @intCast(d),
+                .n = @intCast(d), .eps = eps,
+            }, T * 64, 64);
+            try ctx.finish();
+
+            const yh: [*]const f16 = @ptrCast(@alignCast(arena.floats()[YH..].ptr));
+            const yh2: [*]const f16 = @ptrCast(@alignCast(arena.floats()[YH2..].ptr));
+            for (0 .. T * d) |i| {
+                try testing.expectApproxEqAbs(cpu_x[i], arena.floats()[YF + i], 2e-4);
+                try testing.expectApproxEqAbs(cpu_x[i], @as(f32, yh[i]), 3e-3);
+                try testing.expectApproxEqAbs(cpu_x[i], @as(f32, yh2[i]), 3e-3);
+            }
+        }
+
+        // 2. co_qknorm_rope160_half + co_flash_attn160_half_8k + co_flash_attn160 (FP32)
+        {
+            const wbuf = try ctx.alloc(2 * D);
+            defer wbuf.deinit();
+            fill(random, wbuf.floats(), 1.1);
+            const qn_off = 0;
+            const kn_off = D * 4;
+
+            const rope_cs = try ctx.alloc(Tp * D);
+            defer rope_cs.deinit();
+            for (0..Tp) |p_i| for (0..D / 2) |i| {
+                const inv = 1.0 / std.math.pow(f64, @floatCast(theta), @as(f64, @floatFromInt(2 * i)) / @as(f64, D));
+                const a = @as(f64, @floatFromInt(p_i)) * inv;
+                rope_cs.floats()[(p_i * (D / 2) + i) * 2] = @floatCast(@cos(a));
+                rope_cs.floats()[(p_i * (D / 2) + i) * 2 + 1] = @floatCast(@sin(a));
+            };
+
+            const Q_F = Tp * d * 2;
+            const K_F = Q_F + Tp * d;
+            const V_F = K_F + Tp * d;
+            const O_F = V_F + Tp * d;
+            const arena = try ctx.alloc(O_F + Tp * d);
+            defer arena.deinit();
+            const mem = arena.floats();
+            @memset(mem, 0);
+            const Q = 0;
+            const Kk = (Tp * d) / 2;
+            const Vv = Kk + (Tp * d) / 2;
+            const O = Vv + (Tp * d) / 2;
+
+            const qh: [*]f16 = @ptrCast(@alignCast(mem[Q..].ptr));
+            const kh: [*]f16 = @ptrCast(@alignCast(mem[Kk..].ptr));
+            const vh: [*]f16 = @ptrCast(@alignCast(mem[Vv..].ptr));
+            const oh: [*]const f16 = @ptrCast(@alignCast(mem[O..].ptr));
+
+            const cpu_q = try gpa.alloc(f32, T * d);
+            defer gpa.free(cpu_q);
+            const cpu_k = try gpa.alloc(f32, T * d);
+            defer gpa.free(cpu_k);
+            const cpu_v = try gpa.alloc(f32, T * d);
+            defer gpa.free(cpu_v);
+            fill(random, cpu_q, 1.2);
+            fill(random, cpu_k, 1.2);
+            fill(random, cpu_v, 1.2);
+            for (0 .. T * d) |i| {
+                qh[i] = @floatCast(cpu_q[i]);
+                kh[i] = @floatCast(cpu_k[i]);
+                vh[i] = @floatCast(cpu_v[i]);
+                cpu_q[i] = @floatCast(qh[i]);
+                cpu_k[i] = @floatCast(kh[i]);
+                cpu_v[i] = @floatCast(vh[i]);
+                mem[V_F + i] = cpu_v[i];
+            }
+
+            const h_tiles = (2 * H + 3) / 4;
+            try gpu.dispatch(ctx, "co_qknorm_rope160_half", &.{ wbuf, arena, rope_cs }, &.{
+                .bias = qn_off, .w = kn_off, .rows = @intCast(T), .x = Q, .xs = @intCast(d),
+                .z = @intCast(Kk), .zs = @intCast(d), .heads = @intCast(H), .dim = @intCast(D), .pos = 0, .eps = eps,
+            }, T * h_tiles * 128, 128);
+
+            const scale = 1.0 / @sqrt(@as(f32, D));
+            try gpu.dispatch(ctx, "co_flash_attn160_half_8k", &.{arena}, &.{
+                .rows = @intCast(T), .x = Q, .xs = @intCast(d), .z = @intCast(Kk), .zs = @intCast(d),
+                .v = @intCast(Vv), .vs = @intCast(d), .y = @intCast(O), .ys = @intCast(d),
+                .heads = @intCast(H), .dim = @intCast(D), .scale = scale,
+            }, H * ((T + 31) / 32) * 128, 128);
+            try ctx.finish();
+
+            host.rmsNorm(cpu_q, D, wbuf.floats()[0..D], eps);
+            host.rmsNorm(cpu_k, D, wbuf.floats()[D..][0..D], eps);
+            for (0..T) |t| {
+                host.ropeHalfSplit(cpu_q[t * d ..][0..d], H, D, t, theta);
+                host.ropeHalfSplit(cpu_k[t * d ..][0..d], H, D, t, theta);
+                @memcpy(mem[Q_F + t * d ..][0..d], cpu_q[t * d ..][0..d]);
+                @memcpy(mem[K_F + t * d ..][0..d], cpu_k[t * d ..][0..d]);
+            }
+
+            try gpu.dispatch(ctx, "co_flash_attn160", &.{arena}, &.{
+                .rows = @intCast(T), .x = @intCast(Q_F), .xs = @intCast(d), .z = @intCast(K_F), .zs = @intCast(d),
+                .v = @intCast(V_F), .vs = @intCast(d), .y = @intCast(O_F), .ys = @intCast(d),
+                .heads = @intCast(H), .dim = @intCast(D), .scale = scale,
+            }, H * ((T + 31) / 32) * 128, 128);
+            try ctx.finish();
+
+            for (0 .. T * d) |i| {
+                try testing.expectApproxEqAbs(cpu_q[i], @as(f32, qh[i]), 3e-3);
+                try testing.expectApproxEqAbs(cpu_k[i], @as(f32, kh[i]), 3e-3);
+            }
+            const scores = try gpa.alloc(f32, T);
+            defer gpa.free(scores);
+            for (0..H) |h| for (0..T) |i| {
+                var top: f32 = -std.math.inf(f32);
+                for (0..T) |j| {
+                    scores[j] = host.dot(cpu_q[i * d + h * D ..][0..D], cpu_k[j * d + h * D ..][0..D]) * scale;
+                    top = @max(top, scores[j]);
+                }
+                var sum_e: f32 = 0;
+                for (scores) |*s| { s.* = @exp(s.* - top); sum_e += s.*; }
+                for (0..D) |e| {
+                    var acc: f32 = 0;
+                    for (0..T) |j| acc += (scores[j] / sum_e) * cpu_v[j * d + h * D + e];
+                    try testing.expectApproxEqAbs(acc, @as(f32, oh[i * d + h * D + e]), 4e-3);
+                    try testing.expectApproxEqAbs(acc, mem[O_F + i * d + h * D + e], 4e-3);
+                }
+            };
+        }
+    }
+}

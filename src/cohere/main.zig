@@ -85,7 +85,7 @@ fn inspect(init: std.process.Init, args: []const []const u8, comptime program: [
 }
 
 fn runConvert(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
-    const help = "usage: " ++ program ++ " convert HF_DIR OUT_DIR [--group-size=64|32] [--revision=SHA]\n";
+    const help = "usage: " ++ program ++ " convert HF_DIR OUT_DIR [--group-size=64|32] [--revision=SHA] [--source=URL]\n";
     for (args) |arg| if (isHelp(arg)) return print(init.io, "{s}", .{help});
     var paths: [2][]const u8 = undefined;
     var path_count: usize = 0;
@@ -96,6 +96,8 @@ fn runConvert(init: std.process.Init, args: []const []const u8, comptime program
                 return fail("{s}: invalid --group-size\n", .{program});
         } else if (std.mem.startsWith(u8, arg, "--revision=")) {
             conv_opts.source_revision = arg["--revision=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--source=")) {
+            conv_opts.source_url = arg["--source=".len..];
         } else if (std.mem.startsWith(u8, arg, "-") or path_count == paths.len) {
             return fail("{s}", .{help});
         } else {

@@ -1,7 +1,7 @@
-//! Pure-Zig converter for `CohereLabs/cohere-transcribe-2.0-nano` HuggingFace
-//! checkpoints -> affine Q8_0 (`model.safetensors` + `config.json`), folding
-//! Conformer depthwise batch norms, dropping unused `aux_ctc` / `preprocessor`
-//! tensors, and embedding the 16,384-token SentencePiece vocabulary.
+//! Pure-Zig converter for `CohereLabs/cohere-transcribe-2.0` / `2.0-nano`
+//! HuggingFace checkpoints -> affine Q8_0 (`model.safetensors` + `config.json`),
+//! folding Conformer depthwise batch norms, dropping unused `aux_ctc` /
+//! `preprocessor` tensors, and embedding the 16,384-token SentencePiece vocab.
 const std = @import("std");
 const weights = @import("weights");
 const metal = weights.metal;
@@ -10,6 +10,7 @@ const st = weights.st;
 pub const ConvertOptions = struct {
     group_size: u32 = 64,
     source_revision: []const u8 = "",
+    source_url: ?[]const u8 = null,
 };
 
 const EntryKind = enum { f32_copy, f32_owned, q8_codes, q8_scales, q8_biases };
@@ -80,6 +81,15 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
     const hf_cfg_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hf_cfg_path, a, .limited(4 << 20));
     const hf_cfg_root = try std.json.parseFromSliceLeaky(std.json.Value, a, hf_cfg_bytes, .{ .allocate = .alloc_always });
     if (hf_cfg_root != .object) return error.InvalidConfig;
+    const enc_cfg = (hf_cfg_root.object.get("encoder_config") orelse return error.InvalidConfig);
+    if (enc_cfg != .object) return error.InvalidConfig;
+    const enc_hidden: usize = @intCast((enc_cfg.object.get("hidden_size") orelse return error.InvalidConfig).integer);
+    const enc_layers: usize = @intCast((enc_cfg.object.get("num_hidden_layers") orelse return error.InvalidConfig).integer);
+    const conv_kernel: usize = @intCast((enc_cfg.object.get("conv_kernel_size") orelse return error.InvalidConfig).integer);
+    const source_url = opts.source_url orelse if (enc_hidden >= 1024 or enc_layers >= 32)
+        "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+    else
+        "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano";
 
     const tok_path = try std.fs.path.join(a, &.{ hf_dir, "tokenizer.json" });
     const tok_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tok_path, a, .limited(32 << 20));
@@ -114,35 +124,41 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
         // Fold batch_norm into encoder layer depthwise conv
         if (std.mem.startsWith(u8, name, "encoder.layers.") and std.mem.endsWith(u8, name, ".conv.depthwise_conv.weight")) {
             const prefix = name[0 .. name.len - ".depthwise_conv.weight".len];
-            const dw_w = try toF32Slice(a, src_bytes, info.dtype, 768 * 9);
-            const dw_b = try loadTensorF32(a, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.depthwise_conv.bias", .{prefix}), 768);
-            const bn_w = try loadTensorF32(a, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.weight", .{prefix}), 768);
-            const bn_b = try loadTensorF32(a, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.bias", .{prefix}), 768);
-            const bn_m = try loadTensorF32(a, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.running_mean", .{prefix}), 768);
-            const bn_v = try loadTensorF32(a, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.running_var", .{prefix}), 768);
+            const dw_w = try toF32Slice(gpa, src_bytes, info.dtype, enc_hidden * conv_kernel);
+            defer gpa.free(dw_w);
+            const dw_b = try loadTensorF32(gpa, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.depthwise_conv.bias", .{prefix}), enc_hidden);
+            defer gpa.free(dw_b);
+            const bn_w = try loadTensorF32(gpa, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.weight", .{prefix}), enc_hidden);
+            defer gpa.free(bn_w);
+            const bn_b = try loadTensorF32(gpa, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.bias", .{prefix}), enc_hidden);
+            defer gpa.free(bn_b);
+            const bn_m = try loadTensorF32(gpa, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.running_mean", .{prefix}), enc_hidden);
+            defer gpa.free(bn_m);
+            const bn_v = try loadTensorF32(gpa, mapping.bytes, &header, try std.fmt.allocPrint(a, "{s}.batch_norm.running_var", .{prefix}), enc_hidden);
+            defer gpa.free(bn_v);
 
-            const wf = try a.alloc(f32, 768 * 9);
-            const bf = try a.alloc(f32, 768);
-            for (0..768) |ch| {
+            const wf = try a.alloc(f32, enc_hidden * conv_kernel);
+            const bf = try a.alloc(f32, enc_hidden);
+            for (0..enc_hidden) |ch| {
                 const s: f64 = @as(f64, bn_w[ch]) / @sqrt(@as(f64, bn_v[ch]) + 1e-5);
                 bf[ch] = @floatCast((@as(f64, dw_b[ch]) - @as(f64, bn_m[ch])) * s + @as(f64, bn_b[ch]));
-                for (0..9) |k| wf[ch * 9 + k] = @floatCast(@as(f64, dw_w[ch * 9 + k]) * s);
+                for (0..conv_kernel) |k| wf[ch * conv_kernel + k] = @floatCast(@as(f64, dw_w[ch * conv_kernel + k]) * s);
             }
             try entries.append(a, .{
                 .name = name,
                 .kind = .f32_owned,
-                .shape = .{ 768, 9, 1, 1 },
+                .shape = .{ enc_hidden, conv_kernel, 1, 1 },
                 .rank = 2,
                 .f32_owned = wf,
-                .byte_len = 768 * 9 * 4,
+                .byte_len = enc_hidden * conv_kernel * 4,
             });
             try entries.append(a, .{
                 .name = try std.fmt.allocPrint(a, "{s}.depthwise_conv.bias", .{prefix}),
                 .kind = .f32_owned,
-                .shape = .{ 768, 1, 1, 1 },
+                .shape = .{ enc_hidden, 1, 1, 1 },
                 .rank = 1,
                 .f32_owned = bf,
-                .byte_len = 768 * 4,
+                .byte_len = enc_hidden * 4,
             });
             continue;
         }
@@ -170,7 +186,8 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
             const rows: usize = @intCast(shape[0]);
             const cols: usize = @intCast(shape[1]);
             const count = rows * cols;
-            const floats = try toF32Slice(a, src_bytes, info.dtype, count);
+            const floats = try toF32Slice(gpa, src_bytes, info.dtype, count);
+            defer gpa.free(floats);
             const groups_total = count / grp;
             const qd = try a.create(QuantData);
             qd.* = .{
@@ -248,8 +265,8 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
         cursor += e.byte_len;
     }
     try hw.print(
-        "\"__metadata__\":{{\"format\":\"pt\",\"source\":\"https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano\",\"revision\":{f},\"converter\":\"nanoattention src/cohere/convert.zig\"}}}}",
-        .{std.json.fmt(opts.source_revision, .{})},
+        "\"__metadata__\":{{\"format\":\"pt\",\"source\":{f},\"revision\":{f},\"converter\":\"nanoattention src/cohere/convert.zig\"}}}}",
+        .{ std.json.fmt(source_url, .{}), std.json.fmt(opts.source_revision, .{}) },
     );
     while ((8 + hdr_buf.written().len) % 64 != 0) try hw.writeByte(' ');
 
@@ -275,7 +292,7 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
     }
     try std.Io.Dir.renameAbsolute(st_part, st_final, io);
 
-    const cfg_out = try buildConfigJson(a, hf_cfg_root.object, vocab, opts);
+    const cfg_out = try buildConfigJson(a, hf_cfg_root.object, vocab, opts, source_url);
     const cfg_final = try std.fs.path.join(a, &.{ out_dir, "config.json" });
     const cfg_part = try std.fmt.allocPrint(a, "{s}.part", .{cfg_final});
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_part, .data = cfg_out });
@@ -372,7 +389,7 @@ fn parseVocab(a: std.mem.Allocator, tok_bytes: []const u8) ![][]const u8 {
     }
 }
 
-fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []const []const u8, opts: ConvertOptions) ![]u8 {
+fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []const []const u8, opts: ConvertOptions, source_url: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     const enc = hf_obj.get("encoder_config") orelse return error.InvalidConfig;
@@ -381,7 +398,7 @@ fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []co
     try w.print(
         \\{{
         \\  "model_type": "cohere_asr_v2",
-        \\  "source": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+        \\  "source": {f},
         \\  "source_revision": {f},
         \\  "license": "Apache-2.0",
         \\  "quantization": {{ "bits": 8, "group_size": {d} }},
@@ -410,6 +427,7 @@ fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []co
         \\}}
         \\
     , .{
+        std.json.fmt(source_url, .{}),
         std.json.fmt(opts.source_revision, .{}),
         opts.group_size,
         vocab.len,

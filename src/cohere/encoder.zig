@@ -77,7 +77,7 @@ pub const Encoder = struct {
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, store: *const weights.Store, c: *const Config) !Encoder {
         if (store.shards.items.len != 1) return error.UnsupportedCheckpointLayout;
-        if (c.enc_head_dim != 96) return error.UnsupportedEncoder;
+        if (c.enc_head_dim != 96 and c.enc_head_dim != 160) return error.UnsupportedEncoder;
         const d: usize = c.enc_hidden;
         const ff: usize = c.enc_ff;
         const D: usize = c.enc_head_dim;
@@ -185,27 +185,32 @@ pub const Encoder = struct {
                 l.fp16_ff2_gu = takeByteAligned(&fp16_off, @as(u64, 2) * ff * d * 2);
                 l.fp16_ff2_down = takeByteAligned(&fp16_off, @as(u64, d) * ff * 2);
             }
-            const fb = try ctx.allocPrivate(@as(usize, @intCast(fp16_off)) / 4);
-            errdefer fb.deinit();
-            for (e.layers) |*l| {
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_gate, l.fp16_ff1_gu);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_up, l.fp16_ff1_gu + @as(u64, ff) * d * 2);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_down, l.fp16_ff1_down);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.q, l.fp16_qkv);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.k, l.fp16_qkv + @as(u64, d) * d * 2);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.v, l.fp16_qkv + @as(u64, 2) * d * d * 2);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.out, l.fp16_out);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.pw1, l.fp16_pw1);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.pw2, l.fp16_pw2);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_gate, l.fp16_ff2_gu);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_up, l.fp16_ff2_gu + @as(u64, ff) * d * 2);
-                try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_down, l.fp16_ff2_down);
-            }
-            e.fp16_buf = fb;
-            if (gpu.canAsync(ctx)) {
-                try gpu.commitAsync(ctx);
-            } else {
-                try ctx.finish();
+            const mpp_raw = if (std.c.getenv("NANO_COHERE_MPP")) |r| std.mem.span(r) else "";
+            const force_mpp = std.mem.eql(u8, mpp_raw, "1");
+            const need_bytes = fp16_off * 2 + @as(u64, store.bytes) + (@as(u64, 1) << 30);
+            if (force_mpp or ctx.recommendedWorkingSetSize() >= need_bytes) {
+                const fb = try ctx.allocPrivate(@as(usize, @intCast(fp16_off)) / 4);
+                errdefer fb.deinit();
+                for (e.layers) |*l| {
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_gate, l.fp16_ff1_gu);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_up, l.fp16_ff1_gu + @as(u64, ff) * d * 2);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff1_down, l.fp16_ff1_down);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.q, l.fp16_qkv);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.k, l.fp16_qkv + @as(u64, d) * d * 2);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.v, l.fp16_qkv + @as(u64, 2) * d * d * 2);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.out, l.fp16_out);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.pw1, l.fp16_pw1);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.pw2, l.fp16_pw2);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_gate, l.fp16_ff2_gu);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_up, l.fp16_ff2_gu + @as(u64, ff) * d * 2);
+                    try unpackQ8ToFp16(ctx, wbuf, fb, l.ff2_down, l.fp16_ff2_down);
+                }
+                e.fp16_buf = fb;
+                if (gpu.canAsync(ctx)) {
+                    try gpu.commitAsync(ctx);
+                } else {
+                    try ctx.finish();
+                }
             }
         }
         return e;
@@ -565,6 +570,9 @@ pub const Encoder = struct {
         const h_tiles = (2 * H + 3) / 4;
         const dw_ctiles = (d + 255) / 256;
         const mpp_cfg = pickMppConfig(rows, gpu.isApple10(e.ctx));
+        const qknorm_k: [:0]const u8 = if (D == 160) "co_qknorm_rope160_half" else "co_qknorm_rope96_half";
+        const fa_half_k: [:0]const u8 = if (D == 160) "co_flash_attn160_half_8k" else "co_flash_attn_half_8k";
+        const fa_f32_k: [:0]const u8 = if (D == 160) "co_flash_attn160" else "co_flash_attn";
 
         for (e.layers) |*l| {
             if (use_mpp) {
@@ -575,7 +583,7 @@ pub const Encoder = struct {
 
                 try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
                 try s.mppQkv(fp16_b, l.fp16_qkv, Hn, Q, Kk, Vv, rows, d, mpp_cfg);
-                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
+                try gpu.dispatch(e.ctx, qknorm_k, &.{ e.wbuf, arena, e.rope_cs }, &.{
                     .bias = l.q_norm,
                     .w = l.k_norm,
                     .rows = rows,
@@ -588,7 +596,7 @@ pub const Encoder = struct {
                     .pos = 0,
                     .eps = c.enc_rms_eps,
                 }, @as(usize, rows) * h_tiles * 128, 128);
-                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
+                try gpu.dispatch(e.ctx, fa_half_k, &.{arena}, &.{
                     .rows = rows,
                     .x = @intCast(Q),
                     .xs = d,
@@ -645,7 +653,7 @@ pub const Encoder = struct {
 
                 try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
                 try s.qkvTgHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
-                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
+                try gpu.dispatch(e.ctx, qknorm_k, &.{ e.wbuf, arena, e.rope_cs }, &.{
                     .bias = l.q_norm,
                     .w = l.k_norm,
                     .rows = rows,
@@ -658,7 +666,7 @@ pub const Encoder = struct {
                     .pos = 0,
                     .eps = c.enc_rms_eps,
                 }, @as(usize, rows) * h_tiles * 128, 128);
-                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
+                try gpu.dispatch(e.ctx, fa_half_k, &.{arena}, &.{
                     .rows = rows,
                     .x = @intCast(Q),
                     .xs = d,
@@ -715,7 +723,7 @@ pub const Encoder = struct {
 
                 try s.rmsnormHalf64(l.norm_attn, X, Hn, d);
                 try s.qkvHx(l.q, l.k, l.v, Hn, Q, Kk, Vv, rows);
-                try gpu.dispatch(e.ctx, "co_qknorm_rope96_half", &.{ e.wbuf, arena, e.rope_cs }, &.{
+                try gpu.dispatch(e.ctx, qknorm_k, &.{ e.wbuf, arena, e.rope_cs }, &.{
                     .bias = l.q_norm,
                     .w = l.k_norm,
                     .rows = rows,
@@ -728,7 +736,7 @@ pub const Encoder = struct {
                     .pos = 0,
                     .eps = c.enc_rms_eps,
                 }, @as(usize, rows) * h_tiles * 128, 128);
-                try gpu.dispatch(e.ctx, "co_flash_attn_half_8k", &.{arena}, &.{
+                try gpu.dispatch(e.ctx, fa_half_k, &.{arena}, &.{
                     .rows = rows,
                     .x = @intCast(Q),
                     .xs = d,
@@ -802,7 +810,7 @@ pub const Encoder = struct {
                 .eps = c.enc_rms_eps,
                 .theta = c.enc_rope_theta,
             }, @as(usize, rows) * H * 2 * 32, 32);
-            try gpu.dispatch(e.ctx, "co_flash_attn", &.{arena}, &.{
+            try gpu.dispatch(e.ctx, fa_f32_k, &.{arena}, &.{
                 .rows = rows,
                 .x = @intCast(Q),
                 .xs = d,

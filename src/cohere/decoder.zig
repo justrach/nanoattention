@@ -98,6 +98,7 @@ pub const Decoder = struct {
     tile_mode: gpu.TileMode = .t16x32hx,
     split_fuse_mode: SplitFuseMode = .cross,
     use_qbuf: bool = true,
+    use_q5_dec: bool = true,
     use_folded_ckv: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, store: *const weights.Store, c: *const Config) !Decoder {
@@ -129,6 +130,13 @@ pub const Decoder = struct {
         const ctrl_buf = try ctx.alloc(ctrl_tokens_off + c.max_length);
         errdefer ctrl_buf.deinit();
 
+        const q5_override: ?bool = if (std.c.getenv("NANO_COHERE_Q5")) |raw| blk: {
+            const val = std.mem.span(raw);
+            if (std.mem.eql(u8, val, "0")) break :blk false;
+            if (std.mem.eql(u8, val, "1")) break :blk true;
+            break :blk null;
+        } else null;
+
         var d: Decoder = .{
             .gpa = gpa,
             .ctx = ctx,
@@ -141,6 +149,7 @@ pub const Decoder = struct {
             .final_norm = try b.f32s("transf_decoder._decoder.final_norm.weight", &.{dh}),
             .layers = try gpa.alloc(Layer, c.dec_layers),
             .use_qbuf = can_qpack,
+            .use_q5_dec = if (q5_override) |v| (can_qpack and v) else (can_qpack and c.dec_layers <= 4),
         };
         errdefer gpa.free(d.layers);
         if (std.c.getenv("NANO_COHERE_SPLIT_FUSE")) |raw| {
@@ -207,12 +216,12 @@ pub const Decoder = struct {
                 l.p_sq = pb.reserveLin(l.sq, false);
                 l.p_sk = pb.reserveLin(l.sk, false);
                 l.p_sv = pb.reserveLin(l.sv, false);
-                l.p_so = pb.reserveLin(l.so, true);
-                l.p_cq = pb.reserveLin(l.cq, true);
-                l.p_co = pb.reserveLin(l.co, true);
-                l.p_fg = pb.reserveLin(l.fg, true);
-                l.p_fu = pb.reserveLin(l.fu, true);
-                l.p_fd = pb.reserveLin(l.fd, true);
+                l.p_so = pb.reserveLin(l.so, d.use_q5_dec);
+                l.p_cq = pb.reserveLin(l.cq, d.use_q5_dec);
+                l.p_co = pb.reserveLin(l.co, d.use_q5_dec);
+                l.p_fg = pb.reserveLin(l.fg, d.use_q5_dec);
+                l.p_fu = pb.reserveLin(l.fu, d.use_q5_dec);
+                l.p_fd = pb.reserveLin(l.fd, d.use_q5_dec);
             }
             const qb = try ctx.allocPrivate(@max(pb.offset, 256) / 4);
             d.qbuf = qb;
@@ -534,22 +543,22 @@ pub const Decoder = struct {
     fn initIndirectArgs(d: *const Decoder, dh: u32, kv_w: u32, ff: u32, H: u32, num_lm_pairs: u32, fuse_self: bool, cross_splits: u32) void {
         const args: [*]u32 = @ptrCast(d.ctrl_buf.floats().ptr);
         const qkv_sgs = (dh + 1) / 2 + ((kv_w + 1) / 2) * 2;
-        const out_1r_tgs: u32 = if (d.use_qbuf) (dh + 3) / 4 else (dh + 1) / 2;
+        const out_1r_tgs: u32 = if (d.use_q5_dec) (dh + 3) / 4 else (dh + 1) / 2;
         const widths = [num_indirect_slots]u32{
             if (d.use_qbuf) (qkv_sgs + 7) / 8 else (qkv_sgs + 3) / 4, // 0: qkv (Q8)
             if (fuse_self) H * 4 else H, // 1: self_attn
             if (fuse_self)
-                (if (d.use_qbuf) (dh + 7) / 8 else (dh + 15) / 16)
+                (if (d.use_q5_dec) (dh + 7) / 8 else (dh + 15) / 16)
             else
                 out_1r_tgs, // 2: self.o
             (dh + 7) / 8, // 3: cross.q
             if (cross_splits > 0) H * cross_splits else H, // 4: cross_attn
             if (cross_splits > 0)
-                (if (d.use_qbuf) (dh + 7) / 8 else (dh + 15) / 16)
+                (if (d.use_q5_dec) (dh + 7) / 8 else (dh + 15) / 16)
             else
                 out_1r_tgs, // 5: cross.o
             (ff + 7) / 8, // 6: gate_up
-            if (d.use_qbuf) (dh + 7) / 8 else (dh + 1) / 2, // 7: down
+            if (d.use_q5_dec) (dh + 7) / 8 else (dh + 1) / 2, // 7: down
             num_lm_pairs, // 8: lm_head
             1, // 9: co_dec_next
         };
@@ -774,20 +783,20 @@ pub const Decoder = struct {
         const qkv_k: [:0]const u8 = if (d.use_qbuf) "co_dec_qkv_norm_h_q8_8sg" else "co_dec_qkv_norm_h_q8";
         const qkv_grp: usize = if (d.use_qbuf) 256 else 128;
         const sa_k: [:0]const u8 = if (d.use_qbuf and D == 128) "co_dec_self_attn_one_h128" else "co_dec_self_attn_one_h";
-        const so_k: [:0]const u8 = if (d.use_qbuf) "co_gemv_q5_h2f_add_1r" else "co_gemv_q8_h2f_add_2r";
-        const so_grp: usize = if (d.use_qbuf) 128 else 32;
-        const so_red_k: [:0]const u8 = if (d.use_qbuf) "co_gemv_q5_reduce4_h2f_add" else "co_gemv_q8_reduce4_h2f_add";
-        const cq_k: [:0]const u8 = if (d.use_qbuf) "co_gemv_q5_norm_h_8sg_1r" else "co_gemv_q8_norm_h_2r";
-        const cq_grp: usize = if (d.use_qbuf) 256 else 128;
+        const so_k: [:0]const u8 = if (d.use_q5_dec) "co_gemv_q5_h2f_add_1r" else "co_gemv_q8_h2f_add_2r";
+        const so_grp: usize = if (d.use_q5_dec) 128 else 32;
+        const so_red_k: [:0]const u8 = if (d.use_q5_dec) "co_gemv_q5_reduce4_h2f_add" else "co_gemv_q8_reduce4_h2f_add";
+        const cq_k: [:0]const u8 = if (d.use_q5_dec) "co_gemv_q5_norm_h_8sg_1r" else "co_gemv_q8_norm_h_2r";
+        const cq_grp: usize = if (d.use_q5_dec) 256 else 128;
         const co_k: [:0]const u8 = so_k;
         const co_grp: usize = so_grp;
-        const co_red_k: [:0]const u8 = if (d.use_qbuf)
+        const co_red_k: [:0]const u8 = if (d.use_q5_dec)
             (if (cross_splits == 8) "co_gemv_q5_reduce8_h2f_add" else "co_gemv_q5_reduce4_h2f_add")
         else
             (if (cross_splits == 8) "co_gemv_q8_reduce8_h2f_add" else "co_gemv_q8_reduce4_h2f_add");
-        const gu_k: [:0]const u8 = if (d.use_qbuf) "co_gemv_q5_swiglu_norm_h_8sg_1r" else "co_gemv_q8_swiglu_norm_h_8sg_1r";
-        const dn_k: [:0]const u8 = if (d.use_qbuf) "co_gemv_q5_h2f_add_tg96" else "co_gemv_q8_h2f_add_2r";
-        const dn_grp: usize = if (d.use_qbuf) 256 else 32;
+        const gu_k: [:0]const u8 = if (d.use_q5_dec) "co_gemv_q5_swiglu_norm_h_8sg_1r" else "co_gemv_q8_swiglu_norm_h_8sg_1r";
+        const dn_k: [:0]const u8 = if (d.use_q5_dec) "co_gemv_q5_h2f_add_tg96" else "co_gemv_q8_h2f_add_2r";
+        const dn_grp: usize = if (d.use_q5_dec) 256 else 32;
 
         for (d.layers, 0..) |*l, li| {
             const qkv_p: gpu.Params = .{
