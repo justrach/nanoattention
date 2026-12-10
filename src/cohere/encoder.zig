@@ -2,6 +2,7 @@
 //! Runs subsampling + 24 Conformer blocks + final_norm in one command buffer,
 //! leaving `enc_out` [T, 768] at word offset `0` in the shared `arena`.
 const std = @import("std");
+const builtin = @import("builtin");
 const weights = @import("weights");
 const metal = weights.metal;
 const Config = @import("config.zig").Config;
@@ -187,7 +188,10 @@ pub const Encoder = struct {
             }
             const mpp_raw = if (std.c.getenv("NANO_COHERE_MPP")) |r| std.mem.span(r) else "";
             const force_mpp = std.mem.eql(u8, mpp_raw, "1");
-            const need_bytes = fp16_off * 2 + @as(u64, store.bytes) + (@as(u64, 1) << 30);
+            const need_bytes = if (builtin.os.tag == .ios)
+                fp16_off + @as(u64, store.bytes) + (@as(u64, 512) << 20)
+            else
+                fp16_off * 2 + @as(u64, store.bytes) + (@as(u64, 1) << 30);
             if (force_mpp or ctx.recommendedWorkingSetSize() >= need_bytes) {
                 const fb = try ctx.allocPrivate(@as(usize, @intCast(fp16_off)) / 4);
                 errdefer fb.deinit();

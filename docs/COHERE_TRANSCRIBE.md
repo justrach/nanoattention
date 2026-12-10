@@ -114,8 +114,8 @@ Key optimizations (`v0.3.76` -> `v0.3.77`, Stages 1–6F) while remaining 100% M
 
 `cohere` automatically picks the best Metal runtime and encoder kernel family for the host GPU, OS version, and memory budget:
 
-- **Apple7–Apple9 (`M1–M4`, `A14–A18`), OS `< 26.0`, or `< 6 GiB` working set (`metal3`):** Uses `MTLLanguageVersion3_2`, `MTLCommandQueue`, Q8 `16x32` / `8x32` Conformer encoder (`<= 11,904 B` threadgroup SRAM), and private Q5-g32 / Q8 decoder for fast `~38–40 ms` warm load and minimum GPU memory (`450.8 MiB` model mapping).
-- **Apple10+ (`M5`, macOS/iOS `26.0+`, `>= 6 GiB` working set, `metal4+mpp`):** Automatically enables the Metal 4 runtime (`MTL4CommandQueue`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTLSharedEvent` spin wait) and the MSL 4.0 MPP FP16 NAX tensor encoder (`mpp::tensor_ops::matmul2d` with `16x64_2` / `32x64_4` tiles) paired with the Q5-g32 / Q8 decoder.
+- **Apple7–Apple9 (`M1–M4`, `A14–A18`), OS `< 26.0`, or below working-set budget (`metal3`):** Uses `MTLLanguageVersion3_2`, `MTLCommandQueue`, Q8 `16x32` / `8x32` Conformer encoder (`<= 11,904 B` threadgroup SRAM), and private Q5-g32 / Q8 decoder for fast `~38–40 ms` warm load and minimum GPU memory (`450.8 MiB` model mapping).
+- **Apple10+ (`M5`, `A19 Pro`+, macOS/iOS `26.0+`, working set `>= 6 GiB` on macOS or `>= 2 GiB` on iOS, `metal4+mpp`):** Automatically enables the Metal 4 runtime (`MTL4CommandQueue`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTLSharedEvent` spin wait) and the MSL 4.0 MPP FP16 NAX tensor encoder (`mpp::tensor_ops::matmul2d` with `16x64_2` / `32x64_4` tiles) paired with the Q5-g32 / Q8 decoder. When `fp16_buf` is skipped due to working-set budget (e.g. 2B on 8 GB iPhones), the active queue remains `metal4` paired with the Q8 encoder (`cohere_asr_backend_name` reports `"metal4"`).
 
 Environment overrides for benchmarking or tuning:
 - `NANO_METAL4=auto|0|msl4|msl41|1|spin`: Force Metal 3 (`0`), MSL 4.0/4.1 on Metal 3 queues (`msl4` / `msl41`), or Metal 4 runtime (`1` event wait, `spin` busy-wait). Default is `auto` (Metal 4 `spin` on Apple10+, Metal 3 on older chips).

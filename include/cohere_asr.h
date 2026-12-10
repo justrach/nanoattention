@@ -54,6 +54,12 @@ void cohere_asr_free_text(char *text);
 /* Returns the active Metal device name (owned by model). */
 const char *cohere_asr_device_name(const CohereAsrModel *model);
 
+/* Returns the active Metal backend identifier (e.g. "metal4+mpp", "metal4", "metal3"). */
+const char *cohere_asr_backend_name(const CohereAsrModel *model);
+
+/* Returns the Metal device recommendedMaxWorkingSetSize in bytes. */
+uint64_t cohere_asr_working_set_bytes(const CohereAsrModel *model);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const asr = @import("asr.zig");
+const gpu = @import("gpu.zig");
 const ios_io = @import("io.zig");
 const metal = @import("weights").metal;
 
@@ -17,6 +18,7 @@ const CohereAsrOptions = extern struct {
 const Handle = struct {
     model: *asr.Model,
     dev_name: [:0]u8,
+    backend_name: [:0]u8,
 };
 
 threadlocal var last_err: [1024]u8 = @splat(0);
@@ -33,7 +35,7 @@ fn setErrFmt(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub export fn cohere_asr_version() callconv(.c) [*:0]const u8 {
-    return "0.3.78";
+    return "0.3.79";
 }
 
 pub export fn cohere_asr_last_error() callconv(.c) [*:0]const u8 {
@@ -53,11 +55,20 @@ pub export fn cohere_asr_open(checkpoint_dir: ?[*:0]const u8) callconv(.c) ?*any
     };
     errdefer gpa.destroy(h);
     h.model = asr.Model.load(gpa, std.mem.span(dir_ptr)) catch |err| {
-        setErrFmt("load failed: {s}", .{@errorName(err)});
+        if (err == error.MetalFailure) {
+            setErrFmt("load failed: MetalFailure ({s})", .{gpu.lastError()});
+        } else {
+            setErrFmt("load failed: {s}", .{@errorName(err)});
+        }
         return null;
     };
     errdefer h.model.deinit();
     h.dev_name = gpa.dupeSentinel(u8, h.model.ctx.deviceName(), 0) catch {
+        setErr("OutOfMemory");
+        return null;
+    };
+    errdefer gpa.free(h.dev_name);
+    h.backend_name = gpa.dupeSentinel(u8, h.model.backendName(), 0) catch {
         setErr("OutOfMemory");
         return null;
     };
@@ -68,6 +79,7 @@ pub export fn cohere_asr_close(ptr: ?*anyopaque) callconv(.c) void {
     const raw = ptr orelse return;
     const h: *Handle = @ptrCast(@alignCast(raw));
     const gpa = std.heap.c_allocator;
+    gpa.free(h.backend_name);
     gpa.free(h.dev_name);
     h.model.deinit();
     gpa.destroy(h);
@@ -77,6 +89,18 @@ pub export fn cohere_asr_device_name(ptr: ?*const anyopaque) callconv(.c) [*:0]c
     const raw = ptr orelse return "";
     const h: *const Handle = @ptrCast(@alignCast(raw));
     return h.dev_name.ptr;
+}
+
+pub export fn cohere_asr_backend_name(ptr: ?*const anyopaque) callconv(.c) [*:0]const u8 {
+    const raw = ptr orelse return "";
+    const h: *const Handle = @ptrCast(@alignCast(raw));
+    return h.backend_name.ptr;
+}
+
+pub export fn cohere_asr_working_set_bytes(ptr: ?*const anyopaque) callconv(.c) u64 {
+    const raw = ptr orelse return 0;
+    const h: *const Handle = @ptrCast(@alignCast(raw));
+    return h.model.ctx.recommendedWorkingSetSize();
 }
 
 pub export fn cohere_asr_free_text(text: ?[*:0]u8) callconv(.c) void {
@@ -122,7 +146,11 @@ pub export fn cohere_asr_transcribe(
         return 1;
     })[0..sample_count];
     const res = h.model.transcribe(gpa, samples, opts) catch |err| {
-        setErr(@errorName(err));
+        if (err == error.MetalFailure) {
+            setErrFmt("MetalFailure ({s})", .{gpu.lastError()});
+        } else {
+            setErr(@errorName(err));
+        }
         return 3;
     };
     defer res.deinit(gpa);

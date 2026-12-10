@@ -10,6 +10,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s CHECKPOINT_DIR CLIP.wav [lang]\n", argv[0]);
         /* Without args, verify API links & NULL-handling cleanly on iOS Simulator. */
         if (cohere_asr_open(NULL) != NULL) return 1;
+        if (cohere_asr_backend_name(NULL)[0] != '\0') return 1;
+        if (cohere_asr_working_set_bytes(NULL) != 0) return 1;
         printf("null check last_error=%s\n", cohere_asr_last_error());
         return 0;
     }
@@ -23,7 +25,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cohere_asr_open failed: %s\n", cohere_asr_last_error());
         return 1;
     }
-    printf("device=%s\n", cohere_asr_device_name(model));
+    printf("device=%s backend=%s working_set_mb=%llu\n",
+           cohere_asr_device_name(model),
+           cohere_asr_backend_name(model),
+           (unsigned long long)(cohere_asr_working_set_bytes(model) >> 20));
 
     CohereAsrOptions opts = {
         .language = lang,

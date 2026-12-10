@@ -1,8 +1,8 @@
 .{
     .name = .nanoattention,
-    .version = "0.3.78",
+    .version = "0.3.79",
     .fingerprint = 0x84f207eba01c7f1f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses" },
+    .paths = .{ "build.zig", "build.zig.zon", "include", "src", "tools", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses" },
 }

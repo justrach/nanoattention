@@ -113,6 +113,9 @@ pub const Model = struct {
     }
 
     pub fn backendName(m: *const Model) []const u8 {
+        if (m.encoder.fp16_buf == null) {
+            return if (gpu.isMetal4(m.ctx)) "metal4" else "metal3";
+        }
         return gpu.backendName(m.ctx);
     }
 

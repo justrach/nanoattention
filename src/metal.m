@@ -626,7 +626,11 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
 #endif
     c->is_apple10 = is_apple10;
     uint64_t wss = (uint64_t)[c->device recommendedMaxWorkingSetSize];
-    int has_6gb = (wss >= (uint64_t)6 * 1024u * 1024u * 1024u);
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    int has_m4_mem = (wss >= (uint64_t)2 * 1024u * 1024u * 1024u);
+#else
+    int has_m4_mem = (wss >= (uint64_t)6 * 1024u * 1024u * 1024u);
+#endif
 
     int m4_forced_off = (m4_env && strcmp(m4_env, "0") == 0);
     int m4_is_auto = (!m4_env || !m4_env[0] || strcmp(m4_env, "auto") == 0);
@@ -634,7 +638,7 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
                                        strcmp(m4_env, "1") == 0 || strcmp(m4_env, "spin") == 0));
     int want_msl41 = (m4_env && strcmp(m4_env, "msl41") == 0);
     int m4_explicit = (m4_env && (strcmp(m4_env, "1") == 0 || strcmp(m4_env, "spin") == 0));
-    int m4_auto = (allow_auto && m4_is_auto && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_6gb);
+    int m4_auto = (allow_auto && m4_is_auto && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_m4_mem);
     int want_m4_runtime = (m4_explicit || m4_auto) && FM_HAS_METAL4 && !profile_enabled;
     int want_m4_spin = (m4_env && strcmp(m4_env, "spin") == 0) || m4_auto;
 
@@ -651,7 +655,7 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
             if (FM_HAS_METAL4 && supports_metal4 && is_apple9_plus && !profile_enabled) {
                 mpp_mode = is_apple10 ? 1 : 2;
             }
-        } else if (allow_auto && !m4_forced_off && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_6gb && !profile_enabled) {
+        } else if (allow_auto && !m4_forced_off && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_m4_mem && !profile_enabled) {
             mpp_mode = 1;
         }
     }
@@ -698,7 +702,7 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
     }
     (void)is_apple9_plus;
     (void)supports_metal4;
-    (void)has_6gb;
+    (void)has_m4_mem;
     (void)m4_forced_off;
     (void)m4_is_auto;
     return c;

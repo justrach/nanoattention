@@ -134,6 +134,11 @@ pub fn mppTiles(rows: u32, outputs: u32, tm: u32, tn: u32) usize {
     return @as(usize, (rows + tm - 1) / tm) * ((outputs + tn - 1) / tn);
 }
 
+/// Returns the last thread-local Metal bridge error string.
+pub fn lastError() []const u8 {
+    return std.mem.span(fm_error());
+}
+
 fn failure() error{MetalFailure} {
     std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
     return error.MetalFailure;
