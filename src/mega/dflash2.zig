@@ -1437,7 +1437,7 @@ pub const Draft = struct {
                     if (al16 and rows >= 3 and rows <= 8 and m >= 32768 and
                         (if (std.c.getenv("NANO_VERIFY_DSPARK")) |v| v[0] != '0' else true))
                     {
-                        if (if (std.c.getenv("NANO_VERIFY_DSPARK_V2")) |v| v[0] != '0' else true) {
+                        if (if (std.c.getenv("NANO_VERIFY_DSPARK_V2")) |v| v[0] != '0' else !self.wide_gpu) {
                             try gpu.dispatch(first_ctx, "mk_m1_df_q4_verify_dspark_nt4_s4", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
                         } else {
                             try gpu.dispatch(first_ctx, "mk_m1_df_q4_verify_dspark_nt4_s8", &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 256, 256);

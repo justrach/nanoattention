@@ -107,6 +107,7 @@ pub const SerializedCartridge = struct {
 /// contiguous RAM buffer (Metal-safe on the inference thread) suitable for async background writes.
 pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType, meta_json: []const u8) !SerializedCartridge {
     try engine.d2Settle();
+    if (engine.gdn_tape_active) try engine.flushGdnTape();
     const pos = engine.position;
     const model_type = engine.program.meta.model_type;
     const elem_bytes = dtype.elemBytes();

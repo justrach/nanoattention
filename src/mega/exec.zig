@@ -1446,28 +1446,29 @@ pub const Engine = struct {
                 break;
             }
         }
+        const dev = ctx.deviceName();
+        const wide_gpu = std.mem.indexOf(u8, dev, "Ultra") != null;
         const m1_tuned: bool = blk: {
             if (std.c.getenv("NANO_M1_TUNED")) |raw| {
                 const s = std.mem.trim(u8, std.mem.span(raw), " \t");
                 if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) break :blk true;
                 if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) break :blk false;
             }
-            const dev = ctx.deviceName();
-            break :blk std.mem.indexOf(u8, dev, "M1") != null and std.mem.indexOf(u8, dev, "Ultra") == null;
+            break :blk std.mem.indexOf(u8, dev, "M1") != null and !wide_gpu;
         };
         const qsa_merge_fast: bool = if (std.c.getenv("NANO_QSA_MERGE_FAST")) |v| v[0] != '0' else true;
         const hc_norm_512: bool = if (std.c.getenv("NANO_HC_NORM_512")) |v| v[0] != '0' else true;
         const moe_b24_dspark: bool = if (std.c.getenv("NANO_MOE_B24_DSPARK")) |v| v[0] != '0' else true;
         const moe_b28_dspark: bool = if (std.c.getenv("NANO_MOE_B28_DSPARK")) |v| v[0] != '0' else true;
         const moe_b28_sk4: bool = if (std.c.getenv("NANO_MOE_B28_SK4")) |v| v[0] != '0' else true;
-        const verify_dspark_v2: bool = if (std.c.getenv("NANO_VERIFY_DSPARK_V2")) |v| v[0] != '0' else true;
+        const verify_dspark_v2: bool = if (std.c.getenv("NANO_VERIFY_DSPARK_V2")) |v| v[0] != '0' else !wide_gpu;
         return .{
             .gpa = gpa,
             .program = program,
             .ctx = ctx,
             .store = store,
             .knobs = knobs,
-            .wide_gpu = std.mem.indexOf(u8, ctx.deviceName(), "Ultra") != null,
+            .wide_gpu = wide_gpu,
             .batch = batch,
             .context = context,
             .m1_tuned = m1_tuned,
@@ -4513,8 +4514,7 @@ pub const Engine = struct {
                 if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and r.experts <= 256 and r.top_k <= 16 and
                     @as(usize, rows) * r.top_k <= 128 and self.moe_group_buf != null and self.moe_inter > 0 and self.moe_hidden > 0 and self.tap == null)
                 {
-                    const use_sk2 = !self.m1_tuned and self.moe_hidden == 2048;
-                    const gu_ntiles = if (use_sk2) self.moe_inter else (self.moe_inter + 3) / 4;
+                    const gu_ntiles = (self.moe_inter + 3) / 4;
                     const dn_ntiles = (self.moe_hidden + 7) / 8;
                     const use_b4_rt1 = self.m1_tuned or (self.moe_inter == 512 and self.moe_b24_dspark);
                     const use_b28_rt1 = self.moe_b28_dspark and self.moe_b24_dspark and self.moe_inter == 512;
@@ -4581,7 +4581,7 @@ pub const Engine = struct {
                 self.moe_prefill64_active = false;
                 if (wide_stream_ok) {
                     const gb = self.moe_group_buf.?;
-                    const gu_ntiles = if (self.m1_tuned) (inter + 3) / 4 else inter;
+                    const gu_ntiles = (inter + 3) / 4;
                     const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                     const use_hi_gu = self.wide_gpu and e.x.width == 2048;
                     const b4_regmma_tgs: u32 = if (use_hi_gu) (0x8000_0000 | ((inter + 1) / 2)) else (inter + 31) / 32;
@@ -4724,7 +4724,7 @@ pub const Engine = struct {
                     const gb = self.moe_group_buf.?;
                     const round_in = (xp.p.flags & gpu.flag_round_bf16) != 0;
                     if (!round_in) {
-                        const gu_ntiles = if (self.m1_tuned) (inter + 3) / 4 else inter;
+                        const gu_ntiles = (inter + 3) / 4;
                         const dn_ntiles: u32 = if (self.moe_hidden > 0) (self.moe_hidden + 7) / 8 else 1;
                         const use_hi_gu = self.wide_gpu and e.x.width == 2048;
                         const saved_flags = self.ctx.nano_dispatch_flags;
@@ -4929,7 +4929,7 @@ pub const Engine = struct {
                             if (self.m1_tuned) {
                                 try gpu.dispatch(self.ctx, "mk_m1_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 128, 128);
                             } else {
-                                try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 64, 64);
+                                try gpu.dispatch(self.ctx, "mk_mlx_moe_down_q4_prefill_sorted64_f16f32", &.{ dw.buffer, qd.scales, qd.biases, self.arena, self.moe_group_buf.?, self.moe_down_tmp.? }, &p, dispatch_tiles * n_tiles32 * 128, 128);
                             }
                         } else {
                             const dispatch_tiles = @min(n_pairs, n_pairs / 32 + e.experts);
@@ -4996,9 +4996,9 @@ pub const Engine = struct {
                             try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_s2_bn2_b3_fp32_al16" else "mk_m1_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs, &p, gb, 72, 128);
                             try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_m1_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" else "mk_m1_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs, &p, gb, 84, 128);
                         } else {
-                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs, &p, gb, 60, 64);
-                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs, &p, gb, 72, 64);
-                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs, &p, gb, 84, 64);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b2_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b2_fp32", &bufs, &p, gb, 60, 128);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b3_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b3_fp32", &bufs, &p, gb, 72, 128);
+                            try gpu.dispatchIndirect(self.ctx, if (moe_al16) "mk_mlx_moe_down_q4_s2_bn2_b4_fp32_al16" else "mk_mlx_moe_down_q4_s2_bn2_b4_fp32", &bufs, &p, gb, 84, 128);
                         }
                         self.ctx.nano_dispatch_flags = null;
                     } else {
@@ -6053,8 +6053,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 verifyQ4MmaWeight(sw, l.x.width) and l.x.width % 1024 == 0 and r.experts <= 256 and r.top_k <= 16 and
                 @as(usize, rows) * r.top_k <= 128 and self.moe_group_buf != null and self.moe_inter > 0 and self.moe_hidden > 0 and self.tap == null)
             {
-                const use_sk2 = !self.m1_tuned and l.x.width == 2048;
-                const gu_ntiles = if (use_sk2) self.moe_inter else (self.moe_inter + 3) / 4;
+                const gu_ntiles = (self.moe_inter + 3) / 4;
                 const dn_ntiles = (self.moe_hidden + 7) / 8;
                 var mx: gpu.ParamsX = .{ .p = p, .count = 1 };
                 mx.p.x = rlv.off;
