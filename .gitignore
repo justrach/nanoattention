@@ -2,6 +2,8 @@
 zig-out/
 target/
 .lake/
+.build/
+.swiftpm/
 .venv/
 __pycache__/
 *.pyc

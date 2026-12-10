@@ -59,4 +59,6 @@ For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano C
 
 To link the engines into a Zig app, the package exports four modules: `parakeet` ([guide](docs/PARAKEET.md)), `cohere` ([guide](docs/COHERE_TRANSCRIBE.md)), `nano` ([guide](docs/API.md)) and `voice`, which tells speakers apart ([guide](docs/VOICE.md)).
 
+To drop on-device Cohere Transcribe 2.0 (Nano & 2B) directly into any iOS 18+ app via Swift Package Manager, add `https://github.com/justrach/nanoattention` and import `CohereASRKit` (`Package.swift` — see [the iOS quickstart](docs/COHERE_TRANSCRIBE.md#ios-plug-and-play-swift-package-manager)).
+
 Original code is [MIT licensed](LICENSE). Adapted components and model weights retain their upstream licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [source provenance](PROVENANCE.md).

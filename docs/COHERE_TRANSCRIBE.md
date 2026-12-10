@@ -56,6 +56,27 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/cohere transcribe /path/to/cohere-q8-g64 clip.wav --repeats=8 --sync-encode --json
 ```
 
+### iOS Plug-and-Play (Swift Package Manager)
+
+Any iOS 18+ Swift app can add `https://github.com/justrach/nanoattention` via Xcode **Package Dependencies** (or `Package.swift`) and select **`CohereASRKit`** (high-level async Swift SDK + model downloader + 16 kHz mic capture) or **`CCohereASR`** (raw C bindings). Both pull the prebuilt universal `CohereASR.xcframework` (device + Simulator) automatically with zero Zig toolchain needed:
+
+```swift
+import CohereASRKit
+
+// 1. Download & SHA-256 verify the Apache-2.0 Nano checkpoint once (resumable):
+let checkpointDir = try await CohereModelStore.shared.ensureInstalled(.nano)
+
+// 2. Transcribe 16 kHz mono PCM (or WAV URL) on Metal 4 + MPP / Metal 3:
+let transcriber = CohereTranscriber(checkpointDirectory: checkpointDir)
+let result = try await transcriber.transcribe(
+    samples: samples,
+    options: .init(language: .auto, mode: .clean, timestamps: false)
+)
+print(result.text, result.backendName)
+```
+
+For mic capture, `CohereAudioCapture` handles `AVAudioSession` + `AVAudioEngine` resampling to 16 kHz mono float32. Word-level `result.words` require checkpoints converted with alignment heads & tokenizers (`cohere convert ...`; check `try await transcriber.supportsTimestamps()`).
+
 ### iOS Static Library & Demo App
 
 Every kernel in `src/cohere/kernels.metal` is Apple7+ iOS safe (threadgroup SRAM strictly `<= 16 KB`: Nano `D=96` `co_flash_attn_half_8k` `8,192 B` / `<= 11,904 B` max; 2B `D=160` `co_flash_attn160_half_8k` `12,288 B`, `co_flash_attn160` `13,952 B`, `co_qknorm_rope160_half` `0 B`; decoder `co_dec_self_attn_split4_h` / `co_dec_cross_attn_split4_h` `<= 2,080 B`, `co_rmsnorm_1d` `32 B`, `co_linear_q8_hx_16x32` `0 B`, unconditional barriers, FP32 accumulation):
