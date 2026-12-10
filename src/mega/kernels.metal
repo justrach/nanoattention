@@ -731,10 +731,23 @@ kernel void mk_argmax(device float *arena [[buffer(0)]], constant MK &p [[buffer
     device const float *x = arena + p.x + row * p.xs;
     float best = -INFINITY;
     uint index = 0xffffffffu, invalid = 0;
-    for (uint i = lid; i < p.n; i += tg) {
-        float v = x[i];
+    uint idx = lid;
+    while (idx + 3u * tg < p.n) {
+        const float v0 = x[idx];
+        const float v1 = x[idx + tg];
+        const float v2 = x[idx + 2u * tg];
+        const float v3 = x[idx + 3u * tg];
+        invalid |= (isfinite(v0) && isfinite(v1) && isfinite(v2) && isfinite(v3)) ? 0u : 1u;
+        if (v0 > best) { best = v0; index = idx; }
+        if (v1 > best) { best = v1; index = idx + tg; }
+        if (v2 > best) { best = v2; index = idx + 2u * tg; }
+        if (v3 > best) { best = v3; index = idx + 3u * tg; }
+        idx += 4u * tg;
+    }
+    for (; idx < p.n; idx += tg) {
+        float v = x[idx];
         invalid |= isfinite(v) ? 0u : 1u;
-        if (v > best) { best = v; index = i; }
+        if (v > best) { best = v; index = idx; }
     }
     float top = simd_max(best);
     uint winner = simd_min(best == top ? index : 0xffffffffu);

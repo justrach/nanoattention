@@ -2164,8 +2164,9 @@ kernel void mk_qsa_attn_dense_striped(device const float *qsa_q [[buffer(0)]], d
     const uint h = kvh * 8u + simd;
 
     const device float4 *qp4 = reinterpret_cast<const device float4 *>(qsa_q + ulong(r) * (p.heads * 256u) + ulong(h) * 256u);
-    const float4 q0 = qp4[lane] * p.scale;
-    const float4 q1 = qp4[lane + 32u] * p.scale;
+    const float s2 = p.scale * M_LOG2E_F;
+    const float4 q0 = qp4[lane] * s2;
+    const float4 q1 = qp4[lane + 32u] * s2;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
@@ -2178,8 +2179,8 @@ kernel void mk_qsa_attn_dense_striped(device const float *qsa_q [[buffer(0)]], d
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float dot_v = simd_sum(dot(q0, kt4[lane]) + dot(q1, kt4[lane + 32u]));
         const float nm = max(m, dot_v);
-        const float f = (l == 0.0f) ? 0.0f : metal::precise::exp(m - nm);
-        const float es = metal::precise::exp(dot_v - nm);
+        const float f = (l == 0.0f) ? 0.0f : fast::exp2(m - nm);
+        const float es = fast::exp2(dot_v - nm);
         m = nm;
         l = l * f + es;
         o0 = o0 * f + es * vt4[lane];
@@ -2220,8 +2221,9 @@ kernel void mk_qsa_attn_sparse_striped(device const float *qsa_q [[buffer(0)]], 
     const device uint *sel_row = qsa_sel + ulong(r) * p.m;
 
     const device float4 *qp4 = reinterpret_cast<const device float4 *>(qsa_q + ulong(r) * (p.heads * 256u) + ulong(h) * 256u);
-    const float4 q0 = qp4[lane] * p.scale;
-    const float4 q1 = qp4[lane + 32u] * p.scale;
+    const float s2 = p.scale * M_LOG2E_F;
+    const float4 q0 = qp4[lane] * s2;
+    const float4 q1 = qp4[lane + 32u] * s2;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
@@ -2236,8 +2238,8 @@ kernel void mk_qsa_attn_sparse_striped(device const float *qsa_q [[buffer(0)]], 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float dot_v = simd_sum(dot(q0, kt4[lane]) + dot(q1, kt4[lane + 32u]));
         const float nm = max(m, dot_v);
-        const float f = (l == 0.0f) ? 0.0f : metal::precise::exp(m - nm);
-        const float es = metal::precise::exp(dot_v - nm);
+        const float f = (l == 0.0f) ? 0.0f : fast::exp2(m - nm);
+        const float es = fast::exp2(dot_v - nm);
         m = nm;
         l = l * f + es;
         o0 = o0 * f + es * vt4[lane];
@@ -2278,7 +2280,7 @@ kernel void mk_qsa_attn_merge(device float *arena [[buffer(0)]], device const fl
         const device float *sp = base + s * 258u;
         const float l_s = sp[257u];
         if (l_s == 0.0f) continue;
-        const float f = metal::precise::exp(sp[256u] - M);
+        const float f = fast::exp2(sp[256u] - M);
         total += l_s * f;
         const device float4 *sp4 = reinterpret_cast<const device float4 *>(sp);
         a0 += sp4[lane] * f;
@@ -3440,8 +3442,9 @@ kernel void mk_qsa_attn_dense_prefill_gqa8(device float *arena [[buffer(0)]], de
     const uint h = kvh * 8u + simd;
 
     const device float4 *qp4 = reinterpret_cast<const device float4 *>(qsa_q + ulong(r) * (p.heads * 256u) + ulong(h) * 256u);
-    const float4 q0 = qp4[lane] * p.scale;
-    const float4 q1 = qp4[lane + 32u] * p.scale;
+    const float s2 = p.scale * M_LOG2E_F;
+    const float4 q0 = qp4[lane] * s2;
+    const float4 q1 = qp4[lane + 32u] * s2;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
@@ -3460,8 +3463,8 @@ kernel void mk_qsa_attn_dense_prefill_gqa8(device float *arena [[buffer(0)]], de
             const threadgroup float4 *vt4 = reinterpret_cast<const threadgroup float4 *>(v_tg[u]);
             const float dot_v = simd_sum(dot(q0, kt4[lane]) + dot(q1, kt4[lane + 32u]));
             const float nm = max(m, dot_v);
-            const float f = (l == 0.0f) ? 0.0f : metal::precise::exp(m - nm);
-            const float es = metal::precise::exp(dot_v - nm);
+            const float f = (l == 0.0f) ? 0.0f : fast::exp2(m - nm);
+            const float es = fast::exp2(dot_v - nm);
             m = nm;
             l = l * f + es;
             o0 = o0 * f + es * vt4[lane];
@@ -3503,8 +3506,9 @@ kernel void mk_qsa_attn_sparse_prefill_gqa8(device float *arena [[buffer(0)]], d
     const device uint *sel_row = qsa_sel + ulong(r) * p.m;
 
     const device float4 *qp4 = reinterpret_cast<const device float4 *>(qsa_q + ulong(r) * (p.heads * 256u) + ulong(h) * 256u);
-    const float4 q0 = qp4[lane] * p.scale;
-    const float4 q1 = qp4[lane + 32u] * p.scale;
+    const float s2 = p.scale * M_LOG2E_F;
+    const float4 q0 = qp4[lane] * s2;
+    const float4 q1 = qp4[lane + 32u] * s2;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m = -INFINITY, l = 0.0f;
 
@@ -3521,8 +3525,8 @@ kernel void mk_qsa_attn_sparse_prefill_gqa8(device float *arena [[buffer(0)]], d
             const threadgroup float4 *vt4 = reinterpret_cast<const threadgroup float4 *>(v_tg[u]);
             const float dot_v = simd_sum(dot(q0, kt4[lane]) + dot(q1, kt4[lane + 32u]));
             const float nm = max(m, dot_v);
-            const float f = (l == 0.0f) ? 0.0f : metal::precise::exp(m - nm);
-            const float es = metal::precise::exp(dot_v - nm);
+            const float f = (l == 0.0f) ? 0.0f : fast::exp2(m - nm);
+            const float es = fast::exp2(dot_v - nm);
             m = nm;
             l = l * f + es;
             o0 = o0 * f + es * vt4[lane];
@@ -3544,8 +3548,8 @@ kernel void mk_qsa_attn_sparse_prefill_gqa8(device float *arena [[buffer(0)]], d
             const threadgroup float4 *vt4 = reinterpret_cast<const threadgroup float4 *>(v_tg[u]);
             const float dot_v = simd_sum(dot(q0, kt4[lane]) + dot(q1, kt4[lane + 32u]));
             const float nm = max(m, dot_v);
-            const float f = (l == 0.0f) ? 0.0f : metal::precise::exp(m - nm);
-            const float es = metal::precise::exp(dot_v - nm);
+            const float f = (l == 0.0f) ? 0.0f : fast::exp2(m - nm);
+            const float es = fast::exp2(dot_v - nm);
             m = nm;
             l = l * f + es;
             o0 = o0 * f + es * vt4[lane];
@@ -7151,13 +7155,13 @@ kernel void mk_qsa_attn_sparse_striped_mma(device const float *qsa_q [[buffer(0)
     }
     if (lane == 0u) {
         device float *dst_ml = partials + ((ulong(r) * p.heads + (h0 + simd)) * S + stripe) * 258u;
-        dst_ml[256] = (l_reg > 0.0f) ? (m_reg * M_LN2_F) : -INFINITY;
+        dst_ml[256] = (l_reg > 0.0f) ? m_reg : -INFINITY;
         dst_ml[257] = l_reg;
     }
 }
 
 // Striped FP32 9 KB hybrid direct/staged 8-SIMD D-split GQA-8 QSA dense decode/verify attention (D == 256, Hq == 8 * Hkv).
-// Writes unnormalized O + log_e m_reg + l_reg to `partials` for `mk_qsa_attn_merge`.
+// Writes unnormalized O + log_2 m_reg + l_reg to `partials` for `mk_qsa_attn_merge`.
 // Grid: rows * kv_heads * stripes * 256, group 256. Buffers: 0=qsa_q, 1=k_cache, 2=v_cache, 3=partials.
 kernel void mk_qsa_attn_dense_striped_mma(device const float *qsa_q [[buffer(0)]], device const float *k_cache [[buffer(1)]],
                                           device const float *v_cache [[buffer(2)]], device float *partials [[buffer(3)]],
@@ -7412,7 +7416,7 @@ kernel void mk_qsa_attn_dense_striped_mma(device const float *qsa_q [[buffer(0)]
     }
     if (lane == 0u) {
         device float *dst_ml = partials + ((ulong(r) * p.heads + (h0 + simd)) * S + stripe) * 258u;
-        dst_ml[256] = (l_reg > 0.0f) ? (m_reg * M_LN2_F) : -INFINITY;
+        dst_ml[256] = (l_reg > 0.0f) ? m_reg : -INFINITY;
         dst_ml[257] = l_reg;
     }
 }
@@ -17513,13 +17517,34 @@ kernel void mk_qsa_attn_merge_fast(device float *arena [[buffer(0)]], device con
     const bool active = valid && (l_lane > 0.0f);
     const float m_lane = active ? base[lane * 258u + 256u] : -INFINITY;
     const float M = simd_max(m_lane);
-    const float f_lane = active ? metal::precise::exp(m_lane - M) : 0.0f;
+    const float f_lane = active ? fast::exp2(m_lane - M) : 0.0f;
     const float total = simd_sum(l_lane * f_lane);
     const float inv_t = 1.0f / total;
 
     float4 acc = float4(0.0f);
     const uint d4 = lid * 4u;
-    for (uint s = 0u; s < S; ++s) {
+    uint s = 0u;
+    for (; s + 3u < S; s += 4u) {
+        const float f0 = simd_shuffle(f_lane, ushort(s));
+        const float f1 = simd_shuffle(f_lane, ushort(s + 1u));
+        const float f2 = simd_shuffle(f_lane, ushort(s + 2u));
+        const float f3 = simd_shuffle(f_lane, ushort(s + 3u));
+        if (f0 != 0.0f && f1 != 0.0f && f2 != 0.0f && f3 != 0.0f) {
+            const device float *sp0 = base + s * 258u + d4;
+            const float4 o0 = float4(*reinterpret_cast<const device packed_float4 *>(sp0));
+            const float4 o1 = float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 258u));
+            const float4 o2 = float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 516u));
+            const float4 o3 = float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 774u));
+            acc += o0 * f0 + o1 * f1 + o2 * f2 + o3 * f3;
+        } else {
+            const device float *sp0 = base + s * 258u + d4;
+            if (f0 != 0.0f) acc += float4(*reinterpret_cast<const device packed_float4 *>(sp0)) * f0;
+            if (f1 != 0.0f) acc += float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 258u)) * f1;
+            if (f2 != 0.0f) acc += float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 516u)) * f2;
+            if (f3 != 0.0f) acc += float4(*reinterpret_cast<const device packed_float4 *>(sp0 + 774u)) * f3;
+        }
+    }
+    for (; s < S; ++s) {
         const float f = simd_shuffle(f_lane, ushort(s));
         if (f == 0.0f) continue;
         const device float *sp = base + s * 258u;

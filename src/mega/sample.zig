@@ -111,10 +111,20 @@ pub const Sampler = struct {
     }
 
     pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
+        if (logits.len == 0) return 0;
         const p = self.params;
         const x = self.scratch[0..logits.len];
-        @memcpy(x, logits);
-        for (x) |v| if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        var max_raw: f32 = -std.math.inf(f32);
+        var best_idx: u32 = 0;
+        for (logits, 0..) |v, i| {
+            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+            x[i] = v;
+            if (v > max_raw) {
+                max_raw = v;
+                best_idx = @intCast(i);
+            }
+        }
+        const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
         if (p.repetition_penalty != 1) {
             var it = self.seen.iterator(.{});
             while (it.next()) |id| {
@@ -130,24 +140,41 @@ pub const Sampler = struct {
                 if (p.frequency_penalty != 0) x[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
             }
         }
-        if (p.temperature == 0) return argmax(x);
-        for (x) |*v| v.* /= p.temperature;
-        // Candidates: the top k (ties at the k-th value kept, as HF's top-k does), or all.
+        if (has_penalty) {
+            max_raw = -std.math.inf(f32);
+            best_idx = 0;
+            for (x, 0..) |v, i| {
+                if (v > max_raw) {
+                    max_raw = v;
+                    best_idx = @intCast(i);
+                }
+            }
+        }
+        if (p.temperature == 0) return best_idx;
+        // Pre-filter logits on raw scores before dividing/exponentiating, avoiding full-vocab scaling + exp.
+        const min_p_cut: f32 = if (p.min_p > 0)
+            @floatCast(@as(f64, max_raw) + @as(f64, p.temperature) * (@log(@as(f64, p.min_p)) - 1e-3))
+        else
+            -std.math.inf(f32);
         const c = &self.candidates;
         c.clearRetainingCapacity();
+        var total: f64 = 0;
         if (p.top_k > 0 and p.top_k < x.len) {
             const kth = try kthLargest(gpa, x, p.top_k);
-            for (x, 0..) |v, i| if (v >= kth) try c.append(gpa, .{ .id = @intCast(i), .logit = v });
+            const thresh = @max(kth, min_p_cut);
+            for (x, 0..) |v, i| if (v >= thresh) {
+                const w: f32 = @exp((v - max_raw) / p.temperature);
+                try c.append(gpa, .{ .id = @intCast(i), .logit = w });
+                total += w;
+            };
         } else {
-            try c.ensureTotalCapacity(gpa, x.len);
-            for (x, 0..) |v, i| c.appendAssumeCapacity(.{ .id = @intCast(i), .logit = v });
-        }
-        var max: f32 = -std.math.inf(f32);
-        for (c.items) |e| max = @max(max, e.logit);
-        var total: f64 = 0;
-        for (c.items) |*e| {
-            e.logit = @exp(e.logit - max);
-            total += e.logit;
+            const base_cut: f32 = @floatCast(@as(f64, max_raw) - 30.0 * @as(f64, p.temperature));
+            const cutoff_raw = @max(base_cut, min_p_cut);
+            for (x, 0..) |v, i| if (v >= cutoff_raw) {
+                const w: f32 = @exp((v - max_raw) / p.temperature);
+                try c.append(gpa, .{ .id = @intCast(i), .logit = w });
+                total += w;
+            };
         }
         if (p.min_p > 0) {
             // After exp(logit - max), max element has e.logit == 1.0, so p_i >= min_p * p_max <=> e.logit >= min_p.
@@ -288,4 +315,178 @@ test "sampler: penalty, top-k, top-p, seeded determinism" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), g.temperature, 1e-7);
     try std.testing.expect(!g.greedy());
     try std.testing.expect((try Params.fromGenerationConfig(arena.allocator(), "{\"do_sample\":false}")).greedy());
+}
+
+fn bruteForceSampleRef(gpa: Allocator, p: Params, rng: *std.Random.DefaultPrng, seen: *std.DynamicBitSetUnmanaged, gen_seen: *std.DynamicBitSetUnmanaged, gen_counts: []const u16, logits: []const f32) !u32 {
+    const x = try gpa.alloc(f32, logits.len);
+    defer gpa.free(x);
+    @memcpy(x, logits);
+    for (x) |v| if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+    if (p.repetition_penalty != 1) {
+        var it = seen.iterator(.{});
+        while (it.next()) |id| {
+            if (id >= x.len) break;
+            x[id] = if (x[id] < 0) x[id] * p.repetition_penalty else x[id] / p.repetition_penalty;
+        }
+    }
+    if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
+        var it = gen_seen.iterator(.{});
+        while (it.next()) |id| {
+            if (id >= x.len) break;
+            if (p.presence_penalty != 0) x[id] -= p.presence_penalty;
+            if (p.frequency_penalty != 0) x[id] -= p.frequency_penalty * @as(f32, @floatFromInt(gen_counts[id]));
+        }
+    }
+    if (p.temperature == 0) return argmax(x);
+    for (x) |*v| v.* /= p.temperature;
+    var c: std.ArrayList(Candidate) = .empty;
+    defer c.deinit(gpa);
+    if (p.top_k > 0 and p.top_k < x.len) {
+        const kth = try kthLargest(gpa, x, p.top_k);
+        for (x, 0..) |v, i| if (v >= kth) try c.append(gpa, .{ .id = @intCast(i), .logit = v });
+    } else {
+        try c.ensureTotalCapacity(gpa, x.len);
+        for (x, 0..) |v, i| c.appendAssumeCapacity(.{ .id = @intCast(i), .logit = v });
+    }
+    var max: f32 = -std.math.inf(f32);
+    for (c.items) |e| max = @max(max, e.logit);
+    var total: f64 = 0;
+    for (c.items) |*e| {
+        e.logit = @exp(e.logit - max);
+        total += e.logit;
+    }
+    if (p.min_p > 0) {
+        var n_keep: usize = 0;
+        var new_total: f64 = 0;
+        for (c.items) |e| if (e.logit >= p.min_p) {
+            c.items[n_keep] = e;
+            new_total += e.logit;
+            n_keep += 1;
+        };
+        if (n_keep > 0) {
+            c.items.len = n_keep;
+            total = new_total;
+        }
+    }
+    if (p.top_p < 1) {
+        var below: f64 = 0;
+        var cutoff: f32 = 1.0 / 1024.0;
+        while (cutoff > 1e-30) : (cutoff /= 1024.0) {
+            below = 0;
+            for (c.items) |e| if (e.logit < cutoff) {
+                below += e.logit;
+            };
+            if (below / total <= 1 - p.top_p) break;
+        } else {
+            cutoff = 0;
+            below = 0;
+        }
+        if (cutoff > 0) {
+            var n: usize = 0;
+            for (c.items) |e| if (e.logit >= cutoff) {
+                c.items[n] = e;
+                n += 1;
+            };
+            c.items.len = n;
+        }
+        std.sort.pdq(Candidate, c.items, {}, struct {
+            fn lt(_: void, l: Candidate, r: Candidate) bool {
+                return l.logit < r.logit or (l.logit == r.logit and l.id > r.id);
+            }
+        }.lt);
+        var cum: f64 = below / total;
+        var drop: usize = 0;
+        while (drop + 1 < c.items.len) : (drop += 1) {
+            cum += c.items[drop].logit / total;
+            if (cum > 1 - p.top_p) break;
+        }
+        var kept: f64 = 0;
+        for (c.items[drop..]) |e| kept += e.logit;
+        std.mem.copyForwards(Candidate, c.items[0 .. c.items.len - drop], c.items[drop..]);
+        c.items.len -= drop;
+        total = kept;
+    }
+    var r = rng.random().float(f64) * total;
+    for (c.items) |e| {
+        r -= e.logit;
+        if (r < 0) return e.id;
+    }
+    return c.items[c.items.len - 1].id;
+}
+
+test "sampler: logit-cutoff pre-filter matches brute-force reference across regimes" {
+    const gpa = std.testing.allocator;
+    const V = 4096;
+    const logits = try gpa.alloc(f32, V);
+    defer gpa.free(logits);
+    var gen_rng = std.Random.DefaultPrng.init(123456);
+    for (logits, 0..) |*v, i| {
+        // Long tail of low logits + realistic multi-modal top logits.
+        v.* = -25.0 + 30.0 * gen_rng.random().float(f32);
+        if (i % 97 == 0) v.* += 10.0;
+    }
+    logits[77] = 16.5;
+    logits[512] = 16.5; // tie test
+    logits[1234] = 15.8;
+    logits[3999] = 14.9;
+
+    const configs = [_]Params{
+        .{ .temperature = 0.8, .top_p = 0.95, .seed = 11 },
+        .{ .temperature = 0.8, .min_p = 0.05, .seed = 22 },
+        .{ .temperature = 0.7, .top_k = 20, .top_p = 0.9, .min_p = 0.02, .seed = 33 },
+        .{ .temperature = 0.7, .top_k = 0, .top_p = 1.0, .seed = 44 },
+        .{ .temperature = 1e-5, .top_p = 0.95, .min_p = 0.05, .seed = 55 },
+        .{ .temperature = 0.8, .top_p = 0.95, .repetition_penalty = 1.3, .presence_penalty = 0.5, .frequency_penalty = 0.4, .seed = 66 },
+    };
+
+    for (configs) |cfg| {
+        var s = try Sampler.init(gpa, cfg, V);
+        defer s.deinit(gpa);
+        var ref_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+        defer ref_seen.deinit(gpa);
+        var ref_gen_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+        defer ref_gen_seen.deinit(gpa);
+        const ref_gen_counts = try gpa.alloc(u16, V);
+        defer gpa.free(ref_gen_counts);
+        @memset(ref_gen_counts, 0);
+        var ref_rng = std.Random.DefaultPrng.init(cfg.seed);
+
+        if (cfg.repetition_penalty != 1) {
+            const prompt_ids = [_]u32{ 77, 512, 1234 };
+            s.observe(&prompt_ids);
+            for (prompt_ids) |id| ref_seen.set(id);
+            const gen_ids = [_]u32{ 77, 77, 3999 };
+            s.observeGenerated(&gen_ids);
+            for (gen_ids) |id| {
+                ref_seen.set(id);
+                ref_gen_seen.set(id);
+                ref_gen_counts[id] +|= 1;
+            }
+        }
+
+        for (0..32) |_| {
+            const got = try s.sample(gpa, logits);
+            const want = try bruteForceSampleRef(gpa, cfg, &ref_rng, &ref_seen, &ref_gen_seen, ref_gen_counts, logits);
+            try std.testing.expectEqual(want, got);
+        }
+    }
+
+    // Tiny T near 0 never produces NaN/Inf even with very negative tail (tied max draws 77 or 512).
+    var s_tiny = try Sampler.init(gpa, .{ .temperature = 1e-5, .top_k = 5, .min_p = 1.0, .seed = 99 }, V);
+    defer s_tiny.deinit(gpa);
+    for (0..8) |_| {
+        const id = try s_tiny.sample(gpa, logits);
+        try std.testing.expect(id == 77 or id == 512);
+    }
+    logits[77] = 17.5;
+    for (0..8) |_| {
+        try std.testing.expectEqual(@as(u32, 77), try s_tiny.sample(gpa, logits));
+    }
+    logits[77] = 16.5;
+
+    // Penalties shift argmax / max_raw at T=0 and T>0.
+    var s_pen = try Sampler.init(gpa, .{ .temperature = 0, .repetition_penalty = 2.0, .presence_penalty = 5.0 }, V);
+    defer s_pen.deinit(gpa);
+    s_pen.observeGenerated(&.{77});
+    try std.testing.expectEqual(@as(u32, 512), try s_pen.sample(gpa, logits));
 }

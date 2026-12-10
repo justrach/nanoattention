@@ -253,8 +253,9 @@ pub const DCutState = struct {
     }
 
     pub fn reset(self: *DCutState) void {
-        const keep_adaptive = self.adaptive;
-        self.* = .{ .adaptive = keep_adaptive };
+        self.gamma_reject = 1.0;
+        self.gamma_full = 0.85;
+        self.after_full = false;
     }
 
     pub fn selectVerifyLen(self: *const DCutState, confs: []const f32, max_len: u32, r_min_in: u32, context_pos: u32) u32 {
@@ -3066,4 +3067,18 @@ test "dflash2 DCutState calibrated ratios and M=9 boundary" {
     // Moderate tail confidence (~0.80 per step after index 7) stops at M=8 instead of crossing into M=9..16.
     const edge_confs = [_]f32{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80 };
     try testing.expect(dc.selectVerifyLen(&edge_confs, 16, 1, 0) <= 8);
+
+    // reset() clears per-turn regime flags while preserving calibrated hardware timings.
+    dc.observe(1.8, 8, 9.2, &high_confs, 7, 16, 0);
+    try testing.expect(dc.draft_init);
+    try testing.expect(dc.bucket_init[0]);
+    try testing.expect(dc.after_full);
+    const saved_draft_ms = dc.draft_ms;
+    const saved_v8_ms = dc.verify_ms[0][7];
+    dc.reset();
+    try testing.expect(!dc.after_full);
+    try testing.expect(dc.draft_init);
+    try testing.expect(dc.bucket_init[0]);
+    try testing.expectEqual(saved_draft_ms, dc.draft_ms);
+    try testing.expectEqual(saved_v8_ms, dc.verify_ms[0][7]);
 }

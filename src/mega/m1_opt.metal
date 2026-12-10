@@ -1336,6 +1336,7 @@ kernel void mk_m1_gdn_conv_delta_norm_gate_r1(device const uchar *a_log [[buffer
     alignas(16) threadgroup float k_tg[128];
     alignas(16) threadgroup float v_tg[128];
     alignas(16) threadgroup float o_tg[128];
+    threadgroup float gb_tg[2];
 
     constant MK &p = mx.p;
     const uint hv = tgid;
@@ -1364,17 +1365,20 @@ kernel void mk_m1_gdn_conv_delta_norm_gate_r1(device const uchar *a_log [[buffer
     } else if (lid < 384u) {
         const uint d = lid - 256u;
         v_tg[d] = m1_conv4_silu(src_row, ring, cw, cw_off, cw_dt, conv_n, pos0, h0_idx, h1_idx, h2_idx, pos_wr, 2u * k_dim + hv * 128u + d, true);
+    } else if (lid == 384u) {
+        const float a_exp = metal::precise::exp(mk_load(a_log, p.w, p.dtype, hv));
+        const float dt_b = mk_load(dt_bias, p.s, p.sdtype, hv);
+        const float a_val = arena[p.y + ulong(row) * p.ys + hv];
+        const float b_val = arena[p.z + ulong(row) * p.zs + hv];
+        const float sp_in = a_val + dt_b;
+        const float sp = sp_in > 20.0f ? sp_in : metal::precise::log(1.0f + metal::precise::exp(sp_in));
+        gb_tg[0] = metal::precise::exp(-a_exp * sp);
+        gb_tg[1] = mk_sigmoid(b_val);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float a_exp = metal::precise::exp(mk_load(a_log, p.w, p.dtype, hv));
-    const float dt_b = mk_load(dt_bias, p.s, p.sdtype, hv);
-    const float a_val = arena[p.y + ulong(row) * p.ys + hv];
-    const float b_val = arena[p.z + ulong(row) * p.zs + hv];
-    const float sp_in = a_val + dt_b;
-    const float sp = sp_in > 20.0f ? sp_in : metal::precise::log(1.0f + metal::precise::exp(sp_in));
-    const float g_val = metal::precise::exp(-a_exp * sp);
-    const float beta_val = mk_sigmoid(b_val);
+    const float g_val = gb_tg[0];
+    const float beta_val = gb_tg[1];
 
     const float4 qq4 = reinterpret_cast<const threadgroup float4 *>(q_tg)[lane];
     const float4 kk4 = reinterpret_cast<const threadgroup float4 *>(k_tg)[lane];
