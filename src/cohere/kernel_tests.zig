@@ -4253,3 +4253,106 @@ test "Cohere 2B (D=160, d=1280) rmsnorm, qknorm_rope160, and flash_attn160 kerne
         }
     }
 }
+
+test "metal context survives open, dispatch, and close across threads" {
+    const State = struct {
+        ctx: ?metal.Context = null,
+        arena: ?metal.Buffer = null,
+        err: ?anyerror = null,
+        dev_name_len: usize = 0,
+    };
+
+    // Case 1: open + dispatch on worker 1, dispatch + finish + close on worker 2.
+    var s1: State = .{};
+    const t1 = try std.Thread.spawn(.{}, struct {
+        fn run(st: *State) void {
+            const ctx = gpu.open() catch |e| {
+                st.err = e;
+                return;
+            };
+            const arena = ctx.alloc(64) catch |e| {
+                ctx.deinit();
+                st.err = e;
+                return;
+            };
+            @memset(arena.floats(), -1);
+            gpu.dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 16, .scale = 0.5 }, 32, 32) catch |e| {
+                arena.deinit();
+                ctx.deinit();
+                st.err = e;
+                return;
+            };
+            ctx.finish() catch |e| {
+                arena.deinit();
+                ctx.deinit();
+                st.err = e;
+                return;
+            };
+            st.dev_name_len = ctx.deviceName().len;
+            st.ctx = ctx;
+            st.arena = arena;
+        }
+    }.run, .{&s1});
+    t1.join();
+    if (s1.err) |e| return e;
+    try testing.expect(s1.dev_name_len > 0);
+
+    var s2: State = .{ .ctx = s1.ctx, .arena = s1.arena };
+    const t2 = try std.Thread.spawn(.{}, struct {
+        fn run(st: *State) void {
+            const ctx = st.ctx.?;
+            const arena = st.arena.?;
+            defer ctx.deinit();
+            defer arena.deinit();
+            st.dev_name_len = ctx.deviceName().len;
+            gpu.dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 32, .scale = 0.25 }, 32, 32) catch |e| {
+                st.err = e;
+                return;
+            };
+            ctx.finish() catch |e| {
+                st.err = e;
+                return;
+            };
+            if (arena.floats()[16 + 7] != 3.5 or arena.floats()[32 + 7] != 1.75) {
+                st.err = error.UnexpectedResult;
+            }
+        }
+    }.run, .{&s2});
+    t2.join();
+    if (s2.err) |e| return e;
+    try testing.expect(s2.dev_name_len > 0);
+
+    // Case 2: open on main thread, dispatch on worker 3, close on worker 4.
+    const ctx_main = try gpu.open();
+    const buf_main = try ctx_main.alloc(64);
+    @memset(buf_main.floats(), -1);
+
+    var s3: State = .{ .ctx = ctx_main, .arena = buf_main };
+    const t3 = try std.Thread.spawn(.{}, struct {
+        fn run(st: *State) void {
+            const ctx = st.ctx.?;
+            const arena = st.arena.?;
+            gpu.dispatch(ctx, "co_probe", &.{arena}, &.{ .rows = 8, .y = 0, .scale = 1.0 }, 32, 32) catch |e| {
+                st.err = e;
+                return;
+            };
+            ctx.finish() catch |e| {
+                st.err = e;
+                return;
+            };
+        }
+    }.run, .{&s3});
+    t3.join();
+
+    var s4: State = .{ .ctx = ctx_main, .arena = buf_main };
+    const t4 = try std.Thread.spawn(.{}, struct {
+        fn run(st: *State) void {
+            st.dev_name_len = st.ctx.?.deviceName().len;
+            st.arena.?.deinit();
+            st.ctx.?.deinit();
+        }
+    }.run, .{&s4});
+    t4.join();
+    if (s3.err) |e| return e;
+    try testing.expect(s4.dev_name_len > 0);
+}

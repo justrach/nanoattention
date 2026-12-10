@@ -9,33 +9,35 @@ static void replay_destroy(FMReplay *r) {
 
 int fm_replay_prepare(void *opaque) {
     FMContext *c = opaque;
-    if (c->profile || c->command || c->encoder) {
-        fail(@"Indirect replay requires an idle, unprofiled context"); return 0;
+    @autoreleasepool {
+        if (c->profile || c->command || c->encoder) {
+            fail(@"Indirect replay requires an idle, unprofiled context"); return 0;
+        }
+        if (c->replay) return 1;
+        if (c->pipelines.count != 0) {
+            fail(@"Prepare indirect replay before compiling any pipelines"); return 0;
+        }
+        FMReplay *r = calloc(1, sizeof(*r));
+        if (!r) { fail(@"Cannot allocate replay state"); return 0; }
+        MTLIndirectCommandBufferDescriptor *d = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+        d.inheritPipelineState = NO;
+        d.inheritBuffers = NO;
+        d.maxKernelBufferBindCount = 9;
+        r->commands = [c->device newIndirectCommandBufferWithDescriptor:d
+            maxCommandCount:FM_REPLAY_COMMANDS options:MTLResourceStorageModeShared];
+        [d release];
+        r->parameters = [c->device newBufferWithLength:FM_REPLAY_COMMANDS * FM_REPLAY_PARAM_STRIDE
+            options:MTLResourceStorageModeShared];
+        r->resources = [[NSMutableArray alloc] init];
+        r->seen = [[NSMutableSet alloc] init];
+        r->read_only = [[NSMutableSet alloc] init];
+        if (!r->commands || !r->parameters) {
+            replay_destroy(r); fail(@"Device cannot allocate indirect replay buffers"); return 0;
+        }
+        c->replay = r;
+        return 1;
     }
-    if (c->replay) return 1;
-    if (c->pipelines.count != 0) {
-        fail(@"Prepare indirect replay before compiling any pipelines"); return 0;
-    }
-    FMReplay *r = calloc(1, sizeof(*r));
-    if (!r) { fail(@"Cannot allocate replay state"); return 0; }
-    MTLIndirectCommandBufferDescriptor *d = [[MTLIndirectCommandBufferDescriptor alloc] init];
-    d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
-    d.inheritPipelineState = NO;
-    d.inheritBuffers = NO;
-    d.maxKernelBufferBindCount = 9;
-    r->commands = [c->device newIndirectCommandBufferWithDescriptor:d
-        maxCommandCount:FM_REPLAY_COMMANDS options:MTLResourceStorageModeShared];
-    [d release];
-    r->parameters = [c->device newBufferWithLength:FM_REPLAY_COMMANDS * FM_REPLAY_PARAM_STRIDE
-        options:MTLResourceStorageModeShared];
-    r->resources = [[NSMutableArray alloc] init];
-    r->seen = [[NSMutableSet alloc] init];
-    r->read_only = [[NSMutableSet alloc] init];
-    if (!r->commands || !r->parameters) {
-        replay_destroy(r); fail(@"Device cannot allocate indirect replay buffers"); return 0;
-    }
-    c->replay = r;
-    return 1;
 }
 
 int fm_replay_enable(void *opaque, int enabled) {
@@ -49,16 +51,18 @@ int fm_replay_enable(void *opaque, int enabled) {
 
 int fm_replay_clear(void *opaque) {
     FMContext *c = opaque;
-    if (!c->replay) return 1;
-    if (c->command || c->encoder || c->replay->cursor) {
-        fail(@"Clear replay only after finishing the current batch"); return 0;
+    @autoreleasepool {
+        if (!c->replay) return 1;
+        if (c->command || c->encoder || c->replay->cursor) {
+            fail(@"Clear replay only after finishing the current batch"); return 0;
+        }
+        FMReplay *r = c->replay;
+        [r->commands resetWithRange:NSMakeRange(0, FM_REPLAY_COMMANDS)];
+        memset(r->slots, 0, sizeof(r->slots));
+        [r->resources removeAllObjects]; [r->seen removeAllObjects]; [r->read_only removeAllObjects];
+        r->active = 0;
+        return 1;
     }
-    FMReplay *r = c->replay;
-    [r->commands resetWithRange:NSMakeRange(0, FM_REPLAY_COMMANDS)];
-    memset(r->slots, 0, sizeof(r->slots));
-    [r->resources removeAllObjects]; [r->seen removeAllObjects]; [r->read_only removeAllObjects];
-    r->active = 0;
-    return 1;
 }
 
 static int replay_record(FMContext *c, id<MTLComputePipelineState> pipeline,
