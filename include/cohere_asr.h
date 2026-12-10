@@ -60,6 +60,10 @@ const char *cohere_asr_backend_name(const CohereAsrModel *model);
 /* Returns the Metal device recommendedMaxWorkingSetSize in bytes. */
 uint64_t cohere_asr_working_set_bytes(const CohereAsrModel *model);
 
+/* Returns the effective available GPU/process memory budget in bytes
+ * (bounded by os_proc_available_memory() on physical iOS devices). */
+uint64_t cohere_asr_available_memory_bytes(const CohereAsrModel *model);
+
 #ifdef __cplusplus
 }
 #endif

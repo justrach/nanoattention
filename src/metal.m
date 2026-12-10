@@ -2,6 +2,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#import <os/proc.h>
+#endif
 #if !TARGET_OS_SIMULATOR && (defined(__MAC_26_0) || defined(__IPHONE_26_0))
 #define FM_HAS_METAL4 1
 #else
@@ -595,6 +598,17 @@ static id<MTLLibrary> build_metal_library(id<MTLDevice> device, const char *sour
     return lib;
 }
 
+static uint64_t fm_effective_mem_budget(id<MTLDevice> device) {
+    uint64_t wss = device ? (uint64_t)[device recommendedMaxWorkingSetSize] : 0;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    size_t proc_avail = os_proc_available_memory();
+    if (proc_avail > 0 && (wss == 0 || (uint64_t)proc_avail < wss)) {
+        return (uint64_t)proc_avail;
+    }
+#endif
+    return wss;
+}
+
 static void *fm_open_impl(const char *source, int fast_math, const char *extra_source, int allow_auto) {
     FMContext *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
@@ -625,9 +639,9 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
     }
 #endif
     c->is_apple10 = is_apple10;
-    uint64_t wss = (uint64_t)[c->device recommendedMaxWorkingSetSize];
+    uint64_t wss = fm_effective_mem_budget(c->device);
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-    int has_m4_mem = (wss >= (uint64_t)2 * 1024u * 1024u * 1024u);
+    int has_m4_mem = (wss >= (uint64_t)1536u * 1024u * 1024u);
 #else
     int has_m4_mem = (wss >= (uint64_t)6 * 1024u * 1024u * 1024u);
 #endif
@@ -1537,6 +1551,10 @@ int fm_d2_wait_oldest(void *opaque, int spin, double *times) {
 uint64_t fm_recommended_working_set_size(void *opaque) {
     FMContext *c = opaque;
     return c ? (uint64_t)[c->device recommendedMaxWorkingSetSize] : 0;
+}
+uint64_t fm_available_memory_bytes(void *opaque) {
+    FMContext *c = opaque;
+    return c ? fm_effective_mem_budget(c->device) : 0;
 }
 int fm_is_metal4(void *opaque) {
     FMContext *c = opaque;

@@ -35,7 +35,7 @@ fn setErrFmt(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub export fn cohere_asr_version() callconv(.c) [*:0]const u8 {
-    return "0.3.79";
+    return "0.3.80";
 }
 
 pub export fn cohere_asr_last_error() callconv(.c) [*:0]const u8 {
@@ -101,6 +101,12 @@ pub export fn cohere_asr_working_set_bytes(ptr: ?*const anyopaque) callconv(.c) 
     const raw = ptr orelse return 0;
     const h: *const Handle = @ptrCast(@alignCast(raw));
     return h.model.ctx.recommendedWorkingSetSize();
+}
+
+pub export fn cohere_asr_available_memory_bytes(ptr: ?*const anyopaque) callconv(.c) u64 {
+    const raw = ptr orelse return 0;
+    const h: *const Handle = @ptrCast(@alignCast(raw));
+    return h.model.ctx.availableMemoryBytes();
 }
 
 pub export fn cohere_asr_free_text(text: ?[*:0]u8) callconv(.c) void {

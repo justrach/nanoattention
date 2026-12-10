@@ -18,6 +18,7 @@ extern fn fm_resident(*anyopaque, *anyopaque) c_int;
 extern fn fm_resident_write(*anyopaque, *anyopaque) c_int;
 extern fn fm_stats(*anyopaque, *Stats) void;
 extern fn fm_recommended_working_set_size(*anyopaque) u64;
+extern fn fm_available_memory_bytes(*anyopaque) u64;
 extern fn fm_blit_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
 
 pub const Stats = extern struct { submissions: u64, dispatches: u64, barriers: u64, gpu_seconds: f64 = 0 };
@@ -183,6 +184,9 @@ pub const Context = struct {
     }
     pub fn recommendedWorkingSetSize(self: Context) u64 {
         return fm_recommended_working_set_size(self.handle);
+    }
+    pub fn availableMemoryBytes(self: Context) u64 {
+        return fm_available_memory_bytes(self.handle);
     }
     pub fn blitCopy(self: Context, src: Buffer, src_off: usize, dst: Buffer, dst_off: usize, size: usize) !void {
         if (fm_blit_copy(self.handle, src.handle, src_off, dst.handle, dst_off, size) == 0) return failure();

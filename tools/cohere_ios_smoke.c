@@ -12,6 +12,7 @@ int main(int argc, char **argv) {
         if (cohere_asr_open(NULL) != NULL) return 1;
         if (cohere_asr_backend_name(NULL)[0] != '\0') return 1;
         if (cohere_asr_working_set_bytes(NULL) != 0) return 1;
+        if (cohere_asr_available_memory_bytes(NULL) != 0) return 1;
         printf("null check last_error=%s\n", cohere_asr_last_error());
         return 0;
     }
@@ -25,10 +26,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cohere_asr_open failed: %s\n", cohere_asr_last_error());
         return 1;
     }
-    printf("device=%s backend=%s working_set_mb=%llu\n",
+    printf("device=%s backend=%s working_set_mb=%llu avail_mem_mb=%llu\n",
            cohere_asr_device_name(model),
            cohere_asr_backend_name(model),
-           (unsigned long long)(cohere_asr_working_set_bytes(model) >> 20));
+           (unsigned long long)(cohere_asr_working_set_bytes(model) >> 20),
+           (unsigned long long)(cohere_asr_available_memory_bytes(model) >> 20));
 
     CohereAsrOptions opts = {
         .language = lang,

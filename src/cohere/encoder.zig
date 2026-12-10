@@ -189,10 +189,10 @@ pub const Encoder = struct {
             const mpp_raw = if (std.c.getenv("NANO_COHERE_MPP")) |r| std.mem.span(r) else "";
             const force_mpp = std.mem.eql(u8, mpp_raw, "1");
             const need_bytes = if (builtin.os.tag == .ios)
-                fp16_off + @as(u64, store.bytes) + (@as(u64, 512) << 20)
+                fp16_off + @as(u64, store.bytes) + (@as(u64, 1) << 30)
             else
                 fp16_off * 2 + @as(u64, store.bytes) + (@as(u64, 1) << 30);
-            if (force_mpp or ctx.recommendedWorkingSetSize() >= need_bytes) {
+            if (force_mpp or ctx.availableMemoryBytes() >= need_bytes) {
                 const fb = try ctx.allocPrivate(@as(usize, @intCast(fp16_off)) / 4);
                 errdefer fb.deinit();
                 for (e.layers) |*l| {
