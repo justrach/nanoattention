@@ -20,7 +20,11 @@
 | [`src/cohere/convert.zig`](../src/cohere/convert.zig) | HuggingFace `model.safetensors` -> affine Q8 (`g=64` or `g=32`) converter with BN folding |
 | [`src/cohere/tokenizer.zig`](../src/cohere/tokenizer.zig) | SentencePiece prompt construction (`clean`/`verbatim`, language, punctuation) & detokenizer |
 | [`src/cohere/reference.zig`](../src/cohere/reference.zig) | Float32 host reference encoder/decoder (`--reference`, `--compare`) |
-| [`src/cohere/c_api.zig`](../src/cohere/c_api.zig), [`include/cohere_asr.h`](../include/cohere_asr.h) | C ABI (`libcohere.a`) for macOS and iOS apps |
+| [`src/cohere/heads.zig`](../src/cohere/heads.zig) | Word-timestamp heads on the host (f32, Accelerate): CTC head on encoder block 8, word-boundary head on block 18 + log-mel |
+| [`src/cohere/align.zig`](../src/cohere/align.zig) | Forced alignment (torchaudio `forced_align` port), word spans, boundary placement and chunk handling (`align_word_timestamps`) |
+| [`src/cohere/align_text.zig`](../src/cohere/align_text.zig) | Transcript -> words and CTC labels (the alignment tokenizer) |
+| [`src/cohere/align_fixtures.zig`](../src/cohere/align_fixtures.zig) | Generated test cases from torchaudio / `transformers` for `align.zig` |
+| [`src/cohere/c_api.zig`](../src/cohere/c_api.zig), [`include/cohere_asr.h`](../include/cohere_asr.h) | C ABI (`libcohere.a` / `CohereASR.xcframework`) for macOS and iOS apps (including word timestamps) |
 | [`src/cohere/kernel_tests.zig`](../src/cohere/kernel_tests.zig) | Headless Metal kernel tests vs CPU `float32` (`D=96` & `D=160`) |
 | [`examples/cohere-ios/`](../examples/cohere-ios/README.md) | Standalone XcodeGen iOS SwiftUI + Metal sample (`CohereDemo`) |
 
@@ -42,6 +46,9 @@ zig build -Doptimize=ReleaseFast
 # Transcribe via cohere or unified nano (auto-detects cohere_asr_v2 checkpoints)
 ./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 clip.wav --lang=auto --mode=clean
 ./zig-out/bin/nano transcribe ./cohere-transcribe-2.0-q8 clip.wav
+
+# Word timestamps: "words":[{"text","start","end"},...] in seconds (or "start end word" lines without --json)
+./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 clip.wav --timestamps --json
 
 
 # Compare Metal encoder output against FP32 CPU reference or emit warm JSON timings
@@ -67,7 +74,17 @@ xcodebuild -project /tmp/CohereDemo/CohereDemo.xcodeproj -scheme CohereDemo -sdk
 - **Frontend:** 16 kHz mono PCM, `preemphasis = 0.97`, 512-point FFT, 400-sample Hann window, 160-sample hop, 128 Slaney mel bins, per-feature normalization, energy-based chunk splitting (`35 s` max clip, `5 s` search overlap, `1600` sample minimum energy window).
 - **Encoder (`24 x 768` Nano / `48 x 1280` 2B):** 3-stage stride-2 subsampling (`256` channels, SiLU, `conv0_silu` separated from `dwconv2d`), followed by FastConformer-RoPE blocks with two `0.5`-scaled SwiGLU FFNs (`2304` Nano / `3840` 2B), bidirectional self-attention (`8` heads x `96` Nano / `8` heads x `160` 2B, per-head QK RMSNorm + half-split RoPE `theta=10000`, O(T) FlashAttention), and GLU + depthwise conv-9 module with BatchNorm folded into float32 depthwise weights.
 - **Decoder (`4 x 1024` Nano / `8 x 1024` 2B):** Encoder bridge (`768 -> 1024` Nano / `1280 -> 1024` 2B), cached cross-attention KV projections, GQA decoder blocks (`8` Q heads / `4` KV heads x `128`, SwiGLU FFN `3072`, `rms_norm_eps = 2^-32`; Q5-g32 repack for 4-layer Nano and lossless private Q8 weights for 8-layer 2B), and tied 16,384-token Q8 `token_embedding` / LM head. A working-set memory guard skips eager FP16 MPP staging (`~3.84 GiB` on 2B) when `recommendedWorkingSetSize()` is below budget unless `NANO_COHERE_MPP=1` is set.
-- **Quantization:** `cohere convert` reads encoder dims dynamically from `config.json`, folds Conformer BatchNorm (`eps = 1e-5`), drops unused `num_batches_tracked`, `preprocessor.*`, and `aux_ctc.*` weights, keeps norms/convs in F32, and packs 2D linear projections + `token_embedding` into affine unsigned 8-bit (`u8` codes, `f16` scales/biases; `--group-size=64` ~473 MB for Nano, `--group-size=32` ~2.40 GB for 2B).
+- **Quantization:** `cohere convert` reads encoder dims dynamically from `config.json`, folds Conformer BatchNorm (`eps = 1e-5`), drops unused `num_batches_tracked` and `preprocessor.*` weights, keeps norms/convs in F32, and packs 2D linear projections + `token_embedding` into affine unsigned 8-bit (`u8` codes, `f16` scales/biases; `--group-size=64` ~473 MB base / ~526 MB with F32 alignment heads for Nano, `--group-size=32` ~2.40 GB for 2B). When present in the HuggingFace snapshot, `aux_ctc.*` alignment heads (`f32`, 53.8 MB) stay F32 with their upstream shapes, `tokenizer.json` and `alignment_tokenizer/tokenizer.json` (`alignment_tokenizer.json`) are copied, and `alignment_head_config` + `alignment` are written into `config.json`. Checkpoints converted without them still transcribe normally (`--timestamps` fails cleanly with a prompt to re-convert).
+
+## Word Timestamps (`--timestamps`, `Options.timestamps`, On-Device C ABI)
+
+Contributed by Simon Willison (`@simonw`, [#13](https://github.com/justrach/nanoattention/issues/13)) and ported from `CohereAsrV2Processor.align_word_timestamps` in `transformers`:
+
+- **Taps:** With timestamps enabled, the encoder copies the outputs of the configured CTC and boundary encoder blocks (`8` and `18` before the final norm) plus the log-mel and normalization stats into a host-visible buffer via `co_copy_bytes` across all encoder paths (`metal3`, `metal4`, `metal4+mpp`).
+- **Heads (host, f32, Accelerate `cblas_sgemm` + `vvexpf`):** The CTC head (`768 -> 14,965`) and word-boundary head run on a host worker thread while the GPU decodes each chunk.
+- **Alignment (`align.zig`, `align_text.zig`):** Ports torchaudio `forced_align` and `merge_tokens`, boundary placement DP, and multi-chunk alignment across audio chunks using nanoattention's chunk offsets.
+- **Zig, CLI & C ABI:** `Options.timestamps` populates `Result.words` (`text`, `start`, `end`), `unaligned_words`, `alignment_error`, `heads_s`, `heads_wait_s`, `align_s`. The C ABI exposes `cohere_asr_supports_timestamps`, `cohere_asr_transcribe_detailed`, `cohere_asr_transcribe_wav_detailed`, and `cohere_asr_free_transcript` alongside backwards-compatible `cohere_asr_transcribe*`.
+- **Debug:** `NANO_COHERE_DUMP_ALIGN=DIR` dumps raw `float32` taps, normalized mel, and head logits per chunk.
 
 ## Verification & Parity
 

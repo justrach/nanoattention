@@ -23,6 +23,11 @@ cp "$clip" "$dest/audio/"
 for f in config.json model.safetensors; do
     cp -c "$checkpoint/$f" "$dest/checkpoint/$f" || cp "$checkpoint/$f" "$dest/checkpoint/$f"
 done
+for f in tokenizer.json alignment_tokenizer.json; do
+    if [[ -f "$checkpoint/$f" ]]; then
+        cp -c "$checkpoint/$f" "$dest/checkpoint/$f" || cp "$checkpoint/$f" "$dest/checkpoint/$f"
+    fi
+done
 
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -39,7 +44,7 @@ for platform in iphoneos iphonesimulator; do
         --dep weights --dep wav -Mcohere="$root/src/cohere/asr.zig" \
         -Mwav="$root/src/parakeet/wav.zig" \
         -Mweights="$root/src/weights.zig" \
-        "-femit-bin=$scratch/asr.o" -framework Metal -F "$sdk/System/Library/Frameworks" -L "$sdk/usr/lib"
+        "-femit-bin=$scratch/asr.o" -framework Metal -framework Accelerate -F "$sdk/System/Library/Frameworks" -L "$sdk/usr/lib"
     xcrun --sdk "$platform" clang -target "arm64-apple-ios18.0$suffix" -isysroot "$sdk" \
         -fno-objc-arc -O2 -c "$root/src/metal.m" -o "$scratch/metal.o"
     xcrun --sdk "$platform" clang -target "arm64-apple-ios18.0$suffix" -isysroot "$sdk" \

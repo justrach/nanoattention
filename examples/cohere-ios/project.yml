@@ -19,4 +19,4 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        OTHER_LDFLAGS: '$(inherited) "$(SRCROOT)/lib/$(PLATFORM_NAME)/libCohereAsr.a" -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO'
+        OTHER_LDFLAGS: '$(inherited) "$(SRCROOT)/lib/$(PLATFORM_NAME)/libCohereAsr.a" -framework Metal -framework Accelerate -framework Foundation -framework CoreGraphics -framework ImageIO'

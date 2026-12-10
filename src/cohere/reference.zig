@@ -19,11 +19,24 @@ pub const Reference = struct {
     store: *const host.Store,
     c: *const Config,
 
+    pub const EncoderTaps = struct { layers: [2]u32, out: [2][]f32 };
+
     pub fn encode(r: Reference, mel: []const f32, frames: usize) ![]f32 {
+        return r.encodeTaps(mel, frames, null);
+    }
+
+    /// `encode`, also copying the outputs of blocks `taps.layers` (before the final norm)
+    /// into `taps.out` ([T][d] each).
+    pub fn encodeTaps(r: Reference, mel: []const f32, frames: usize, taps: ?EncoderTaps) ![]f32 {
         const x = try r.subsample(mel, frames);
         errdefer r.gpa.free(x);
         const T = encodedFrames(frames);
-        for (0..r.c.enc_layers) |layer| try r.encBlock(layer, x, T);
+        for (0..r.c.enc_layers) |layer| {
+            try r.encBlock(layer, x, T);
+            if (taps) |tp| for (tp.layers, tp.out) |l, o| {
+                if (l == layer) @memcpy(o[0 .. T * r.c.enc_hidden], x[0 .. T * r.c.enc_hidden]);
+            };
+        }
         const fw = try r.get("encoder.final_norm.weight", &.{r.c.enc_hidden});
         defer r.gpa.free(fw);
         host.rmsNorm(x, r.c.enc_hidden, fw, r.c.enc_rms_eps);

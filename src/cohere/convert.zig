@@ -1,7 +1,9 @@
 //! Pure-Zig converter for `CohereLabs/cohere-transcribe-2.0` / `2.0-nano`
 //! HuggingFace checkpoints -> affine Q8_0 (`model.safetensors` + `config.json`),
-//! folding Conformer depthwise batch norms, dropping unused `aux_ctc` /
-//! `preprocessor` tensors, and embedding the 16,384-token SentencePiece vocab.
+//! folding Conformer depthwise batch norms, dropping unused `preprocessor`
+//! tensors, keeping the word-timestamp alignment heads (`aux_ctc.*`) in float32,
+//! embedding the 16,384-token SentencePiece vocab, and copying `tokenizer.json`
+//! and `alignment_tokenizer/tokenizer.json` (as `alignment_tokenizer.json`).
 const std = @import("std");
 const weights = @import("weights");
 const metal = weights.metal;
@@ -53,7 +55,6 @@ fn parseHfHeader(a: std.mem.Allocator, file_bytes: []const u8) !std.StringHashMa
         const name = kv.key_ptr.*;
         if (std.mem.eql(u8, name, "__metadata__")) continue;
         if (std.mem.startsWith(u8, name, "preprocessor.")) continue;
-        if (std.mem.startsWith(u8, name, "aux_ctc.")) continue;
         if (std.mem.endsWith(u8, name, ".num_batches_tracked")) continue;
         const val = kv.value_ptr.*;
         if (val != .object) return error.InvalidTensor;
@@ -115,7 +116,6 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
 
     for (names.items) |name| {
         if (std.mem.startsWith(u8, name, "preprocessor.")) continue;
-        if (std.mem.startsWith(u8, name, "aux_ctc.")) continue;
         if (std.mem.indexOf(u8, name, ".conv.batch_norm.") != null) continue;
 
         const info = header.get(name) orelse unreachable;
@@ -176,7 +176,13 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
             rank = 2;
         }
 
-        const should_quant = (rank == 2) and
+        // The alignment heads (word timestamps) stay float32 with their upstream shapes.
+        const alignment_head = std.mem.startsWith(u8, name, "aux_ctc.");
+        if (alignment_head) {
+            rank = @intCast(info.shape.len);
+            for (info.shape, 0..) |d, i| shape[i] = d;
+        }
+        const should_quant = !alignment_head and (rank == 2) and
             !std.mem.endsWith(u8, name, "conv.3.weight") and
             !std.mem.endsWith(u8, name, "conv.6.weight") and
             (shape[1] % grp == 0) and
@@ -290,13 +296,42 @@ pub fn convert(gpa: std.mem.Allocator, io: std.Io, hf_dir: []const u8, out_dir: 
         };
         try o.flush();
     }
-    try std.Io.Dir.renameAbsolute(st_part, st_final, io);
+    try std.Io.Dir.cwd().rename(st_part, std.Io.Dir.cwd(), st_final, io);
 
-    const cfg_out = try buildConfigJson(a, hf_cfg_root.object, vocab, opts, source_url);
+    // Word timestamps: the alignment tokenizer's blank (its word-start marker) and the
+    // processor's boundary-placement settings. Older snapshots without them convert
+    // without timestamp support.
+    const align_tok_path = try std.fs.path.join(a, &.{ hf_dir, "alignment_tokenizer", "tokenizer.json" });
+    const align_tok_bytes: ?[]const u8 = std.Io.Dir.cwd().readFileAlloc(io, align_tok_path, a, .limited(32 << 20)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    const blank_id: ?u32 = if (align_tok_bytes) |bytes| try findTokenId(a, bytes, "\xe2\x96\x81") else null;
+    const proc_cfg_path = try std.fs.path.join(a, &.{ hf_dir, "processor_config.json" });
+    const proc_cfg: ?std.json.Value = if (std.Io.Dir.cwd().readFileAlloc(io, proc_cfg_path, a, .limited(4 << 20))) |bytes|
+        try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always })
+    else |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    const has_heads = header.get("aux_ctc.boundary_head.out.weight") != null;
+    const alignment: ?AlignmentInfo = if (has_heads and blank_id != null and hf_cfg_root.object.get("alignment_head_config") != null) .{
+        .head_config = hf_cfg_root.object.get("alignment_head_config").?,
+        .blank_id = blank_id.?,
+        .window = procNumber(proc_cfg, "word_boundary_window_frames") orelse 48,
+        .penalty = procNumber(proc_cfg, "word_boundary_penalty") orelse 0.05,
+        .min_duration = procNumber(proc_cfg, "word_boundary_min_duration_frames") orelse 6,
+        .subsampling = procNumber(proc_cfg, "subsampling_factor") orelse 8,
+    } else null;
+
+    try copyVerbatim(io, tok_bytes, out_dir, "tokenizer.json", a);
+    if (align_tok_bytes) |bytes| try copyVerbatim(io, bytes, out_dir, "alignment_tokenizer.json", a);
+
+    const cfg_out = try buildConfigJson(a, hf_cfg_root.object, vocab, opts, source_url, alignment);
     const cfg_final = try std.fs.path.join(a, &.{ out_dir, "config.json" });
     const cfg_part = try std.fmt.allocPrint(a, "{s}.part", .{cfg_final});
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_part, .data = cfg_out });
-    try std.Io.Dir.renameAbsolute(cfg_part, cfg_final, io);
+    try std.Io.Dir.cwd().rename(cfg_part, std.Io.Dir.cwd(), cfg_final, io);
 }
 
 fn quantizeAffineQ8(floats: []const f32, grp: usize, out: *QuantData) void {
@@ -389,7 +424,43 @@ fn parseVocab(a: std.mem.Allocator, tok_bytes: []const u8) ![][]const u8 {
     }
 }
 
-fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []const []const u8, opts: ConvertOptions, source_url: []const u8) ![]u8 {
+const AlignmentInfo = struct {
+    head_config: std.json.Value,
+    blank_id: u32,
+    window: f64,
+    penalty: f64,
+    min_duration: f64,
+    subsampling: f64,
+};
+
+fn procNumber(cfg: ?std.json.Value, key: []const u8) ?f64 {
+    const root = cfg orelse return null;
+    if (root != .object) return null;
+    const v = root.object.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+/// The id of `token` in a HuggingFace `tokenizer.json` (`model.vocab` object or list), or an error.
+fn findTokenId(a: std.mem.Allocator, tok_bytes: []const u8, token: []const u8) !u32 {
+    const vocab = try parseVocab(a, tok_bytes);
+    for (vocab, 0..) |piece, i| if (std.mem.eql(u8, piece, token)) return @intCast(i);
+    return error.InvalidTokenizer;
+}
+
+/// Writes `bytes` to `out_dir/name` through a `.part` file, as the weights are.
+fn copyVerbatim(io: std.Io, bytes: []const u8, out_dir: []const u8, name: []const u8, a: std.mem.Allocator) !void {
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const final = try std.fs.path.join(a, &.{ out_dir, name });
+    const part = try std.fmt.allocPrint(a, "{s}.part", .{final});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = part, .data = bytes });
+    try std.Io.Dir.cwd().rename(part, std.Io.Dir.cwd(), final, io);
+}
+
+fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []const []const u8, opts: ConvertOptions, source_url: []const u8, alignment: ?AlignmentInfo) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     const enc = hf_obj.get("encoder_config") orelse return error.InvalidConfig;
@@ -423,8 +494,6 @@ fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []co
         \\    "overlap_chunk_second": 5.0,
         \\    "min_energy_window_samples": 1600
         \\  }},
-        \\  "vocab": {f}
-        \\}}
         \\
     , .{
         std.json.fmt(source_url, .{}),
@@ -433,8 +502,19 @@ fn buildConfigJson(a: std.mem.Allocator, hf_obj: std.json.ObjectMap, vocab: []co
         vocab.len,
         std.json.fmt(enc, .{}),
         std.json.fmt(dec, .{}),
-        std.json.fmt(vocab, .{}),
     });
+    if (alignment) |al| {
+        try w.print(
+            \\  "alignment_head_config": {f},
+            \\  "alignment": {{ "blank_id": {d}, "subsampling_factor": {d}, "word_boundary_window_frames": {d}, "word_boundary_penalty": {d}, "word_boundary_min_duration_frames": {d} }},
+            \\
+        , .{ std.json.fmt(al.head_config, .{}), al.blank_id, al.subsampling, al.window, al.penalty, al.min_duration });
+    }
+    try w.print(
+        \\  "vocab": {f}
+        \\}}
+        \\
+    , .{std.json.fmt(vocab, .{})});
     return out.toOwnedSlice();
 }
 

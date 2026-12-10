@@ -1,6 +1,6 @@
 //! `cohere`: Cohere Transcribe 2.0 Nano speech-to-text CLI (14 languages + auto LID).
 //!
-//!   cohere transcribe CHECKPOINT FILE.wav [--lang=auto|en|...] [--mode=clean|verbatim] [--no-pnc] [--reference] [--compare] [--repeats=N] [--json]
+//!   cohere transcribe CHECKPOINT FILE.wav [--lang=auto|en|...] [--mode=clean|verbatim] [--no-pnc] [--timestamps] [--reference] [--compare] [--repeats=N] [--json]
 //!   cohere inspect CHECKPOINT
 //!   cohere convert HF_DIR OUT_DIR [--group-size=64|32] [--revision=SHA]
 const std = @import("std");
@@ -13,6 +13,12 @@ const transcribe_options =
     \\  --lang=CODE      auto (default), ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh
     \\  --mode=MODE      clean (default) or verbatim
     \\  --no-pnc         disable automatic punctuation
+    \\  --timestamps     time each word: adds "words":[{"text","start","end"},...] (seconds) to --json,
+    \\                   or one "start end word" line per word after the text (needs a checkpoint
+    \\                   converted with the alignment heads: re-convert older ones)
+    \\  --word-labels=FILE.json
+    \\                   debug: align these words and CTC labels ([{"text":"..","labels":[..]},..],
+    \\                   the processor's _alignment_targets) instead of the alignment tokenizer's
     \\  --reference      run on host CPU in float32
     \\  --compare        compare Metal encoder against host reference (outputs JSON)
     \\  --batch=N        decoder steps per GPU sync (default 8)
@@ -138,6 +144,7 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
     var opts: asr.Options = .{};
     var json = false;
     var repeats: usize = 1;
+    var word_labels_path: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--lang=")) {
             opts.language = asr.Language.fromCode(arg["--lang=".len..]) orelse
@@ -147,6 +154,11 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
                 return fail("{s}: --mode must be clean or verbatim\n", .{program});
         } else if (std.mem.eql(u8, arg, "--no-pnc")) {
             opts.punctuation = false;
+        } else if (std.mem.eql(u8, arg, "--timestamps")) {
+            opts.timestamps = true;
+        } else if (std.mem.startsWith(u8, arg, "--word-labels=")) {
+            word_labels_path = arg["--word-labels=".len..];
+            opts.timestamps = true;
         } else if (std.mem.startsWith(u8, arg, "--repeats=")) {
             repeats = std.fmt.parseInt(usize, arg["--repeats=".len..], 10) catch
                 return fail("{s}: --repeats requires a positive integer\n", .{program});
@@ -209,18 +221,42 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
         return fail(program ++ ": {s}: {s}\n", .{ wav_path, @errorName(err) });
     defer gpa.free(pcm);
 
+    var word_labels: ?std.json.Parsed([]asr.align_text.Word) = null;
+    defer if (word_labels) |*wl| wl.deinit();
+    if (word_labels_path) |path| {
+        const wl_bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |err|
+            return fail(program ++ ": {s}: {s}\n", .{ path, @errorName(err) });
+        defer gpa.free(wl_bytes);
+        word_labels = std.json.parseFromSlice([]asr.align_text.Word, gpa, wl_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err|
+            return fail(program ++ ": {s}: {s} (want [{{\"text\":\"...\",\"labels\":[...]}},...])\n", .{ path, @errorName(err) });
+        opts.word_labels = word_labels.?.value;
+    }
+
     const t0 = ios_io.now() catch 0;
     const model = asr.Model.load(gpa, checkpoint) catch |err|
         return fail(program ++ ": {s}: {s}\n", .{ checkpoint, @errorName(err) });
     defer model.deinit();
     const load_s = @max(0, (ios_io.now() catch t0) - t0);
 
-    for (1..repeats) |_| (try model.transcribe(gpa, pcm, opts)).deinit(gpa);
-    const result = try model.transcribe(gpa, pcm, opts);
+    for (1..repeats) |_| (model.transcribe(gpa, pcm, opts) catch |err| return transcribeFailed(program, err)).deinit(gpa);
+    const result = model.transcribe(gpa, pcm, opts) catch |err| return transcribeFailed(program, err);
     defer result.deinit(gpa);
-    if (!json) return print(io, "{s}\n", .{result.text});
+    if (!json) {
+        try print(io, "{s}\n", .{result.text});
+        if (opts.timestamps) for (result.words) |w| try print(io, "{d:.2} {d:.2} {s}\n", .{ w.start, w.end, w.text });
+        if (result.alignment_error) |e| std.debug.print(program ++ ": word timestamps: {s}\n", .{e});
+        return;
+    }
+    const JsonWord = struct { text: []const u8, start: f64, end: f64 };
+    const json_words: ?[]JsonWord = if (opts.timestamps) blk: {
+        const jw = try gpa.alloc(JsonWord, result.words.len);
+        for (result.words, jw) |w, *o| o.* = .{ .text = w.text, .start = centi(w.start), .end = centi(w.end) };
+        break :blk jw;
+    } else null;
+    defer if (json_words) |jw| gpa.free(jw);
     const audio_s = @as(f64, @floatFromInt(pcm.len)) / asr.sample_rate;
-    const total = result.mel_s + result.encode_s + result.decode_s;
+    // with --timestamps the wait for the heads (beyond the decode they overlap) and the alignment count too
+    const total = result.mel_s + result.encode_s + result.decode_s + result.heads_wait_s + result.align_s;
     try print(io, "{f}\n", .{std.json.fmt(.{
         .backend = model.backendName(),
         .text = result.text,
@@ -236,7 +272,26 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
         .reference = opts.reference,
         .encoder_error = result.encoder_error,
         .encoder_peak = result.encoder_peak,
-    }, .{})});
+        .heads_s = if (opts.timestamps) @as(?f64, result.heads_s) else null,
+        .heads_wait_s = if (opts.timestamps) @as(?f64, result.heads_wait_s) else null,
+        .align_s = if (opts.timestamps) @as(?f64, result.align_s) else null,
+        .words = json_words,
+        .unaligned_words = if (opts.timestamps) @as(?usize, result.unaligned_words) else null,
+        .alignment_error = result.alignment_error,
+    }, .{ .emit_null_optional_fields = false })});
+}
+
+/// Seconds rounded to 10 ms, as the processor reports them.
+fn centi(seconds: f64) f64 {
+    return @round(seconds * 100) / 100;
+}
+
+fn transcribeFailed(comptime program: []const u8, err: anyerror) void {
+    switch (err) {
+        error.CheckpointLacksAlignmentHeads, error.CheckpointLacksAlignmentTokenizer => fail(program ++
+            ": --timestamps: this checkpoint has no word-timestamp heads or alignment tokenizer (converted by an older nanoattention); re-convert it from the Hugging Face snapshot with `cohere convert HF_DIR OUT_DIR` (or `nano cohere convert HF_DIR OUT_DIR`)\n", .{}),
+        else => fail(program ++ ": transcription failed: {s}\n", .{@errorName(err)}),
+    }
 }
 
 fn isHelp(arg: []const u8) bool {
@@ -257,4 +312,5 @@ fn fail(comptime fmt: []const u8, args: anytype) void {
 
 test {
     _ = asr;
+    _ = @import("align_text.zig");
 }

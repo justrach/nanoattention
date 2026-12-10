@@ -49,6 +49,25 @@ pub const Config = struct {
     bits: u32,
     group_size: u32,
     vocab: []const []const u8,
+    /// Word-timestamp alignment heads; null for checkpoints converted before they were kept.
+    alignment: ?Alignment = null,
+
+    pub const Alignment = struct {
+        /// Encoder block whose output the word timestamp (CTC) head reads.
+        ctc_layer: u32,
+        /// Encoder block whose output the word boundary head reads.
+        boundary_layer: u32,
+        /// CTC classes, the blank included.
+        ctc_vocab: u32,
+        blank_id: u32,
+        hidden: u32,
+        kernel: u32,
+        dilations: []const u32,
+        subsampling: u32,
+        window_frames: f64,
+        penalty: f64,
+        min_duration_frames: u32,
+    };
 
     pub fn deinit(c: *Config) void {
         c.arena.deinit();
@@ -151,6 +170,35 @@ pub const Config = struct {
         if (c.dec_layers == 0 or c.dec_heads == 0 or c.dec_kv_heads == 0 or c.dec_heads % c.dec_kv_heads != 0 or
             c.dec_hidden != c.dec_heads * c.dec_head_dim or c.dec_hidden % 64 != 0 or c.dec_ff % 64 != 0 or
             c.dec_head_dim % 2 != 0) return error.UnsupportedDecoder;
+        if (o.get("alignment_head_config")) |ahv| {
+            if (ahv != .object) return error.InvalidConfig;
+            const ah = ahv.object;
+            const al = try obj(o, "alignment");
+            if (optStr(ah, "hidden_act")) |act| if (!std.mem.eql(u8, act, "gelu")) return error.UnsupportedAlignmentHead;
+            const dl = ah.get("word_boundary_dilations") orelse return error.InvalidConfig;
+            if (dl != .array or dl.array.items.len == 0) return error.InvalidConfig;
+            const dilations = try a.alloc(u32, dl.array.items.len);
+            for (dilations, dl.array.items) |*d, v| {
+                if (v != .integer or v.integer <= 0) return error.InvalidConfig;
+                d.* = @intCast(v.integer);
+            }
+            const head: Alignment = .{
+                .ctc_layer = try int(ah, "word_timestamp_layer"),
+                .boundary_layer = try int(ah, "word_boundary_layer"),
+                .ctc_vocab = try int(ah, "vocab_size"),
+                .blank_id = try int(al, "blank_id"),
+                .hidden = try int(ah, "hidden_size"),
+                .kernel = try int(ah, "kernel_size"),
+                .dilations = dilations,
+                .subsampling = try int(al, "subsampling_factor"),
+                .window_frames = try float(al, "word_boundary_window_frames"),
+                .penalty = try float(al, "word_boundary_penalty"),
+                .min_duration_frames = try int(al, "word_boundary_min_duration_frames"),
+            };
+            if (head.ctc_layer >= c.enc_layers or head.boundary_layer >= c.enc_layers or head.blank_id >= head.ctc_vocab or
+                head.kernel % 2 != 1 or head.hidden == 0 or head.subsampling != c.sub_factor) return error.UnsupportedAlignmentHead;
+            c.alignment = head;
+        }
         if (c.vocab.len != c.vocab_size or c.eos_token_id >= c.vocab_size or
             c.decoder_start_token_id >= c.vocab_size) return error.InvalidVocabulary;
         if (c.sample_rate != 16000 or c.n_fft != 512 or c.win_length > c.n_fft or c.hop == 0)
@@ -170,6 +218,11 @@ fn obj(o: Object, key: []const u8) !Object {
 fn str(o: Object, key: []const u8) ![]const u8 {
     const v = o.get(key) orelse return error.InvalidConfig;
     return if (v == .string) v.string else error.InvalidConfig;
+}
+
+fn optStr(o: Object, key: []const u8) ?[]const u8 {
+    const v = o.get(key) orelse return null;
+    return if (v == .string) v.string else null;
 }
 
 fn signed(o: Object, key: []const u8) !i64 {
@@ -231,6 +284,18 @@ test "cohere config parses and rejects unsupported layouts" {
     const bad_type = try std.mem.replaceOwned(u8, gpa, test_json, "\"cohere_asr_v2\"", "\"parakeet\"");
     defer gpa.free(bad_type);
     try std.testing.expectError(error.UnsupportedModelType, Config.parse(gpa, bad_type));
+
+    try std.testing.expect(c.alignment == null);
+    const with_heads = try std.mem.replaceOwned(u8, gpa, test_json, "\"vocab\":[",
+        \\"alignment_head_config":{"word_timestamp_layer":0,"word_boundary_layer":1,"vocab_size":5,"hidden_size":256,"kernel_size":5,"word_boundary_dilations":[1,2,4,8]},
+        \\"alignment":{"blank_id":4,"subsampling_factor":8,"word_boundary_window_frames":48,"word_boundary_penalty":0.05,"word_boundary_min_duration_frames":6},"vocab":[
+    );
+    defer gpa.free(with_heads);
+    var ch = try Config.parse(gpa, with_heads);
+    defer ch.deinit();
+    try std.testing.expectEqual(@as(u32, 4), ch.alignment.?.blank_id);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 8 }, ch.alignment.?.dilations);
+    try std.testing.expectEqual(@as(f64, 0.05), ch.alignment.?.penalty);
 
     const bad_q = try std.mem.replaceOwned(u8, gpa, test_json, "\"bits\":8", "\"bits\":4");
     defer gpa.free(bad_q);

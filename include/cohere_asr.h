@@ -16,6 +16,26 @@ typedef struct {
     int punctuation;           /* 1 = punctuate (default), 0 = no punctuation */
 } CohereAsrOptions;
 
+typedef struct {
+    char *text;                /* NUL-terminated UTF-8 word text (owned by CohereAsrTranscript). */
+    double start_s;            /* Word start time in seconds from the start of the audio. */
+    double end_s;              /* Word end time in seconds from the start of the audio. */
+} CohereAsrWord;
+
+typedef struct {
+    char *text;                /* NUL-terminated UTF-8 transcript (owned by CohereAsrTranscript). */
+    CohereAsrWord *words;      /* Array of word_count timed words (NULL if word_count == 0). */
+    size_t word_count;         /* Number of timed words in words[]. */
+    size_t unaligned_words;    /* Words with CTC labels that could not be aligned. */
+    char *alignment_error;     /* Optional warning when some words went unaligned (or NULL). */
+    double mel_s;              /* Log-mel frontend time in seconds. */
+    double encode_s;           /* Encoder time in seconds. */
+    double decode_s;           /* Decoder time in seconds. */
+    double heads_s;            /* Alignment heads compute time on host CPU in seconds. */
+    double heads_wait_s;       /* Wait for alignment heads beyond decode overlap in seconds. */
+    double align_s;            /* Forced alignment & word-boundary DP time in seconds. */
+} CohereAsrTranscript;
+
 /* Returns version string of the Cohere ASR runtime. */
 const char *cohere_asr_version(void);
 
@@ -28,6 +48,10 @@ CohereAsrModel *cohere_asr_open(const char *checkpoint_dir);
 
 /* Frees model resources. Safe with NULL. */
 void cohere_asr_close(CohereAsrModel *model);
+
+/* Returns 1 if the checkpoint includes word-timestamp alignment heads and
+ * tokenizers, 0 otherwise (including when model is NULL). */
+int cohere_asr_supports_timestamps(CohereAsrModel *model);
 
 /* Transcribes 16 kHz mono f32 PCM samples.
  * On success returns 0 and allocates UTF-8 NUL-terminated string at *out_text
@@ -50,6 +74,29 @@ int cohere_asr_transcribe_wav(
 
 /* Frees a string allocated by cohere_asr_transcribe*. */
 void cohere_asr_free_text(char *text);
+
+/* Transcribes 16 kHz mono f32 PCM samples into *out_result, optionally computing
+ * word-level timestamps when timestamps != 0. Free with cohere_asr_free_transcript(). */
+int cohere_asr_transcribe_detailed(
+    CohereAsrModel *model,
+    const float *pcm,
+    size_t sample_count,
+    const CohereAsrOptions *options,
+    int timestamps,
+    CohereAsrTranscript *out_result
+);
+
+/* Transcribes a WAV file on disk into *out_result, optionally computing word timestamps. */
+int cohere_asr_transcribe_wav_detailed(
+    CohereAsrModel *model,
+    const char *wav_path,
+    const CohereAsrOptions *options,
+    int timestamps,
+    CohereAsrTranscript *out_result
+);
+
+/* Frees all heap buffers owned by *result and zeroes the struct. Safe with NULL. */
+void cohere_asr_free_transcript(CohereAsrTranscript *result);
 
 /* Returns the active Metal device name (owned by model). */
 const char *cohere_asr_device_name(const CohereAsrModel *model);

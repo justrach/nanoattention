@@ -413,19 +413,63 @@ pub const Encoder = struct {
         return lay;
     }
 
-    /// Runs encoder on `arena` leaving `enc_out` [T, 768] at word offset 0.
+    /// Where the encoder copies what the word-timestamp heads read, in a host-visible buffer:
+    /// the outputs of two blocks (before the final norm) and the log-mel input. Word offsets.
+    pub const Taps = struct {
+        buf: metal.Buffer,
+        /// Encoder blocks whose outputs ([T][d] float32) are copied to `block_off`.
+        layers: [2]u32,
+        block_off: [2]usize,
+        /// [frames][mels] float32 log-mel as the encoder read it: raw when the encoder
+        /// normalizes it inline (`mel_norm`), then with (mean, 1/std) per bin at `stats_off`.
+        mel_off: usize,
+        stats_off: usize,
+
+        /// Floats `buf` needs for a chunk of `frames` spectrogram frames, laid out from 0.
+        pub fn words(c: *const Config, frames: usize) usize {
+            const T = reference.encodedFrames(frames);
+            return 2 * T * c.enc_hidden + pad4(frames * c.mels) + 2 * c.mels;
+        }
+
+        pub fn init(buf: metal.Buffer, c: *const Config, layers: [2]u32, frames: usize) Taps {
+            const T = reference.encodedFrames(frames);
+            const block = T * c.enc_hidden;
+            return .{
+                .buf = buf,
+                .layers = layers,
+                .block_off = .{ 0, block },
+                .mel_off = 2 * block,
+                .stats_off = 2 * block + pad4(frames * c.mels),
+            };
+        }
+    };
+
+    /// Runs encoder on `arena` leaving `enc_out` [T, d] at word offset 0.
     /// Does NOT call `ctx.finish()` unless `sync` is true.
-    pub fn encodeIntoArena(e: *const Encoder, arena: metal.Buffer, mel: []const f32, frames: usize, sync: bool) !usize {
+    pub fn encodeIntoArena(e: *const Encoder, arena: metal.Buffer, mel: []const f32, frames: usize, sync: bool, taps: ?*const Taps) !usize {
         const T = reference.encodedFrames(frames);
         if (frames < 2 or T > max_frames) return error.UtteranceTooLong;
         const lay = prepareArenaAndAudio(e.c, arena, frames, &.{});
         @memcpy(arena.floats()[lay.MEL..][0 .. frames * lay.f0], mel[0 .. frames * lay.f0]);
-        return e.encodeFromArena(arena, lay, false, sync);
+        return e.encodeFromArena(arena, lay, false, sync, taps);
+    }
+
+    fn copyWords(e: *const Encoder, src: metal.Buffer, src_word: usize, dst: metal.Buffer, dst_word: usize, count: usize) !void {
+        if (count == 0) return;
+        const nbytes = count * 4;
+        const aligned = (src_word | dst_word | count) & 3 == 0;
+        try gpu.dispatch(e.ctx, "co_copy_bytes", &.{ src, dst }, &.{
+            .w = src_word * 4,
+            .w2 = dst_word * 4,
+            .n = @intCast(nbytes),
+        }, if (aligned) nbytes >> 4 else nbytes >> 1, 256);
     }
 
     /// Runs encoder directly from `lay.MEL` (and `lay.STATS` when `mel_norm` is true).
+    /// With `taps`, also copies the outputs of `taps.layers` and the mel input to `taps.buf`
+    /// (in the same command stream; read them after the next sync).
     /// Does NOT call `ctx.finish()` unless `sync` is true.
-    pub fn encodeFromArena(e: *const Encoder, arena: metal.Buffer, lay: ArenaLayout, mel_norm: bool, sync: bool) !usize {
+    pub fn encodeFromArena(e: *const Encoder, arena: metal.Buffer, lay: ArenaLayout, mel_norm: bool, sync: bool, taps: ?*const Taps) !usize {
         const T = reference.encodedFrames(lay.t0);
         if (lay.t0 < 2 or T > max_frames) return error.UtteranceTooLong;
         const c = e.c;
@@ -555,6 +599,11 @@ pub const Encoder = struct {
             try s.linearQ8(u.out, lay.FLAT, lay.X, rows, 0, 0);
         }
 
+        if (taps) |tp| {
+            try e.copyWords(arena, lay.MEL, tp.buf, tp.mel_off, @as(usize, lay.t0) * lay.f0);
+            if (mel_norm) try e.copyWords(arena, lay.STATS, tp.buf, tp.stats_off, 2 * @as(usize, lay.f0));
+        }
+
         const X = lay.X;
         const Hn = lay.Hn;
         const MID = lay.MID;
@@ -578,7 +627,11 @@ pub const Encoder = struct {
         const fa_half_k: [:0]const u8 = if (D == 160) "co_flash_attn160_half_8k" else "co_flash_attn_half_8k";
         const fa_f32_k: [:0]const u8 = if (D == 160) "co_flash_attn160" else "co_flash_attn";
 
-        for (e.layers) |*l| {
+        for (e.layers, 0..) |*l, layer_index| {
+            // copies the output of the previous block, before this one overwrites X
+            if (taps) |tp| for (tp.layers, tp.block_off) |tap_layer, off| {
+                if (layer_index > 0 and tap_layer == layer_index - 1) try e.copyWords(arena, X, tp.buf, off, @as(usize, T) * d);
+            };
             if (use_mpp) {
                 const fp16_b = e.fp16_buf.?;
                 try s.rmsnormHalf64(l.norm_ff1, X, Hn, d);
@@ -851,6 +904,9 @@ pub const Encoder = struct {
             try s.swiglu(l.ff2_gate, l.ff2_up, Hn, MID, rows);
             try s.linearQ8(l.ff2_down, MID, X, rows, gpu.flag_add, 0.5);
         }
+        if (taps) |tp| for (tp.layers, tp.block_off) |tap_layer, off| {
+            if (tap_layer + 1 == e.layers.len) try e.copyWords(arena, X, tp.buf, off, @as(usize, T) * d);
+        };
         if (d % 64 == 0) {
             try s.launch("co_rmsnorm_dual_64", .{
                 .bias = e.final_norm,

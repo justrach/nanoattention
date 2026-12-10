@@ -48,6 +48,7 @@ fn addSmokeExe(
     smoke_mod.linkFramework("Metal", .{});
     smoke_mod.linkFramework("CoreGraphics", .{});
     smoke_mod.linkFramework("ImageIO", .{});
+    smoke_mod.linkFramework("Accelerate", .{});
     return b.addExecutable(.{ .name = name, .root_module = smoke_mod });
 }
 
@@ -106,10 +107,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wav", .module = wav_mod },
         },
     });
+    cohere_lib_module.linkFramework("Accelerate", .{}); // word-timestamp heads (src/cohere/heads.zig)
     const cohere_lib = b.addLibrary(.{ .linkage = .static, .name = "cohere", .root_module = cohere_lib_module });
     b.installArtifact(cohere_lib);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("include/cohere_asr.h"), "include/cohere_asr.h").step);
-    _ = b.addModule("cohere", .{
+    const cohere_pkg = b.addModule("cohere", .{
         .root_source_file = b.path("src/cohere/asr.zig"),
         .target = target,
         .optimize = optimize,
@@ -119,6 +121,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wav", .module = wav_mod },
         },
     });
+    cohere_pkg.linkFramework("Accelerate", .{});
 
     const nano_module = b.createModule(.{
         .root_source_file = b.path("src/mega/main.zig"),
@@ -163,6 +166,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wav", .module = wav_mod },
         },
     });
+    cohere_cli.linkFramework("Accelerate", .{});
     nano_module.addImport("cohere_cli", cohere_cli);
 
     const module = b.createModule(.{
@@ -289,9 +293,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wav", .module = wav_mod },
         },
     });
+    cohere_module.linkFramework("Accelerate", .{}); // word-timestamp heads (src/cohere/heads.zig)
     const cohere = b.addExecutable(.{ .name = "cohere", .root_module = cohere_module });
     b.installArtifact(cohere);
     b.step("cohere", "Build only zig-out/bin/cohere").dependOn(&b.addInstallArtifact(cohere, .{}).step);
+    // cohere-align-text: word-timestamp text side (src/cohere/align_text.zig) over stdin lines.
+    const align_text_exe = b.addExecutable(.{ .name = "cohere-align-text", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/cohere/align_text_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("cohere-align-text", "Build zig-out/bin/cohere-align-text (word timestamp text side over stdin lines)").dependOn(&b.addInstallArtifact(align_text_exe, .{}).step);
     const cohere_tests = b.addTest(.{ .root_module = cohere_module });
     const run_cohere_tests = b.addRunArtifact(cohere_tests);
     b.step("test-cohere", "Run the Cohere Transcribe 2.0 Nano frontend, converter, reference and Metal kernel tests").dependOn(&run_cohere_tests.step);
