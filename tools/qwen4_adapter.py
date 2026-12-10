@@ -33,13 +33,15 @@ import threading
 import time
 import uuid
 
+_here = Path(__file__).resolve().parent
+if str(_here) not in sys.path:
+    sys.path.insert(0, str(_here))
 for _cand in (
-    Path(__file__).resolve().parent,
     Path(__file__).resolve().parents[2] / "source-m1/tools",
     Path(__file__).resolve().parents[2] / "source/tools",
 ):
     if _cand.is_dir() and str(_cand) not in sys.path:
-        sys.path.insert(0, str(_cand))
+        sys.path.append(str(_cand))
 
 import codegraff_adapter as base
 from codegraff_adapter import AdapterError, AdapterServer, Handler
@@ -60,6 +62,11 @@ WRAPPER = "<|im_start|>assistant\n<think></think>{}<|im_end|>\n"
 THINK_OPEN = qwen4_tool_protocol.THINK_OPEN
 THINK_CLOSE = qwen4_tool_protocol.THINK_CLOSE
 TOOL_OPEN = qwen4_tool_protocol.TOOL_OPEN
+TOOL_CLOSE = qwen4_tool_protocol.TOOL_CLOSE
+FN_PREFIX = qwen4_tool_protocol.FN_PREFIX
+FN_CLOSE = qwen4_tool_protocol.FN_CLOSE
+PARAM_PREFIX = qwen4_tool_protocol.PARAM_PREFIX
+PARAM_CLOSE = qwen4_tool_protocol.PARAM_CLOSE
 IM_END = qwen4_tool_protocol.IM_END
 ENDOFTEXT = qwen4_tool_protocol.ENDOFTEXT
 
@@ -315,12 +322,26 @@ def _holdback_len(buf, tags):
 
 
 class IncrementalQwen4Splitter:
-    """Splits streamed decoded text into live `reasoning_content` and `content` deltas."""
+    """Splits streamed decoded text into live `reasoning_content`, `content`, and `tool_calls` deltas."""
 
-    def __init__(self, tokenizer, thinking_prefilled, stop_sequences=()):
+    def __init__(
+        self,
+        tokenizer,
+        thinking_prefilled,
+        stop_sequences=(),
+        tools=None,
+        call_id_prefix=None,
+        allow_parallel_tool_calls=True,
+    ):
         self.tokenizer = tokenizer
         self.thinking_prefilled = thinking_prefilled
         self.stop_sequences = tuple(stop_sequences or ())
+        self.call_id_prefix = call_id_prefix
+        self.allow_parallel_tool_calls = bool(allow_parallel_tool_calls)
+        try:
+            self.schemas = qwen4_tool_protocol._schemas(tools) if (tools and call_id_prefix) else {}
+        except (ValueError, qwen4_tool_protocol.ProtocolError):
+            self.schemas = {}
         self.mode = "think" if thinking_prefilled else "content"
         self.stopped_by_sequence = False
         self.leading_checked = False
@@ -328,9 +349,20 @@ class IncrementalQwen4Splitter:
         self.buf = ""
         self.emitted_reasoning = []
         self.emitted_content = []
+        self.streamed_tool_calls = []
+        self.cur_call = None
+        self.cur_param = None
+
+    def _abort_tool_stream(self):
+        if self.cur_call is not None:
+            self.cur_call["failed"] = True
+            self.cur_call = None
+        self.cur_param = None
+        self.mode = "tool_buffer"
+        self.buf = ""
 
     def feed_token(self, tok, is_eos):
-        """Return list of `(field, text)` deltas ready to emit immediately."""
+        """Return list of `(field, payload)` deltas ready to emit immediately."""
         if is_eos or self.mode == "done":
             return []
         self.pending_tokens.append(tok)
@@ -352,7 +384,7 @@ class IncrementalQwen4Splitter:
 
     def _drain(self):
         out = []
-        while self.buf and self.mode in ("think", "content"):
+        while self.buf and self.mode not in ("done", "tool_buffer"):
             if self.mode == "think":
                 if not self.leading_checked and self.thinking_prefilled:
                     if len(self.buf) < len(THINK_OPEN) and THINK_OPEN.startswith(self.buf):
@@ -391,7 +423,7 @@ class IncrementalQwen4Splitter:
                     self.buf = self.buf[emit_n:]
                 break
 
-            else:  # self.mode == "content"
+            elif self.mode == "content":
                 tags = (TOOL_OPEN, THINK_OPEN, IM_END, ENDOFTEXT) + self.stop_sequences
                 idx = -1
                 hit = None
@@ -406,6 +438,13 @@ class IncrementalQwen4Splitter:
                         self.emitted_content.append(chunk)
                         out.append(("content", chunk))
                     if hit == TOOL_OPEN:
+                        self.buf = self.buf[idx + len(TOOL_OPEN):]
+                        if (
+                            self.schemas
+                            and (self.allow_parallel_tool_calls or not self.streamed_tool_calls)
+                        ):
+                            self.mode = "tool_head"
+                            continue
                         self.mode = "tool_buffer"
                         self.buf = ""
                         break
@@ -427,6 +466,227 @@ class IncrementalQwen4Splitter:
                     out.append(("content", chunk))
                     self.buf = self.buf[emit_n:]
                 break
+
+            elif self.mode == "tool_head":
+                self.buf = self.buf.lstrip()
+                if not self.buf:
+                    break
+                if self.buf.startswith(FN_PREFIX):
+                    gt = self.buf.find(">", len(FN_PREFIX))
+                    if gt < 0:
+                        if len(self.buf) > 256 or "\n" in self.buf or IM_END in self.buf or ENDOFTEXT in self.buf:
+                            self._abort_tool_stream()
+                        break
+                    name = self.buf[len(FN_PREFIX):gt].strip()
+                    if not name or "<" in name or name not in self.schemas:
+                        self._abort_tool_stream()
+                        break
+                    self.buf = self.buf[gt + 1:]
+                    call_idx = len(self.streamed_tool_calls)
+                    call_id = "{}{}".format(self.call_id_prefix, call_idx)
+                    self.cur_call = {
+                        "index": call_idx,
+                        "id": call_id,
+                        "name": name,
+                        "schema": self.schemas[name],
+                        "seen_keys": set(),
+                        "param_count": 0,
+                        "closed": False,
+                        "failed": False,
+                    }
+                    self.streamed_tool_calls.append(self.cur_call)
+                    out.append((
+                        "tool_calls",
+                        [{
+                            "index": call_idx,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": "{"},
+                        }],
+                    ))
+                    self.mode = "tool_body"
+                    continue
+                if FN_PREFIX.startswith(self.buf):
+                    break
+                if self.buf.startswith("{"):
+                    self.mode = "tool_json_body"
+                    continue
+                self._abort_tool_stream()
+                break
+
+            elif self.mode == "tool_body":
+                self.buf = self.buf.lstrip()
+                if not self.buf:
+                    break
+                if self.buf.startswith(PARAM_PREFIX):
+                    gt = self.buf.find(">", len(PARAM_PREFIX))
+                    if gt < 0:
+                        if len(self.buf) > 256 or "\n" in self.buf or IM_END in self.buf or ENDOFTEXT in self.buf:
+                            self._abort_tool_stream()
+                        break
+                    key = self.buf[len(PARAM_PREFIX):gt].strip()
+                    if not key or "<" in key or key in self.cur_call["seen_keys"]:
+                        self._abort_tool_stream()
+                        break
+                    schema = self.cur_call["schema"]
+                    properties = schema.get("properties", {})
+                    if not isinstance(properties, dict):
+                        self._abort_tool_stream()
+                        break
+                    arg_schema = properties.get(key, schema.get("additionalProperties", True))
+                    self.buf = self.buf[gt + 1:]
+                    self.cur_call["seen_keys"].add(key)
+                    self.cur_param = {
+                        "key": key,
+                        "schema": arg_schema,
+                        "leading_done": False,
+                    }
+                    if qwen4_tool_protocol.is_pure_string_schema(arg_schema):
+                        sep = ", " if self.cur_call["param_count"] > 0 else ""
+                        frag = sep + json.dumps(key, ensure_ascii=False) + ': "'
+                        self.cur_call["param_count"] += 1
+                        out.append((
+                            "tool_calls",
+                            [{"index": self.cur_call["index"], "function": {"arguments": frag}}],
+                        ))
+                        self.mode = "tool_param_str"
+                    else:
+                        self.mode = "tool_param_buf"
+                    continue
+                if self.buf.startswith(FN_CLOSE):
+                    self.buf = self.buf[len(FN_CLOSE):]
+                    self.cur_call["closed"] = True
+                    out.append((
+                        "tool_calls",
+                        [{"index": self.cur_call["index"], "function": {"arguments": "}"}}],
+                    ))
+                    self.mode = "tool_after_fn"
+                    continue
+                if PARAM_PREFIX.startswith(self.buf) or FN_CLOSE.startswith(self.buf):
+                    break
+                self._abort_tool_stream()
+                break
+
+            elif self.mode == "tool_param_str":
+                idx = self.buf.find(PARAM_CLOSE)
+                if idx >= 0:
+                    tail = self.buf[:idx]
+                    self.buf = self.buf[idx + len(PARAM_CLOSE):]
+                    if not self.cur_param["leading_done"]:
+                        tail = qwen4_tool_protocol._strip_single_edge_newline(tail)
+                    else:
+                        if tail.endswith("\r\n"):
+                            tail = tail[:-2]
+                        elif tail.endswith("\n"):
+                            tail = tail[:-1]
+                    frag = json.dumps(tail, ensure_ascii=False)[1:-1] + '"'
+                    out.append((
+                        "tool_calls",
+                        [{"index": self.cur_call["index"], "function": {"arguments": frag}}],
+                    ))
+                    self.cur_param = None
+                    self.mode = "tool_body"
+                    continue
+                if IM_END in self.buf or ENDOFTEXT in self.buf:
+                    self._abort_tool_stream()
+                    self.mode = "done"
+                    break
+                if not self.cur_param["leading_done"]:
+                    if self.buf == "\r":
+                        break
+                    if self.buf.startswith("\r\n"):
+                        self.buf = self.buf[2:]
+                        self.cur_param["leading_done"] = True
+                    elif self.buf.startswith("\n"):
+                        self.buf = self.buf[1:]
+                        self.cur_param["leading_done"] = True
+                    elif self.buf:
+                        self.cur_param["leading_done"] = True
+                    if not self.buf:
+                        break
+                hb = _holdback_len(self.buf, (PARAM_CLOSE, IM_END, ENDOFTEXT))
+                # Hold back tag prefix plus up to 2 chars for a possible trailing \r\n before </parameter>.
+                emit_n = len(self.buf) - hb - 2
+                if emit_n > 0:
+                    chunk = self.buf[:emit_n]
+                    self.buf = self.buf[emit_n:]
+                    frag = json.dumps(chunk, ensure_ascii=False)[1:-1]
+                    out.append((
+                        "tool_calls",
+                        [{"index": self.cur_call["index"], "function": {"arguments": frag}}],
+                    ))
+                break
+
+            elif self.mode == "tool_param_buf":
+                idx = self.buf.find(PARAM_CLOSE)
+                if idx < 0:
+                    if IM_END in self.buf or ENDOFTEXT in self.buf:
+                        self._abort_tool_stream()
+                        self.mode = "done"
+                    break
+                raw_val = qwen4_tool_protocol._strip_single_edge_newline(self.buf[:idx])
+                self.buf = self.buf[idx + len(PARAM_CLOSE):]
+                try:
+                    coerced = qwen4_tool_protocol._coerce(raw_val, self.cur_param["schema"])
+                    val_json = json.dumps(coerced, ensure_ascii=False, allow_nan=False)
+                except (ValueError, qwen4_tool_protocol.ProtocolError):
+                    self._abort_tool_stream()
+                    break
+                sep = ", " if self.cur_call["param_count"] > 0 else ""
+                frag = sep + json.dumps(self.cur_param["key"], ensure_ascii=False) + ": " + val_json
+                self.cur_call["param_count"] += 1
+                out.append((
+                    "tool_calls",
+                    [{"index": self.cur_call["index"], "function": {"arguments": frag}}],
+                ))
+                self.cur_param = None
+                self.mode = "tool_body"
+                continue
+
+            elif self.mode == "tool_after_fn":
+                self.buf = self.buf.lstrip()
+                if not self.buf:
+                    break
+                if self.buf.startswith(TOOL_CLOSE):
+                    self.buf = self.buf[len(TOOL_CLOSE):]
+                    self.cur_call = None
+                    self.mode = "content"
+                    continue
+                if TOOL_CLOSE.startswith(self.buf):
+                    break
+                self._abort_tool_stream()
+                break
+
+            elif self.mode == "tool_json_body":
+                idx = self.buf.find(TOOL_CLOSE)
+                if idx < 0:
+                    if IM_END in self.buf or ENDOFTEXT in self.buf:
+                        self._abort_tool_stream()
+                        self.mode = "done"
+                    break
+                body = self.buf[:idx]
+                self.buf = self.buf[idx + len(TOOL_CLOSE):]
+                if TOOL_OPEN in body:
+                    self._abort_tool_stream()
+                    break
+                call_idx = len(self.streamed_tool_calls)
+                try:
+                    parsed_call = qwen4_tool_protocol._parse_json_call(body.strip(), self.schemas, call_idx)
+                except (ValueError, qwen4_tool_protocol.ProtocolError):
+                    self._abort_tool_stream()
+                    break
+                call_id = "{}{}".format(self.call_id_prefix, call_idx)
+                parsed_call["id"] = call_id
+                self.streamed_tool_calls.append({
+                    "index": call_idx,
+                    "id": call_id,
+                    "name": parsed_call["function"]["name"],
+                    "closed": True,
+                    "failed": False,
+                })
+                out.append(("tool_calls", [dict(parsed_call, index=call_idx)]))
+                self.mode = "content"
+                continue
         return out
 
     def already_reasoning(self):
@@ -511,13 +771,19 @@ class CartridgeCache:
     def _index_path(self):
         return self.cache_dir / "index.json"
 
-    def _files_valid(self, path):
+    def _files_valid(self, path, entry=None):
         p = Path(path)
-        if not p.is_file():
-            return False
-        if self.has_draft and not Path(str(p) + ".df2").is_file():
-            return False
-        return True
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        if on_disk:
+            if entry is not None and entry.get("pending"):
+                entry["pending"] = False
+                entry["size"] = self._entry_bytes(p)
+            return True
+        if entry is not None and entry.get("pending"):
+            # Async background writer in `nano session` holds this cartridge in RAM for instant
+            # read-back until `rename(tmp, final)` completes on disk.
+            return True
+        return False
 
     def _entry_bytes(self, path):
         total = 0
@@ -609,24 +875,30 @@ class CartridgeCache:
             return False
         k = self.key_for(tokens)
         e = self.entries.get(k)
-        return e is not None and e["tokens"] == tokens and self._files_valid(e["path"])
+        return e is not None and e["tokens"] == tokens and self._files_valid(e["path"], e)
 
     def path_for(self, tokens):
         k = self.key_for(tokens)
         return k, self.cache_dir / f"{k}.nkv"
 
-    def register(self, tokens, path, keep=None, pinned=False):
-        if not self.enabled or not self._files_valid(path):
+    def register(self, tokens, path, keep=None, pinned=False, size_hint=0, pending=False):
+        if not self.enabled:
+            return
+        p = Path(path)
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        if not on_disk and not pending:
             return
         k = self.key_for(tokens)
         prev_pinned = bool(self.entries.get(k, {}).get("pinned", False))
+        sz = self._entry_bytes(p) if on_disk else max(0, int(size_hint))
         self.entries[k] = dict(
             key=k,
             tokens=list(tokens),
-            path=Path(path),
-            size=self._entry_bytes(path),
+            path=p,
+            size=sz,
             last_used=time.time(),
             pinned=bool(pinned or prev_pinned),
+            pending=(not on_disk and bool(pending)),
         )
         keep_keys = {k}
         if keep:
@@ -651,7 +923,7 @@ class CartridgeCache:
             if n <= best_len or n >= len(ids):
                 continue
             if ids[:n] == e["tokens"]:
-                if self._files_valid(e["path"]):
+                if self._files_valid(e["path"], e):
                     best = e
                     best_len = n
                 else:
@@ -665,7 +937,7 @@ class CartridgeCache:
         if total <= self.max_bytes:
             return
         victims = sorted(
-            (e for k, e in self.entries.items() if k not in keep),
+            (e for k, e in self.entries.items() if k not in keep and not e.get("pending")),
             key=lambda e: (1 if e.get("pinned") else 0, e["last_used"]),
         )
         for v in victims:
@@ -679,7 +951,8 @@ class CartridgeCache:
 class Qwen4Backend(base.Backend):
     def __init__(self, tokenizer, command, context, eos, vocab_size, maximum=4096,
                  timeout=900, worker_factory=StreamingNativeSession, reasoning_effort=DEFAULT_EFFORT,
-                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE):
+                 record=None, warm_tokens=WARM_TOKENS, cartridge_cache=None, max_queue=MAX_QUEUE,
+                 checkpoint_interval=8192, strict_cache=False):
         super().__init__(tokenizer, command, context, eos, vocab_size, maximum, timeout, worker_factory)
         if reasoning_effort not in EFFORTS:
             raise AdapterError("unsupported default reasoning_effort")
@@ -687,6 +960,9 @@ class Qwen4Backend(base.Backend):
         self.record = record
         self.warm_tokens = warm_tokens
         self.cartridge_cache = cartridge_cache
+        self.checkpoint_interval = max(0, int(checkpoint_interval))
+        self.strict_cache = bool(strict_cache)
+        self.last_checkpoint_tokens = 0
         self.max_queue = max(1, int(max_queue))
         self._queue_cond = threading.Condition()
         self._waiters = collections.deque()
@@ -792,7 +1068,7 @@ class Qwen4Backend(base.Backend):
             self.closed = True
             self._queue_cond.notify_all()
         try:
-            self._flush_live_cartridge()
+            self._flush_live_cartridge(async_save=False)
         except Exception:
             pass
         self._save_records()
@@ -947,7 +1223,7 @@ class Qwen4Backend(base.Backend):
                 plan["save_prefix_len"] = self._find_system_prefix_len(plan)
         return plan
 
-    def _flush_live_cartridge(self, keep_key=None):
+    def _flush_live_cartridge(self, keep_key=None, async_save=True, event_name="kv_cache_flush"):
         cc = self.cartridge_cache
         if cc is None or not cc.enabled or self.worker is None or self.needs_reset:
             return 0.0
@@ -964,27 +1240,89 @@ class Qwen4Backend(base.Backend):
             return_logits=False,
             kv_out=str(path),
             kv_dtype=cc.dtype,
+            kv_async=bool(async_save),
         )
         resp = self.worker.request(req)
         if not isinstance(resp, dict) or resp.get("cache_after") != len(self.cached_ids):
             raise AdapterError("native cartridge flush failed", 502)
-        cc.register(self.cached_ids, path, keep={keep_key} if keep_key else None)
+        cc.register(
+            self.cached_ids,
+            path,
+            keep={keep_key} if keep_key else None,
+            size_hint=int(resp.get("kv_out_bytes") or 0),
+            pending=bool(async_save),
+        )
+        self.last_checkpoint_tokens = len(self.cached_ids)
         dt = time.perf_counter() - t0
         print(json.dumps(dict(
-            event="kv_cache_flush",
+            event=event_name,
             key=key,
             tokens=len(self.cached_ids),
             seconds=round(dt, 4),
+            async_write=bool(async_save),
             entries=len(cc.entries),
         )), flush=True)
         return dt
+
+    def _maybe_periodic_checkpoint(self):
+        cc = self.cartridge_cache
+        if (
+            cc is None
+            or not cc.enabled
+            or self.checkpoint_interval <= 0
+            or self.worker is None
+            or self.needs_reset
+            or self.closed
+        ):
+            return
+        if len(self.cached_ids) < max(cc.min_tokens, self.checkpoint_interval):
+            return
+        if len(self.cached_ids) - self.last_checkpoint_tokens < self.checkpoint_interval:
+            return
+        if cc.has_exact(self.cached_ids):
+            self.last_checkpoint_tokens = len(self.cached_ids)
+            return
+        try:
+            self._flush_live_cartridge(async_save=True, event_name="kv_cache_periodic_checkpoint")
+        except Exception:
+            pass
+
+    def _restart_worker(self):
+        worker = self.worker
+        self.worker = None
+        if worker is not None:
+            try:
+                worker.__exit__(None, None, None)
+            except Exception:
+                pass
+        self.cached_ids = []
+        self.needs_reset = True
+        self.last_checkpoint_tokens = 0
+        self.worker = self.worker_factory(self.command, timeout=self.timeout).__enter__()
+        self.worker_starts += 1
+        self._warm()
 
     def _run_native_chunks(self, plan, on_delta=None):
         cc = self.cartridge_cache
         flush_seconds = 0.0
         if plan.get("flush_live"):
-            flush_seconds = self._flush_live_cartridge(keep_key=plan.get("kv_in_key"))
+            try:
+                flush_seconds = self._flush_live_cartridge(keep_key=plan.get("kv_in_key"))
+            except Exception as exc:
+                print(json.dumps(dict(
+                    event="kv_cache_flush_failed",
+                    tokens=len(self.cached_ids),
+                    strict=self.strict_cache,
+                    error=str(exc),
+                )), flush=True)
+                if self.strict_cache:
+                    raise
+                self._restart_worker()
 
+        return self._run_native_chunks_once(plan, on_delta=on_delta, flush_seconds=flush_seconds, allow_kv_retry=True)
+
+    def _run_native_chunks_once(self, plan, on_delta=None, flush_seconds=0.0, allow_kv_retry=True):
+        cc = self.cartridge_cache
         prefill_seconds, decode_seconds = 0.0, 0.0
         before = plan["reused"]
         committed = list(plan["ids"][:before])
@@ -1001,9 +1339,18 @@ class Qwen4Backend(base.Backend):
         else:
             segments.append((suffix, plan["reset"], True, None, None))
 
+        if plan.get("reset") or plan.get("kv_in_key") is not None:
+            self.last_checkpoint_tokens = before
         kv_in_path = plan.get("kv_in")
         can_stream = on_delta is not None and hasattr(self.worker, "request_stream")
         stopped_early = False
+        delta_emitted = [False]
+
+        def tracked_on_delta(tok, is_eos):
+            delta_emitted[0] = True
+            on_delta(tok, is_eos)
+
+        stream_cb = tracked_on_delta if on_delta is not None else None
         for seg_tokens, seg_reset, seg_decode, seg_kv_out, seg_key in segments:
             if stopped_early:
                 break
@@ -1050,29 +1397,107 @@ class Qwen4Backend(base.Backend):
                         if isinstance(end_id, int) and 0 < end_id < self.vocab_size:
                             req["max_thinking_tokens"] = mt
                             req["think_end_token"] = end_id
+                sent_kv_in = None
                 if kv_in_path is not None:
                     req["kv_in"] = kv_in_path
                     req["reset"] = False
+                    sent_kv_in = kv_in_path
                     kv_in_path = None
+                chunk_periodic_kv = None
                 if seg_final and seg_kv_out is not None:
                     req["kv_out"] = seg_kv_out
                     req["kv_dtype"] = cc.dtype
-                if req.get("stream"):
-                    response = self.worker.request_stream(req, on_delta=on_delta)
-                else:
-                    response = self.worker.request(req)
-                generated = self._check_native(response, req, before)
+                    req["kv_async"] = True
+                elif (
+                    not do_decode
+                    and cc is not None
+                    and cc.enabled
+                    and self.checkpoint_interval > 0
+                    and (len(committed) + len(chunk)) - self.last_checkpoint_tokens >= self.checkpoint_interval
+                ):
+                    ckpt_tokens = committed + chunk
+                    if len(ckpt_tokens) >= cc.min_tokens and not cc.has_exact(ckpt_tokens):
+                        ck_key, ck_path = cc.path_for(ckpt_tokens)
+                        req["kv_out"] = str(ck_path)
+                        req["kv_dtype"] = cc.dtype
+                        req["kv_async"] = True
+                        chunk_periodic_kv = (ck_key, ck_path, ckpt_tokens)
+                try:
+                    if req.get("stream"):
+                        response = self.worker.request_stream(req, on_delta=stream_cb)
+                    else:
+                        response = self.worker.request(req)
+                    generated = self._check_native(response, req, before)
+                except Exception as exc:
+                    if (
+                        allow_kv_retry
+                        and sent_kv_in is not None
+                        and not delta_emitted[0]
+                        and not plan.get("cancelled")
+                        and plan["epoch"] == self.epoch
+                        and not self.closed
+                    ):
+                        bad_key = plan.get("kv_in_key")
+                        print(json.dumps(dict(
+                            event="kv_cache_load_failed",
+                            key=bad_key,
+                            path=sent_kv_in,
+                            reused_tokens=plan["reused"],
+                            strict=self.strict_cache,
+                            error=str(exc),
+                        )), flush=True)
+                        if self.strict_cache:
+                            raise
+                        if cc is not None:
+                            if bad_key is not None:
+                                cc.invalidate(bad_key)
+                            cc._remove_files(sent_kv_in)
+                        self._restart_worker()
+                        plan["kv_in"] = None
+                        plan["kv_in_key"] = None
+                        plan["reused"] = 0
+                        plan["suffix"] = list(plan["ids"])
+                        plan["reset"] = True
+                        plan["cache_source"] = "none"
+                        plan["flush_live"] = False
+                        plan["save_prefix_len"] = self._find_system_prefix_len(plan)
+                        return self._run_native_chunks_once(
+                            plan, on_delta=on_delta, flush_seconds=flush_seconds, allow_kv_retry=False
+                        )
+                    raise
                 committed.extend(chunk)
                 committed.extend(generated)
                 plan["committed_ids"] = committed
                 before = response["cache_after"]
                 prefill_seconds += response["prefill_seconds"]
                 decode_seconds += response["decode_seconds"]
+                if chunk_periodic_kv is not None and not plan.get("cancelled"):
+                    ck_key, ck_path, ck_toks = chunk_periodic_kv
+                    cc.register(
+                        ck_toks,
+                        ck_path,
+                        size_hint=int(response.get("kv_out_bytes") or 0),
+                        pending=True,
+                    )
+                    self.last_checkpoint_tokens = len(ck_toks)
+                    print(json.dumps(dict(
+                        event="kv_cache_prefill_checkpoint",
+                        key=ck_key,
+                        tokens=len(ck_toks),
+                        entries=len(cc.entries),
+                    )), flush=True)
                 if plan.get("cancelled"):
                     stopped_early = True
                     break
             if not stopped_early and seg_kv_out is not None and cc is not None:
-                cc.register(plan["ids"][:save_plen], seg_kv_out, pinned=True)
+                cc.register(
+                    plan["ids"][:save_plen],
+                    seg_kv_out,
+                    pinned=True,
+                    size_hint=int(response.get("kv_out_bytes") or 0),
+                    pending=True,
+                )
+                self.last_checkpoint_tokens = save_plen
                 print(json.dumps(dict(
                     event="kv_cache_sys_checkpoint",
                     key=seg_key,
@@ -1265,6 +1690,7 @@ class Qwen4Backend(base.Backend):
             result, _ = self._finalize_turn(
                 plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
             )
+            self._maybe_periodic_checkpoint()
             return result
         except BaseException:
             self.failures += 1
@@ -1294,15 +1720,20 @@ class Qwen4Backend(base.Backend):
 
             emit_chunk(dict(role="assistant"))
             splitter = IncrementalQwen4Splitter(
-                self.tokenizer, plan["thinking_prefilled"], stop_sequences=plan.get("stop", ())
+                self.tokenizer,
+                plan["thinking_prefilled"],
+                stop_sequences=plan.get("stop", ()),
+                tools=plan["tools"],
+                call_id_prefix="call_{}_".format(request_id[9:]),
+                allow_parallel_tool_calls=(plan["payload"].get("parallel_tool_calls") is not False),
             )
             stop_cancelled = [False]
 
             def on_delta(tok, is_eos):
                 if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
                     return
-                for field, text in splitter.feed_token(tok, is_eos):
-                    emit_chunk({field: text})
+                for field, value in splitter.feed_token(tok, is_eos):
+                    emit_chunk({field: value})
                 if splitter.stopped_by_sequence and not stop_cancelled[0]:
                     stop_cancelled[0] = True
                     if hasattr(self.worker, "cancel"):
@@ -1333,18 +1764,23 @@ class Qwen4Backend(base.Backend):
             sent_r = splitter.already_reasoning()
             if full_r.startswith(sent_r) and len(full_r) > len(sent_r):
                 emit_chunk({"reasoning_content": full_r[len(sent_r):]})
+            streamed_calls = splitter.streamed_tool_calls
             full_c = parsed["content"]
             sent_c = splitter.already_content()
-            if full_c.startswith(sent_c) and len(full_c) > len(sent_c):
+            if (not streamed_calls or parsed["tool_calls"]) and full_c.startswith(sent_c) and len(full_c) > len(sent_c):
                 emit_chunk({"content": full_c[len(sent_c):]})
 
+            streamed_n = len(streamed_calls)
             for index, call in enumerate(parsed["tool_calls"]):
+                if index < streamed_n:
+                    continue
                 emit_chunk(dict(tool_calls=[dict(call, index=index)]))
 
             emit_chunk({}, finish=parsed["finish_reason"])
             if (plan["payload"].get("stream_options") or {}).get("include_usage", False):
                 on_event(("chunk", dict(chunk_base, choices=[], usage=result["usage"])))
             on_event(("done", result))
+            self._maybe_periodic_checkpoint()
             return result
         except BaseException as error:
             self.failures += 1
@@ -1532,6 +1968,8 @@ def main():
     parser.add_argument("--cache-dir", type=Path, default=None, help="directory for LRU multi-session KV/GDN/DFlash2 cartridges")
     parser.add_argument("--cache-max-gb", type=float, default=12.0, help="max disk budget (GiB) for cached cartridges")
     parser.add_argument("--cache-min-tokens", type=int, default=256, help="minimum prompt tokens to save a cartridge")
+    parser.add_argument("--cache-checkpoint-tokens", type=int, default=8192, help="periodic /fork checkpoint interval in tokens (0 to disable)")
+    parser.add_argument("--strict-cache", action="store_true", help="hard-fail on KV cartridge load/flush errors instead of deleting and redoing cold prefill (also via NANO_STRICT_CACHE=1)")
     args = parser.parse_args()
     if args.draft is not None and args.no_draft:
         parser.error("--draft and --no-draft are mutually exclusive")
@@ -1576,6 +2014,8 @@ def main():
         tokenizer, command, args.context, eos, vocab_size, args.max_tokens, args.timeout,
         reasoning_effort=args.reasoning_effort, record=args.record,
         cartridge_cache=cartridge_cache,
+        checkpoint_interval=args.cache_checkpoint_tokens,
+        strict_cache=bool(args.strict_cache or os.environ.get("NANO_STRICT_CACHE", "").strip().lower() in ("1", "true", "yes")),
     )
     server = Qwen4AdapterServer((args.host, args.port), backend, os.environ.get("NANOATTENTION_API_KEY", "local"))
     stopped = threading.Event()

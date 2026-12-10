@@ -33,17 +33,18 @@ python3 tools/qwen4_adapter.py \
 - `--cache-dir` / `--cache-max-gb`: Enables the lossless `f32` LRU cartridge cache for parallel/interleaved sessions (saves all 30 GDN recurrent states, conv4/PLE rings, 10 full-attention KV layers, and the 5-layer DFlash2 draft ring in a `.df2` sidecar). On macOS unified memory, cartridges stay hot in RAM page cache while persisting across restarts. Set `--cache-max-gb 0` or omit `--cache-dir` to disable.
 - `--no-draft`: Disables DFlash2 if you only want raw `M=1` decoding.
 
-## Verified Performance (Wave 22, 100% Pure-FP32 & 100% Exact Greedy Parity)
+## Verified Performance (100% Pure-FP32 & 100% Exact Greedy Parity)
 
-### 24-Core Apple M1 Max (`Apple7`, 64 GiB)
-| Workload | Stock `v0.3.7` | Fork (Wave 22) | Gain |
+### 24-Core Apple M1 Max (`Apple7`, 64 GiB) — `bench_qwen4_ab.py` (`b28_sk4` + `verify_dspark_v2`)
+| Workload | Stock `v0.3.7` / `17d0673` | Fork (`HEAD`) | Gain |
 |---|---:|---:|---:|
-| 2K / 4K Prefill (raw, 100% FP32) | 173.6 / 169.5 tok/s | **696.6 / 673.6 tok/s** | **4.0x** |
-| Raw `M=1` Decode (short / 2K–4K) | 35.2 / 34.1 tok/s | **75.5 / 69.6 tok/s** | **2.1x** |
-| DFlash2 Real Pi Coding (5-task gm / `coding_2k`) | Failed | **85.0 / 141.9 tok/s** (`2,048/2,048` exact) | **2.5x–4.2x vs stock raw** |
-| Multi-Session 4K Switch (TTFT) | ~24 s cold | **0.30–0.34 s** (`0.00e+00` bit-exact) | **~75x** |
+| 2K / 4K / 8K Prefill (raw, 100% FP32) | 173.6 / 169.5 / — tok/s | **700.0 / 676.5 / 661.0 tok/s** | **4.0x** |
+| Raw `M=1` Decode (`64` / `2K` / `4K` / `32K`) | 35.2 / 34.1 / — / — tok/s | **79.1 / 73.4 / 71.9 / 70.7 tok/s** (`543` disp/tok) | **2.2x–2.3x** |
+| DFlash2 6-Workload Geomean (`v8`, `2,560/2,560` exact) | OOM on 64 GiB | **104.7 tok/s** (`Pi-3` gm **96.6**, `coding_2k` **144.5**, `lru_python` **123.4**, `pi_edit` **116.0**, `pi_agent_repo` **89.5**, `pi_game` **86.9**, `prose` **81.9**) | **3.1x–4.2x vs stock raw** |
+| DFlash2 Verbatim Code Copy (`T=0.0` / `T=1.0`, 3-gram bypass) | OOM on 64 GiB | **176.4 / 136.4 tok/s** | **4x–5x vs stock raw** |
+| Multi-Session Cartridge Swap (`2,186` tok = 180 MiB) | Unsupported | **42.7 ms** reload (`0.00e+00` bit-exact, async background save) | **~75x vs cold prefill** |
 
-### 20-Core Apple M4 Pro (`Apple9`, 48 GiB)
+### 20-Core Apple M4 Pro (`Apple9`, 48 GiB) — Wave 22 (`6501697`; M2–M5 rerun pending)
 | Workload | Stock `v0.3.71` (`17d0673`) | Fork (Wave 22) | Gain |
 |---|---:|---:|---:|
 | 2K / 4K Prefill (raw, 100% FP32) | 883.7 / 865.3 tok/s | **905.5 / 883.8 tok/s** | **+2.5% / +2.1%** |
@@ -54,7 +55,8 @@ python3 tools/qwen4_adapter.py \
 | Wave 21 Cartridge Reload (1,800 tok) | Unsupported | **29.8 ms** (`0.0` bit-exact) | — |
 
 - Determinism (`DET_64`, `DET_2048`, `DET_4096`): **`0.00e+00`**.
-- `M=2/4/6/8` vs `M=1` FP32 verify logit `max_abs`: **`1.9e-5`–`3.2e-5`** (`cos = 1.0000000`).
+- `M=2/4/6/8` vs `M=1` FP32 verify logit `max_abs`: **`2.3e-5`–`2.9e-5`** (`mean_abs = 3e-6`–`4e-6`, `cos = 1.0000000`, `argmax_eq = True`); `feed=2..16` vs `feed=1` `max_abs`: **`2.3e-5`–`6.7e-5`** (`feed=12` repeat `0.00e+00`) on both `NANO_M1_TUNED=1` and `NANO_M1_TUNED=0` paths.
+- Non-M1 GPUs (M2/M3/M4/M5, including Ultra) automatically bypass M1-only low-TG kernels (`Engine.m1_tuned`) while keeping all universal wins (fused router+shared-gate, full weights-as-operand-A `dspark` verify MMA down to `rows>=2` across `in_proj`/`o_proj`/`lm_head`/`hyper_down_gate`/`hyper_up_mix`/shared GLU/unified 4-way split-K routed MoE `b2..b8`, shared-expert `down_proj`, pure-FP32 BF16 router/indexer/draft `dspark`, `dspark` Q4_0 DFlash2 draft body, 98K active-vocab draft `lm_head` with auto-widening, 3-gram context-copy, per-request speculation give-up guard, bit-exact 512/1024-thread QSA top-k, parallel 64-thread QSA stripe merge, 512-thread 1-barrier HC combine+RMSNorm, 8-SIMD parallel-V GDN verify tape, prefetched-scale/bias `dspark` (`NT=3` multi-Q4, 2-SIMD `NT=4` MoE down), native half-MMA GQA-8 draft attention, dual-regime context-bucketed adaptive DFlash2 depth, and async KV cartridge writer).
 - Prefill precision vs clean FP32 reference (`coding_0_512+16`): **`mean_KL = 0.0160`** (`80x` lower than stock FP16 prefill `1.2726`).
 
 See [M1_MAX_APPLE7_ENGINEERING_LOG.md](M1_MAX_APPLE7_ENGINEERING_LOG.md) for the full wave-by-wave engineering log, measurement methodology, dead ends, and pitfalls.
@@ -77,7 +79,7 @@ zig version
 # 3. Create a Python venv with tokenizer + benchmark dependencies
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -U "huggingface_hub[cli]" transformers numpy
+pip install -U "huggingface_hub[cli]" transformers numpy jinja2
 
 # 4. Download Qwen4-35B-A3B-4bit (~32 GB) + DFlash2 draft (~754 MB)
 mkdir -p ~/models

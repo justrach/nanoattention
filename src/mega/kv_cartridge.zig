@@ -12,6 +12,11 @@ extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn close(c_int) c_int;
 extern "c" fn rename([*:0]const u8, [*:0]const u8) c_int;
 extern "c" fn unlink([*:0]const u8) c_int;
+extern "c" fn pthread_mutex_lock(*std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_mutex_unlock(*std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_wait(*std.c.pthread_cond_t, *std.c.pthread_mutex_t) c_int;
+extern "c" fn pthread_cond_signal(*std.c.pthread_cond_t) c_int;
+extern "c" fn pthread_cond_broadcast(*std.c.pthread_cond_t) c_int;
 
 pub const magic = "NANOKV01";
 pub const format_version: u32 = 1;
@@ -74,6 +79,381 @@ const SaveEntry = struct {
     rows: u32,
     data_offset: u64,
     data_bytes: u64,
+};
+
+/// Atomically write `bytes` to `path` via `path.tmp` + `rename`.
+pub fn writeFileAtomic(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    const tmp = try std.fmt.allocPrintSentinel(a, "{s}.tmp", .{path}, 0);
+    defer a.free(tmp);
+    const final = try a.dupeSentinel(u8, path, 0);
+    defer a.free(final);
+    const fd = open(tmp, 0x1 | 0x200 | 0x400, @as(c_uint, 0o644));
+    if (fd < 0) return error.CannotCreateFile;
+    errdefer {
+        _ = close(fd);
+        _ = unlink(tmp);
+    }
+    try io.writeAll(fd, bytes);
+    if (close(fd) != 0) return error.OutputFailed;
+    if (rename(tmp, final) != 0) return error.CannotRenameFile;
+}
+
+pub const SerializedCartridge = struct {
+    bytes: []u8,
+    summary: SaveSummary,
+};
+
+/// Serialize all persistent `.sequence`, `.ring`, and `.recurrent` states from `engine` into a
+/// contiguous RAM buffer (Metal-safe on the inference thread) suitable for async background writes.
+pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType, meta_json: []const u8) !SerializedCartridge {
+    try engine.d2Settle();
+    const pos = engine.position;
+    const model_type = engine.program.meta.model_type;
+    const elem_bytes = dtype.elemBytes();
+
+    var entries: std.ArrayList(SaveEntry) = .empty;
+    defer entries.deinit(a);
+
+    var header_cursor: u64 = header_bytes;
+    header_cursor += align8(model_type.len);
+    header_cursor += align8(meta_json.len);
+
+    for (engine.program.states, 0..) |s, id| {
+        if (!s.persistent()) continue;
+        const rows: u32 = switch (s.kind) {
+            .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
+            .ring => @min(pos, s.horizon),
+            .recurrent => if (pos > 0) 1 else 0,
+            else => unreachable,
+        };
+        const first_pos: u32 = switch (s.kind) {
+            .sequence, .recurrent => 0,
+            .ring => pos - rows,
+            else => unreachable,
+        };
+        const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
+        try entries.append(a, .{
+            .state_id = id,
+            .s = s,
+            .first_pos = first_pos,
+            .rows = rows,
+            .data_offset = 0,
+            .data_bytes = data_bytes,
+        });
+        header_cursor += dir_fixed_bytes + align8(s.name.len);
+    }
+
+    var data_cursor: u64 = align8(header_cursor);
+    for (entries.items) |*e| {
+        e.data_offset = data_cursor;
+        data_cursor += align8(e.data_bytes);
+    }
+
+    const out = try a.alloc(u8, @intCast(data_cursor));
+    errdefer a.free(out);
+    @memset(out[0..@intCast(align8(header_cursor))], 0);
+
+    @memcpy(out[0..8], magic);
+    std.mem.writeInt(u32, out[8..12], format_version, .little);
+    std.mem.writeInt(u32, out[12..16], @intFromEnum(dtype), .little);
+    std.mem.writeInt(u32, out[16..20], pos, .little);
+    std.mem.writeInt(u32, out[20..24], @intCast(entries.items.len), .little);
+    std.mem.writeInt(u32, out[24..28], @intCast(model_type.len), .little);
+    std.mem.writeInt(u32, out[28..32], @intCast(meta_json.len), .little);
+    std.mem.writeInt(u32, out[32..36], 0, .little);
+
+    var cur: usize = header_bytes;
+    @memcpy(out[cur..][0..model_type.len], model_type);
+    cur += @intCast(align8(model_type.len));
+    @memcpy(out[cur..][0..meta_json.len], meta_json);
+    cur += @intCast(align8(meta_json.len));
+
+    for (entries.items) |e| {
+        var rec: [dir_fixed_bytes]u8 = @splat(0);
+        std.mem.writeInt(u32, rec[0..4], @intCast(e.s.name.len), .little);
+        std.mem.writeInt(u32, rec[4..8], @backingInt(e.s.kind), .little);
+        std.mem.writeInt(u32, rec[8..12], e.s.width, .little);
+        std.mem.writeInt(u32, rec[12..16], e.s.horizon, .little);
+        std.mem.writeInt(u32, rec[16..20], e.first_pos, .little);
+        std.mem.writeInt(u32, rec[20..24], e.rows, .little);
+        std.mem.writeInt(u64, rec[24..32], e.data_offset, .little);
+        std.mem.writeInt(u64, rec[32..40], e.data_bytes, .little);
+        @memcpy(out[cur..][0..dir_fixed_bytes], &rec);
+        cur += dir_fixed_bytes;
+        @memcpy(out[cur..][0..e.s.name.len], e.s.name);
+        cur += @intCast(align8(e.s.name.len));
+    }
+
+    for (entries.items) |e| {
+        if (e.rows == 0) continue;
+        const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
+        const floats = buf.floats();
+        const cap = engine.stateCapacity(@intCast(e.state_id));
+        const width: usize = e.s.width;
+        if (e.rows > cap) return error.CartridgeCapacityExceeded;
+        const dst_off: usize = @intCast(e.data_offset);
+        const dst_slice = out[dst_off..][0..@intCast(e.data_bytes)];
+        if (dtype == .f32) {
+            if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
+                const total_floats = @as(usize, e.rows) * width;
+                @memcpy(dst_slice, std.mem.sliceAsBytes(floats[0..total_floats]));
+            } else {
+                const row_bytes = width * 4;
+                for (0..e.rows) |r| {
+                    const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
+                    @memcpy(dst_slice[r * row_bytes ..][0..row_bytes], std.mem.sliceAsBytes(floats[slot * width ..][0..width]));
+                }
+            }
+        } else {
+            const row_bytes = width * 2;
+            for (0..e.rows) |r| {
+                const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
+                const src_row = floats[slot * width ..][0..width];
+                const dst_row = dst_slice[r * row_bytes ..][0..row_bytes];
+                for (src_row, 0..) |v, ci| {
+                    const h: u16 = @truncate(@as(u32, @bitCast(v)) >> 16);
+                    std.mem.writeInt(u16, dst_row[ci * 2 ..][0..2], h, .little);
+                }
+            }
+        }
+        const pad_len: usize = @intCast(align8(e.data_bytes) - e.data_bytes);
+        if (pad_len > 0) @memset(out[dst_off + @as(usize, @intCast(e.data_bytes)) ..][0..pad_len], 0);
+    }
+
+    return .{
+        .bytes = out,
+        .summary = .{
+            .position = pos,
+            .states = @intCast(entries.items.len),
+            .bytes = data_cursor,
+            .dtype = dtype,
+        },
+    };
+}
+
+/// Async background KV+DFlash2 cartridge writer with pending-write RAM read-back.
+/// Adapted from jundot/omlx (`omlx/cache/boundary_snapshot_store.py`, Apache-2.0):
+/// States are serialized into RAM on the inference thread (Metal-safe), buffered in
+/// the pending queue (and kept readable while the background thread writes `tmp -> rename`)
+/// so immediate loads/forks never stall on or race with SSD flushes.
+pub const AsyncWriter = struct {
+    pub const Job = struct {
+        path: []u8,
+        nkv_bytes: []u8,
+        df2_path: ?[]u8,
+        df2_bytes: ?[]u8,
+        total_bytes: u64,
+        readers: u32 = 0,
+    };
+
+    gpa: std.mem.Allocator,
+    mutex: std.c.pthread_mutex_t = .{},
+    cond: std.c.pthread_cond_t = .{},
+    queue: std.ArrayList(*Job) = .empty,
+    active: ?*Job = null,
+    queued_bytes: u64 = 0,
+    max_pending_bytes: u64,
+    closing: bool = false,
+    thread: ?std.Thread = null,
+    write_errors: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator) AsyncWriter {
+        var max_mb: u64 = 3072; // 3 GiB default pending RAM cap (safe on 64 GiB Mac Studio)
+        if (std.c.getenv("NANO_KV_ASYNC_MB")) |v| {
+            max_mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch 3072;
+        }
+        return .{
+            .gpa = gpa,
+            .max_pending_bytes = max_mb * 1024 * 1024,
+        };
+    }
+
+    fn ensureStartedLocked(self: *AsyncWriter) !void {
+        if (self.thread == null and !self.closing) {
+            self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        }
+    }
+
+    fn freeJob(self: *AsyncWriter, job: *Job) void {
+        self.gpa.free(job.path);
+        self.gpa.free(job.nkv_bytes);
+        if (job.df2_path) |p| self.gpa.free(p);
+        if (job.df2_bytes) |b| self.gpa.free(b);
+        self.gpa.destroy(job);
+    }
+
+    fn workerMain(self: *AsyncWriter) void {
+        while (true) {
+            _ = pthread_mutex_lock(&self.mutex);
+            while (self.queue.items.len == 0 and !self.closing) {
+                _ = pthread_cond_wait(&self.cond, &self.mutex);
+            }
+            if (self.queue.items.len == 0 and self.closing) {
+                _ = pthread_mutex_unlock(&self.mutex);
+                return;
+            }
+            const job = self.queue.orderedRemove(0);
+            self.active = job;
+            _ = pthread_mutex_unlock(&self.mutex);
+
+            // Write atomically to SSD outside the lock (active remains visible for RAM read-back).
+            var ok = true;
+            writeFileAtomic(self.gpa, job.path, job.nkv_bytes) catch {
+                ok = false;
+            };
+            if (ok) {
+                if (job.df2_path) |dp| {
+                    if (job.df2_bytes) |db| {
+                        writeFileAtomic(self.gpa, dp, db) catch {
+                            ok = false;
+                        };
+                    }
+                }
+            }
+
+            _ = pthread_mutex_lock(&self.mutex);
+            if (!ok) self.write_errors += 1;
+            self.active = null;
+            while (job.readers > 0) {
+                _ = pthread_cond_wait(&self.cond, &self.mutex);
+            }
+            self.queued_bytes -= job.total_bytes;
+            _ = pthread_cond_broadcast(&self.cond);
+            _ = pthread_mutex_unlock(&self.mutex);
+
+            self.freeJob(job);
+        }
+    }
+
+    /// Wait until all queued and active writes have finished flushing to disk.
+    pub fn drain(self: *AsyncWriter) void {
+        _ = pthread_mutex_lock(&self.mutex);
+        while (self.queue.items.len > 0 or self.active != null) {
+            _ = pthread_cond_wait(&self.cond, &self.mutex);
+        }
+        _ = pthread_mutex_unlock(&self.mutex);
+    }
+
+    /// Enqueue serialized `.nkv` (and optional `.df2`) buffers for background SSD write.
+    /// Takes ownership of `nkv_bytes` and `df2_bytes` (allocated with `self.gpa`).
+    /// Falls back to synchronous disk write if the single job exceeds `max_pending_bytes`.
+    pub fn enqueue(self: *AsyncWriter, path: []const u8, nkv_bytes: []u8, df2_path: ?[]const u8, df2_bytes: ?[]u8) !void {
+        const total_bytes: u64 = nkv_bytes.len + (if (df2_bytes) |b| b.len else 0);
+        if (self.max_pending_bytes == 0 or total_bytes > self.max_pending_bytes) {
+            defer self.gpa.free(nkv_bytes);
+            defer if (df2_bytes) |b| self.gpa.free(b);
+            self.drain();
+            try writeFileAtomic(self.gpa, path, nkv_bytes);
+            if (df2_path) |dp| {
+                if (df2_bytes) |db| try writeFileAtomic(self.gpa, dp, db);
+            }
+            return;
+        }
+        const job = try self.gpa.create(Job);
+        errdefer self.gpa.destroy(job);
+        const path_copy = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(path_copy);
+        const df2_path_copy: ?[]u8 = if (df2_path) |dp| try self.gpa.dupe(u8, dp) else null;
+        errdefer if (df2_path_copy) |p| self.gpa.free(p);
+        job.* = .{
+            .path = path_copy,
+            .nkv_bytes = nkv_bytes,
+            .df2_path = df2_path_copy,
+            .df2_bytes = df2_bytes,
+            .total_bytes = total_bytes,
+        };
+
+        _ = pthread_mutex_lock(&self.mutex);
+        self.ensureStartedLocked() catch |err| {
+            _ = pthread_mutex_unlock(&self.mutex);
+            self.gpa.free(path_copy);
+            if (df2_path_copy) |p| self.gpa.free(p);
+            self.gpa.destroy(job);
+            self.gpa.free(nkv_bytes);
+            if (df2_bytes) |b| self.gpa.free(b);
+            return err;
+        };
+        while (self.queued_bytes + total_bytes > self.max_pending_bytes and (self.queue.items.len > 0 or self.active != null)) {
+            _ = pthread_cond_wait(&self.cond, &self.mutex);
+        }
+        // Drop any older queued (not-yet-active) write for the same path.
+        var idx: usize = 0;
+        var dropped: ?*Job = null;
+        while (idx < self.queue.items.len) {
+            if (std.mem.eql(u8, self.queue.items[idx].path, path) and self.queue.items[idx].readers == 0) {
+                dropped = self.queue.orderedRemove(idx);
+                self.queued_bytes -= dropped.?.total_bytes;
+                break;
+            }
+            idx += 1;
+        }
+        self.queue.append(self.gpa, job) catch |err| {
+            _ = pthread_mutex_unlock(&self.mutex);
+            if (dropped) |d| self.freeJob(d);
+            self.freeJob(job);
+            return err;
+        };
+        self.queued_bytes += total_bytes;
+        _ = pthread_cond_signal(&self.cond);
+        _ = pthread_mutex_unlock(&self.mutex);
+        if (dropped) |d| self.freeJob(d);
+    }
+
+    /// Pending-write RAM read-back: if `path` is still queued or actively flushing to disk,
+    /// load directly from its in-RAM buffer without touching the filesystem.
+    pub fn loadPending(
+        self: *AsyncWriter,
+        path: []const u8,
+        engine: *exec.Engine,
+        a: std.mem.Allocator,
+        draft_loader: anytype,
+    ) !?LoadSummary {
+        _ = pthread_mutex_lock(&self.mutex);
+        var found: ?*Job = null;
+        var i: usize = self.queue.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.queue.items[i].path, path)) {
+                found = self.queue.items[i];
+                break;
+            }
+        }
+        if (found == null) {
+            if (self.active) |act| {
+                if (std.mem.eql(u8, act.path, path)) found = act;
+            }
+        }
+        const job = found orelse {
+            _ = pthread_mutex_unlock(&self.mutex);
+            return null;
+        };
+        job.readers += 1;
+        _ = pthread_mutex_unlock(&self.mutex);
+
+        defer {
+            _ = pthread_mutex_lock(&self.mutex);
+            job.readers -= 1;
+            if (job.readers == 0) _ = pthread_cond_broadcast(&self.cond);
+            _ = pthread_mutex_unlock(&self.mutex);
+        }
+
+        const summary = try loadFromBytes(engine, a, job.nkv_bytes);
+        if (job.df2_bytes) |db| {
+            try draft_loader.load(db, engine.position);
+        }
+        return summary;
+    }
+
+    pub fn deinit(self: *AsyncWriter) void {
+        _ = pthread_mutex_lock(&self.mutex);
+        self.closing = true;
+        _ = pthread_cond_broadcast(&self.cond);
+        const th = self.thread;
+        self.thread = null;
+        _ = pthread_mutex_unlock(&self.mutex);
+        if (th) |t| t.join();
+        self.queue.deinit(self.gpa);
+    }
 };
 
 /// Atomically save all persistent `.sequence` and `.ring` states from `engine` to `path`.
@@ -226,10 +606,14 @@ const LoadEntry = struct {
 /// Memory-map `path`, validate against `engine.program`, load state rows into physical
 /// cache slots, and rebuild derived BF16 mirrors / LSA Q4 pooled blocks.
 pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadSummary {
-    try engine.d2Settle();
     const map = try metal.Mapping.open(a, path);
     defer map.deinit();
-    const raw = map.bytes;
+    return loadFromBytes(engine, a, map.bytes);
+}
+
+/// Load a validated `NANOKV01` cartridge image directly from an in-memory byte slice.
+pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8) !LoadSummary {
+    try engine.d2Settle();
     if (raw.len < header_bytes) return error.TruncatedCartridge;
     if (!std.mem.eql(u8, raw[0..8], magic)) return error.InvalidCartridgeMagic;
     if (std.mem.readInt(u32, raw[8..12], .little) != format_version) return error.UnsupportedCartridgeVersion;

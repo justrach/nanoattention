@@ -642,7 +642,8 @@ def build_nano(repo_dir: Path, zig_bin: str, out_bin: Path, allow_patch_skip_pro
     subprocess.run(cmd, cwd=repo_dir, check=True)
     built = repo_dir / "zig-out/bin/nano"
     out_bin.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built, out_bin)
+    if built.resolve() != out_bin.resolve():
+        shutil.copy2(built, out_bin)
     return out_bin
 
 
@@ -1061,6 +1062,19 @@ def main() -> None:
 
     if args.knobs is not None and args.no_knobs:
         parser.error("--knobs and --no-knobs are mutually exclusive")
+
+    # Fail fast before spending ~15 min on builds/raw-bench if Python runtime deps are missing.
+    missing_deps = []
+    for mod in ("transformers", "jinja2", "numpy"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing_deps.append(mod)
+    if missing_deps:
+        parser.error(
+            f"missing required Python package(s): {', '.join(missing_deps)}. "
+            "Install with: pip install -U huggingface_hub transformers numpy jinja2"
+        )
 
     if args.quick:
         args.repeats = 1
