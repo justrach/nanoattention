@@ -33,7 +33,7 @@ const usage =
     \\        (uses the model's tuned preset; pass --knobs reference for the unoptimized reference)
     \\  nano attnbench [REPEATS] [KEYS...] [rows=N]  (Inkling relative attention on synthetic K/V)
     \\Common: --context N (default 4096), --knobs PRESET|FILE.json (presets: reference, inkling, exact,
-    \\        mlx-prefill, qwen38, lfm-ios), --knob name=value (repeatable, applied after --knobs),
+    \\        mlx-prefill, qwen38, nanbeige, lfm-ios), --knob name=value (repeatable, applied after --knobs),
     \\        --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
     \\        --sliding-visible N, --embed-round none|bf16,
     \\        --loop-passes 1..N, --loopcd off|hidden|logits|logits-adaptive,
@@ -577,6 +577,7 @@ test {
     _ = @import("lfm3.zig");
     _ = @import("qwen3_5.zig");
     _ = @import("inkling2_loop.zig");
+    _ = @import("nanbeige.zig");
     _ = @import("packed.zig");
     _ = @import("knobs.zig");
     _ = @import("presets.zig");

@@ -5646,7 +5646,7 @@ template [[host_name("mk_m1_bf16_verify_dspark_nt2_s8_rin")]] kernel void mk_m1_
     device const uchar *, device float *, constant MK &, uint, uint, uint);
 
 // 3-buffer (src, w, dst) pure-FP32 BF16 dspark MMA for DFlash2 BF16 projections (rows=2..8, K%32==0, al16).
-template <uint NT, uint S>
+template <uint NT, uint S, bool Al16 = true>
 kernel void mk_m1_df_bf16_verify_dspark_t(
     device const float *src [[buffer(0)]], device const uchar *wb [[buffer(1)]],
     device float *dst [[buffer(2)]], constant MK &p [[buffer(8)]],
@@ -5677,7 +5677,13 @@ kernel void mk_m1_df_bf16_verify_dspark_t(
         uint4 wv[NT];
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
-            wv[t] = *reinterpret_cast<const device uint4 *>(W + ulong(nrow[t]) * p.n + k + fn * 4u);
+            const device uchar *wp = reinterpret_cast<const device uchar *>(W + ulong(nrow[t]) * p.n + k + fn * 4u);
+            if constexpr (Al16) {
+                wv[t] = *reinterpret_cast<const device uint4 *>(wp);
+            } else {
+                const device uint2 *p2 = reinterpret_cast<const device uint2 *>(wp);
+                wv[t] = uint4(p2[0].x, p2[0].y, p2[1].x, p2[1].y);
+            }
         }
         const float4 xa0 = *reinterpret_cast<const device float4 *>(x0 + k + x_sub);
         const float4 xa1 = *reinterpret_cast<const device float4 *>(x0 + k + x_sub + 4u);
@@ -5726,9 +5732,13 @@ kernel void mk_m1_df_bf16_verify_dspark_t(
     }
 }
 
-template [[host_name("mk_m1_df_bf16_verify_dspark_nt1_s8")]] kernel void mk_m1_df_bf16_verify_dspark_t<1u, 8u>(
+template [[host_name("mk_m1_df_bf16_verify_dspark_nt1_s8")]] kernel void mk_m1_df_bf16_verify_dspark_t<1u, 8u, true>(
     device const float *, device const uchar *, device float *, constant MK &, uint, uint, uint);
-template [[host_name("mk_m1_df_bf16_verify_dspark_nt2_s8")]] kernel void mk_m1_df_bf16_verify_dspark_t<2u, 8u>(
+template [[host_name("mk_m1_df_bf16_verify_dspark_nt2_s8")]] kernel void mk_m1_df_bf16_verify_dspark_t<2u, 8u, true>(
+    device const float *, device const uchar *, device float *, constant MK &, uint, uint, uint);
+template [[host_name("mk_m1_df_bf16_verify_dspark_nt1_s8_al8")]] kernel void mk_m1_df_bf16_verify_dspark_t<1u, 8u, false>(
+    device const float *, device const uchar *, device float *, constant MK &, uint, uint, uint);
+template [[host_name("mk_m1_df_bf16_verify_dspark_nt2_s8_al8")]] kernel void mk_m1_df_bf16_verify_dspark_t<2u, 8u, false>(
     device const float *, device const uchar *, device float *, constant MK &, uint, uint, uint);
 
 

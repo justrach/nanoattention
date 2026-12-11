@@ -150,13 +150,19 @@ pub fn dispatch(init: std.process.Init, args_in: std.process.Args.Iterator, engi
                 .transcribe => {
                     var pos_count: usize = 0;
                     var first_pos: []const u8 = "";
+                    var has_stdin = false;
                     for (rest.items) |arg| {
-                        if (!std.mem.startsWith(u8, arg, "-")) {
+                        if (std.mem.eql(u8, arg, "--stdin") or std.mem.eql(u8, arg, "-")) {
+                            has_stdin = true;
+                        } else if (!std.mem.startsWith(u8, arg, "-")) {
                             if (pos_count == 0) first_pos = arg;
                             pos_count += 1;
                         }
                     }
-                    const ckpt = if (pos_count >= 2) first_pos else (init.environ_map.get("NANO_PARAKEET_MODEL") orelse "./checkpoint");
+                    const ckpt = if (pos_count >= 2 or (has_stdin and pos_count >= 1))
+                        first_pos
+                    else
+                        (init.environ_map.get("NANO_PARAKEET_MODEL") orelse "./checkpoint");
                     if (cohere.isCohereCheckpoint(init.gpa, ckpt)) {
                         try cohere.transcribeFromNano(init, rest.items);
                     } else {
@@ -893,6 +899,8 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
                     preset_bytes = if (metal.is_cuda) presets.qwen4_cuda else presets.qwen4;
                 } else if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) {
                     preset_bytes = presets.qwen38;
+                } else if (std.mem.eql(u8, mt, "nanbeige")) {
+                    preset_bytes = presets.nanbeige;
                 }
             } else |_| {}
         } else |_| {}
@@ -1383,4 +1391,5 @@ test "the embedded presets are valid knob sets" {
     _ = try Knobs.parseJson(arena.allocator(), presets.mlx_prefill);
     _ = try Knobs.parseJson(arena.allocator(), presets.inkling);
     _ = try Knobs.parseJson(arena.allocator(), presets.qwen4);
+    _ = try Knobs.parseJson(arena.allocator(), presets.nanbeige);
 }

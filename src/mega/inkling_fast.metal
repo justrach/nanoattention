@@ -1268,8 +1268,8 @@ kernel void mk_bf16_mma_m8n32_softcap_dual_direct(device const uchar *w [[buffer
 constant uint MK_INKLING_ROUND_RES = 64u;
 
 inline float4 mk_fast_load4(device const uchar *base, ulong offset, uint dtype, uint idx4) {
-    if (dtype == 0u) return ((device const float4 *)(base + offset))[idx4];
-    const ushort4 h = ((device const ushort4 *)(base + offset))[idx4];
+    if (dtype == 0u) return float4(reinterpret_cast<const device packed_float4 *>(base + offset)[idx4]);
+    const ushort4 h = ushort4(reinterpret_cast<const device packed_ushort4 *>(base + offset)[idx4]);
     if (dtype == 1u) return float4(as_type<half4>(h));
     return as_type<float4>(uint4(h) << 16);
 }

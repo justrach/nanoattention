@@ -45,6 +45,7 @@ pub const Step = union(enum) {
     conv: u32,
     gate: u32,
     attn_prep: u32,
+    attn_prep_nonorm: u32,
     add_norm: struct { first: u32, ops_len: u32, round_add: bool, round_out: bool },
     bf16_cast: u32,
     controller_merge: u32,
@@ -73,7 +74,7 @@ pub const Step = union(enum) {
 
     pub fn first(self: Step) u32 {
         return switch (self) {
-            .op, .glu, .norms, .conv, .gate, .attn_prep, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
+            .op, .glu, .norms, .conv, .gate, .attn_prep, .attn_prep_nonorm, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
             .add_norm => |m| m.first,
             .projections => |m| m.first,
             .bf16_projections => |m| m.first,
@@ -90,6 +91,7 @@ pub const Step = union(enum) {
             .conv, .relative_gate, .shared_combine_norm, .gdn_conv_delta => 4,
             .gate, .bf16_cast, .inkling_conv, .router_topk, .sh_scalar_route_softmax, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm => 2,
             .attn_prep => 6,
+            .attn_prep_nonorm => 4,
             .add_norm => |m| m.ops_len,
             .bf16_projections => |m| m.ops_len,
             .controller_depth_norms => 5,
@@ -107,6 +109,8 @@ pub const Step = union(enum) {
 pub const WeightInfo = struct {
     /// Served by the affine 4-bit reference kernel (mk_linear_q4_*).
     q4: bool,
+    /// Served by affine 8-bit kernels (mk_linear_q8_* / mk_q8_*).
+    q8: bool = false,
     /// Identity of the Metal buffer holding weight, scales and biases (0 = several).
     buffer: usize,
     /// Affine group size (0 for dense weights).
@@ -744,7 +748,10 @@ fn matchGlu(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
         .binary => |b| b,
         else => return false,
     };
-    if (!info[l0.w].q4 or !info[l1.w].q4 or info[l0.w].buffer == 0 or info[l0.w].buffer != info[l1.w].buffer or info[l0.w].group != info[l1.w].group) return false;
+    const dense_glu = info[l0.w].dense and info[l1.w].dense and !l0.input_bf16 and !l1.input_bf16;
+    const same_q = (info[l0.w].q4 and info[l1.w].q4) or (info[l0.w].q8 and info[l1.w].q8) or dense_glu;
+    if (!same_q or info[l0.w].buffer == 0 or info[l1.w].buffer == 0) return false;
+    if (!dense_glu and (info[l0.w].buffer != info[l1.w].buffer or info[l0.w].group != info[l1.w].group)) return false;
     if (!sameView(l0.x, l1.x) or l0.out.width != l1.out.width or overlaps(l0.out, l1.out) or overlaps(l0.out, l1.x)) return false;
     if (!sameView(b.a, l0.out) or !sameView(b.b, l1.out) or b.b_every != 1 or overlaps(b.out, l0.x)) return false;
     return deadAfter(p, l0.out, i + 2) and deadAfter(p, l1.out, i + 2);
@@ -752,11 +759,12 @@ fn matchGlu(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
 
 fn matchProjections(p: *const ir.Program, info: []const WeightInfo, i: u32) u32 {
     const l0 = linearOf(p.ops[i]) orelse return 0;
-    if (!info[l0.w].q4 or info[l0.w].buffer == 0) return 0;
+    if (!(info[l0.w].q4 or info[l0.w].q8) or info[l0.w].buffer == 0) return 0;
     var n: u32 = 1;
     while (n < 4 and i + n < p.ops.len and sameSide(p, i, n + 1)) : (n += 1) {
         const l = linearOf(p.ops[i + n]) orelse break;
-        if (!sameView(l.x, l0.x) or !info[l.w].q4 or info[l.w].buffer != info[l0.w].buffer or info[l.w].group != info[l0.w].group) break;
+        if (!sameView(l.x, l0.x) or info[l.w].q4 != info[l0.w].q4 or info[l.w].q8 != info[l0.w].q8 or
+            info[l.w].buffer != info[l0.w].buffer or info[l.w].group != info[l0.w].group) break;
         // Outputs must not feed a later member or each other.
         var clash = overlaps(l.out, l0.x);
         for (0..n) |k| clash = clash or overlaps(linearOf(p.ops[i + k]).?.out, l.out);
@@ -1024,6 +1032,33 @@ fn matchAttnPrep(p: *const ir.Program, i: u32) bool {
     return !overlaps(n1.x, n2.x) and !overlaps(s2.src, n1.x) and !overlaps(s2.src, n2.x);
 }
 
+fn matchAttnPrepNoNorm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 4)) return false;
+    const r1 = switch (p.ops[i]) {
+        .rope => |r| r,
+        else => return false,
+    };
+    const r2 = switch (p.ops[i + 1]) {
+        .rope => |r| r,
+        else => return false,
+    };
+    const s1 = switch (p.ops[i + 2]) {
+        .store => |st| st,
+        else => return false,
+    };
+    const s2 = switch (p.ops[i + 3]) {
+        .store => |st| st,
+        else => return false,
+    };
+    if (r2.dim != r1.dim or r2.rot != r1.rot or r2.freqs != r1.freqs or r2.fast_trig != r1.fast_trig) return false;
+    if (r1.rot > r1.dim or r1.x.width != r1.heads * r1.dim or r2.x.width != r2.heads * r2.dim) return false;
+    if (!sameView(s1.src, r2.x) or s2.src.width != s1.src.width or s1.dst == s2.dst) return false;
+    const k1 = p.states[s1.dst];
+    const k2 = p.states[s2.dst];
+    if (k1.kind != k2.kind or k1.horizon != k2.horizon or k1.width != s1.src.width or k2.width != s2.src.width) return false;
+    return !overlaps(r1.x, r2.x) and !overlaps(s2.src, r1.x) and !overlaps(s2.src, r2.x);
+}
+
 /// The schedule for a fusion selection. Steps cover every op exactly once, in order.
 fn matchBf16Cast(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
     if (!sameSide(p, i, 2)) return false;
@@ -1101,7 +1136,7 @@ fn matchControllerMergeNorm(p: *const ir.Program, info: []const WeightInfo, i: u
 
 fn matchBf16Projections(p: *const ir.Program, info: []const WeightInfo, i: u32) ?@FieldType(Step, "bf16_projections") {
     const l0 = linearOf(p.ops[i]) orelse return null;
-    if (info[l0.w].q4 or !info[l0.w].dense or info[l0.w].buffer == 0 or !l0.input_bf16) return null;
+    if (info[l0.w].q4 or !info[l0.w].dense or info[l0.w].buffer == 0) return null;
     if (l0.out.width % 4 != 0 or l0.x.width % 128 != 0) return null;
     var outs: [6]ir.View = undefined;
     var count: u32 = 0;
@@ -1109,7 +1144,7 @@ fn matchBf16Projections(p: *const ir.Program, info: []const WeightInfo, i: u32) 
     var round_mask: u32 = 0;
     while (count < 6 and cursor < p.ops.len and sameSide(p, i, cursor - i + 1)) {
         const l = linearOf(p.ops[cursor]) orelse break;
-        if (info[l.w].q4 or !info[l.w].dense or info[l.w].buffer != info[l0.w].buffer or !l.input_bf16) break;
+        if (info[l.w].q4 or !info[l.w].dense or info[l.w].buffer != info[l0.w].buffer or l.input_bf16 != l0.input_bf16) break;
         if (!sameView(l.x, l0.x) or l.out.width % 4 != 0) break;
         var clash = overlaps(l.out, l0.x);
         for (outs[0..count]) |prev| clash = clash or overlaps(prev, l.out);
@@ -1443,7 +1478,7 @@ pub fn build(a: std.mem.Allocator, p: *const ir.Program, fusion: Fusion, info: [
                 if (matchHeadSoftcapLoopCd(p, info, i)) break :blk .{ .head_softcap_loopcd = i };
                 if (matchHeadSoftcap(p, info, i)) break :blk .{ .head_softcap = i };
             }
-            if (fusion.bf16_projections) if (matchBf16Projections(p, info, i)) |m| break :blk .{ .bf16_projections = m };
+            if (fusion.bf16_projections and !(fusion.glu and matchGlu(p, info, i))) if (matchBf16Projections(p, info, i)) |m| break :blk .{ .bf16_projections = m };
             if (fusion.add_norm) if (matchAddNorm(p, i)) |m| break :blk .{ .add_norm = m };
             if (fusion.qkvr_prep) {
                 if (matchQkvrSconvPrepImpl(p, i, true)) break :blk .{ .qkvr_sconv_prep = i };
@@ -1471,6 +1506,7 @@ pub fn build(a: std.mem.Allocator, p: *const ir.Program, fusion: Fusion, info: [
                 if (matchGate(p, i)) break :blk .{ .gate = i };
             }
             if (fusion.attn_prep and matchAttnPrep(p, i)) break :blk .{ .attn_prep = i };
+            if (fusion.attn_prep and matchAttnPrepNoNorm(p, i)) break :blk .{ .attn_prep_nonorm = i };
             if (fusion.projections) {
                 if (matchShScalarRouteSoftmax(p, info, i)) break :blk .{ .sh_scalar_route_softmax = i };
                 if (matchRouterTopk(p, info, i)) break :blk .{ .router_topk = i };

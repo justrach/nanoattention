@@ -118,11 +118,19 @@ pub fn parseConfig(gpa: std.mem.Allocator, scratch: std.mem.Allocator, bytes: []
         .num_attention_heads = try jsonU32(root.get("num_attention_heads"), null),
         .num_key_value_heads = try jsonU32(root.get("num_key_value_heads"), null),
         .head_dim = try jsonU32(root.get("head_dim"), null),
-        .sliding_window = try jsonU32(root.get("sliding_window"), 2048),
+        .sliding_window = blk: {
+            const use_sw = try jsonBool(root.get("use_sliding_window"), true);
+            if (!use_sw) break :blk 0;
+            if (root.get("sliding_window")) |sw| {
+                if (sw == .null) break :blk 0;
+                break :blk try jsonU32(sw, 2048);
+            }
+            break :blk 2048;
+        },
         .rms_norm_eps = try jsonF32(root.get("rms_norm_eps"), 1e-6),
         .rope_theta = rope_theta,
         .vocab_size = try jsonU32(root.get("vocab_size"), null),
-        .block_size = try jsonU32(dc.get("block_size"), 8),
+        .block_size = try jsonU32(dc.get("block_size") orelse root.get("block_size"), 8),
         .conv_group_size = try jsonU32(dc.get("conv_group_size"), 16),
         .conv_kernel_size = try jsonU32(dc.get("conv_kernel_size"), 2),
         .final_logit_softcapping = try jsonF32(dc.get("final_logit_softcapping"), 0.0),
@@ -136,7 +144,7 @@ pub fn parseConfig(gpa: std.mem.Allocator, scratch: std.mem.Allocator, bytes: []
     };
     if (cfg.block_size < 2 or cfg.hidden_size % cfg.conv_group_size != 0 or cfg.hidden_size % 4 != 0 or cfg.head_dim % 2 != 0 or cfg.head_dim > 256) return error.InvalidDraftConfig;
     if (cfg.num_attention_heads % cfg.num_key_value_heads != 0) return error.InvalidDraftConfig;
-    if (cfg.selector_top_k == 0 or cfg.selector_top_k > 16 or cfg.sliding_window < 2) return error.InvalidDraftConfig;
+    if (cfg.selector_top_k == 0 or cfg.selector_top_k > 16 or cfg.sliding_window == 1) return error.InvalidDraftConfig;
     return cfg;
 }
 
@@ -841,7 +849,9 @@ pub const Draft = struct {
             if (eq.bits != 4 and eq.bits != 8) return error.UnsupportedQuantizedDraftTargetHead;
         }
         if (unembed.quant) |uq| {
-            if (!(uq.bits == 4 and uq.group_size == 64 and cfg.hidden_size % 64 == 0 and max_block <= 16))
+            const q4_ok = uq.bits == 4 and uq.group_size == 64;
+            const q8_ok = uq.bits == 8 and (uq.group_size == 32 or uq.group_size == 64 or uq.group_size == 128);
+            if (!((q4_ok or q8_ok) and cfg.hidden_size % uq.group_size == 0 and max_block <= 16))
                 return error.UnsupportedQuantizedDraftTargetHead;
         }
         if (embed_norm) |en| if (en.tensor.shape.len != 1 or en.tensor.shape[0] != cfg.hidden_size) return error.DraftWeightShapeMismatch;
@@ -886,9 +896,11 @@ pub const Draft = struct {
             };
         }
 
-        const capture_cap = @max(max_block, @min(cfg.sliding_window - 1, target.context));
+        const eff_window: u32 = if (cfg.sliding_window == 0) target.context else cfg.sliding_window;
+        const cap_window: u32 = if (eff_window > 1) eff_window - 1 else target.context;
+        const capture_cap = @max(max_block, @min(cap_window, @max(target.batch, @as(u32, 512))));
         const commit_chunk = @min(@as(u32, 512), capture_cap);
-        const ring_cap = cfg.sliding_window + max_block;
+        const ring_cap = eff_window + max_block;
         const B = max_block;
         const P = B - 1;
         const shards: u32 = if (valid_vocab >= 131072 and cfg.selector_top_k <= 16) 128 else @max(@as(u32, 64), (valid_vocab + 24 * 256 - 1) / (24 * 256));
@@ -1482,6 +1494,43 @@ pub const Draft = struct {
                 }
                 return;
             }
+            if (!metal.is_cuda and q.bits == 8 and src_buf.handle == dst_buf.handle) {
+                p.s = q.scale_offset;
+                p.b = q.bias_offset;
+                p.sdtype = q.scale_dtype;
+                p.bdtype = q.bias_dtype;
+                p.bits = q.bits;
+                p.group = q.group_size;
+                const al16 = w.tensor.offset % 16 == 0;
+                const fast_q8 = (q.group_size == 32 or q.group_size == 64 or q.group_size == 128) and
+                    n % 16 == 0 and n % q.group_size == 0 and q.scale_dtype <= 2 and q.bias_dtype <= 2 and !round_in;
+                if (fast_q8 and rows == 1) {
+                    const threads = ((@as(usize, m) + 3) / 4) * 32;
+                    const kn: [:0]const u8 = if (al16) "mk_linear_q8_r4_al16" else "mk_linear_q8_r4";
+                    try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, threads, @min(threads, 128));
+                } else if (fast_q8 and rows >= 2 and rows <= 8 and n % 32 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    if (m > 32768) {
+                        const threads = ((@as(usize, m) + 31) / 32) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_q8_verify_dspark_nt4_s1_al16" else "mk_q8_verify_dspark_nt4_s1";
+                        try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, threads, 32);
+                    } else {
+                        const threads = ((@as(usize, m) + 15) / 16) * 128;
+                        const kn: [:0]const u8 = if (al16) "mk_q8_verify_dspark_nt2_s4_al16" else "mk_q8_verify_dspark_nt2_s4";
+                        try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, threads, 128);
+                    }
+                } else if (fast_q8 and (rows <= 8 or n % 64 != 0)) {
+                    const threads = ((@as(usize, m) + 1) / 2) * 32;
+                    const kn: [:0]const u8 = if (al16) "mk_linear_q8_verify_r2_al16" else "mk_linear_q8_verify_r2";
+                    try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, threads, @min(threads, 128));
+                } else if (fast_q8) {
+                    const tgs = ((@as(usize, m) + 15) / 16) * ((@as(usize, rows) + 31) / 32);
+                    const kn: [:0]const u8 = if (al16) "mk_q8_prefill_mma_32x16_al16" else "mk_q8_prefill_mma_32x16";
+                    try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, tgs * 64, 64);
+                } else {
+                    try gpu.dispatch(first_ctx, "mk_linear_generic", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, @as(usize, m) * rows * 32, 128);
+                }
+                return;
+            }
             return error.UnsupportedQuantizedDraftLinear;
         }
         if (metal.is_cuda) {
@@ -1506,20 +1555,26 @@ pub const Draft = struct {
                     try gpu.dispatch(chunk_ctx, "df_bf16_linear_splitk_rows_vec8", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
                 } else if (w.tensor.dtype == .bf16 and m <= 256 and n % 128 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                     try gpu.dispatch(chunk_ctx, "df_bf16_linear_splitk_rows", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
-                } else if (w.tensor.dtype == .bf16 and m >= 16384 and w_rows >= pad32_m and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                } else if (w.tensor.dtype == .bf16 and m >= 16384 and w_rows >= pad32_m and n % 64 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                     try gpu.dispatch(chunk_ctx, "df_bf16_mma_m8n32_direct", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
-                } else if (w.tensor.dtype == .bf16 and m >= 512 and m <= 4096 and m % 8 == 0 and n >= 256 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                } else if (w.tensor.dtype == .bf16 and m >= 512 and m <= 4096 and m % 8 == 0 and n >= 256 and n % 64 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                    const al16 = w.tensor.offset % 16 == 0;
                     if (cr >= 2 and n % 256 == 0 and (if (std.c.getenv("NANO_MOE_B28_SK4")) |v| v[0] != '0' else true)) {
                         if (m >= 1024) {
-                            try gpu.dispatch(chunk_ctx, "mk_m1_df_bf16_verify_dspark_nt2_s8", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 256, 256);
+                            const kn: [:0]const u8 = if (al16) "mk_m1_df_bf16_verify_dspark_nt2_s8" else "mk_m1_df_bf16_verify_dspark_nt2_s8_al8";
+                            try gpu.dispatch(chunk_ctx, kn, &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 15) / 16) * 256, 256);
                         } else {
-                            try gpu.dispatch(chunk_ctx, "mk_m1_df_bf16_verify_dspark_nt1_s8", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 7) / 8) * 256, 256);
+                            const kn: [:0]const u8 = if (al16) "mk_m1_df_bf16_verify_dspark_nt1_s8" else "mk_m1_df_bf16_verify_dspark_nt1_s8_al8";
+                            try gpu.dispatch(chunk_ctx, kn, &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 7) / 8) * 256, 256);
                         }
                     } else {
-                        const kname: [:0]const u8 = if (self.wide_gpu) "mk_bf16_mma_m8n8_intg_splitk_sg" else "mk_bf16_mma_m8n8_intg_splitk";
+                        const kname: [:0]const u8 = if (self.wide_gpu)
+                            (if (al16) "mk_bf16_mma_m8n8_intg_splitk_sg" else "mk_bf16_mma_m8n8_intg_splitk_sg_al8")
+                        else
+                            (if (al16) "mk_bf16_mma_m8n8_intg_splitk" else "mk_bf16_mma_m8n8_intg_splitk_al8");
                         try gpu.dispatch(chunk_ctx, kname, &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m / 8) * 128, 128);
                     }
-                } else if (w.tensor.dtype == .bf16 and (m % 16 == 0 or w_rows >= pad16_m) and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0 and (m % 16 != 0 or (dst_off % 4 == 0 and dst_stride % 4 == 0))) {
+                } else if (w.tensor.dtype == .bf16 and (m % 16 == 0 or w_rows >= pad16_m) and n % 64 == 0 and w.tensor.offset % 8 == 0 and src_off % 4 == 0 and src_stride % 4 == 0 and (m % 16 != 0 or (dst_off % 4 == 0 and dst_stride % 4 == 0))) {
                     const n_tiles: u32 = (m + 15) / 16;
                     const k_blocks: u32 = n / 64;
                     const desired: u32 = if (n_tiles >= 256 or (n_tiles >= 120 and n <= 2304)) 1 else (384 + n_tiles - 1) / n_tiles;
@@ -1701,7 +1756,7 @@ pub const Draft = struct {
                     const can_multi_kv = !metal.is_cuda and chunk <= 16 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
                         lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
                         H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
-                        lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+                        lw.k_proj.tensor.offset % 8 == 0 and lw.v_proj.tensor.offset % 8 == 0 and
                         self.off_k_ctx % 4 == 0 and self.off_v_ctx % 4 == 0 and kv_dim % 4 == 0;
                     if (can_multi_kv) {
                         var mx: gpu.ParamsX = .{
@@ -1710,6 +1765,8 @@ pub const Draft = struct {
                         };
                         mx.mat[0] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k_ctx, .ys = kv_dim };
                         mx.mat[1] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v_ctx, .ys = kv_dim };
+                        const kv_al16 = lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0;
+                        const kv_kn: [:0]const u8 = if (kv_al16) "df_multi_bf16_mma_m8n8_coal_sk4" else "df_multi_bf16_mma_m8n8_coal_sk4_al8";
                         const total_tiles: usize = 2 * @as(usize, kv_dim / 8);
                         var r0: u32 = 0;
                         while (r0 < chunk) : (r0 += 8) {
@@ -1717,7 +1774,7 @@ pub const Draft = struct {
                             mx.p.rows = @min(@as(u32, 8), chunk - r0);
                             var cctx = ctx;
                             if (r0 > 0) cctx.nano_dispatch_flags = gpu.d2_concurrent;
-                            try gpu.dispatch(cctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                            try gpu.dispatch(cctx, kv_kn, &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
                         }
                     } else {
                         try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
@@ -1786,8 +1843,9 @@ pub const Draft = struct {
         const q_dim = Hq * D;
         const kv_dim = Hkv * D;
         const is_gqa4 = (Hq == inkling_plan.dflash_gqa4_ratio * Hkv);
+        const is_gqa6 = (Hq == 6 * Hkv);
         const is_gqa8 = (Hq == 8 * Hkv);
-        if (D != inkling_plan.dflash_head_dim or (!is_gqa4 and !is_gqa8)) return false;
+        if (D != inkling_plan.dflash_head_dim or (!is_gqa4 and !is_gqa6 and !is_gqa8)) return false;
         if (q_dim % 4 != 0 or kv_dim % 4 != 0) return false;
         if (self.off_q % 4 != 0 or self.off_k % 4 != 0 or self.off_v % 4 != 0 or self.off_att % 4 != 0) return false;
         for (self.layers) |lw| {
@@ -1855,6 +1913,8 @@ pub const Draft = struct {
         const vec4_conv_ok = (H % 4 == 0) and (self.cfg.conv_group_size % 4 == 0) and
             (self.off_norm % 4 == 0) and (self.off_conv_x % 4 == 0) and (self.off_proj % 4 == 0) and (self.off_hidden % 4 == 0);
         const can_gqa4 = (Hq == inkling_plan.dflash_gqa4_ratio * Hkv) and (D == inkling_plan.dflash_head_dim) and (kv_dim % 4 == 0) and (q_dim % 4 == 0) and
+            (self.off_q % 4 == 0) and (self.off_k % 4 == 0) and (self.off_v % 4 == 0) and (self.off_att % 4 == 0);
+        const can_gqa6 = (Hq == 6 * Hkv) and (D == inkling_plan.dflash_head_dim) and (kv_dim % 4 == 0) and (q_dim % 4 == 0) and
             (self.off_q % 4 == 0) and (self.off_k % 4 == 0) and (self.off_v % 4 == 0) and (self.off_att % 4 == 0);
         const can_gqa8 = (Hq == 8 * Hkv) and (D == inkling_plan.dflash_head_dim) and (kv_dim % 4 == 0) and (q_dim % 4 == 0) and
             (self.off_q % 4 == 0) and (self.off_k % 4 == 0) and (self.off_v % 4 == 0) and (self.off_att % 4 == 0);
@@ -1932,7 +1992,7 @@ pub const Draft = struct {
                     lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
                     lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
                     H % 64 == 0 and q_dim % 16 == 0 and kv_dim % 16 == 0 and self.off_conv_x % 4 == 0 and H % 4 == 0 and
-                    lw.q_proj.tensor.offset % 16 == 0 and lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+                    lw.q_proj.tensor.offset % 8 == 0 and lw.k_proj.tensor.offset % 8 == 0 and lw.v_proj.tensor.offset % 8 == 0 and
                     self.off_q % 4 == 0 and self.off_k % 4 == 0 and self.off_v % 4 == 0 and q_dim % 4 == 0 and kv_dim % 4 == 0;
                 if (can_multi_qkv) {
                     var mx: gpu.ParamsX = .{
@@ -1942,6 +2002,8 @@ pub const Draft = struct {
                     mx.mat[0] = .{ .w = lw.q_proj.tensor.offset, .m = q_dim, .y = self.off_q, .ys = q_dim };
                     mx.mat[1] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k, .ys = kv_dim };
                     mx.mat[2] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v, .ys = kv_dim };
+                    const qkv_al16 = lw.q_proj.tensor.offset % 16 == 0 and lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0;
+                    const qkv_kn: [:0]const u8 = if (qkv_al16) "df_multi_bf16_mma_m8n8_coal_sk4" else "df_multi_bf16_mma_m8n8_coal_sk4_al8";
                     const total_tiles: usize = @as(usize, q_dim / 8) + 2 * @as(usize, kv_dim / 8);
                     var r0: u32 = 0;
                     while (r0 < B) : (r0 += 8) {
@@ -1949,7 +2011,7 @@ pub const Draft = struct {
                         mx.p.rows = @min(@as(u32, 8), B - r0);
                         var qctx = ctx;
                         if (r0 > 0) qctx.nano_dispatch_flags = gpu.d2_concurrent;
-                        try gpu.dispatch(qctx, "df_multi_bf16_mma_m8n8_coal_sk4", &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
+                        try gpu.dispatch(qctx, qkv_kn, &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
                     }
                 } else {
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.q_proj, self.arena, self.off_q, q_dim, B, q_dim, H, false, false, false);
@@ -2037,8 +2099,9 @@ pub const Draft = struct {
             else
                 0;
             const span = (ctx_pos_eff - min_ctx_start) + B;
+            const gqa6_mma = !metal.is_cuda and can_gqa6;
             const span_min: u32 = if (metal.is_cuda and can_gqa8) 16 else 64;
-            if ((can_gqa4 or can_gqa8) and B <= 16 and (span >= span_min or (metal.is_cuda and can_gqa8 and use_pipe_state))) {
+            if ((can_gqa4 or gqa6_mma or can_gqa8) and B <= 16 and (span >= span_min or (metal.is_cuda and can_gqa8 and use_pipe_state))) {
                 const num_tiles = (span + 15) / 16;
                 const max_stripes: u32 = if (Hkv <= 2) 32 else 16;
                 const stripes: u32 = if (use_pipe_state)
@@ -2047,13 +2110,15 @@ pub const Draft = struct {
                     @min(max_stripes, @max(@as(u32, 1), num_tiles));
                 att_p.taps = stripes;
                 att_p.pad_r = B;
-                const mma_tg: usize = if (can_gqa8) 256 else 128;
+                const mma_tg: usize = if (can_gqa8) 256 else if (gqa6_mma) 192 else 128;
                 const use_half_attn = if (metal.is_cuda) false else if (std.c.getenv("NANO_DF_ATTN_HALF")) |v| v[0] != '0' else true;
                 const kname = if (can_gqa8)
                     (if (use_half_attn)
                         (if (use_pipe_state) "df_attention_gqa8_half_mma_keys_dyn" else "df_attention_gqa8_half_mma_keys")
                     else
                         (if (use_pipe_state) "df_attention_gqa8_mma_keys_dyn" else "df_attention_gqa8_mma_keys"))
+                else if (gqa6_mma)
+                    (if (use_pipe_state) "df_attention_gqa6_half_mma_keys_dyn" else "df_attention_gqa6_half_mma_keys")
                 else if (use_pipe_state)
                     "df_attention_gqa4_mma_keys_dyn"
                 else
@@ -2073,6 +2138,12 @@ pub const Draft = struct {
                 att_p.row0 = 0;
                 att_p.rows = B;
                 try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ self.arena, self.att_partials }, &att_p, @as(usize, B) * Hq * 32, 128);
+            } else if (!metal.is_cuda and can_gqa6) {
+                if (use_pipe_state) {
+                    try gpu.dispatch(ctx, "df_attention_gqa6_dyn", &.{ self.arena, k_ring, v_ring, self.pipe_state }, &att_p, @as(usize, B) * Hkv * 128, 128);
+                } else {
+                    try gpu.dispatch(ctx, "df_attention_gqa6", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hkv * 128, 128);
+                }
             } else if (!metal.is_cuda and can_gqa8) {
                 if (use_pipe_state) {
                     try gpu.dispatch(ctx, "df_attention_gqa8_dyn", &.{ self.arena, k_ring, v_ring, self.pipe_state }, &att_p, @as(usize, B) * Hkv * 128, 128);
@@ -2171,7 +2242,7 @@ pub const Draft = struct {
                     lw.gate_proj.buffer.handle == lw.up_proj.buffer.handle and
                     lw.gate_proj.tensor.dtype == .bf16 and lw.up_proj.tensor.dtype == .bf16 and
                     (I % 16 == 0 or (gate_rows >= pad16_I and up_rows >= pad16_I)) and
-                    H % 64 == 0 and lw.gate_proj.tensor.offset % 16 == 0 and lw.up_proj.tensor.offset % 16 == 0 and
+                    H % 64 == 0 and lw.gate_proj.tensor.offset % 8 == 0 and lw.up_proj.tensor.offset % 8 == 0 and
                     self.off_conv_x % 4 == 0 and H % 4 == 0;
                 if (can_fused_glu) {
                     var gu_p: gpu.Params = .{
@@ -2321,8 +2392,7 @@ pub const Draft = struct {
         if (prompt.len == 0) return error.EmptyPrompt;
         const pos0: u64 = target.position;
         const total_end: u64 = pos0 + prompt.len;
-        const window_len: u64 = self.cfg.sliding_window - 1;
-        const window_start: u64 = total_end -| window_len;
+        const window_start: u64 = if (self.cfg.sliding_window == 0) 0 else total_end -| (self.cfg.sliding_window - 1);
 
         var dispatches: u64 = 0;
         var forwards: usize = 0;

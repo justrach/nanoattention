@@ -63,10 +63,13 @@ kernel void NAME(device const float *arena [[buffer(0)]], device const float *K 
 MK_DEC_SCORES(1, 1) MK_DEC_SCORES(2, 1) MK_DEC_SCORES(4, 1) MK_DEC_SCORES(8, 1)
 MK_DEC_SCORES(1, 2) MK_DEC_SCORES(2, 2) MK_DEC_SCORES(4, 2) MK_DEC_SCORES(8, 2)
 MK_DEC_SCORES(1, 4) MK_DEC_SCORES(2, 4) MK_DEC_SCORES(4, 4) MK_DEC_SCORES(8, 4)
+MK_DEC_SCORES(1, 6) MK_DEC_SCORES(2, 6) MK_DEC_SCORES(4, 6) MK_DEC_SCORES(8, 6)
 MK_DEC_SCORES(1, 8) MK_DEC_SCORES(2, 8) MK_DEC_SCORES(4, 8) MK_DEC_SCORES(8, 8)
 // Only full 64/128-wide heads with append-only KV bind these kernels.
 MK_DEC_SCORES_KERNEL(mk_dec_scores_linear_e2_g4, 2, 4, true)
 MK_DEC_SCORES_KERNEL(mk_dec_scores_linear_e4_g4, 4, 4, true)
+MK_DEC_SCORES_KERNEL(mk_dec_scores_linear_e2_g6, 2, 6, true)
+MK_DEC_SCORES_KERNEL(mk_dec_scores_linear_e4_g6, 4, 6, true)
 
 // ---- attention prep (knob fuse_attn_prep): q/k per-head RMSNorm, both ropes, K/V stores ----
 // Replaces rmsnorm(q), rmsnorm(k), rope(q), rope(k), store(k), store(v): one
@@ -123,6 +126,50 @@ kernel void mk_dec_attn_prep(device const uchar *wq [[buffer(0)]], device const 
     if (is_q) return;
     threadgroup_barrier(mem_flags::mem_device);
     for (uint c = lid; c < p.dim; c += tg) K[ulong(slot) * kvw + h * p.dim + c] = x[c];
+}
+
+// Fused attention prep without Q/K RMSNorm (knob fuse_attn_prep, plan.matchAttnPrepNoNorm):
+// rope(q), rope(k), store(k), store(v) in one zero-barrier launch.
+kernel void mk_dec_attn_prep_nonorm(device float *arena [[buffer(0)]], device const float *tables [[buffer(1)]],
+                                     device float *K [[buffer(2)]], device float *V [[buffer(3)]],
+                                     constant MK &p [[buffer(8)]],
+                                     uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+                                     uint tg [[threads_per_threadgroup]]) {
+    uint units = p.heads + 2 * p.kv_heads;
+    uint r = tgid / units, u = tgid % units;
+    if (r >= p.rows) return;
+    uint row = p.row0 + r;
+    uint slot = (p.pos + row) % p.capacity;
+    uint kvw = p.kv_heads * p.dim;
+    if (u >= p.heads + p.kv_heads) {
+        uint vh = u - p.heads - p.kv_heads;
+        device const float *v = arena + p.z + row * p.zs + vh * p.dim;
+        for (uint c = lid; c < p.dim; c += tg) V[ulong(slot) * kvw + vh * p.dim + c] = v[c];
+        return;
+    }
+    bool is_q = u < p.heads;
+    uint h = is_q ? u : u - p.heads;
+    device float *x = arena + (is_q ? p.x + row * p.xs : p.y + row * p.ys) + h * p.dim;
+    uint half_rot = p.rot / 2;
+    ulong dst_base = ulong(slot) * kvw + ulong(h) * p.dim;
+    for (uint j = lid; j < half_rot; j += tg) {
+        float theta = float(p.pos + row) * tables[p.n + j];
+        float c, s;
+        if (p.flags & MK_FAST_TRIG) { c = metal::fast::cos(theta); s = metal::fast::sin(theta); }
+        else { c = metal::precise::cos(theta); s = metal::precise::sin(theta); }
+        float a = x[j], b = x[j + half_rot];
+        float na = a * c - b * s;
+        float nb = a * s + b * c;
+        x[j] = na;
+        x[j + half_rot] = nb;
+        if (!is_q) {
+            K[dst_base + j] = na;
+            K[dst_base + j + half_rot] = nb;
+        }
+    }
+    if (!is_q) {
+        for (uint d = p.rot + lid; d < p.dim; d += tg) K[dst_base + d] = x[d];
+    }
 }
 
 // ---- two-stage argmax (knob decode_argmax = 1) ----------------------------------

@@ -336,11 +336,13 @@ def random_id_sequences(rng, size, n):
 
 def cmd_corpus(args):
     lib = load_lib(args.checkpoint)
-    added = json.loads((pathlib.Path(args.checkpoint) / "tokenizer.json").read_text())["added_tokens"]
+    spec = json.loads((pathlib.Path(args.checkpoint) / "tokenizer.json").read_text())
+    added = spec["added_tokens"]
+    add_special = (spec.get("post_processor") or {}).get("type") != "TemplateProcessing"
     texts, rng = build_corpus(args.seed, added)
     size = lib.get_vocab_size(with_added_tokens=True)
     t0 = time.perf_counter()
-    lib_ids = [lib.encode(t[2], add_special_tokens=True).ids for t in texts]
+    lib_ids = [lib.encode(t[2], add_special_tokens=add_special).ids for t in texts]
     lib_seconds = time.perf_counter() - t0
     id_seqs = lib_ids + random_id_sequences(rng, size, args.random_ids)
     records = [rec_encode(raw) for _, raw, _ in texts] + [rec_decode(ids) for ids in id_seqs]
@@ -421,8 +423,13 @@ def cmd_classes(args):
 
 def load_hf(checkpoint):
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(str(checkpoint), local_files_only=True, trust_remote_code=False)
-    tok.chat_template = (pathlib.Path(checkpoint) / "chat_template.jinja").read_text()
+    ckpt = pathlib.Path(checkpoint)
+    tok = AutoTokenizer.from_pretrained(str(ckpt), local_files_only=True, trust_remote_code=False)
+    jinja = ckpt / "chat_template.jinja"
+    if jinja.exists():
+        tok.chat_template = jinja.read_text()
+    elif not tok.chat_template:
+        tok.chat_template = json.loads((ckpt / "tokenizer_config.json").read_text())["chat_template"]
     return tok
 
 
@@ -487,7 +494,8 @@ def cmd_template(args):
             whole = hf.apply_chat_template(first + [{"role": "assistant", "content": reply}, {"role": "user", "content": nxt}],
                                            tokenize=False, add_generation_prompt=True, enable_thinking=False)
             # An unclosed reply (cut by --max-tokens) is closed by the next turn's text.
-            state = head + reply + ("<|im_end|>" if closed else "")
+            shown = reply if whole.startswith(head + reply) else (reply.strip() if whole.startswith(head + reply.strip()) else reply)
+            state = head + shown + ("<|im_end|>" if closed else "")
             checked += 1
             if state + got["text"] != whole:
                 diffs.append((first, reply, closed, whole, state + got["text"], None))

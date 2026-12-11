@@ -311,6 +311,9 @@ pub const Engine = struct {
     /// Split decode attention: per-head scores of one row, `scores_stride` words per head.
     scores: ?metal.Buffer = null,
     scores_stride: u32 = 0,
+    /// Striped FP32 GQA-6 verify attention partials (`8 * verify_att_heads * 16 * 132` words).
+    verify_att_parts: ?metal.Buffer = null,
+    verify_att_heads: u32 = 0,
     /// Two-stage argmax partials: batch x argmax_groups x 3 words.
     partials: ?metal.Buffer = null,
     // ---- prefill-mlx ----
@@ -844,6 +847,7 @@ pub const Engine = struct {
             const same = if (w.quant) |q| q.scales.handle == w.buffer.handle and q.biases.handle == w.buffer.handle else true;
             f.* = .{
                 .q4 = w.tensor.shape.len == 2 and q4Fast(w, @intCast(w.tensor.shape[1])),
+                .q8 = w.tensor.shape.len == 2 and q8Fast(w, @intCast(w.tensor.shape[1])),
                 .buffer = if (same) @intFromPtr(w.buffer.handle) else 0,
                 .group = if (w.quant) |q| q.group_size else 0,
                 .dense = w.quant == null and w.tensor.dtype.isFloat(),
@@ -945,6 +949,8 @@ pub const Engine = struct {
         // decode search: scores scratch for split decode attention (largest visible span x heads).
         var scores: ?metal.Buffer = null;
         var scores_stride: u32 = 0;
+        var verify_att_parts: ?metal.Buffer = null;
+        var verify_att_heads: u32 = 0;
         if (knobs.decode_attention != 0) {
             var words_needed: usize = 0;
             for (program.ops) |op| switch (op) {
@@ -953,12 +959,17 @@ pub const Engine = struct {
                     const span = if (at.window != 0) @min(at.window, cap) else cap;
                     scores_stride = @max(scores_stride, span);
                     words_needed = @max(words_needed, @as(usize, at.heads));
+                    if (at.dim == 128 and at.kv_heads != 0 and at.heads == at.kv_heads * 6) {
+                        verify_att_heads = @max(verify_att_heads, at.heads);
+                    }
                 },
                 else => {},
             };
             if (scores_stride != 0) scores = try ctx.alloc(words_needed * scores_stride);
         }
         errdefer if (scores) |b| b.deinit();
+        if (!metal.is_cuda and verify_att_heads != 0) verify_att_parts = try ctx.alloc(@as(usize, 8) * verify_att_heads * 16 * 132);
+        errdefer if (verify_att_parts) |b| b.deinit();
         const partials: ?metal.Buffer = if (knobs.decode_argmax != 0) try ctx.alloc(@as(usize, batch) * argmax_groups * 3) else null;
         errdefer if (partials) |b| b.deinit();
         const splitk: ?metal.Buffer = if (knobs.mlx_linear or knobs.q4_verify_mma)
@@ -1699,6 +1710,8 @@ pub const Engine = struct {
             .prep_xsum = prep_xsum,
             .scores = scores,
             .scores_stride = scores_stride,
+            .verify_att_parts = verify_att_parts,
+            .verify_att_heads = verify_att_heads,
             .partials = partials,
             .splitk = splitk,
             .splitk_mma = splitk_mma,
@@ -1824,6 +1837,7 @@ pub const Engine = struct {
         if (self.inline_bias_ok) |v| self.gpa.free(v);
         if (self.prep) |b| b.deinit();
         if (self.scores) |b| b.deinit();
+        if (self.verify_att_parts) |b| b.deinit();
         if (self.partials) |b| b.deinit();
         if (self.splitk) |b| b.deinit();
         if (self.splitk_mma) |b| b.deinit();
@@ -3797,9 +3811,9 @@ pub const Engine = struct {
                 }
                 const tg = gpu.normThreads(n.group);
                 const dtype_ok = if (n.weight) |id|
-                    ((self.bound[id].tensor.dtype == .bf16 and p.w % 8 == 0) or
-                        (self.bound[id].tensor.dtype == .f16 and p.w % 8 == 0) or
-                        (self.bound[id].tensor.dtype == .f32 and p.w % 16 == 0))
+                    ((self.bound[id].tensor.dtype == .bf16 and p.w % 2 == 0) or
+                        (self.bound[id].tensor.dtype == .f16 and p.w % 2 == 0) or
+                        (self.bound[id].tensor.dtype == .f32 and p.w % 4 == 0))
                 else
                     true;
                 const align_ok = !n.add_one and !n.per_channel and p.n % 4 == 0 and x.off % 4 == 0 and x.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0 and
@@ -4039,6 +4053,15 @@ pub const Engine = struct {
                     }
                     self.x2Written(l.out);
                     self.prepWritten(l.out);
+                } else if (!metal.is_cuda and rows >= 2 and rows <= 8 and q4Fast(w, p.n) and p.group == 32 and p.n % 32 == 0 and
+                    !l.input_bf16 and p.sdtype <= 2 and p.bdtype <= 2 and p.x % 4 == 0 and p.xs % 4 == 0)
+                {
+                    const al16 = p.w % 16 == 0;
+                    const threads = ((@as(usize, p.m) + 15) / 16) * 128;
+                    const kn: [:0]const u8 = if (al16) "mk_q4_g32_verify_dspark_nt2_s4_al16" else "mk_q4_g32_verify_dspark_nt2_s4";
+                    try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, 128);
+                    self.x2Written(l.out);
+                    self.prepWritten(l.out);
                 } else if (!metal.is_cuda and rows > 1 and self.knobs.mlx_qmm2 and self.splitk != null and mlxApplies(w, p.n, p.m, rows) and mlx2Applies(&p, 64)) {
                     self.ctx.nano_dispatch_flags = null;
                     self.force_barrier = true;
@@ -4067,7 +4090,16 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, mmKernel("mk_mm_q4", self.knobs), &.{ qb[0], qb[1], qb[2], self.arena, self.prep.? }, &p, simds * 32, self.knobs.mm_group);
                     self.prepWritten(l.out);
                 } else if (!metal.is_cuda and q4Fast(w, p.n)) {
-                    if (rows == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and
+                    if (rows == 1 and p.group == 32 and p.n % 32 == 0 and !l.input_bf16 and
+                        p.sdtype <= 2 and p.bdtype <= 2 and p.x % 4 == 0 and p.xs % 4 == 0)
+                    {
+                        const al16 = p.w % 16 == 0;
+                        const threads = ((@as(usize, p.m) + 3) / 4) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_linear_q4_g32_r4_al16" else "mk_linear_q4_g32_r4";
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        self.x2Written(l.out);
+                        self.prepWritten(l.out);
+                    } else if (rows == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and
                         (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and p.x % 4 == 0 and
                         ((p.n == 2048 and p.m >= 16) or p.n == 4096 or p.n == 512))
                     {
@@ -4128,6 +4160,42 @@ pub const Engine = struct {
                         try gpu.dispatch(self.ctx, kernel, &.{ qb[0], qb[1], qb[2], self.arena }, &p, simds * 32, self.knobs.linear_group);
                     }
                     }
+                } else if (!metal.is_cuda and q8Fast(w, p.n) and !l.input_bf16) {
+                    const al16 = p.w % 16 == 0;
+                    if (rows == 1) {
+                        if (p.m <= 1024 and p.n >= 2048) {
+                            const kn: [:0]const u8 = if (al16) "mk_linear_q8_r1_sk4_al16" else "mk_linear_q8_r1_sk4";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
+                        } else {
+                            const threads = ((@as(usize, p.m) + 3) / 4) * 32;
+                            const kn: [:0]const u8 = if (al16) "mk_linear_q8_r4_al16" else "mk_linear_q8_r4";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                        }
+                    } else if (rows >= 2 and rows <= 8 and p.n % 32 == 0 and p.group >= 32 and p.group % 32 == 0 and p.x % 4 == 0 and p.xs % 4 == 0) {
+                        if (p.m > 32768) {
+                            const threads = ((@as(usize, p.m) + 31) / 32) * 32;
+                            const kn: [:0]const u8 = if (al16) "mk_q8_verify_dspark_nt4_s1_al16" else "mk_q8_verify_dspark_nt4_s1";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, 32);
+                        } else {
+                            const threads = ((@as(usize, p.m) + 15) / 16) * 128;
+                            const kn: [:0]const u8 = if (al16) "mk_q8_verify_dspark_nt2_s4_al16" else "mk_q8_verify_dspark_nt2_s4";
+                            try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, 128);
+                        }
+                    } else if (rows <= 8 or p.n % 64 != 0) {
+                        const threads = ((@as(usize, p.m) + 1) / 2) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_linear_q8_verify_r2_al16" else "mk_linear_q8_verify_r2";
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, threads, @min(threads, 128));
+                    } else {
+                        const bm: usize = if (rows > 48) 64 else 32;
+                        const tgs = ((@as(usize, p.m) + 15) / 16) * ((@as(usize, rows) + bm - 1) / bm);
+                        const kn: [:0]const u8 = if (rows > 48)
+                            (if (al16) "mk_q8_prefill_mma_64x16_al16" else "mk_q8_prefill_mma_64x16")
+                        else
+                            (if (al16) "mk_q8_prefill_mma_32x16_al16" else "mk_q8_prefill_mma_32x16");
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 64, 64);
+                    }
+                    self.x2Written(l.out);
+                    self.prepWritten(l.out);
                 } else if (self.knobs.bf16_prefill_matrix and rows >= 16 and l.input_bf16 and
                     w.tensor.dtype == .bf16 and w.quant == null and p.m >= @as(u32, if (self.knobs.bf16_matrix_small) 64 else 512) and p.m % 64 == 0 and
                     p.n >= @as(u32, if (self.knobs.bf16_matrix_small) 32 else 512) and p.n % 32 == 0 and
@@ -4193,19 +4261,34 @@ pub const Engine = struct {
                         try gpu.dispatch(self.ctx, "df_bf16_splitk_reduce", &.{ sbuf, self.arena }, &p, @as(usize, rows) * (p.m / 4), 256);
                         self.force_barrier = true;
                     }
-                } else if (self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and p.m % 4 == 0 and p.n % 32 == 0) {
+                } else if (self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and p.m % 4 == 0 and p.n % 32 == 0 and
+                    (l.input_bf16 or rows <= 8 or p.m < 16 or p.x % 4 != 0 or p.xs % 4 != 0))
+                {
                     const tile = self.knobs.bf16_prefill_tile;
                     const full_tile = tile != 0 and rows % tile == 0;
                     const tiles = if (full_tile) rows / tile else if (rows == 1) rows else (rows + 3) / 4;
                     const vector = p.n % 128 == 0 and p.x % 4 == 0 and p.xs % 4 == 0 and ((metal.is_cuda and w.tensor.offset % 2 == 0) or w.tensor.offset % 8 == 0);
                     const wide8 = self.knobs.bf16_decode_wide and vector and p.n % 256 == 0 and w.tensor.offset % 16 == 0;
-                    if (rows >= 2 and rows <= 8 and wide8) {
+                    if (!metal.is_cuda and !l.input_bf16 and self.knobs.bf16_verify_mma and rows >= 2 and rows <= 8 and
+                        p.n % 128 == 0 and w.tensor.offset % 8 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
+                    {
+                        const al16 = w.tensor.offset % 16 == 0;
+                        if (p.m > 32768) {
+                            const threads = ((@as(usize, p.m) + 31) / 32) * 32;
+                            const kn: [:0]const u8 = if (al16) "mk_bf16_verify_dspark_fp32_nt4_s1_al16" else "mk_bf16_verify_dspark_fp32_nt4_s1";
+                            try gpu.dispatch(self.ctx, kn, &.{ w.buffer, self.arena }, &p, threads, 32);
+                        } else {
+                            const threads = ((@as(usize, p.m) + 15) / 16) * 128;
+                            const kn: [:0]const u8 = if (al16) "mk_bf16_verify_dspark_fp32_nt2_s4_al16" else "mk_bf16_verify_dspark_fp32_nt2_s4";
+                            try gpu.dispatch(self.ctx, kn, &.{ w.buffer, self.arena }, &p, threads, 128);
+                        }
+                    } else if (rows >= 2 and rows <= 8 and wide8) {
                         try gpu.dispatch(self.ctx, "mk_bf16_linear_1xR_vec8", &.{ w.buffer, self.arena }, &p, @as(usize, p.m) * 32, self.knobs.linear_group);
                     } else if (rows >= 2 and rows <= 8 and vector and self.knobs.bf16_decode_vec) {
                         try gpu.dispatch(self.ctx, "mk_bf16_linear_2xR_vec", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 1) / 2) * 32, self.knobs.linear_group);
                     } else {
                         const k: [:0]const u8 = if (rows == 1)
-                            (if (wide8) "mk_bf16_linear_4x1_vec8" else if (self.knobs.bf16_decode_vec and vector) "mk_bf16_linear_4x1_vec" else "mk_bf16_linear_4x1")
+                            (if (wide8) "mk_bf16_linear_4x1_vec8" else if (self.knobs.bf16_decode_wide and vector and p.n % 256 == 0) "mk_bf16_linear_4x1_vec8_al8" else if (self.knobs.bf16_decode_vec and vector) "mk_bf16_linear_4x1_vec" else "mk_bf16_linear_4x1")
                         else if (full_tile) switch (tile) {
                             8 => if (self.knobs.bf16_prefill_matrix and vector and rows >= 16) "mk_bf16_linear_4x8_full_vec" else "mk_bf16_linear_4x8_full",
                             16 => "mk_bf16_linear_4x16_full",
@@ -4225,15 +4308,18 @@ pub const Engine = struct {
                     p.m >= 16 and p.n % 32 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
                 {
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
-                    if (self.knobs.q4_verify_mma and p.n % 32 == 0 and p.w % 16 == 0 and !l.input_bf16 and
+                    if (self.knobs.q4_verify_mma and p.n % 32 == 0 and p.w % 8 == 0 and !l.input_bf16 and
                         (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0)
                     {
+                        const al16 = p.w % 16 == 0;
                         if (rows <= 64) {
                             const tgs = ((@as(usize, p.m) + 15) / 16) * ((@as(usize, rows) + 15) / 16);
-                            try gpu.dispatch(self.ctx, "mk_bf16_prefill_16x16_bk32_fp32_al16", &.{ w.buffer, self.arena }, &p, tgs * 32, 32);
+                            const kn: [:0]const u8 = if (al16) "mk_bf16_prefill_16x16_bk32_fp32_al16" else "mk_bf16_prefill_16x16_bk32_fp32_al8";
+                            try gpu.dispatch(self.ctx, kn, &.{ w.buffer, self.arena }, &p, tgs * 32, 32);
                         } else {
                             const tgs = ((@as(usize, p.m) + 15) / 16) * ((@as(usize, rows) + 63) / 64);
-                            try gpu.dispatch(self.ctx, "mk_bf16_prefill_64x16_bk32_fp32_al16", &.{ w.buffer, self.arena }, &p, tgs * 64, 64);
+                            const kn: [:0]const u8 = if (al16) "mk_bf16_prefill_64x16_bk32_fp32_al16" else "mk_bf16_prefill_64x16_bk32_fp32_al8";
+                            try gpu.dispatch(self.ctx, kn, &.{ w.buffer, self.arena }, &p, tgs * 64, 64);
                         }
                     } else {
                         const tgs = ((@as(usize, rows) + 15) / 16) * ((@as(usize, p.m) + 31) / 32);
@@ -4588,6 +4674,7 @@ pub const Engine = struct {
                     return;
                 };
                 if (try encodeDecodeAttention(self, a, null, row0, rows)) return;
+                if (try encodeVerifyAttentionGqa6(self, a, null, row0, rows)) return;
                 if (try encodeMlxAttention(self, a, null, row0, rows)) return;
                 if (try encodeX2Attention(self, a, null, row0, rows)) return; // climb 2, exact prefill
                 const q = self.words(a.q);
@@ -6859,6 +6946,127 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         .projections => |m| {
             const l0 = ops[m.first].linear;
             const xin = self.words(l0.x);
+            const w0_proj = self.bound[l0.w];
+            if (!metal.is_cuda) if (w0_proj.quant) |q0| if (q0.bits == 8) {
+                var valid_q8 = !l0.input_bf16 and rows > 0;
+                var all_al16 = true;
+                var simds: usize = 0;
+                for (0..m.count) |k| {
+                    const lk = ops[m.first + k].linear;
+                    const wk = self.bound[lk.w];
+                    if (lk.input_bf16 or !q8Fast(wk, lk.x.width)) {
+                        valid_q8 = false;
+                        break;
+                    }
+                    const qk = wk.quant.?;
+                    if (qk.group_size != q0.group_size or
+                        @intFromPtr(wk.buffer.handle) != @intFromPtr(w0_proj.buffer.handle) or
+                        @intFromPtr(qk.scales.handle) != @intFromPtr(w0_proj.buffer.handle) or
+                        @intFromPtr(qk.biases.handle) != @intFromPtr(w0_proj.buffer.handle))
+                    {
+                        valid_q8 = false;
+                        break;
+                    }
+                    if (wk.tensor.offset % 16 != 0) all_al16 = false;
+                    simds += (@as(usize, lk.out.width) + 3) / 4;
+                }
+                const q8_verify_dspark = rows >= 2 and rows <= 8 and l0.x.width % 32 == 0 and
+                    q0.group_size >= 32 and q0.group_size % 32 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0;
+                if (valid_q8 and (rows == 1 or q8_verify_dspark or (rows > 8 and l0.x.width % 64 == 0))) {
+                    var x: gpu.ParamsX = .{ .p = p, .count = m.count };
+                    x.p.x = xin.off;
+                    x.p.xs = xin.stride;
+                    x.p.n = l0.x.width;
+                    x.p.group = q0.group_size;
+                    var dspark_tgs: usize = 0;
+                    for (0..m.count) |k| {
+                        const lk = ops[m.first + k].linear;
+                        x.mat[k] = mat(self, self.bound[lk.w], lk.out);
+                        dspark_tgs += (@as(usize, lk.out.width) + 15) / 16;
+                        self.x2Written(lk.out);
+                        self.prepWritten(lk.out);
+                    }
+                    if (rows == 1) {
+                        const threads = simds * 32;
+                        const kn: [:0]const u8 = if (all_al16) "mk_multi_q8_r4_al16" else "mk_multi_q8_r4";
+                        try gpu.dispatch(self.ctx, kn, &.{ w0_proj.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else if (rows <= 8) {
+                        const kn: [:0]const u8 = if (all_al16) "mk_multi_q8_verify_dspark_nt2_s4_al16" else "mk_multi_q8_verify_dspark_nt2_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ w0_proj.buffer, self.arena }, &x, dspark_tgs * 128, 128);
+                    } else {
+                        const bm: usize = if (rows > 48) 64 else 32;
+                        const m_tiles = (@as(usize, rows) + bm - 1) / bm;
+                        var tgs: usize = 0;
+                        for (0..m.count) |k| {
+                            const lk = ops[m.first + k].linear;
+                            tgs += ((@as(usize, lk.out.width) + 15) / 16) * m_tiles;
+                        }
+                        const kn: [:0]const u8 = if (rows > 48)
+                            (if (all_al16) "mk_q8_prefill_multi_64x16_al16" else "mk_q8_prefill_multi_64x16")
+                        else
+                            (if (all_al16) "mk_q8_prefill_multi_32x16_al16" else "mk_q8_prefill_multi_32x16");
+                        try gpu.dispatch(self.ctx, kn, &.{ w0_proj.buffer, self.arena }, &x, tgs * 64, 64);
+                    }
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    for (0..m.count) |k| try self.encode(ops[m.first + k], row0, rows);
+                }
+                return;
+            };
+            if (!metal.is_cuda) if (w0_proj.quant) |q0| if (q0.bits == 4 and q0.group_size == 32) {
+                var valid_g32 = !l0.input_bf16 and rows > 0 and l0.x.width % 32 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0;
+                var all_al16 = true;
+                var simds: usize = 0;
+                for (0..m.count) |k| {
+                    const lk = ops[m.first + k].linear;
+                    const wk = self.bound[lk.w];
+                    if (lk.input_bf16 or !q4Fast(wk, lk.x.width)) {
+                        valid_g32 = false;
+                        break;
+                    }
+                    const qk = wk.quant.?;
+                    if (qk.group_size != 32 or qk.scale_dtype > 2 or qk.bias_dtype > 2 or
+                        @intFromPtr(wk.buffer.handle) != @intFromPtr(w0_proj.buffer.handle) or
+                        @intFromPtr(qk.scales.handle) != @intFromPtr(w0_proj.buffer.handle) or
+                        @intFromPtr(qk.biases.handle) != @intFromPtr(w0_proj.buffer.handle))
+                    {
+                        valid_g32 = false;
+                        break;
+                    }
+                    if (wk.tensor.offset % 16 != 0) all_al16 = false;
+                    simds += (@as(usize, lk.out.width) + 3) / 4;
+                }
+                if (valid_g32 and rows >= 1 and rows <= 8) {
+                    var x: gpu.ParamsX = .{ .p = p, .count = m.count };
+                    x.p.x = xin.off;
+                    x.p.xs = xin.stride;
+                    x.p.n = l0.x.width;
+                    x.p.group = 32;
+                    var dspark_tgs: usize = 0;
+                    for (0..m.count) |k| {
+                        const lk = ops[m.first + k].linear;
+                        x.mat[k] = mat(self, self.bound[lk.w], lk.out);
+                        dspark_tgs += (@as(usize, lk.out.width) + 15) / 16;
+                        self.x2Written(lk.out);
+                        self.prepWritten(lk.out);
+                    }
+                    if (rows == 1) {
+                        const threads = simds * 32;
+                        const kn: [:0]const u8 = if (all_al16) "mk_multi_q4_g32_r4_al16" else "mk_multi_q4_g32_r4";
+                        try gpu.dispatch(self.ctx, kn, &.{ w0_proj.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else {
+                        const kn: [:0]const u8 = if (all_al16) "mk_multi_q4_g32_verify_dspark_nt2_s4_al16" else "mk_multi_q4_g32_verify_dspark_nt2_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ w0_proj.buffer, self.arena }, &x, dspark_tgs * 128, 128);
+                    }
+                    return;
+                } else if (rows <= 8) {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    for (0..m.count) |k| try self.encode(ops[m.first + k], row0, rows);
+                    return;
+                }
+            };
             if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 16 and xin.off % 4 == 0 and xin.stride % 4 == 0) {
                 const w0 = self.bound[l0.w];
                 const all_q4_g64 = verifyQ4MmaWeight(w0, l0.x.width) and blk: {
@@ -6960,7 +7168,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     }
                 }
             }
-            if (rows > 8 and self.knobs.q4_verify_mma and xin.off % 2 == 0 and xin.stride % 2 == 0) {
+            if (rows > 8 and self.knobs.q4_verify_mma and xin.off % 2 == 0 and xin.stride % 2 == 0 and
+                (if (w0_proj.quant) |q| q.group_size == 64 else false))
+            {
                 self.ctx.nano_dispatch_flags = null;
                 self.force_barrier = true;
                 var done: [4]bool = @splat(false);
@@ -7019,6 +7229,145 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const gxin = self.words(l0.x);
             const gw0 = self.bound[l0.w];
             const gw1 = self.bound[l1.w];
+            if (!metal.is_cuda) if (gw0.quant) |q0| if (q0.bits == 8) {
+                const gw1_ok = if (gw1.quant) |q1| q1.bits == 8 and q1.group_size == q0.group_size and
+                    @intFromPtr(gw1.buffer.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q1.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q1.biases.handle) == @intFromPtr(gw0.buffer.handle) else false;
+                const q0_ok = q8Fast(gw0, l0.x.width) and q8Fast(gw1, l1.x.width) and gw1_ok and
+                    @intFromPtr(q0.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q0.biases.handle) == @intFromPtr(gw0.buffer.handle) and
+                    !l0.input_bf16 and !l1.input_bf16 and l0.out.width == l1.out.width;
+                if (q0_ok) {
+                    var x: gpu.ParamsX = .{ .p = p, .count = 2, .act_a = @backingInt(b.a_act), .act_b = @backingInt(b.b_act), .kind = @backingInt(b.kind) };
+                    const o = self.words(b.out);
+                    x.p.x = gxin.off;
+                    x.p.xs = gxin.stride;
+                    x.p.y = o.off;
+                    x.p.ys = o.stride;
+                    x.p.n = l0.x.width;
+                    x.p.group = q0.group_size;
+                    x.mat[0] = mat(self, gw0, l0.out);
+                    x.mat[1] = mat(self, gw1, l1.out);
+                    const al16 = x.mat[0].w % 16 == 0 and x.mat[1].w % 16 == 0;
+                    if (rows == 1) {
+                        const threads = ((@as(usize, l0.out.width) + 3) / 4) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_q8_r4_al16" else "mk_glu_q8_r4";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else if (rows <= 8 and x.p.n % 32 == 0 and q0.group_size >= 32 and q0.group_size % 32 == 0 and gxin.off % 4 == 0 and gxin.stride % 4 == 0) {
+                        const threads = ((@as(usize, l0.out.width) + 7) / 8) * 128;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_q8_verify_dspark_nt1_s4_al16" else "mk_glu_q8_verify_dspark_nt1_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, threads, 128);
+                    } else if (rows <= 8 or x.p.n % 64 != 0) {
+                        const threads = ((@as(usize, l0.out.width) + 1) / 2) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_q8_verify_r2_al16" else "mk_glu_q8_verify_r2";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else {
+                        const bm: usize = if (rows > 48) 64 else 32;
+                        const tgs = ((@as(usize, l0.out.width) + 15) / 16) * ((@as(usize, rows) + bm - 1) / bm);
+                        const kn: [:0]const u8 = if (rows > 48)
+                            (if (al16) "mk_q8_prefill_glu_64x16_al16" else "mk_q8_prefill_glu_64x16")
+                        else
+                            (if (al16) "mk_q8_prefill_glu_32x16_al16" else "mk_q8_prefill_glu_32x16");
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, tgs * 128, 128);
+                    }
+                    self.x2Written(b.out);
+                    self.prepWritten(b.out);
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    for (0..3) |k| try self.encode(ops[i + k], row0, rows);
+                    self.x2Written(b.out);
+                    self.prepWritten(b.out);
+                }
+                return;
+            };
+            if (!metal.is_cuda) if (gw0.quant) |q0| if (q0.bits == 4 and q0.group_size == 32 and rows <= 8) {
+                const gw1_ok = if (gw1.quant) |q1| q1.bits == 4 and q1.group_size == 32 and
+                    @intFromPtr(gw1.buffer.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q1.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q1.biases.handle) == @intFromPtr(gw0.buffer.handle) else false;
+                const q0_ok = q4Fast(gw0, l0.x.width) and q4Fast(gw1, l1.x.width) and gw1_ok and
+                    l0.x.width % 32 == 0 and gxin.off % 4 == 0 and gxin.stride % 4 == 0 and
+                    q0.scale_dtype <= 2 and q0.bias_dtype <= 2 and
+                    gw1.quant.?.scale_dtype <= 2 and gw1.quant.?.bias_dtype <= 2 and
+                    @intFromPtr(q0.scales.handle) == @intFromPtr(gw0.buffer.handle) and
+                    @intFromPtr(q0.biases.handle) == @intFromPtr(gw0.buffer.handle) and
+                    !l0.input_bf16 and !l1.input_bf16 and l0.out.width == l1.out.width;
+                if (q0_ok) {
+                    var x: gpu.ParamsX = .{ .p = p, .count = 2, .act_a = @backingInt(b.a_act), .act_b = @backingInt(b.b_act), .kind = @backingInt(b.kind) };
+                    const o = self.words(b.out);
+                    x.p.x = gxin.off;
+                    x.p.xs = gxin.stride;
+                    x.p.y = o.off;
+                    x.p.ys = o.stride;
+                    x.p.n = l0.x.width;
+                    x.p.group = 32;
+                    x.mat[0] = mat(self, gw0, l0.out);
+                    x.mat[1] = mat(self, gw1, l1.out);
+                    const al16 = x.mat[0].w % 16 == 0 and x.mat[1].w % 16 == 0;
+                    if (rows == 1) {
+                        const threads = ((@as(usize, l0.out.width) + 3) / 4) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_q4_g32_r4_al16" else "mk_glu_q4_g32_r4";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else {
+                        const threads = ((@as(usize, l0.out.width) + 7) / 8) * 128;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_q4_g32_verify_dspark_nt1_s4_al16" else "mk_glu_q4_g32_verify_dspark_nt1_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, self.arena }, &x, threads, 128);
+                    }
+                    self.x2Written(b.out);
+                    self.prepWritten(b.out);
+                    return;
+                }
+            };
+            if (!metal.is_cuda and gw0.quant == null and gw1.quant == null and gw0.tensor.dtype == .bf16 and gw1.tensor.dtype == .bf16 and
+                !l0.input_bf16 and !l1.input_bf16)
+            {
+                const al8 = gw0.tensor.offset % 8 == 0 and gw1.tensor.offset % 8 == 0;
+                const al16 = gw0.tensor.offset % 16 == 0 and gw1.tensor.offset % 16 == 0;
+                const o = self.words(b.out);
+                if (l0.out.width == l1.out.width and al8 and ((rows == 1 and l0.x.width % 128 == 0 and gxin.off % 4 == 0 and gxin.stride % 4 == 0) or
+                    (rows >= 2 and rows <= 8 and l0.x.width % 128 == 0 and gxin.off % 4 == 0 and gxin.stride % 4 == 0) or
+                    (rows > 8 and l0.x.width % 32 == 0 and gxin.off % 2 == 0 and gxin.stride % 2 == 0)))
+                {
+                    var x: gpu.ParamsX = .{ .p = p, .count = 2, .act_a = @backingInt(b.a_act), .act_b = @backingInt(b.b_act), .kind = @backingInt(b.kind) };
+                    x.p.x = gxin.off;
+                    x.p.xs = gxin.stride;
+                    x.p.y = o.off;
+                    x.p.ys = o.stride;
+                    x.p.n = l0.x.width;
+                    x.mat[0] = .{ .w = gw0.tensor.offset, .m = l0.out.width, .y = o.off, .ys = o.stride };
+                    x.mat[1] = .{ .w = gw1.tensor.offset, .m = l1.out.width, .y = o.off, .ys = o.stride };
+                    if (rows == 1) {
+                        const threads = ((@as(usize, l0.out.width) + 3) / 4) * 32;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_bf16_4x1_vec8_al16" else "mk_glu_bf16_4x1_vec8";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, gw1.buffer, self.arena }, &x, threads, @min(threads, 128));
+                    } else if (rows <= 8) {
+                        const threads = ((@as(usize, l0.out.width) + 7) / 8) * 128;
+                        const kn: [:0]const u8 = if (al16) "mk_glu_bf16_verify_dspark_fp32_nt1_s4_al16" else "mk_glu_bf16_verify_dspark_fp32_nt1_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, gw1.buffer, self.arena }, &x, threads, 128);
+                    } else {
+                        const tgs = ((@as(usize, l0.out.width) + 15) / 16) * ((@as(usize, rows) + 31) / 32);
+                        const kn: [:0]const u8 = if (al16) "mk_glu_bf16_prefill_32x16_bk32_fp32_al16" else "mk_glu_bf16_prefill_32x16_bk32_fp32";
+                        try gpu.dispatch(self.ctx, kn, &.{ gw0.buffer, gw1.buffer, self.arena }, &x, tgs * 128, 128);
+                    }
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    for (0..3) |k| try self.encode(ops[i + k], row0, rows);
+                }
+                self.x2Written(b.out);
+                self.prepWritten(b.out);
+                return;
+            }
+            if (gw0.quant == null or gw1.quant == null) {
+                self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = true;
+                for (0..3) |k| try self.encode(ops[i + k], row0, rows);
+                self.x2Written(b.out);
+                self.prepWritten(b.out);
+                return;
+            }
             if (self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and gxin.off % 4 == 0 and gxin.stride % 4 == 0 and
                 b.kind == .mul and b.a_act == .silu and b.b_act == .identity and
                 verifyQ4MmaWeight(gw0, l0.x.width) and verifyQ4MmaWeight(gw1, l1.x.width))
@@ -7629,6 +7978,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             try gpu.dispatch(self.ctx, "mk_attention_gated", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
         },
         .attn_prep => |i| try encodeAttnPrep(self, i, row0, rows),
+        .attn_prep_nonorm => |i| try encodeAttnPrepNoNorm(self, i, row0, rows),
         .add_norm => |m| {
             const b = ops[m.first].binary;
             const norm_idx = m.first + 1 + @as(u32, @intFromBool(m.round_add));
@@ -7653,8 +8003,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const aligned = n.group % 4 == 0 and n.group <= 4 * tg and a.off % 4 == 0 and a.stride % 4 == 0 and
                 other.off % 4 == 0 and other.stride % 4 == 0 and res.off % 4 == 0 and res.stride % 4 == 0 and
                 out.off % 4 == 0 and out.stride % 4 == 0 and
-                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 8 == 0) or
-                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 16 == 0)) else true);
+                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 2 == 0) or
+                    (self.bound[id].tensor.dtype == .f16 and self.bound[id].tensor.offset % 2 == 0) or
+                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 4 == 0)) else true);
             if (aligned) {
                 var wbuf = self.arena;
                 if (n.weight) |id| {
@@ -7789,7 +8140,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 try gpu.dispatch(self.ctx, "mk_multi_bf16_mma_m8n16_direct", &.{ w0.buffer, self.arena }, &x, mma_tiles * 64, 64);
             } else if (cuda_multi_ok) {
                 try gpu.dispatch(self.ctx, "mk_multi_bf16_2xR_vec", &.{ w0.buffer, self.arena }, &x, 256, 256);
-            } else if (aligned and (self.knobs.bf16_decode_vec or wide8)) {
+            } else if (!metal.is_cuda and !l0.input_bf16 and rows == 1 and aligned and self.knobs.bf16_decode_wide and x.p.n % 256 == 0 and !wide8) {
+                try gpu.dispatch(self.ctx, "mk_multi_bf16_4x1_vec8_al8", &.{ w0.buffer, self.arena }, &x, simds * 32, @min(simds * 32, self.knobs.linear_group));
+            } else if (aligned and (self.knobs.bf16_decode_vec or wide8) and (metal.is_cuda or l0.input_bf16 or rows == 1)) {
                 const kname: [:0]const u8 = if (rows == 1)
                     (if (wide8) "mk_multi_bf16_4x1_vec8" else "mk_multi_bf16_4x1_vec")
                 else if (wide8)
@@ -8349,7 +8702,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
     if (a.dim == 0 or a.dim > 256 or a.heads % a.kv_heads != 0) return false;
     const E = (a.dim + 31) / 32;
     const G = a.heads / a.kv_heads;
-    if (!pow2upto8(E) or !pow2upto8(G)) return false;
+    if (!pow2upto8(E) or (!pow2upto8(G) and (metal.is_cuda or G != 6))) return false;
     const k = self.program.states[a.keys];
     const capacity = self.stateCapacity(a.keys);
     const position = self.position + row0;
@@ -8378,9 +8731,17 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
     };
     const scores = self.scores.?;
     const linear = self.knobs.decode_attention == 3 and a.window == 0 and position < capacity and
-        k.kind == .sequence and self.program.states[a.values].kind == .sequence and G == 4 and (a.dim == 64 or a.dim == 128);
+        k.kind == .sequence and self.program.states[a.values].kind == .sequence and (G == 4 or G == 6) and (a.dim == 64 or a.dim == 128);
+    const g6_names = [4][:0]const u8{
+        "mk_dec_scores_e1_g6",
+        "mk_dec_scores_e2_g6",
+        "mk_dec_scores_e4_g6",
+        "mk_dec_scores_e8_g6",
+    };
     const scores_name = if (linear)
-        (if (a.dim == 64) "mk_dec_scores_linear_e2_g4" else "mk_dec_scores_linear_e4_g4")
+        (if (G == 6) (if (a.dim == 64) "mk_dec_scores_linear_e2_g6" else "mk_dec_scores_linear_e4_g6") else if (a.dim == 64) "mk_dec_scores_linear_e2_g4" else "mk_dec_scores_linear_e4_g4")
+    else if (G == 6)
+        g6_names[std.math.log2_int(u32, E)]
     else
         names[std.math.log2_int(u32, E)][std.math.log2_int(u32, G)];
     try gpu.dispatch(self.ctx, scores_name, &.{ self.arena, self.caches[a.keys].?, scores }, &p, @as(usize, a.kv_heads) * chunks * 32, 256);
@@ -8395,6 +8756,43 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
         p.flags |= gpu.flag_dec_gated;
     }
     try gpu.dispatch(self.ctx, if (linear) "mk_dec_chain_linear" else "mk_dec_chain_block", &.{ self.arena, self.caches[a.values].?, scores }, &p, @as(usize, a.heads) * E * 256, 256);
+    return true;
+}
+
+/// Striped FP32 GQA-6 verify attention for rows=2..8, dim=128, heads=6*kv_heads.
+fn encodeVerifyAttentionGqa6(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
+    if (metal.is_cuda) return false;
+    const parts = self.verify_att_parts orelse return false;
+    if (self.knobs.decode_attention == 0 or rows < 2 or rows > 8 or gate != null) return false;
+    if (a.dim != 128 or a.kv_heads == 0 or a.heads != a.kv_heads * 6 or a.heads > self.verify_att_heads) return false;
+    if (self.program.states[a.keys].kind != .sequence or self.program.states[a.values].kind != .sequence) return false;
+    const first = self.position + row0;
+    const kL = first + rows;
+    const origin: u32 = if (a.window != 0 and first + 1 > a.window) first + 1 - a.window else 0;
+    const span = kL - origin;
+    const num_tiles = (span + 15) / 16;
+    const stripes: u32 = @min(@as(u32, 16), @min(num_tiles, @max(@as(u32, 1), (span + 63) / 64)));
+    const q = self.words(a.q);
+    const o = self.words(a.out);
+    var p: gpu.Params = .{
+        .rows = rows,
+        .row0 = row0,
+        .pos = self.position,
+        .x = q.off,
+        .xs = q.stride,
+        .y = o.off,
+        .ys = o.stride,
+        .heads = a.heads,
+        .kv_heads = a.kv_heads,
+        .dim = a.dim,
+        .window = a.window,
+        .scale = a.scale,
+        .capacity = self.stateCapacity(a.keys),
+        .taps = stripes,
+    };
+    try gpu.dispatch(self.ctx, "mk_verify_attn_gqa6_fp32_keys", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, parts }, &p, @as(usize, a.kv_heads) * stripes * 192, 192);
+    const merge_threads = @as(usize, rows) * a.heads * 32;
+    try gpu.dispatch(self.ctx, "mk_verify_attn_gqa6_fp32_merge", &.{ self.arena, parts }, &p, merge_threads, @min(merge_threads, 128));
     return true;
 }
 // ---- climb 2, exact prefill ----
@@ -8458,6 +8856,40 @@ fn encodeAttnPrep(self: *Engine, i: u32, row0: u32, rows: u32) !void {
     const tg = gpu.normThreads(r1.dim);
     const units = @as(usize, r1.heads) + 2 * @as(usize, r2.heads);
     try gpu.dispatch(self.ctx, "mk_dec_attn_prep", &.{ wq.buffer, wk.buffer, self.arena, self.tables, self.caches[s1.dst].?, self.caches[s2.dst].? }, &p, @as(usize, rows) * units * tg, tg);
+}
+
+fn encodeAttnPrepNoNorm(self: *Engine, i: u32, row0: u32, rows: u32) !void {
+    const ops = self.program.ops;
+    if (metal.is_cuda) {
+        self.ctx.nano_dispatch_flags = null;
+        self.force_barrier = true;
+        for (0..4) |k| try self.encode(ops[i + k], row0, rows);
+        return;
+    }
+    const r1 = ops[i].rope;
+    const r2 = ops[i + 1].rope;
+    const s1 = ops[i + 2].store;
+    const s2 = ops[i + 3].store;
+    const q = self.words(r1.x);
+    const k = self.words(r2.x);
+    const v = self.words(s2.src);
+    var p: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position };
+    p.x = q.off;
+    p.xs = q.stride;
+    p.y = k.off;
+    p.ys = k.stride;
+    p.z = v.off;
+    p.zs = v.stride;
+    p.heads = r1.heads;
+    p.kv_heads = r2.heads;
+    p.dim = r1.dim;
+    p.rot = r1.rot;
+    p.n = self.table_offsets[r1.freqs];
+    p.capacity = self.stateCapacity(s1.dst);
+    if (r1.fast_trig) p.flags |= gpu.flag_fast_trig;
+    const tg = gpu.normThreads(@max(r1.rot / 2, @as(u32, 64)));
+    const units = @as(usize, r1.heads) + 2 * @as(usize, r2.heads);
+    try gpu.dispatch(self.ctx, "mk_dec_attn_prep_nonorm", &.{ self.arena, self.tables, self.caches[s1.dst].?, self.caches[s2.dst].? }, &p, @as(usize, rows) * units * tg, tg);
 }
 
 // ---- decode climb 2 ----
@@ -9586,13 +10018,19 @@ pub fn q4Fast(w: weights.Weight, cols: u32) bool {
     return q.bits == 4 and q.group_size % 16 == 0 and cols % 16 == 0;
 }
 
+pub fn q8Fast(w: weights.Weight, cols: u32) bool {
+    const q = w.quant orelse return false;
+    return q.bits == 8 and (q.group_size == 32 or q.group_size == 64 or q.group_size == 128) and
+        cols % 16 == 0 and cols % q.group_size == 0 and q.scale_dtype <= 2 and q.bias_dtype <= 2;
+}
+
 /// Group size from config.json's MLX "quantization" object (0 = unquantized).
 /// For mixed-quantization configs where top-level `mode` is non-affine (e.g.
 /// "nvfp4"), scan per-tensor overrides for an `"affine"` entry's `group_size`.
 pub fn quantGroup(a: std.mem.Allocator, config_bytes: []const u8) !u32 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, config_bytes, .{});
     if (parsed != .object) return error.InvalidConfig;
-    const q = parsed.object.get("quantization") orelse return 0;
+    const q = parsed.object.get("quantization") orelse parsed.object.get("quantization_config") orelse return 0;
     if (q != .object) return error.InvalidConfig;
     if (q.object.get("mode")) |m| {
         if (m != .string) return error.InvalidConfig;
@@ -9837,6 +10275,7 @@ test "quantGroup supports unquantized, uniform affine, and mixed OptiQ quantizat
     try std.testing.expectEqual(@as(u32, 0), try quantGroup(a, "{}"));
     try std.testing.expectEqual(@as(u32, 64), try quantGroup(a, "{\"quantization\":{\"group_size\":64,\"bits\":4}}"));
     try std.testing.expectEqual(@as(u32, 64), try quantGroup(a, "{\"quantization\":{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}}"));
+    try std.testing.expectEqual(@as(u32, 32), try quantGroup(a, "{\"quantization_config\":{\"group_size\":32,\"bits\":4,\"mode\":\"affine\"}}"));
     try std.testing.expectEqual(@as(u32, 0), try quantGroup(a, "{\"quantization\":{\"group_size\":16,\"bits\":4,\"mode\":\"nvfp4\"}}"));
     try std.testing.expectEqual(@as(u32, 64), try quantGroup(a,
         \\{"quantization":{"group_size":16,"bits":4,"mode":"nvfp4","model.language_model.embed_tokens":{"bits":8,"group_size":64,"mode":"affine"}}}

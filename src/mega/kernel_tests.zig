@@ -707,7 +707,7 @@ test "split decode attention (scores + block chain) equals mk_attention and mk_a
     defer ctx.deinit();
     var r = rng(77);
     // (heads, kv heads, dim, window): LFM2.5 and LFM3's full, sliding, and other shapes.
-    for ([_][4]u32{ .{ 16, 4, 128, 0 }, .{ 32, 8, 64, 0 }, .{ 16, 4, 128, 37 }, .{ 8, 1, 64, 0 }, .{ 4, 4, 32, 9 }, .{ 2, 1, 256, 0 }, .{ 4, 2, 16, 5 }, .{ 4, 1, 40, 0 } }) |shape| {
+    for ([_][4]u32{ .{ 16, 4, 128, 0 }, .{ 12, 2, 128, 0 }, .{ 32, 8, 64, 0 }, .{ 16, 4, 128, 37 }, .{ 8, 1, 64, 0 }, .{ 4, 4, 32, 9 }, .{ 2, 1, 256, 0 }, .{ 4, 2, 16, 5 }, .{ 4, 1, 40, 0 } }) |shape| {
         const heads = shape[0];
         const kvh = shape[1];
         const dim = shape[2];
@@ -757,8 +757,13 @@ test "split decode attention (scores + block chain) equals mk_attention and mk_a
             try ctx.finish();
             try bitsEqual(f[o..][0..qw], f[o + qw ..][0..qw]);
             try bitsEqual(f[o + 2 * qw ..][0..qw], f[o + 3 * qw ..][0..qw]);
-            if (window == 0 and G == 4 and (dim == 64 or dim == 128)) {
-                const linear_name = if (dim == 64) "mk_dec_scores_linear_e2_g4" else "mk_dec_scores_linear_e4_g4";
+            if (window == 0 and (G == 4 or G == 6) and (dim == 64 or dim == 128)) {
+                const linear_name = if (G == 6)
+                    (if (dim == 64) "mk_dec_scores_linear_e2_g6" else "mk_dec_scores_linear_e4_g6")
+                else if (dim == 64)
+                    "mk_dec_scores_linear_e2_g4"
+                else
+                    "mk_dec_scores_linear_e4_g4";
                 try gpu.dispatch(ctx, linear_name, &.{ buf, K, S }, &p, kvh * chunks * 32, 256);
                 p.flags = 0;
                 p.y = o + qw;
@@ -867,6 +872,65 @@ test "fused attention prep equals rmsnorm x2, rope x2, store x2 bit for bit" {
                 // Fused on arena 1.
                 var fp: gpu.Params = .{ .rows = rows, .pos = pos, .x = qo, .xs = qw, .y = ko, .ys = kw, .z = vo, .zs = kw, .heads = heads, .kv_heads = kvh, .dim = dim, .rot = dim, .n = 0, .eps = 1e-5, .w = 0, .dtype = 2, .s = dim, .sdtype = 2, .capacity = capacity };
                 try gpu.dispatch(ctx, "mk_dec_attn_prep", &.{ wbuf, wbuf, arenas[1], tables, caches[1][0], caches[1][1] }, &fp, rows * (heads + 2 * kvh) * tg, tg);
+                try ctx.finish();
+                try bitsEqual(arenas[0].floats()[0 .. rows * (qw + kw)], arenas[1].floats()[0 .. rows * (qw + kw)]);
+                try bitsEqual(caches[0][0].floats(), caches[1][0].floats());
+                try bitsEqual(caches[0][1].floats(), caches[1][1].floats());
+            }
+        }
+    }
+}
+
+test "fused attention prep nonorm equals rope x2, store x2 bit for bit" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var r = rng(124);
+    for ([_][4]u32{ .{ 12, 2, 128, 64 }, .{ 16, 4, 128, 32 }, .{ 8, 4, 64, 32 } }) |shape| {
+        const heads = shape[0];
+        const kvh = shape[1];
+        const dim = shape[2];
+        const qw = heads * dim;
+        const kw = kvh * dim;
+        const capacity: u32 = 7;
+        const tables = try ctx.alloc(dim / 2);
+        defer tables.deinit();
+        for (tables.floats(), 0..) |*t, j| t.* = if (j < shape[3]) std.math.pow(f32, 10000, -@as(f32, @floatFromInt(2 * j)) / @as(f32, @floatFromInt(dim))) else 0;
+        for ([_]u32{ 1, 3 }) |rows| {
+            var caches: [2][2]metal.Buffer = undefined;
+            var arenas: [2]metal.Buffer = undefined;
+            for (0..2) |m| {
+                caches[m][0] = try ctx.alloc(capacity * kw);
+                caches[m][1] = try ctx.alloc(capacity * kw);
+                @memset(caches[m][0].floats(), 0);
+                @memset(caches[m][1].floats(), 0);
+                arenas[m] = try ctx.alloc(rows * (qw + 2 * kw));
+            }
+            defer for (0..2) |m| {
+                caches[m][0].deinit();
+                caches[m][1].deinit();
+                arenas[m].deinit();
+            };
+            var pos: u32 = 0;
+            while (pos < 20) : (pos += rows) {
+                for (arenas[0].floats()) |*v| v.* = 3 * r.random().floatNorm(f32);
+                @memcpy(arenas[1].floats(), arenas[0].floats());
+                const qo: u32 = 0;
+                const ko: u32 = rows * qw;
+                const vo: u32 = rows * (qw + kw);
+                var rp: gpu.Params = .{ .rows = rows, .pos = pos, .x = qo, .xs = qw, .heads = heads, .dim = dim, .rot = dim, .z = 0 };
+                try gpu.dispatch(ctx, "mk_rope", &.{ arenas[0], tables }, &rp, rows * heads * (dim / 2), 64);
+                rp.x = ko;
+                rp.xs = kw;
+                rp.heads = kvh;
+                try gpu.dispatch(ctx, "mk_rope", &.{ arenas[0], tables }, &rp, rows * kvh * (dim / 2), 64);
+                var sp: gpu.Params = .{ .rows = rows, .pos = pos, .x = ko, .xs = kw, .n = kw, .capacity = capacity };
+                try gpu.dispatch(ctx, "mk_store", &.{ arenas[0], caches[0][0] }, &sp, rows * kw, 256);
+                sp.x = vo;
+                try gpu.dispatch(ctx, "mk_store", &.{ arenas[0], caches[0][1] }, &sp, rows * kw, 256);
+
+                var fp: gpu.Params = .{ .rows = rows, .pos = pos, .x = qo, .xs = qw, .y = ko, .ys = kw, .z = vo, .zs = kw, .heads = heads, .kv_heads = kvh, .dim = dim, .rot = dim, .n = 0, .capacity = capacity };
+                const tg = gpu.normThreads(@max(dim / 2, @as(u32, 64)));
+                try gpu.dispatch(ctx, "mk_dec_attn_prep_nonorm", &.{ arenas[1], tables, caches[1][0], caches[1][1] }, &fp, rows * (heads + 2 * kvh) * tg, tg);
                 try ctx.finish();
                 try bitsEqual(arenas[0].floats()[0 .. rows * (qw + kw)], arenas[1].floats()[0 .. rows * (qw + kw)]);
                 try bitsEqual(caches[0][0].floats(), caches[1][0].floats());
@@ -6736,6 +6800,139 @@ test "df_attention_gqa8[_mma_keys] match df_attention across short wrap poison a
         }
         try testing.expect(max_g8 < 2e-3);
         try testing.expect(max_mma < 3e-3);
+    }
+}
+
+test "df_attention_gqa6[_half_mma_keys] match df_attention across wrap and full-context" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    const Hq: u32 = 12;
+    const Hkv: u32 = 2;
+    const D: u32 = 128;
+    const q_dim = Hq * D;
+    const kv_dim = Hkv * D;
+    const B: u32 = 8;
+    const B_pad: u32 = 12;
+    const cap: u32 = 2056;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, D));
+
+    const q_off: u32 = 0;
+    const k_off: u32 = q_off + B_pad * q_dim;
+    const v_off: u32 = k_off + B_pad * kv_dim;
+    const ref_off: u32 = v_off + B_pad * kv_dim;
+    const gqa6_off: u32 = ref_off + B * q_dim;
+    const mma_off: u32 = gqa6_off + B * q_dim;
+    const gqa6_dyn_off: u32 = mma_off + B * q_dim;
+    const mma_dyn_off: u32 = gqa6_dyn_off + B * q_dim;
+
+    const ab = try ctx.alloc(mma_dyn_off + B * q_dim);
+    defer ab.deinit();
+    const k_ring = try ctx.alloc((@as(usize, cap) * kv_dim + 1) / 2);
+    defer k_ring.deinit();
+    const v_ring = try ctx.alloc((@as(usize, cap) * kv_dim + 1) / 2);
+    defer v_ring.deinit();
+    const att_partials = try ctx.alloc(16 * @as(usize, Hq) * 8 * 132);
+    defer att_partials.deinit();
+    const pipe_state = try ctx.alloc(16);
+    defer pipe_state.deinit();
+
+    var prng = rng(9066);
+    const rand = prng.random();
+    const af = ab.floats();
+    const au = ab.structs(u32);
+    const kr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(k_ring.floats()));
+    const vr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(v_ring.floats()));
+
+    for ([_]struct { ctx_pos: u32, rows: u32, window: u32 }{
+        .{ .ctx_pos = 128, .rows = 8, .window = 0 },
+        .{ .ctx_pos = 1020, .rows = 8, .window = 0 },
+        .{ .ctx_pos = 2044, .rows = 5, .window = 2048 },
+    }) |tc| {
+        const min_ctx_start: u32 = if (tc.window != 0 and tc.ctx_pos + 1 > tc.window) tc.ctx_pos + 1 - tc.window else 0;
+        const span = (tc.ctx_pos - min_ctx_start) + tc.rows;
+        const stripes = @min(@as(u32, 16), @max(@as(u32, 1), (span + 15) / 16));
+
+        for (0..cap) |s| {
+            const base = s * kv_dim;
+            for (0..kv_dim) |i| {
+                kr_u16[base + i] = bf16(rand.floatNorm(f32) * 0.35);
+                vr_u16[base + i] = bf16(rand.floatNorm(f32) * 0.35);
+            }
+        }
+        for (0..tc.rows) |r| {
+            for (0..q_dim) |c| af[q_off + r * q_dim + c] = rand.floatNorm(f32) * 0.35;
+            for (0..kv_dim) |c| {
+                af[k_off + r * kv_dim + c] = rand.floatNorm(f32) * 0.35;
+                af[v_off + r * kv_dim + c] = rand.floatNorm(f32) * 0.35;
+            }
+        }
+        for (tc.rows..B_pad) |r| {
+            @memset(au[k_off + r * kv_dim ..][0..kv_dim], 0x7fc0_0000);
+            @memset(au[v_off + r * kv_dim ..][0..kv_dim], 0x7fc0_0000);
+        }
+        @memset(af[ref_off .. mma_dyn_off + B * q_dim], 0);
+        @memset(att_partials.floats(), @bitCast(@as(u32, 0x7fc0_0000)));
+        pipe_state.structs(u32)[0] = tc.ctx_pos;
+
+        var ap: gpu.Params = .{
+            .rows = tc.rows,
+            .pos = tc.ctx_pos,
+            .heads = Hq,
+            .kv_heads = Hkv,
+            .dim = D,
+            .window = tc.window,
+            .capacity = cap,
+            .taps = stripes,
+            .pad_r = tc.rows,
+            .scale = scale,
+            .x = q_off,
+            .xs = q_dim,
+            .y = k_off,
+            .ys = kv_dim,
+            .z = v_off,
+            .zs = kv_dim,
+            .every = ref_off,
+            .pad_k = q_dim,
+        };
+        try gpu.dispatch(ctx, "df_attention", &.{ ab, k_ring, v_ring }, &ap, @as(usize, tc.rows) * Hq * 256, 256);
+
+        var ag = ap;
+        ag.every = gqa6_off;
+        try gpu.dispatch(ctx, "df_attention_gqa6", &.{ ab, k_ring, v_ring }, &ag, @as(usize, tc.rows) * Hkv * 128, 128);
+
+        var ag_dyn = ap;
+        ag_dyn.pos = 0;
+        ag_dyn.every = gqa6_dyn_off;
+        try gpu.dispatch(ctx, "df_attention_gqa6_dyn", &.{ ab, k_ring, v_ring, pipe_state }, &ag_dyn, @as(usize, tc.rows) * Hkv * 128, 128);
+
+        var am = ap;
+        am.every = mma_off;
+        try gpu.dispatch(ctx, "df_attention_gqa6_half_mma_keys", &.{ ab, k_ring, v_ring, att_partials }, &am, @as(usize, Hkv) * stripes * 192, 192);
+        try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ ab, att_partials }, &am, @as(usize, tc.rows) * Hq * 32, 128);
+
+        var am_dyn = ap;
+        am_dyn.pos = 0;
+        am_dyn.every = mma_dyn_off;
+        try gpu.dispatch(ctx, "df_attention_gqa6_half_mma_keys_dyn", &.{ ab, k_ring, v_ring, att_partials, pipe_state }, &am_dyn, @as(usize, Hkv) * stripes * 192, 192);
+        try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ ab, att_partials }, &am_dyn, @as(usize, tc.rows) * Hq * 32, 128);
+        try ctx.finish();
+
+        var max_g6: f32 = 0;
+        var max_mma: f32 = 0;
+        for (0..@as(usize, tc.rows) * q_dim) |i| {
+            const rv = af[ref_off + i];
+            const gv = af[gqa6_off + i];
+            const mv = af[mma_off + i];
+            try testing.expect(std.math.isFinite(gv));
+            try testing.expect(std.math.isFinite(mv));
+            max_g6 = @max(max_g6, @abs(rv - gv));
+            max_mma = @max(max_mma, @abs(rv - mv));
+            try testing.expectEqual(au[gqa6_off + i], au[gqa6_dyn_off + i]);
+            try testing.expectEqual(au[mma_off + i], au[mma_dyn_off + i]);
+        }
+        try testing.expect(max_g6 < 2e-3);
+        try testing.expect(max_mma < 6e-3);
     }
 }
 
@@ -17689,5 +17886,1130 @@ test "Climb 2A and 2B M3 Ultra & m16 verify kernels" {
         }
     }
 }
+
+fn f16Bits(v: f32) u16 {
+    return @bitCast(@as(f16, @floatCast(v)));
+}
+
+fn fromF16Bits(h: u16) f32 {
+    return @floatCast(@as(f16, @bitCast(h)));
+}
+
+fn fillQ8Matrix(
+    a: std.mem.Allocator,
+    r: *std.Random.DefaultPrng,
+    w_bytes: []u8,
+    w_off: usize,
+    sb_bytes: []u8,
+    s_off: usize,
+    b_off: usize,
+    m: usize,
+    n: usize,
+    group: usize,
+    dt: u32,
+) ![]f32 {
+    const dense = try a.alloc(f32, m * n);
+    const ng = (m * n) / group;
+    const esz: usize = if (dt == 0) 4 else 2;
+    const s_slice = sb_bytes[s_off..][0 .. ng * esz];
+    const b_slice = sb_bytes[b_off..][0 .. ng * esz];
+    for (0..ng) |g| {
+        const sc_raw = 0.005 + 0.02 * r.random().float(f32);
+        const bi_raw = -0.4 + 0.8 * r.random().float(f32);
+        switch (dt) {
+            0 => {
+                std.mem.bytesAsSlice(f32, s_slice)[g] = sc_raw;
+                std.mem.bytesAsSlice(f32, b_slice)[g] = bi_raw;
+            },
+            1 => {
+                std.mem.bytesAsSlice(u16, s_slice)[g] = f16Bits(sc_raw);
+                std.mem.bytesAsSlice(u16, b_slice)[g] = f16Bits(bi_raw);
+            },
+            else => {
+                std.mem.bytesAsSlice(u16, s_slice)[g] = bf16(sc_raw);
+                std.mem.bytesAsSlice(u16, b_slice)[g] = bf16(bi_raw);
+            },
+        }
+    }
+    const w_slice = w_bytes[w_off..][0 .. m * n];
+    for (0..m * n) |i| {
+        const code = r.random().int(u8);
+        w_slice[i] = code;
+        const g = i / group;
+        const sc: f32 = switch (dt) {
+            0 => std.mem.bytesAsSlice(f32, s_slice)[g],
+            1 => fromF16Bits(std.mem.bytesAsSlice(u16, s_slice)[g]),
+            else => fromBf16(std.mem.bytesAsSlice(u16, s_slice)[g]),
+        };
+        const bi: f32 = switch (dt) {
+            0 => std.mem.bytesAsSlice(f32, b_slice)[g],
+            1 => fromF16Bits(std.mem.bytesAsSlice(u16, b_slice)[g]),
+            else => fromBf16(std.mem.bytesAsSlice(u16, b_slice)[g]),
+        };
+        dense[i] = @as(f32, @floatFromInt(code)) * sc + bi;
+    }
+    return dense;
+}
+
+test "climb 2 Q8 kernels: decode, splitk, verify, prefill MMA, multi, and GLU with aligned/unaligned EOF" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var r = rng(4242);
+
+    // 1. Single-matrix decode/splitk/verify/prefill across g in {32, 64, 128}, dt in {0, 1, 2}, and al16 vs % 16 == 2 (tight EOF buffer).
+    const Config = struct { m: u32, n: u32, g: u32, dt: u32, al16: bool };
+    const configs = [_]Config{
+        .{ .m = 13, .n = 128, .g = 32, .dt = 0, .al16 = true },
+        .{ .m = 31, .n = 128, .g = 64, .dt = 2, .al16 = false }, // exact 4096B page-tight % 16 == 2
+        .{ .m = 19, .n = 256, .g = 128, .dt = 1, .al16 = false },
+        .{ .m = 37, .n = 192, .g = 64, .dt = 2, .al16 = true },
+    };
+    for (configs) |cfg| {
+        const m: usize = cfg.m;
+        const n: usize = cfg.n;
+        const ng = (m * n) / cfg.g;
+        const esz: usize = if (cfg.dt == 0) 4 else 2;
+        const sb_bytes = ng * esz;
+        const actual_w_off: usize = if (!cfg.al16 and m == 31 and n == 128) 114 else if (cfg.al16) 0 else 2;
+        const wbuf_words = if (!cfg.al16 and m == 31 and n == 128) @as(usize, 1024) else (actual_w_off + m * n + 3) / 4;
+        const wbuf = try ctx.alloc(wbuf_words);
+        defer wbuf.deinit();
+        const sb_buf = try ctx.alloc((2 * sb_bytes + 3) / 4);
+        defer sb_buf.deinit();
+        const w_bytes = std.mem.sliceAsBytes(wbuf.floats());
+        const sb_bytes_slice = std.mem.sliceAsBytes(sb_buf.floats());
+        const dense = try fillQ8Matrix(a, &r, w_bytes, actual_w_off, sb_bytes_slice, 0, sb_bytes, m, n, cfg.g, cfg.dt);
+        defer a.free(dense);
+
+        const max_rows: usize = 70;
+        const xs: usize = n + 2; // odd even-stride edge case
+        const ys: usize = m + 3;
+        const ab = try ctx.alloc(max_rows * xs + max_rows * ys);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..max_rows) |row_i| for (0..n) |c| {
+            af[row_i * xs + c] = r.random().floatNorm(f32) * 0.1;
+        };
+        const y_base: u32 = @intCast(max_rows * xs);
+
+        const Check = struct { rows: u32, kernel: [:0]const u8, threads: usize, group: usize };
+        const al_suf = if (cfg.al16) "_al16" else "";
+        const checks = [_]Check{
+            .{ .rows = 1, .kernel = try std.fmt.allocPrintSentinel(a, "mk_linear_q8_r4{s}", .{al_suf}, 0), .threads = ((m + 3) / 4) * 32, .group = @min(((m + 3) / 4) * 32, 128) },
+            .{ .rows = 1, .kernel = try std.fmt.allocPrintSentinel(a, "mk_linear_q8_r1_sk4{s}", .{al_suf}, 0), .threads = m * 128, .group = 128 },
+            .{ .rows = 4, .kernel = try std.fmt.allocPrintSentinel(a, "mk_linear_q8_verify_r2{s}", .{al_suf}, 0), .threads = ((m + 1) / 2) * 32, .group = @min(((m + 1) / 2) * 32, 128) },
+            .{ .rows = 8, .kernel = try std.fmt.allocPrintSentinel(a, "mk_linear_q8_verify_r2{s}", .{al_suf}, 0), .threads = ((m + 1) / 2) * 32, .group = @min(((m + 1) / 2) * 32, 128) },
+            .{ .rows = 32, .kernel = try std.fmt.allocPrintSentinel(a, "mk_q8_prefill_mma_32x16{s}", .{al_suf}, 0), .threads = ((m + 15) / 16) * ((32 + 31) / 32) * 64, .group = 64 },
+            .{ .rows = 70, .kernel = try std.fmt.allocPrintSentinel(a, "mk_q8_prefill_mma_64x16{s}", .{al_suf}, 0), .threads = ((m + 15) / 16) * ((70 + 63) / 64) * 64, .group = 64 },
+        };
+        for (checks) |ck| {
+            @memset(af[y_base..], 0);
+            var p: gpu.Params = .{
+                .w = @intCast(actual_w_off),
+                .s = 0,
+                .b = @intCast(sb_bytes),
+                .rows = ck.rows,
+                .x = 0,
+                .xs = @intCast(xs),
+                .y = y_base,
+                .ys = @intCast(ys),
+                .n = @intCast(n),
+                .m = @intCast(m),
+                .bits = 8,
+                .group = cfg.g,
+                .sdtype = cfg.dt,
+                .bdtype = cfg.dt,
+            };
+            try gpu.dispatch(ctx, ck.kernel, &.{ wbuf, sb_buf, sb_buf, ab }, &p, ck.threads, ck.group);
+            try ctx.finish();
+            for (0..ck.rows) |t| for (0..m) |col| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * dense[col * n + kk];
+                try close(cpu, af[y_base + t * ys + col], 5e-4);
+            };
+        }
+    }
+
+    // 2. Multi-projection & GLU fused kernels (MKX single-buffer): g=64, bf16 scales, offset % 16 == 2 and al16.
+    for ([_]bool{ false, true }) |al16| {
+        const n: usize = 128;
+        const m_list = [3]usize{ 17, 16, 15 }; // non-4-aligned and 16-aligned widths
+        const m_glu: usize = 19;
+        const g: usize = 64;
+        const dt: u32 = 2;
+        const esz: usize = 2;
+        var off: usize = if (al16) 0 else 2;
+        var w_offs: [5]usize = undefined;
+        var s_offs: [5]usize = undefined;
+        var b_offs: [5]usize = undefined;
+        const ms = [5]usize{ m_list[0], m_list[1], m_list[2], m_glu, m_glu };
+        for (ms, 0..) |mi, idx| {
+            w_offs[idx] = off;
+            off += mi * n;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+            s_offs[idx] = off;
+            off += ((mi * n) / g) * esz;
+            b_offs[idx] = off;
+            off += ((mi * n) / g) * esz;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+        }
+        const pk_buf = try ctx.alloc((off + 16) / 4);
+        defer pk_buf.deinit();
+        const pk_bytes = std.mem.sliceAsBytes(pk_buf.floats());
+        var denses: [5][]f32 = undefined;
+        for (ms, 0..) |mi, idx| {
+            denses[idx] = try fillQ8Matrix(a, &r, pk_bytes, w_offs[idx], pk_bytes, s_offs[idx], b_offs[idx], mi, n, g, dt);
+        }
+        defer for (denses) |d| a.free(d);
+
+        const max_rows: usize = 70;
+        const ab = try ctx.alloc(max_rows * n + max_rows * (ms[0] + ms[1] + ms[2] + m_glu));
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..max_rows * n) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+        const y0: u32 = @intCast(max_rows * n);
+        const y1: u32 = y0 + @as(u32, @intCast(max_rows * ms[0]));
+        const y2: u32 = y1 + @as(u32, @intCast(max_rows * ms[1]));
+        const yg: u32 = y2 + @as(u32, @intCast(max_rows * ms[2]));
+        const al_suf = if (al16) "_al16" else "";
+
+        // Multi: rows=1 (r4), rows=35 (32x16), rows=70 (64x16)
+        for ([_]struct { rows: u32, bm: usize, kbase: []const u8 }{
+            .{ .rows = 1, .bm = 0, .kbase = "mk_multi_q8_r4" },
+            .{ .rows = 35, .bm = 32, .kbase = "mk_q8_prefill_multi_32x16" },
+            .{ .rows = 70, .bm = 64, .kbase = "mk_q8_prefill_multi_64x16" },
+        }) |mc| {
+            @memset(af[y0..], 0);
+            var mx: gpu.ParamsX = .{
+                .p = .{ .rows = mc.rows, .x = 0, .xs = @intCast(n), .n = @intCast(n), .bits = 8, .group = g },
+                .count = 3,
+            };
+            const y_offs = [3]u32{ y0, y1, y2 };
+            for (0..3) |mi| {
+                mx.mat[mi] = .{ .w = @intCast(w_offs[mi]), .s = @intCast(s_offs[mi]), .b = @intCast(b_offs[mi]), .m = @intCast(ms[mi]), .y = y_offs[mi], .ys = @intCast(ms[mi]), .sdtype = dt, .bdtype = dt };
+            }
+            const kname = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ mc.kbase, al_suf }, 0);
+            if (mc.rows == 1) {
+                const simds = ((ms[0] + 3) / 4) + ((ms[1] + 3) / 4) + ((ms[2] + 3) / 4);
+                try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, simds * 32, @min(simds * 32, 128));
+            } else {
+                const m_tiles = (mc.rows + mc.bm - 1) / mc.bm;
+                const tgs = (((ms[0] + 15) / 16) + ((ms[1] + 15) / 16) + ((ms[2] + 15) / 16)) * m_tiles;
+                try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, tgs * 64, 64);
+            }
+            try ctx.finish();
+            for (0..3) |mi| for (0..mc.rows) |t| for (0..ms[mi]) |col| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, af[t * n + kk]) * denses[mi][col * n + kk];
+                try close(cpu, af[y_offs[mi] + t * ms[mi] + col], 5e-4);
+            };
+        }
+
+        // GLU: rows=1 (r4), rows=6 (verify_r2), rows=35 (32x16)
+        for ([_]struct { rows: u32, kbase: []const u8 }{
+            .{ .rows = 1, .kbase = "mk_glu_q8_r4" },
+            .{ .rows = 6, .kbase = "mk_glu_q8_verify_r2" },
+            .{ .rows = 35, .kbase = "mk_q8_prefill_glu_32x16" },
+        }) |gc| {
+            @memset(af[yg..], 0);
+            var mx: gpu.ParamsX = .{
+                .p = .{ .rows = gc.rows, .x = 0, .xs = @intCast(n), .y = yg, .ys = @intCast(m_glu), .n = @intCast(n), .bits = 8, .group = g },
+                .count = 2,
+                .act_a = 1, // silu
+                .act_b = 0, // identity
+                .kind = 1,  // mul
+            };
+            mx.mat[0] = .{ .w = @intCast(w_offs[3]), .s = @intCast(s_offs[3]), .b = @intCast(b_offs[3]), .m = @intCast(m_glu), .sdtype = dt, .bdtype = dt };
+            mx.mat[1] = .{ .w = @intCast(w_offs[4]), .s = @intCast(s_offs[4]), .b = @intCast(b_offs[4]), .m = @intCast(m_glu), .sdtype = dt, .bdtype = dt };
+            const kname = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ gc.kbase, al_suf }, 0);
+            if (gc.rows == 1) {
+                const threads = ((m_glu + 3) / 4) * 32;
+                try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, threads, @min(threads, 128));
+            } else if (gc.rows <= 8) {
+                const threads = ((m_glu + 1) / 2) * 32;
+                try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, threads, @min(threads, 128));
+            } else {
+                const tgs = ((m_glu + 15) / 16) * ((gc.rows + 31) / 32);
+                try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, tgs * 128, 128);
+            }
+            try ctx.finish();
+            for (0..gc.rows) |t| for (0..m_glu) |col| {
+                var cg: f64 = 0;
+                var cu: f64 = 0;
+                for (0..n) |kk| {
+                    cg += @as(f64, af[t * n + kk]) * denses[3][col * n + kk];
+                    cu += @as(f64, af[t * n + kk]) * denses[4][col * n + kk];
+                }
+                const expected = (cg / (1.0 + @exp(-cg))) * cu;
+                try close(expected, af[yg + t * m_glu + col], 5e-4);
+            };
+        }
+    }
+}
+
+fn fillQ4G32Matrix(
+    a: std.mem.Allocator,
+    r: *std.Random.DefaultPrng,
+    w_bytes: []u8,
+    w_off: usize,
+    sb_bytes: []u8,
+    s_off: usize,
+    b_off: usize,
+    m: usize,
+    n: usize,
+    dt: u32,
+) ![]f32 {
+    const group: usize = 32;
+    const dense = try a.alloc(f32, m * n);
+    const ng = (m * n) / group;
+    const esz: usize = if (dt == 0) 4 else 2;
+    const s_slice = sb_bytes[s_off..][0 .. ng * esz];
+    const b_slice = sb_bytes[b_off..][0 .. ng * esz];
+    for (0..ng) |g| {
+        const sc_raw = 0.01 + 0.04 * r.random().float(f32);
+        const bi_raw = -0.3 + 0.6 * r.random().float(f32);
+        switch (dt) {
+            0 => {
+                std.mem.bytesAsSlice(f32, s_slice)[g] = sc_raw;
+                std.mem.bytesAsSlice(f32, b_slice)[g] = bi_raw;
+            },
+            1 => {
+                std.mem.bytesAsSlice(u16, s_slice)[g] = f16Bits(sc_raw);
+                std.mem.bytesAsSlice(u16, b_slice)[g] = f16Bits(bi_raw);
+            },
+            else => {
+                std.mem.bytesAsSlice(u16, s_slice)[g] = bf16(sc_raw);
+                std.mem.bytesAsSlice(u16, b_slice)[g] = bf16(bi_raw);
+            },
+        }
+    }
+    const w_slice = w_bytes[w_off..][0 .. (m * n) / 2];
+    @memset(w_slice, 0);
+    for (0..m * n) |i| {
+        const code: u8 = r.random().uintLessThan(u8, 16);
+        if ((i & 1) == 0) w_slice[i >> 1] |= code else w_slice[i >> 1] |= (code << 4);
+        const g = i / group;
+        const sc: f32 = switch (dt) {
+            0 => std.mem.bytesAsSlice(f32, s_slice)[g],
+            1 => fromF16Bits(std.mem.bytesAsSlice(u16, s_slice)[g]),
+            else => fromBf16(std.mem.bytesAsSlice(u16, s_slice)[g]),
+        };
+        const bi: f32 = switch (dt) {
+            0 => std.mem.bytesAsSlice(f32, b_slice)[g],
+            1 => fromF16Bits(std.mem.bytesAsSlice(u16, b_slice)[g]),
+            else => fromBf16(std.mem.bytesAsSlice(u16, b_slice)[g]),
+        };
+        dense[i] = @as(f32, @floatFromInt(code)) * sc + bi;
+    }
+    return dense;
+}
+
+test "climb 3: Q8 glu64, 2B RMSNorm/AddNorm, BF16 al8 & dspark FP32 & GLU, DFlash2 al8, and Q4 g=32" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var r = rng(7331);
+
+    // 1. Q8 mk_q8_prefill_glu_64x16[_al16] (rows = 70)
+    for ([_]bool{ false, true }) |al16| {
+        const n: usize = 128;
+        const m_glu: usize = 19;
+        const g: usize = 64;
+        const dt: u32 = 2;
+        var off: usize = if (al16) 0 else 2;
+        var w_offs: [2]usize = undefined;
+        var s_offs: [2]usize = undefined;
+        var b_offs: [2]usize = undefined;
+        for (0..2) |idx| {
+            w_offs[idx] = off;
+            off += m_glu * n;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+            s_offs[idx] = off;
+            off += ((m_glu * n) / g) * 2;
+            b_offs[idx] = off;
+            off += ((m_glu * n) / g) * 2;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+        }
+        const pk_buf = try ctx.alloc((off + 16) / 4);
+        defer pk_buf.deinit();
+        const pk_bytes = std.mem.sliceAsBytes(pk_buf.floats());
+        const d0 = try fillQ8Matrix(a, &r, pk_bytes, w_offs[0], pk_bytes, s_offs[0], b_offs[0], m_glu, n, g, dt);
+        const d1 = try fillQ8Matrix(a, &r, pk_bytes, w_offs[1], pk_bytes, s_offs[1], b_offs[1], m_glu, n, g, dt);
+        defer {
+            a.free(d0);
+            a.free(d1);
+        }
+        const rows: u32 = 70;
+        const ab = try ctx.alloc(rows * n + rows * m_glu);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..rows * n) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+        const yg: u32 = @intCast(rows * n);
+        @memset(af[yg..], 0);
+        var mx: gpu.ParamsX = .{
+            .p = .{ .rows = rows, .x = 0, .xs = @intCast(n), .y = yg, .ys = @intCast(m_glu), .n = @intCast(n), .bits = 8, .group = g },
+            .count = 2,
+            .act_a = 1,
+            .act_b = 0,
+            .kind = 1,
+        };
+        mx.mat[0] = .{ .w = @intCast(w_offs[0]), .s = @intCast(s_offs[0]), .b = @intCast(b_offs[0]), .m = @intCast(m_glu), .sdtype = dt, .bdtype = dt };
+        mx.mat[1] = .{ .w = @intCast(w_offs[1]), .s = @intCast(s_offs[1]), .b = @intCast(b_offs[1]), .m = @intCast(m_glu), .sdtype = dt, .bdtype = dt };
+        const tgs = ((m_glu + 15) / 16) * ((rows + 63) / 64);
+        const kname: [:0]const u8 = if (al16) "mk_q8_prefill_glu_64x16_al16" else "mk_q8_prefill_glu_64x16";
+        try gpu.dispatch(ctx, kname, &.{ pk_buf, ab }, &mx, tgs * 128, 128);
+        try ctx.finish();
+        for (0..rows) |t| for (0..m_glu) |col| {
+            var cg: f64 = 0;
+            var cu: f64 = 0;
+            for (0..n) |kk| {
+                cg += @as(f64, af[t * n + kk]) * d0[col * n + kk];
+                cu += @as(f64, af[t * n + kk]) * d1[col * n + kk];
+            }
+            try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * m_glu + col], 5e-4);
+        };
+    }
+
+    // 2. mk_rmsnorm_vec and mk_add_norm_vec with 2B-aligned BF16 weight (% 16 == 2)
+    {
+        const n: usize = 256;
+        const rows: usize = 3;
+        const eps: f32 = 1e-5;
+        const wbuf = try ctx.alloc((2 + n * 2 + 3) / 4 + 2);
+        defer wbuf.deinit();
+        const wb = std.mem.sliceAsBytes(wbuf.floats());
+        const nw = try a.alloc(f32, n);
+        defer a.free(nw);
+        for (0..n) |c| {
+            const h = bf16(0.5 + 0.5 * r.random().float(f32));
+            std.mem.bytesAsSlice(u16, wb[2..][0 .. n * 2])[c] = h;
+            nw[c] = fromBf16(h);
+        }
+        const ab = try ctx.alloc(rows * n * 5);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..rows * n * 2) |idx| af[idx] = r.random().floatNorm(f32);
+        const tg = gpu.normThreads(@intCast(n));
+        var p_rms: gpu.Params = .{
+            .w = 2,
+            .dtype = 2,
+            .rows = @intCast(rows),
+            .x = 0,
+            .xs = @intCast(n),
+            .y = @intCast(rows * n * 4),
+            .ys = @intCast(n),
+            .n = @intCast(n),
+            .heads = 1,
+            .eps = eps,
+            .flags = gpu.flag_has_weight,
+        };
+        try gpu.dispatch(ctx, "mk_rmsnorm_vec", &.{ wbuf, ab }, &p_rms, rows * tg, tg);
+        var p_add: gpu.Params = .{
+            .w = 2,
+            .dtype = 2,
+            .rows = @intCast(rows),
+            .x = 0,
+            .xs = @intCast(n),
+            .y = @intCast(rows * n),
+            .ys = @intCast(n),
+            .z = @intCast(rows * n * 2),
+            .zs = @intCast(n),
+            .every = @intCast(rows * n * 3),
+            .pad_k = @intCast(n),
+            .n = @intCast(n),
+            .eps = eps,
+            .flags = gpu.flag_has_weight,
+        };
+        try gpu.dispatch(ctx, "mk_add_norm_vec", &.{ wbuf, ab }, &p_add, rows * tg, tg);
+        try ctx.finish();
+        for (0..rows) |t| {
+            var ss_x: f64 = 0;
+            var ss_r: f64 = 0;
+            for (0..n) |c| {
+                const xv = af[t * n + c];
+                const rv = xv + af[rows * n + t * n + c];
+                ss_x += @as(f64, xv) * xv;
+                ss_r += @as(f64, rv) * rv;
+            }
+            const inv_x = 1.0 / @sqrt(ss_x / @as(f64, @floatFromInt(n)) + eps);
+            const inv_r = 1.0 / @sqrt(ss_r / @as(f64, @floatFromInt(n)) + eps);
+            for (0..n) |c| {
+                const xv = af[t * n + c];
+                const bv = af[rows * n + t * n + c];
+                try close(@as(f64, xv) * inv_x * nw[c], af[rows * n * 4 + t * n + c], 1e-4);
+                try close(@as(f64, xv + bv) * inv_r * nw[c], af[rows * n * 3 + t * n + c], 1e-4);
+            }
+        }
+    }
+
+    // 3. BF16 dense _al8 & al16: decode, multi, GLU, verify dspark FP32, prefill _al8 & GLU
+    {
+        const n: usize = 256;
+        const ms = [3]usize{ 24, 16, 12 }; // all multiples of 4 for 4x1 kernels
+        const m_odd: usize = 19;
+        for ([_]bool{ false, true }) |al16| {
+            var off: usize = if (al16) 0 else 8;
+            var w_offs: [5]usize = undefined; // Q, K, V, Gate(odd), Up(odd)
+            const widths = [5]usize{ ms[0], ms[1], ms[2], m_odd, m_odd };
+            for (widths, 0..) |mi, idx| {
+                w_offs[idx] = off;
+                off += mi * n * 2;
+                off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 8);
+            }
+            const wbuf = try ctx.alloc((off + 16) / 4);
+            defer wbuf.deinit();
+            const wbytes = std.mem.sliceAsBytes(wbuf.floats());
+            var dense: [5][]f32 = undefined;
+            for (widths, 0..) |mi, idx| {
+                dense[idx] = try a.alloc(f32, mi * n);
+                const hs = std.mem.bytesAsSlice(u16, wbytes[w_offs[idx]..][0 .. mi * n * 2]);
+                for (0..mi * n) |idx2| {
+                    hs[idx2] = bf16(r.random().floatNorm(f32) * 0.2);
+                    dense[idx][idx2] = fromBf16(hs[idx2]);
+                }
+            }
+            defer for (dense) |d| a.free(d);
+
+            const max_rows: usize = 70;
+            const ab = try ctx.alloc(max_rows * n + max_rows * (ms[0] + ms[1] + ms[2] + m_odd));
+            defer ab.deinit();
+            const af = ab.floats();
+            for (0..max_rows * n) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+            const y0: u32 = @intCast(max_rows * n);
+            const y1: u32 = y0 + @as(u32, @intCast(max_rows * ms[0]));
+            const y2: u32 = y1 + @as(u32, @intCast(max_rows * ms[1]));
+            const yg: u32 = y2 + @as(u32, @intCast(max_rows * ms[2]));
+
+            if (!al16) {
+                // Single 4x1_vec8_al8
+                @memset(af[y0..], 0);
+                var p1: gpu.Params = .{ .w = @intCast(w_offs[0]), .dtype = 2, .rows = 1, .x = 0, .xs = @intCast(n), .y = y0, .ys = @intCast(ms[0]), .n = @intCast(n), .m = @intCast(ms[0]) };
+                try gpu.dispatch(ctx, "mk_bf16_linear_4x1_vec8_al8", &.{ wbuf, ab }, &p1, (ms[0] / 4) * 32, 128);
+                try ctx.finish();
+                for (0..ms[0]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[kk]) * dense[0][c * n + kk];
+                    try close(cpu, af[y0 + c], 2e-4);
+                }
+                // Multi 4x1_vec8_al8
+                @memset(af[y0..], 0);
+                var mx: gpu.ParamsX = .{ .p = .{ .rows = 1, .x = 0, .xs = @intCast(n), .n = @intCast(n) }, .count = 3, .kind = 0 };
+                mx.mat[0] = .{ .w = @intCast(w_offs[0]), .m = @intCast(ms[0]), .y = y0, .ys = @intCast(ms[0]) };
+                mx.mat[1] = .{ .w = @intCast(w_offs[1]), .m = @intCast(ms[1]), .y = y1, .ys = @intCast(ms[1]) };
+                mx.mat[2] = .{ .w = @intCast(w_offs[2]), .m = @intCast(ms[2]), .y = y2, .ys = @intCast(ms[2]) };
+                try gpu.dispatch(ctx, "mk_multi_bf16_4x1_vec8_al8", &.{ wbuf, ab }, &mx, ((ms[0] + ms[1] + ms[2]) / 4) * 32, 128);
+                try ctx.finish();
+                const ys = [3]u32{ y0, y1, y2 };
+                for (0..3) |mi| for (0..ms[mi]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[kk]) * dense[mi][c * n + kk];
+                    try close(cpu, af[ys[mi] + c], 2e-4);
+                };
+
+                // Prefill 16x16 & 64x16 _al8
+                for ([_]struct { rows: u32, kn: [:0]const u8, bm: usize, tg: usize }{
+                    .{ .rows = 19, .kn = "mk_bf16_prefill_16x16_bk32_fp32_al8", .bm = 16, .tg = 32 },
+                    .{ .rows = 70, .kn = "mk_bf16_prefill_64x16_bk32_fp32_al8", .bm = 64, .tg = 64 },
+                }) |pc| {
+                    @memset(af[y0..], 0);
+                    var pp: gpu.Params = .{ .w = @intCast(w_offs[3]), .dtype = 2, .rows = pc.rows, .x = 0, .xs = @intCast(n), .y = y0, .ys = @intCast(m_odd), .n = @intCast(n), .m = @intCast(m_odd) };
+                    const tgs = ((m_odd + 15) / 16) * ((pc.rows + pc.bm - 1) / pc.bm);
+                    try gpu.dispatch(ctx, pc.kn, &.{ wbuf, ab }, &pp, tgs * pc.tg, pc.tg);
+                    try ctx.finish();
+                    for (0..pc.rows) |t| for (0..m_odd) |c| {
+                        var cpu: f64 = 0;
+                        for (0..n) |kk| cpu += @as(f64, af[t * n + kk]) * dense[3][c * n + kk];
+                        try close(cpu, af[y0 + t * m_odd + c], 2e-4);
+                    };
+                }
+            }
+
+            // Verify dspark FP32 (nt2_s4, nt4_s1) + GLU (decode, verify, prefill) for both al16=false and al16=true
+            const al_s = if (al16) "_al16" else "";
+            for ([_]u32{ 2, 6, 8 }) |rows| {
+                @memset(af[y0..], 0);
+                var pv: gpu.Params = .{ .w = @intCast(w_offs[3]), .dtype = 2, .rows = rows, .x = 0, .xs = @intCast(n), .y = y0, .ys = @intCast(m_odd), .n = @intCast(n), .m = @intCast(m_odd) };
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_bf16_verify_dspark_fp32_nt2_s4{s}", .{al_s}, 0), &.{ wbuf, ab }, &pv, ((m_odd + 15) / 16) * 128, 128);
+                try ctx.finish();
+                for (0..rows) |t| for (0..m_odd) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * n + kk]) * dense[3][c * n + kk];
+                    try close(cpu, af[y0 + t * m_odd + c], 2e-4);
+                };
+
+                @memset(af[y0..], 0);
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_bf16_verify_dspark_fp32_nt4_s1{s}", .{al_s}, 0), &.{ wbuf, ab }, &pv, ((m_odd + 31) / 32) * 32, 32);
+                try ctx.finish();
+                for (0..rows) |t| for (0..m_odd) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * n + kk]) * dense[3][c * n + kk];
+                    try close(cpu, af[y0 + t * m_odd + c], 2e-4);
+                };
+            }
+
+            // GLU: rows=1, rows=6, rows=35
+            for ([_]struct { rows: u32, kn: [:0]const u8 }{
+                .{ .rows = 1, .kn = try std.fmt.allocPrintSentinel(a, "mk_glu_bf16_4x1_vec8{s}", .{al_s}, 0) },
+                .{ .rows = 6, .kn = try std.fmt.allocPrintSentinel(a, "mk_glu_bf16_verify_dspark_fp32_nt1_s4{s}", .{al_s}, 0) },
+                .{ .rows = 35, .kn = try std.fmt.allocPrintSentinel(a, "mk_glu_bf16_prefill_32x16_bk32_fp32{s}", .{al_s}, 0) },
+            }) |gc| {
+                @memset(af[yg..], 0);
+                var mx: gpu.ParamsX = .{ .p = .{ .rows = gc.rows, .x = 0, .xs = @intCast(n), .y = yg, .ys = @intCast(m_odd), .n = @intCast(n) }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
+                mx.mat[0] = .{ .w = @intCast(w_offs[3]), .m = @intCast(m_odd) };
+                mx.mat[1] = .{ .w = @intCast(w_offs[4]), .m = @intCast(m_odd) };
+                if (gc.rows == 1) {
+                    const th = ((m_odd + 3) / 4) * 32;
+                    try gpu.dispatch(ctx, gc.kn, &.{ wbuf, wbuf, ab }, &mx, th, @min(th, 128));
+                } else if (gc.rows <= 8) {
+                    try gpu.dispatch(ctx, gc.kn, &.{ wbuf, wbuf, ab }, &mx, ((m_odd + 7) / 8) * 128, 128);
+                } else {
+                    const tgs = ((m_odd + 15) / 16) * ((gc.rows + 31) / 32);
+                    try gpu.dispatch(ctx, gc.kn, &.{ wbuf, wbuf, ab }, &mx, tgs * 128, 128);
+                }
+                try ctx.finish();
+                for (0..gc.rows) |t| for (0..m_odd) |c| {
+                    var cg: f64 = 0;
+                    var cu: f64 = 0;
+                    for (0..n) |kk| {
+                        cg += @as(f64, af[t * n + kk]) * dense[3][c * n + kk];
+                        cu += @as(f64, af[t * n + kk]) * dense[4][c * n + kk];
+                    }
+                    try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * m_odd + c], 2e-4);
+                };
+            }
+        }
+    }
+
+    // 4. DFlash2 BF16 % 8 == 0 MMA kernels
+    {
+        const n: usize = 256;
+        const ms = [2]usize{ 16, 32 };
+        var off: usize = 8;
+        var w_offs: [2]usize = undefined;
+        for (ms, 0..) |mi, idx| {
+            w_offs[idx] = off;
+            off += mi * n * 2;
+            off = ((off + 15) / 16) * 16 + 8;
+        }
+        const wbuf = try ctx.alloc((off + 16) / 4);
+        defer wbuf.deinit();
+        const wb = std.mem.sliceAsBytes(wbuf.floats());
+        const d0 = try a.alloc(f32, ms[0] * n);
+        const d1 = try a.alloc(f32, ms[1] * n);
+        defer {
+            a.free(d0);
+            a.free(d1);
+        }
+        for ([_][]f32{ d0, d1 }, 0..) |dd, idx| {
+            const hs = std.mem.bytesAsSlice(u16, wb[w_offs[idx]..][0 .. ms[idx] * n * 2]);
+            for (0..ms[idx] * n) |k| {
+                hs[k] = bf16(r.random().floatNorm(f32) * 0.2);
+                dd[k] = fromBf16(hs[k]);
+            }
+        }
+        const rows: u32 = 6;
+        const src = try ctx.alloc(rows * n);
+        const dst = try ctx.alloc(rows * (ms[0] + ms[1]));
+        defer {
+            src.deinit();
+            dst.deinit();
+        }
+        for (src.floats()) |*v| v.* = r.random().floatNorm(f32) * 0.1;
+
+        for ([_][:0]const u8{
+            "mk_m1_df_bf16_verify_dspark_nt2_s8_al8",
+            "mk_bf16_mma_m8n8_intg_splitk_al8",
+            "mk_bf16_mma_m8n8_intg_splitk_sg_al8",
+        }) |kn| {
+            @memset(dst.floats(), 0);
+            var p: gpu.Params = .{ .w = @intCast(w_offs[1]), .dtype = 2, .rows = rows, .x = 0, .xs = @intCast(n), .y = 0, .ys = @intCast(ms[1]), .n = @intCast(n), .m = @intCast(ms[1]) };
+            const th: usize = if (std.mem.indexOf(u8, kn, "dspark") != null) (ms[1] / 16) * 256 else (ms[1] / 8) * 128;
+            const grp: usize = if (std.mem.indexOf(u8, kn, "dspark") != null) 256 else 128;
+            try gpu.dispatch(ctx, kn, &.{ src, wbuf, dst }, &p, th, grp);
+            try ctx.finish();
+            const round_src = std.mem.indexOf(u8, kn, "dspark") == null;
+            for (0..rows) |t| for (0..ms[1]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| {
+                    const xv = if (round_src) fromBf16(bf16(src.floats()[t * n + kk])) else src.floats()[t * n + kk];
+                    cpu += @as(f64, xv) * d1[c * n + kk];
+                }
+                try close(cpu, dst.floats()[t * ms[1] + c], 2e-4);
+            };
+        }
+        @memset(dst.floats(), 0);
+        var mx: gpu.ParamsX = .{ .p = .{ .rows = rows, .x = 0, .xs = @intCast(n), .n = @intCast(n) }, .count = 2 };
+        mx.mat[0] = .{ .w = @intCast(w_offs[0]), .m = @intCast(ms[0]), .y = 0, .ys = @intCast(ms[0]) };
+        mx.mat[1] = .{ .w = @intCast(w_offs[1]), .m = @intCast(ms[1]), .y = @intCast(rows * ms[0]), .ys = @intCast(ms[1]) };
+        try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n8_coal_sk4_al8", &.{ src, wbuf, dst }, &mx, ((ms[0] / 8) + (ms[1] / 8)) * 128, 128);
+        try ctx.finish();
+        for (0..rows) |t| {
+            for (0..ms[0]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, fromBf16(bf16(src.floats()[t * n + kk]))) * d0[c * n + kk];
+                try close(cpu, dst.floats()[t * ms[0] + c], 2e-4);
+            }
+            for (0..ms[1]) |c| {
+                var cpu: f64 = 0;
+                for (0..n) |kk| cpu += @as(f64, fromBf16(bf16(src.floats()[t * n + kk]))) * d1[c * n + kk];
+                try close(cpu, dst.floats()[rows * ms[0] + t * ms[1] + c], 2e-4);
+            }
+        }
+    }
+
+    // 5. Q4 g=32 decode, verify, multi, and GLU
+    for ([_]bool{ false, true }) |al16| {
+        const n: usize = 128;
+        const ms = [5]usize{ 13, 16, 9, 19, 19 };
+        const dt: u32 = 2;
+        var off: usize = if (al16) 0 else 2;
+        var w_offs: [5]usize = undefined;
+        var s_offs: [5]usize = undefined;
+        var b_offs: [5]usize = undefined;
+        for (ms, 0..) |mi, idx| {
+            w_offs[idx] = off;
+            off += (mi * n) / 2;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+            s_offs[idx] = off;
+            off += ((mi * n) / 32) * 2;
+            b_offs[idx] = off;
+            off += ((mi * n) / 32) * 2;
+            off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+        }
+        const pk = try ctx.alloc((off + 16) / 4);
+        defer pk.deinit();
+        const pk_bytes = std.mem.sliceAsBytes(pk.floats());
+        var denses: [5][]f32 = undefined;
+        for (ms, 0..) |mi, idx| {
+            denses[idx] = try fillQ4G32Matrix(a, &r, pk_bytes, w_offs[idx], pk_bytes, s_offs[idx], b_offs[idx], mi, n, dt);
+        }
+        defer for (denses) |d| a.free(d);
+        const ab = try ctx.alloc(8 * n + 8 * (ms[0] + ms[1] + ms[2] + ms[3]));
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..8 * n) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+        const y0: u32 = @intCast(8 * n);
+        const y1: u32 = y0 + @as(u32, @intCast(8 * ms[0]));
+        const y2: u32 = y1 + @as(u32, @intCast(8 * ms[1]));
+        const yg: u32 = y2 + @as(u32, @intCast(8 * ms[2]));
+        const al_s = if (al16) "_al16" else "";
+
+        @memset(af[y0..], 0);
+        var p1: gpu.Params = .{ .w = @intCast(w_offs[0]), .s = @intCast(s_offs[0]), .b = @intCast(b_offs[0]), .rows = 1, .x = 0, .xs = @intCast(n), .y = y0, .ys = @intCast(ms[0]), .n = @intCast(n), .m = @intCast(ms[0]), .bits = 4, .group = 32, .sdtype = dt, .bdtype = dt };
+        const th1 = ((ms[0] + 3) / 4) * 32;
+        try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_linear_q4_g32_r4{s}", .{al_s}, 0), &.{ pk, pk, pk, ab }, &p1, th1, @min(th1, 128));
+        try ctx.finish();
+        for (0..ms[0]) |c| {
+            var cpu: f64 = 0;
+            for (0..n) |kk| cpu += @as(f64, af[kk]) * denses[0][c * n + kk];
+            try close(cpu, af[y0 + c], 2e-4);
+        }
+
+        @memset(af[y0..], 0);
+        p1.rows = 6;
+        const th2 = ((ms[0] + 1) / 2) * 32;
+        try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_q4_g32_verify_r2{s}", .{al_s}, 0), &.{ pk, pk, pk, ab }, &p1, th2, @min(th2, 128));
+        try ctx.finish();
+        for (0..6) |t| for (0..ms[0]) |c| {
+            var cpu: f64 = 0;
+            for (0..n) |kk| cpu += @as(f64, af[t * n + kk]) * denses[0][c * n + kk];
+            try close(cpu, af[y0 + t * ms[0] + c], 2e-4);
+        };
+
+        @memset(af[y0..], 0);
+        var mx: gpu.ParamsX = .{ .p = .{ .rows = 1, .x = 0, .xs = @intCast(n), .n = @intCast(n), .bits = 4, .group = 32 }, .count = 3 };
+        const ys = [3]u32{ y0, y1, y2 };
+        for (0..3) |mi| mx.mat[mi] = .{ .w = @intCast(w_offs[mi]), .s = @intCast(s_offs[mi]), .b = @intCast(b_offs[mi]), .m = @intCast(ms[mi]), .y = ys[mi], .ys = @intCast(ms[mi]), .sdtype = dt, .bdtype = dt };
+        const simds = ((ms[0] + 3) / 4) + ((ms[1] + 3) / 4) + ((ms[2] + 3) / 4);
+        try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_multi_q4_g32_r4{s}", .{al_s}, 0), &.{ pk, ab }, &mx, simds * 32, @min(simds * 32, 128));
+        try ctx.finish();
+        for (0..3) |mi| for (0..ms[mi]) |c| {
+            var cpu: f64 = 0;
+            for (0..n) |kk| cpu += @as(f64, af[kk]) * denses[mi][c * n + kk];
+            try close(cpu, af[ys[mi] + c], 2e-4);
+        };
+
+        for ([_]struct { rows: u32, kb: []const u8 }{
+            .{ .rows = 1, .kb = "mk_glu_q4_g32_r4" },
+            .{ .rows = 6, .kb = "mk_glu_q4_g32_verify_r2" },
+        }) |gc| {
+            @memset(af[yg..], 0);
+            var gx: gpu.ParamsX = .{ .p = .{ .rows = gc.rows, .x = 0, .xs = @intCast(n), .y = yg, .ys = @intCast(ms[3]), .n = @intCast(n), .bits = 4, .group = 32 }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
+            gx.mat[0] = .{ .w = @intCast(w_offs[3]), .s = @intCast(s_offs[3]), .b = @intCast(b_offs[3]), .m = @intCast(ms[3]), .sdtype = dt, .bdtype = dt };
+            gx.mat[1] = .{ .w = @intCast(w_offs[4]), .s = @intCast(s_offs[4]), .b = @intCast(b_offs[4]), .m = @intCast(ms[4]), .sdtype = dt, .bdtype = dt };
+            const th = if (gc.rows == 1) ((ms[3] + 3) / 4) * 32 else ((ms[3] + 1) / 2) * 32;
+            try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ gc.kb, al_s }, 0), &.{ pk, ab }, &gx, th, @min(th, 128));
+            try ctx.finish();
+            for (0..gc.rows) |t| for (0..ms[3]) |c| {
+                var cg: f64 = 0;
+                var cu: f64 = 0;
+                for (0..n) |kk| {
+                    cg += @as(f64, af[t * n + kk]) * denses[3][c * n + kk];
+                    cu += @as(f64, af[t * n + kk]) * denses[4][c * n + kk];
+                }
+                try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * ms[3] + c], 2e-4);
+            };
+        }
+    }
+}
+
+test "climb 4: FP32 GQA-6 verify attention, cross-buffer BF16 GLU, and Q8/Q4 g=32 dspark verify" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var r = rng(20261211);
+
+    // 1. FP32 GQA-6 striped verify attention (ring wrap, non-zero row0, causal + window)
+    {
+        const heads: usize = 12;
+        const kv_heads: usize = 2;
+        const dim: usize = 128;
+        const capacity: usize = 64;
+        const pos: usize = 60;
+        const row0: usize = 3;
+        const rows: usize = 6;
+        const q_rows: usize = row0 + rows;
+        const xs: usize = heads * dim + 4;
+        const ys: usize = heads * dim + 4;
+        const ab = try ctx.alloc(q_rows * xs + q_rows * ys);
+        defer ab.deinit();
+        const kb = try ctx.alloc(capacity * kv_heads * dim);
+        defer kb.deinit();
+        const vb = try ctx.alloc(capacity * kv_heads * dim);
+        defer vb.deinit();
+        const parts = try ctx.alloc(8 * heads * 16 * 132);
+        defer parts.deinit();
+
+        const af = ab.floats();
+        const kf = kb.floats();
+        const vf = vb.floats();
+        for (0..q_rows) |rr| for (0..heads * dim) |c| {
+            af[rr * xs + c] = r.random().floatNorm(f32) * 0.2;
+        };
+        for (kf) |*v| v.* = r.random().floatNorm(f32) * 0.2;
+        for (vf) |*v| v.* = r.random().floatNorm(f32) * 0.2;
+
+        const y_off: u32 = @intCast(q_rows * xs);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+        for ([_]u32{ 0, 24 }) |window| {
+            @memset(af[y_off..], 0);
+            const stripes: u32 = 4;
+            var pa: gpu.Params = .{
+                .rows = @intCast(rows),
+                .row0 = @intCast(row0),
+                .pos = @intCast(pos),
+                .x = 0,
+                .xs = @intCast(xs),
+                .y = y_off,
+                .ys = @intCast(ys),
+                .heads = @intCast(heads),
+                .kv_heads = @intCast(kv_heads),
+                .dim = @intCast(dim),
+                .window = window,
+                .scale = scale,
+                .capacity = @intCast(capacity),
+                .taps = stripes,
+            };
+            try gpu.dispatch(ctx, "mk_verify_attn_gqa6_fp32_keys", &.{ ab, kb, vb, parts }, &pa, kv_heads * stripes * 192, 192);
+            const merge_t = rows * heads * 32;
+            try gpu.dispatch(ctx, "mk_verify_attn_gqa6_fp32_merge", &.{ ab, parts }, &pa, merge_t, @min(merge_t, 128));
+            try ctx.finish();
+
+            for (0..rows) |rr| {
+                const q_pos = pos + row0 + rr;
+                const first_r: usize = if (window != 0 and q_pos + 1 > window) q_pos + 1 - window else 0;
+                for (0..heads) |h| {
+                    const kvh = h / 6;
+                    var max_sc: f64 = -std.math.inf(f64);
+                    for (first_r..q_pos + 1) |kp| {
+                        const slot = kp % capacity;
+                        var dot: f64 = 0;
+                        for (0..dim) |d| {
+                            dot += @as(f64, af[(row0 + rr) * xs + h * dim + d]) * kf[slot * kv_heads * dim + kvh * dim + d];
+                        }
+                        const sc = dot * @as(f64, scale);
+                        if (sc > max_sc) max_sc = sc;
+                    }
+                    var denom: f64 = 0;
+                    var out_cpu: [dim]f64 = @splat(0);
+                    for (first_r..q_pos + 1) |kp| {
+                        const slot = kp % capacity;
+                        var dot: f64 = 0;
+                        for (0..dim) |d| {
+                            dot += @as(f64, af[(row0 + rr) * xs + h * dim + d]) * kf[slot * kv_heads * dim + kvh * dim + d];
+                        }
+                        const w = @exp(dot * @as(f64, scale) - max_sc);
+                        denom += w;
+                        for (0..dim) |d| out_cpu[d] += w * vf[slot * kv_heads * dim + kvh * dim + d];
+                    }
+                    for (0..dim) |d| {
+                        try close(out_cpu[d] / denom, af[y_off + (row0 + rr) * ys + h * dim + d], 2e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-buffer BF16 fused GLU (w0 at % 16 == 8, w1 at % 16 == 0)
+    {
+        const n: usize = 128;
+        const m: usize = 19;
+        const off0: usize = 8;
+        const off1: usize = 0;
+        const wb0 = try ctx.alloc((off0 + m * n * 2 + 16) / 4);
+        defer wb0.deinit();
+        const wb1 = try ctx.alloc((m * n * 2 + 16) / 4);
+        defer wb1.deinit();
+        const d0 = try a.alloc(f32, m * n);
+        const d1 = try a.alloc(f32, m * n);
+        defer {
+            a.free(d0);
+            a.free(d1);
+        }
+        const hs0 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(wb0.floats())[off0..][0 .. m * n * 2]);
+        const hs1 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(wb1.floats())[off1..][0 .. m * n * 2]);
+        for (0..m * n) |k| {
+            const h0 = bf16(r.random().floatNorm(f32) * 0.2);
+            const h1 = bf16(r.random().floatNorm(f32) * 0.2);
+            hs0[k] = h0;
+            hs1[k] = h1;
+            d0[k] = fromBf16(h0);
+            d1[k] = fromBf16(h1);
+        }
+        const ab = try ctx.alloc(35 * n + 35 * m);
+        defer ab.deinit();
+        const af = ab.floats();
+        for (0..35 * n) |k| af[k] = r.random().floatNorm(f32) * 0.2;
+        const yg: u32 = @intCast(35 * n);
+        for ([_]struct { rows: u32, kn: [:0]const u8 }{
+            .{ .rows = 1, .kn = "mk_glu_bf16_4x1_vec8" },
+            .{ .rows = 6, .kn = "mk_glu_bf16_verify_dspark_fp32_nt1_s4" },
+            .{ .rows = 35, .kn = "mk_glu_bf16_prefill_32x16_bk32_fp32" },
+        }) |gc| {
+            @memset(af[yg..], 0);
+            var mx: gpu.ParamsX = .{ .p = .{ .rows = gc.rows, .x = 0, .xs = @intCast(n), .y = yg, .ys = @intCast(m), .n = @intCast(n) }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
+            mx.mat[0] = .{ .w = @intCast(off0), .m = @intCast(m) };
+            mx.mat[1] = .{ .w = @intCast(off1), .m = @intCast(m) };
+            if (gc.rows == 1) {
+                const th = ((m + 3) / 4) * 32;
+                try gpu.dispatch(ctx, gc.kn, &.{ wb0, wb1, ab }, &mx, th, @min(th, 128));
+            } else if (gc.rows <= 8) {
+                try gpu.dispatch(ctx, gc.kn, &.{ wb0, wb1, ab }, &mx, ((m + 7) / 8) * 128, 128);
+            } else {
+                const tgs = ((m + 15) / 16) * ((gc.rows + 31) / 32);
+                try gpu.dispatch(ctx, gc.kn, &.{ wb0, wb1, ab }, &mx, tgs * 128, 128);
+            }
+            try ctx.finish();
+            for (0..gc.rows) |t| for (0..m) |c| {
+                var cg: f64 = 0;
+                var cu: f64 = 0;
+                for (0..n) |kk| {
+                    cg += @as(f64, af[t * n + kk]) * d0[c * n + kk];
+                    cu += @as(f64, af[t * n + kk]) * d1[c * n + kk];
+                }
+                try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * m + c], 2e-4);
+            };
+        }
+    }
+
+    // 3. Q8 & Q4 g=32 dspark FP32 MMA verify kernels (nt2_s4, nt4_s1, multi, glu; al16=false tight EOF and al16=true)
+    for ([_]bool{ false, true }) |al16| {
+        const al_s = if (al16) "_al16" else "";
+        const n: usize = 128;
+        const xs: usize = n + 4;
+        const ms = [5]usize{ 31, 16, 9, 19, 19 };
+        // Q8 g=32 and g=64
+        for ([_]u32{ 32, 64 }) |grp| {
+            var off: usize = if (al16) 0 else 2;
+            var w_offs: [5]usize = undefined;
+            var s_offs: [5]usize = undefined;
+            var b_offs: [5]usize = undefined;
+            for (ms, 0..) |mi, idx| {
+                if (!al16 and idx == 0) off = 114;
+                w_offs[idx] = off;
+                off += mi * n;
+                off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+                s_offs[idx] = off;
+                off += ((mi * n) / grp) * 2;
+                b_offs[idx] = off;
+                off += ((mi * n) / grp) * 2;
+                off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 2);
+            }
+            const pk = try ctx.alloc((off + 16) / 4);
+            defer pk.deinit();
+            const pk_bytes = std.mem.sliceAsBytes(pk.floats());
+            var denses: [5][]f32 = undefined;
+            for (ms, 0..) |mi, idx| {
+                denses[idx] = try fillQ8Matrix(a, &r, pk_bytes, w_offs[idx], pk_bytes, s_offs[idx], b_offs[idx], mi, n, grp, 2);
+            }
+            defer for (denses) |d| a.free(d);
+            // Tight separate page buffer for % 16 == 2 EOF check on nt2_s4 / nt4_s1 (31*128 + 114 = 4082 bytes, fits in 4096B page)
+            const tight_words: usize = if (!al16) 1024 else (ms[0] * n + 3) / 4;
+            const wb_t = try ctx.alloc(tight_words);
+            defer wb_t.deinit();
+            const sb_len: usize = ((ms[0] * n) / grp) * 2;
+            const sb_t = try ctx.alloc((sb_len + 16) / 4);
+            defer sb_t.deinit();
+            const bb_t = try ctx.alloc((sb_len + 16) / 4);
+            defer bb_t.deinit();
+            const w_t_off: usize = if (!al16) 114 else 0;
+            const sb_t_bytes = try a.alloc(u8, sb_len * 2);
+            defer a.free(sb_t_bytes);
+            const d_t = try fillQ8Matrix(a, &r, std.mem.sliceAsBytes(wb_t.floats()), w_t_off, sb_t_bytes, 0, sb_len, ms[0], n, grp, 2);
+            defer a.free(d_t);
+            @memcpy(std.mem.sliceAsBytes(sb_t.floats())[0..sb_len], sb_t_bytes[0..sb_len]);
+            @memcpy(std.mem.sliceAsBytes(bb_t.floats())[0..sb_len], sb_t_bytes[sb_len..][0..sb_len]);
+
+            const ab = try ctx.alloc(8 * xs + 8 * (ms[0] + ms[1] + ms[2] + ms[3]));
+            defer ab.deinit();
+            const af = ab.floats();
+            for (0..8 * xs) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+            const y0: u32 = @intCast(8 * xs);
+            const y1: u32 = y0 + @as(u32, @intCast(8 * ms[0]));
+            const y2: u32 = y1 + @as(u32, @intCast(8 * ms[1]));
+            const yg: u32 = y2 + @as(u32, @intCast(8 * ms[2]));
+
+            for ([_]u32{ 2, 6, 8 }) |rows| {
+                @memset(af[y0..], 0);
+                var p: gpu.Params = .{ .w = @intCast(w_t_off), .s = 0, .b = 0, .rows = rows, .x = 0, .xs = @intCast(xs), .y = y0, .ys = @intCast(ms[0]), .n = @intCast(n), .m = @intCast(ms[0]), .bits = 8, .group = grp, .sdtype = 2, .bdtype = 2 };
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_q8_verify_dspark_nt2_s4{s}", .{al_s}, 0), &.{ wb_t, sb_t, bb_t, ab }, &p, ((ms[0] + 15) / 16) * 128, 128);
+                try ctx.finish();
+                for (0..rows) |t| for (0..ms[0]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * d_t[c * n + kk];
+                    try close(cpu, af[y0 + t * ms[0] + c], 2e-4);
+                };
+
+                @memset(af[y0..], 0);
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_q8_verify_dspark_nt4_s1{s}", .{al_s}, 0), &.{ wb_t, sb_t, bb_t, ab }, &p, ((ms[0] + 31) / 32) * 32, 32);
+                try ctx.finish();
+                for (0..rows) |t| for (0..ms[0]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * d_t[c * n + kk];
+                    try close(cpu, af[y0 + t * ms[0] + c], 2e-4);
+                };
+
+                @memset(af[y0..], 0);
+                var mx: gpu.ParamsX = .{ .p = .{ .rows = rows, .x = 0, .xs = @intCast(xs), .n = @intCast(n), .bits = 8, .group = grp }, .count = 3 };
+                const ys_m = [3]u32{ y0, y1, y2 };
+                var tgs: usize = 0;
+                for (0..3) |mi| {
+                    mx.mat[mi] = .{ .w = @intCast(w_offs[mi]), .s = @intCast(s_offs[mi]), .b = @intCast(b_offs[mi]), .m = @intCast(ms[mi]), .y = ys_m[mi], .ys = @intCast(ms[mi]), .sdtype = 2, .bdtype = 2 };
+                    tgs += (ms[mi] + 15) / 16;
+                }
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_multi_q8_verify_dspark_nt2_s4{s}", .{al_s}, 0), &.{ pk, ab }, &mx, tgs * 128, 128);
+                try ctx.finish();
+                for (0..3) |mi| for (0..rows) |t| for (0..ms[mi]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * denses[mi][c * n + kk];
+                    try close(cpu, af[ys_m[mi] + t * ms[mi] + c], 2e-4);
+                };
+
+                @memset(af[yg..], 0);
+                var gx: gpu.ParamsX = .{ .p = .{ .rows = rows, .x = 0, .xs = @intCast(xs), .y = yg, .ys = @intCast(ms[3]), .n = @intCast(n), .bits = 8, .group = grp }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
+                gx.mat[0] = .{ .w = @intCast(w_offs[3]), .s = @intCast(s_offs[3]), .b = @intCast(b_offs[3]), .m = @intCast(ms[3]), .sdtype = 2, .bdtype = 2 };
+                gx.mat[1] = .{ .w = @intCast(w_offs[4]), .s = @intCast(s_offs[4]), .b = @intCast(b_offs[4]), .m = @intCast(ms[4]), .sdtype = 2, .bdtype = 2 };
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_glu_q8_verify_dspark_nt1_s4{s}", .{al_s}, 0), &.{ pk, ab }, &gx, ((ms[3] + 7) / 8) * 128, 128);
+                try ctx.finish();
+                for (0..rows) |t| for (0..ms[3]) |c| {
+                    var cg: f64 = 0;
+                    var cu: f64 = 0;
+                    for (0..n) |kk| {
+                        cg += @as(f64, af[t * xs + kk]) * denses[3][c * n + kk];
+                        cu += @as(f64, af[t * xs + kk]) * denses[4][c * n + kk];
+                    }
+                    try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * ms[3] + c], 2e-4);
+                };
+            }
+        }
+
+        // Q4 g=32 dspark verify
+        {
+            var off: usize = if (al16) 0 else 8;
+            var w_offs: [5]usize = undefined;
+            var s_offs: [5]usize = undefined;
+            var b_offs: [5]usize = undefined;
+            for (ms, 0..) |mi, idx| {
+                w_offs[idx] = off;
+                off += (mi * n) / 2;
+                off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 8);
+                s_offs[idx] = off;
+                off += ((mi * n) / 32) * 2;
+                b_offs[idx] = off;
+                off += ((mi * n) / 32) * 2;
+                off = ((off + 15) / 16) * 16 + @as(usize, if (al16) 0 else 8);
+            }
+            const pk = try ctx.alloc((off + 16) / 4);
+            defer pk.deinit();
+            const pk_bytes = std.mem.sliceAsBytes(pk.floats());
+            var denses: [5][]f32 = undefined;
+            for (ms, 0..) |mi, idx| {
+                denses[idx] = try fillQ4G32Matrix(a, &r, pk_bytes, w_offs[idx], pk_bytes, s_offs[idx], b_offs[idx], mi, n, 2);
+            }
+            defer for (denses) |d| a.free(d);
+            const ab = try ctx.alloc(8 * xs + 8 * (ms[0] + ms[1] + ms[2] + ms[3]));
+            defer ab.deinit();
+            const af = ab.floats();
+            for (0..8 * xs) |idx| af[idx] = r.random().floatNorm(f32) * 0.1;
+            const y0: u32 = @intCast(8 * xs);
+            const y1: u32 = y0 + @as(u32, @intCast(8 * ms[0]));
+            const y2: u32 = y1 + @as(u32, @intCast(8 * ms[1]));
+            const yg: u32 = y2 + @as(u32, @intCast(8 * ms[2]));
+
+            for ([_]u32{ 2, 6, 8 }) |rows| {
+                @memset(af[y0..], 0);
+                var p: gpu.Params = .{ .w = @intCast(w_offs[0]), .s = @intCast(s_offs[0]), .b = @intCast(b_offs[0]), .rows = rows, .x = 0, .xs = @intCast(xs), .y = y0, .ys = @intCast(ms[0]), .n = @intCast(n), .m = @intCast(ms[0]), .bits = 4, .group = 32, .sdtype = 2, .bdtype = 2 };
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_q4_g32_verify_dspark_nt2_s4{s}", .{al_s}, 0), &.{ pk, pk, pk, ab }, &p, ((ms[0] + 15) / 16) * 128, 128);
+                try ctx.finish();
+                for (0..rows) |t| for (0..ms[0]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * denses[0][c * n + kk];
+                    try close(cpu, af[y0 + t * ms[0] + c], 2e-4);
+                };
+
+                @memset(af[y0..], 0);
+                var mx: gpu.ParamsX = .{ .p = .{ .rows = rows, .x = 0, .xs = @intCast(xs), .n = @intCast(n), .bits = 4, .group = 32 }, .count = 3 };
+                const ys_m = [3]u32{ y0, y1, y2 };
+                var tgs: usize = 0;
+                for (0..3) |mi| {
+                    mx.mat[mi] = .{ .w = @intCast(w_offs[mi]), .s = @intCast(s_offs[mi]), .b = @intCast(b_offs[mi]), .m = @intCast(ms[mi]), .y = ys_m[mi], .ys = @intCast(ms[mi]), .sdtype = 2, .bdtype = 2 };
+                    tgs += (ms[mi] + 15) / 16;
+                }
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_multi_q4_g32_verify_dspark_nt2_s4{s}", .{al_s}, 0), &.{ pk, ab }, &mx, tgs * 128, 128);
+                try ctx.finish();
+                for (0..3) |mi| for (0..rows) |t| for (0..ms[mi]) |c| {
+                    var cpu: f64 = 0;
+                    for (0..n) |kk| cpu += @as(f64, af[t * xs + kk]) * denses[mi][c * n + kk];
+                    try close(cpu, af[ys_m[mi] + t * ms[mi] + c], 2e-4);
+                };
+
+                @memset(af[yg..], 0);
+                var gx: gpu.ParamsX = .{ .p = .{ .rows = rows, .x = 0, .xs = @intCast(xs), .y = yg, .ys = @intCast(ms[3]), .n = @intCast(n), .bits = 4, .group = 32 }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
+                gx.mat[0] = .{ .w = @intCast(w_offs[3]), .s = @intCast(s_offs[3]), .b = @intCast(b_offs[3]), .m = @intCast(ms[3]), .sdtype = 2, .bdtype = 2 };
+                gx.mat[1] = .{ .w = @intCast(w_offs[4]), .s = @intCast(s_offs[4]), .b = @intCast(b_offs[4]), .m = @intCast(ms[4]), .sdtype = 2, .bdtype = 2 };
+                try gpu.dispatch(ctx, try std.fmt.allocPrintSentinel(a, "mk_glu_q4_g32_verify_dspark_nt1_s4{s}", .{al_s}, 0), &.{ pk, ab }, &gx, ((ms[3] + 7) / 8) * 128, 128);
+                try ctx.finish();
+                for (0..rows) |t| for (0..ms[3]) |c| {
+                    var cg: f64 = 0;
+                    var cu: f64 = 0;
+                    for (0..n) |kk| {
+                        cg += @as(f64, af[t * xs + kk]) * denses[3][c * n + kk];
+                        cu += @as(f64, af[t * xs + kk]) * denses[4][c * n + kk];
+                    }
+                    try close((cg / (1.0 + @exp(-cg))) * cu, af[yg + t * ms[3] + c], 2e-4);
+                };
+            }
+        }
+    }
+}
+
+
 
 

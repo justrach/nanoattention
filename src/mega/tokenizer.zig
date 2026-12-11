@@ -20,6 +20,8 @@ pub const split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\
 pub const o200k_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const qwen4_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const SplitPattern = enum { llama3, o200k, qwen4 };
+pub const Mode = enum { byte_level, metaspace };
+pub const PrependScheme = enum { first, always, never };
 
 pub const replacement = "\u{FFFD}";
 
@@ -553,6 +555,12 @@ pub const Tokenizer = struct {
     byte_ids: [256]?u32 = @splat(null),
     ignore_merges: bool = false,
     split: SplitPattern = .llama3,
+    mode: Mode = .byte_level,
+    prepend_scheme: PrependScheme = .first,
+    unk_id: ?u32 = null,
+    fuse_unk: bool = false,
+    byte_fallback: bool = false,
+    strip_leading_space: bool = false,
     non_normalized: AddedSet = .{},
     normalized: AddedSet = .{},
     added: []AddedToken = &.{},
@@ -579,6 +587,10 @@ pub const Tokenizer = struct {
         return id < self.special.len and self.special[id];
     }
 
+    fn isByteFallback(self: *const Tokenizer, id: u32, p: []const u8) bool {
+        return self.mode == .metaspace and self.byte_fallback and p.len == 1 and self.byte_ids[p[0]] == id;
+    }
+
     /// Decoded bytes of one id (possibly a partial UTF-8 sequence), null if unknown.
     pub fn piece(self: *const Tokenizer, id: u32) ?[]const u8 {
         return if (id < self.pieces.len) self.pieces[id] else null;
@@ -602,28 +614,42 @@ pub const Tokenizer = struct {
         for ([_][]const u8{ "truncation", "padding", "normalizer" }) |key| {
             if (o.get(key)) |v| if (v != .null) return diag.fail("\"{s}\" is not supported (only null)", .{key});
         }
-        self.split = try checkPreTokenizer(o.get("pre_tokenizer"), diag);
+        const pre = try checkPreTokenizer(o.get("pre_tokenizer"), diag);
+        self.mode = pre.mode;
+        self.split = pre.split;
+        self.prepend_scheme = pre.prepend_scheme;
         if (o.get("post_processor")) |v| if (v != .null) {
-            // ByteLevel post-processing only trims offsets; it adds no tokens.
             const ty = typeName(v);
-            if (!std.mem.eql(u8, ty, "ByteLevel")) return diag.fail("post_processor \"{s}\" is not supported (only ByteLevel or null)", .{ty});
+            const ok_pp = std.mem.eql(u8, ty, "ByteLevel") or
+                (self.mode == .metaspace and std.mem.eql(u8, ty, "TemplateProcessing"));
+            if (!ok_pp) return diag.fail("post_processor \"{s}\" is not supported", .{ty});
         };
-        const decoder = o.get("decoder") orelse return diag.fail("no decoder (only ByteLevel is supported)", .{});
-        if (decoder == .null or !std.mem.eql(u8, typeName(decoder), "ByteLevel"))
-            return diag.fail("decoder \"{s}\" is not supported (only ByteLevel)", .{typeName(decoder)});
+        const decoder = o.get("decoder") orelse return diag.fail("no decoder", .{});
+        self.strip_leading_space = try checkDecoder(decoder, self.mode, diag);
 
         const model = o.get("model") orelse return diag.fail("no model", .{});
         if (model != .object) return diag.fail("model is not an object", .{});
         const m = model.object;
         const ty = typeName(model);
         if (!std.mem.eql(u8, ty, "BPE")) return diag.fail("model \"{s}\" is not supported (only BPE)", .{ty});
-        for ([_][]const u8{ "dropout", "unk_token" }) |key| {
-            if (m.get(key)) |v| if (v != .null) return diag.fail("BPE \"{s}\" is not supported (only null)", .{key});
-        }
+        if (m.get("dropout")) |v| if (v != .null) return diag.fail("BPE \"dropout\" is not supported (only null)", .{});
+        var unk_token_str: ?[]const u8 = null;
+        if (m.get("unk_token")) |v| if (v != .null) {
+            if (self.mode != .metaspace or v != .string) return diag.fail("BPE \"unk_token\" is not supported", .{});
+            unk_token_str = v.string;
+        };
         for ([_][]const u8{ "continuing_subword_prefix", "end_of_word_suffix" }) |key| {
             if (m.get(key)) |v| if (v != .null and (v != .string or v.string.len != 0)) return diag.fail("BPE \"{s}\" is not supported (only null or empty)", .{key});
         }
-        if (m.get("byte_fallback")) |v| if (v != .bool or v.bool) return diag.fail("BPE byte_fallback is not supported", .{});
+        if (m.get("fuse_unk")) |v| {
+            if (v != .bool) return diag.fail("BPE fuse_unk is not a boolean", .{});
+            self.fuse_unk = v.bool;
+        }
+        if (m.get("byte_fallback")) |v| {
+            if (v != .bool) return diag.fail("BPE byte_fallback is not a boolean", .{});
+            if (v.bool and self.mode != .metaspace) return diag.fail("BPE byte_fallback is not supported", .{});
+            self.byte_fallback = v.bool;
+        }
         if (m.get("ignore_merges")) |v| {
             if (v != .bool) return diag.fail("BPE ignore_merges is not a boolean", .{});
             self.ignore_merges = v.bool;
@@ -658,15 +684,33 @@ pub const Tokenizer = struct {
         while (it.next()) |e| {
             const id = asId(e.value_ptr.*).?;
             if (self.pieces[id] != null) return diag.fail("vocab id {d} appears twice", .{id});
-            const raw = try byteLevelDecode(a, e.key_ptr.*);
-            self.pieces[id] = raw;
-            if (raw.ptr != e.key_ptr.*.ptr or e.key_ptr.*.len == 0) {
-                // In the byte alphabet (or empty): reachable by a word.
-                self.vocab.putAssumeCapacity(raw, id);
-                if (raw.len == 1 and std.unicode.utf8CountCodepoints(e.key_ptr.*) catch 0 == 1) self.byte_ids[raw[0]] = id;
+            if (self.mode == .metaspace) {
+                const raw_tok = try a.dupe(u8, e.key_ptr.*);
+                self.vocab.putAssumeCapacity(raw_tok, id);
+                if (self.byte_fallback) {
+                    if (parseByteFallbackToken(e.key_ptr.*)) |bv| {
+                        self.byte_ids[bv] = id;
+                        const single = try a.alloc(u8, 1);
+                        single[0] = bv;
+                        self.pieces[id] = single;
+                        continue;
+                    }
+                }
+                self.pieces[id] = try replaceMetaspace(a, e.key_ptr.*);
             } else {
-                self.pieces[id] = try a.dupe(u8, raw);
+                const raw = try byteLevelDecode(a, e.key_ptr.*);
+                self.pieces[id] = raw;
+                if (raw.ptr != e.key_ptr.*.ptr or e.key_ptr.*.len == 0) {
+                    // In the byte alphabet (or empty): reachable by a word.
+                    self.vocab.putAssumeCapacity(raw, id);
+                    if (raw.len == 1 and std.unicode.utf8CountCodepoints(e.key_ptr.*) catch 0 == 1) self.byte_ids[raw[0]] = id;
+                } else {
+                    self.pieces[id] = try a.dupe(u8, raw);
+                }
             }
+        }
+        if (unk_token_str) |u| {
+            self.unk_id = self.vocab.get(u) orelse return diag.fail("BPE unk_token \"{s}\" is not in vocab", .{trunc(u)});
         }
 
         const merges_v = m.get("merges") orelse return diag.fail("BPE has no merges", .{});
@@ -727,7 +771,7 @@ pub const Tokenizer = struct {
             try added.append(a, tok);
             if (special) try specials.append(t, content);
             try (if (normalized) &norm else &non_norm).append(a, tok);
-            self.pieces[id] = try byteLevelDecode(a, content);
+            self.pieces[id] = if (self.mode == .metaspace) try replaceMetaspace(a, content) else try byteLevelDecode(a, content);
         }
         self.added = added.items;
         self.non_normalized = .{ .tokens = non_norm.items };
@@ -746,18 +790,8 @@ pub const Tokenizer = struct {
         return (@as(u64, l) << 32) | r;
     }
 
-    fn bpe(self: *const Tokenizer, gpa: Allocator, word: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
-        if (self.ignore_merges) if (self.vocab.get(word)) |id| return out.append(gpa, id);
-        const syms = &sc.symbols;
-        syms.clearRetainingCapacity();
-        for (word) |b| {
-            // A byte without a token is dropped (no unk token), as the library does.
-            const id = self.byte_ids[b] orelse continue;
-            const n: i32 = @intCast(syms.items.len);
-            if (n > 0) syms.items[@intCast(n - 1)].next = n;
-            try syms.append(gpa, .{ .c = id, .prev = n - 1, .next = -1, .len = 1 });
-        }
-        const s = syms.items;
+    fn bpeFinish(self: *const Tokenizer, gpa: Allocator, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+        const s = sc.symbols.items;
         const heap = &sc.heap;
         heap.clearRetainingCapacity();
         if (s.len > 1) for (0..s.len - 1) |i| {
@@ -785,7 +819,93 @@ pub const Tokenizer = struct {
         for (s) |sym| if (sym.len != 0) try out.append(gpa, sym.c);
     }
 
-    fn pretokenized(self: *const Tokenizer, gpa: Allocator, text: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn bpe(self: *const Tokenizer, gpa: Allocator, word: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+        if (self.ignore_merges) if (self.vocab.get(word)) |id| return out.append(gpa, id);
+        const syms = &sc.symbols;
+        syms.clearRetainingCapacity();
+        for (word) |b| {
+            // A byte without a token is dropped (no unk token), as the library does.
+            const id = self.byte_ids[b] orelse continue;
+            const n: i32 = @intCast(syms.items.len);
+            if (n > 0) syms.items[@intCast(n - 1)].next = n;
+            try syms.append(gpa, .{ .c = id, .prev = n - 1, .next = -1, .len = 1 });
+        }
+        try self.bpeFinish(gpa, sc, out);
+    }
+
+    fn bpeMetaspace(self: *const Tokenizer, gpa: Allocator, chunk: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+        if (chunk.len == 0) return;
+        const meta = "\xe2\x96\x81";
+        const prepend = switch (self.prepend_scheme) {
+            .always => chunk[0] != ' ' and !std.mem.startsWith(u8, chunk, meta),
+            .first => at_start and chunk[0] != ' ' and !std.mem.startsWith(u8, chunk, meta),
+            .never => false,
+        };
+        const syms = &sc.symbols;
+        syms.clearRetainingCapacity();
+        const pushSym = struct {
+            fn f(alloc: Allocator, list: *std.ArrayList(Symbol), id: u32) !void {
+                const n: i32 = @intCast(list.items.len);
+                if (n > 0) list.items[@intCast(n - 1)].next = n;
+                try list.append(alloc, .{ .c = id, .prev = n - 1, .next = -1, .len = 1 });
+            }
+        }.f;
+        var prev_was_unk = false;
+        if (prepend) {
+            if (self.vocab.get(meta)) |id| {
+                try pushSym(gpa, syms, id);
+            } else if (self.byte_fallback) {
+                for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id);
+            } else if (self.unk_id) |uid| {
+                try pushSym(gpa, syms, uid);
+                prev_was_unk = true;
+            }
+        }
+        var i: usize = 0;
+        while (i < chunk.len) {
+            if (chunk[i] == ' ') {
+                if (self.vocab.get(meta)) |id| {
+                    try pushSym(gpa, syms, id);
+                    prev_was_unk = false;
+                } else if (self.byte_fallback) {
+                    for (meta) |b| if (self.byte_ids[b]) |id| try pushSym(gpa, syms, id);
+                    prev_was_unk = false;
+                } else if (self.unk_id) |uid| {
+                    if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                    prev_was_unk = true;
+                }
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(chunk[i]) catch 1;
+            const piece_bytes = chunk[i..@min(chunk.len, i + cp_len)];
+            if (self.vocab.get(piece_bytes)) |id| {
+                try pushSym(gpa, syms, id);
+                prev_was_unk = false;
+            } else if (self.byte_fallback) {
+                for (piece_bytes) |b| {
+                    if (self.byte_ids[b]) |id| {
+                        try pushSym(gpa, syms, id);
+                        prev_was_unk = false;
+                    } else if (self.unk_id) |uid| {
+                        if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                        prev_was_unk = true;
+                    }
+                }
+            } else if (self.unk_id) |uid| {
+                if (!(self.fuse_unk and prev_was_unk)) try pushSym(gpa, syms, uid);
+                prev_was_unk = true;
+            }
+            i += piece_bytes.len;
+        }
+        try self.bpeFinish(gpa, sc, out);
+    }
+
+    fn pretokenized(self: *const Tokenizer, gpa: Allocator, text: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+        if (self.mode == .metaspace) {
+            try self.bpeMetaspace(gpa, text, at_start, sc, out);
+            return;
+        }
         var i: usize = 0;
         while (i < text.len) {
             const end = switch (self.split) {
@@ -798,18 +918,18 @@ pub const Tokenizer = struct {
         }
     }
 
-    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
         var start: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
             if (self.normalized.longestAt(text, i)) |tok| {
-                try self.pretokenized(gpa, text[start..i], sc, out);
+                try self.pretokenized(gpa, text[start..i], at_start and start == 0, sc, out);
                 try out.append(gpa, tok.id);
                 i += tok.content.len;
                 start = i;
             } else i += 1;
         }
-        try self.pretokenized(gpa, text[start..], sc, out);
+        try self.pretokenized(gpa, text[start..], at_start and start == 0, sc, out);
     }
 
     /// Append the ids of `text` (any bytes) to `out`, as tokenizers' encode with
@@ -826,27 +946,68 @@ pub const Tokenizer = struct {
         var i: usize = 0;
         while (i < text.len) {
             if (self.non_normalized.longestAt(text, i)) |tok| {
-                try self.splitNormalized(gpa, text[start..i], &sc, out);
+                try self.splitNormalized(gpa, text[start..i], start == 0, &sc, out);
                 try out.append(gpa, tok.id);
                 i += tok.content.len;
                 start = i;
             } else i += 1;
         }
-        try self.splitNormalized(gpa, text[start..], &sc, out);
+        try self.splitNormalized(gpa, text[start..], start == 0, &sc, out);
     }
 
     /// tokenizers' decode: unknown ids dropped, special tokens dropped when
-    /// `skip_special`, ByteLevel bytes joined, then lossy UTF-8.
+    /// `skip_special`, ByteLevel or Metaspace bytes joined, then lossy UTF-8.
     pub fn decode(self: *const Tokenizer, gpa: Allocator, ids: []const u32, skip_special: bool, out: *std.ArrayList(u8)) !void {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
+        if (self.mode == .metaspace) {
+            var started = false;
+            for (ids) |id| {
+                if (skip_special and self.isSpecial(id)) continue;
+                const p = self.piece(id) orelse continue;
+                if (p.len == 0) continue;
+                if (self.isByteFallback(id, p)) {
+                    try bytes.append(gpa, p[0]);
+                    continue;
+                }
+                try flushByteFallback(gpa, &bytes, self.strip_leading_space, &started, out);
+                var slice = p;
+                if (!started) {
+                    started = true;
+                    if (self.strip_leading_space and slice[0] == ' ') slice = slice[1..];
+                }
+                if (slice.len > 0) _ = try appendLossy(gpa, out, slice, true);
+            }
+            try flushByteFallback(gpa, &bytes, self.strip_leading_space, &started, out);
+            return;
+        }
         for (ids) |id| {
             if (skip_special and self.isSpecial(id)) continue;
             if (self.piece(id)) |p| try bytes.appendSlice(gpa, p);
         }
-        _ = try appendLossy(gpa, out, bytes.items, true);
+        const slice = if (self.strip_leading_space and bytes.items.len > 0 and bytes.items[0] == ' ')
+            bytes.items[1..]
+        else
+            bytes.items;
+        _ = try appendLossy(gpa, out, slice, true);
     }
 };
+
+fn flushByteFallback(gpa: Allocator, pending: *std.ArrayList(u8), strip_leading_space: bool, started: *bool, out: *std.ArrayList(u8)) !void {
+    if (pending.items.len == 0) return;
+    if (validUtf8(pending.items)) {
+        var slice = pending.items;
+        if (!started.*) {
+            started.* = true;
+            if (strip_leading_space and slice[0] == ' ') slice = slice[1..];
+        }
+        if (slice.len > 0) try out.appendSlice(gpa, slice);
+    } else {
+        started.* = true;
+        for (0..pending.items.len) |_| try out.appendSlice(gpa, "\u{FFFD}");
+    }
+    pending.clearRetainingCapacity();
+}
 
 fn heapPush(gpa: Allocator, heap: *std.ArrayList(Pending), item: Pending) !void {
     try heap.append(gpa, item);
@@ -884,19 +1045,50 @@ fn heapPop(heap: *std.ArrayList(Pending)) ?Pending {
 /// concatenated output equals `decode` of all ids.
 pub const Stream = struct {
     pending: std.ArrayList(u8) = .empty,
+    started: bool = false,
+    metaspace: bool = false,
+    strip_leading_space: bool = false,
 
     pub fn deinit(self: *Stream, gpa: Allocator) void {
         self.pending.deinit(gpa);
     }
     pub fn push(self: *Stream, gpa: Allocator, tok: *const Tokenizer, id: u32, skip_special: bool, out: *std.ArrayList(u8)) !void {
         if (skip_special and tok.isSpecial(id)) return;
-        try self.pending.appendSlice(gpa, tok.piece(id) orelse return);
+        const p = tok.piece(id) orelse return;
+        if (p.len == 0) return;
+        if (tok.mode == .metaspace) {
+            self.metaspace = true;
+            self.strip_leading_space = tok.strip_leading_space;
+            if (tok.isByteFallback(id, p)) {
+                try self.pending.append(gpa, p[0]);
+                return;
+            }
+            try flushByteFallback(gpa, &self.pending, self.strip_leading_space, &self.started, out);
+            var slice = p;
+            if (!self.started) {
+                self.started = true;
+                if (tok.strip_leading_space and slice[0] == ' ') slice = slice[1..];
+            }
+            if (slice.len > 0) _ = try appendLossy(gpa, out, slice, true);
+            return;
+        }
+        var slice = p;
+        if (!self.started) {
+            self.started = true;
+            if (tok.strip_leading_space and slice[0] == ' ') slice = slice[1..];
+        }
+        if (slice.len == 0) return;
+        try self.pending.appendSlice(gpa, slice);
         const used = try appendLossy(gpa, out, self.pending.items, false);
         const rest = self.pending.items.len - used;
         std.mem.copyForwards(u8, self.pending.items[0..rest], self.pending.items[used..]);
         self.pending.items.len = rest;
     }
     pub fn finish(self: *Stream, gpa: Allocator, out: *std.ArrayList(u8)) !void {
+        if (self.metaspace) {
+            try flushByteFallback(gpa, &self.pending, self.strip_leading_space, &self.started, out);
+            return;
+        }
         _ = try appendLossy(gpa, out, self.pending.items, true);
         self.pending.clearRetainingCapacity();
     }
@@ -917,10 +1109,96 @@ fn trunc(s: []const u8) []const u8 {
     return s[0..@min(s.len, 80)];
 }
 
-fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !SplitPattern {
-    const p = v orelse return diag.fail("no pre_tokenizer (only Sequence[Split, ByteLevel] is supported)", .{});
+const PreTokSpec = struct { mode: Mode, split: SplitPattern, prepend_scheme: PrependScheme };
+
+fn parseByteFallbackToken(s: []const u8) ?u8 {
+    if (s.len != 6 or !std.mem.startsWith(u8, s, "<0x") or s[5] != '>') return null;
+    const hi = std.fmt.charToDigit(s[3], 16) catch return null;
+    const lo = std.fmt.charToDigit(s[4], 16) catch return null;
+    if ((s[3] >= 'a' and s[3] <= 'f') or (s[4] >= 'a' and s[4] <= 'f')) return null;
+    return @intCast((hi << 4) | lo);
+}
+
+fn replaceMetaspace(a: Allocator, s: []const u8) ![]const u8 {
+    const meta = "\xe2\x96\x81";
+    if (std.mem.indexOf(u8, s, meta) == null) return a.dupe(u8, s);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (i + meta.len <= s.len and std.mem.eql(u8, s[i..][0..meta.len], meta)) {
+            try out.append(a, ' ');
+            i += meta.len;
+        } else {
+            try out.append(a, s[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn checkDecoder(decoder: std.json.Value, mode: Mode, diag: *Diagnostic) !bool {
+    if (decoder == .null) return diag.fail("decoder \"?\" is not supported", .{});
+    const ty = typeName(decoder);
+    if (mode == .byte_level) {
+        if (!std.mem.eql(u8, ty, "ByteLevel")) return diag.fail("decoder \"{s}\" is not supported (only ByteLevel)", .{ty});
+        return false;
+    }
+    if (std.mem.eql(u8, ty, "Metaspace")) return false;
+    if (!std.mem.eql(u8, ty, "Sequence")) return diag.fail("decoder \"{s}\" is not supported for Metaspace", .{ty});
+    const list = decoder.object.get("decoders") orelse return diag.fail("Sequence decoder missing decoders", .{});
+    if (list != .array) return diag.fail("Sequence decoder decoders is not an array", .{});
+    var strip = false;
+    for (list.array.items) |step| {
+        const sty = typeName(step);
+        if (std.mem.eql(u8, sty, "Replace")) {
+            const pat = step.object.get("pattern") orelse return diag.fail("Replace decoder missing pattern", .{});
+            const pat_s = if (pat == .object) pat.object.get("String") else null;
+            const content = step.object.get("content") orelse .null;
+            if (pat_s == null or pat_s.? != .string or !std.mem.eql(u8, pat_s.?.string, "\xe2\x96\x81") or
+                content != .string or !std.mem.eql(u8, content.string, " "))
+                return diag.fail("Replace decoder only supports \"▁\" -> \" \"", .{});
+        } else if (std.mem.eql(u8, sty, "ByteFallback") or std.mem.eql(u8, sty, "Fuse")) {
+            continue;
+        } else if (std.mem.eql(u8, sty, "Strip")) {
+            const content = step.object.get("content") orelse .null;
+            const start = asId(step.object.get("start") orelse .null);
+            const stop = asId(step.object.get("stop") orelse .null);
+            if (content != .string or !std.mem.eql(u8, content.string, " ") or start != 1 or stop != 0)
+                return diag.fail("Strip decoder only supports content=\" \", start=1, stop=0", .{});
+            strip = true;
+        } else {
+            return diag.fail("decoder step \"{s}\" is not supported", .{sty});
+        }
+    }
+    return strip;
+}
+
+fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !PreTokSpec {
+    const p = v orelse return diag.fail("no pre_tokenizer (only Sequence[Split, ByteLevel] or Metaspace is supported)", .{});
+    const ty = typeName(p);
+    if (std.mem.eql(u8, ty, "Metaspace")) {
+        const rep = p.object.get("replacement") orelse .null;
+        if (rep != .string or !std.mem.eql(u8, rep.string, "\xe2\x96\x81"))
+            return diag.fail("Metaspace replacement must be \"▁\"", .{});
+        if (p.object.get("split")) |sp| {
+            if (sp != .bool or sp.bool) return diag.fail("Metaspace split=true is not supported", .{});
+        }
+        var scheme: PrependScheme = .first;
+        if (p.object.get("prepend_scheme")) |ps| {
+            if (ps != .string) return diag.fail("Metaspace prepend_scheme must be a string", .{});
+            if (std.mem.eql(u8, ps.string, "first")) scheme = .first
+            else if (std.mem.eql(u8, ps.string, "always")) scheme = .always
+            else if (std.mem.eql(u8, ps.string, "never")) scheme = .never
+            else return diag.fail("Metaspace prepend_scheme \"{s}\" is not supported", .{trunc(ps.string)});
+        } else if (p.object.get("add_prefix_space")) |aps| {
+            if (aps != .bool) return diag.fail("Metaspace add_prefix_space must be a boolean", .{});
+            scheme = if (aps.bool) .always else .never;
+        }
+        return .{ .mode = .metaspace, .split = .llama3, .prepend_scheme = scheme };
+    }
     const unsupported = "pre_tokenizer: only Sequence[Split(Llama 3 or o200k_base regex, Isolated), ByteLevel(no prefix space, no regex)] is supported";
-    if (!std.mem.eql(u8, typeName(p), "Sequence")) return diag.fail("pre_tokenizer \"{s}\" is not supported; {s}", .{ typeName(p), unsupported });
+    if (!std.mem.eql(u8, ty, "Sequence")) return diag.fail("pre_tokenizer \"{s}\" is not supported; {s}", .{ ty, unsupported });
     const list = p.object.get("pretokenizers") orelse return diag.fail("{s}", .{unsupported});
     if (list != .array or list.array.items.len != 2) return diag.fail("{s}", .{unsupported});
     const split = list.array.items[0];
@@ -944,7 +1222,7 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !SplitPattern {
     for ([_][]const u8{ "add_prefix_space", "use_regex" }) |key| {
         if (byte_level.object.get(key)) |f| if (f != .bool or f.bool) return diag.fail("ByteLevel pre-tokenizer {s} is not supported", .{key});
     }
-    return kind;
+    return .{ .mode = .byte_level, .split = kind, .prepend_scheme = .never };
 }
 
 // ---- tests (CPU only; fixture made by tools/nano_tokenizer_check.py fixture) ----
@@ -1059,4 +1337,94 @@ test "unsupported tokenizer features are named" {
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "normalizer") != null);
     try std.testing.expectError(error.UnsupportedTokenizer, Tokenizer.init(std.testing.allocator, "{\"pre_tokenizer\":{\"type\":\"Whitespace\"}}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Whitespace") != null);
+}
+
+test "metaspace byte-fallback tokenizer matches SentencePiece prepend_scheme=first and Strip" {
+    const gpa = std.testing.allocator;
+    const spec =
+        \\{
+        \\  "version": "1.0",
+        \\  "truncation": null,
+        \\  "padding": null,
+        \\  "added_tokens": [
+        \\    {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": true},
+        \\    {"id": 13, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        \\    {"id": 14, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        \\  ],
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false},
+        \\  "post_processor": {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": "<|im_start|>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}], "pair": [], "special_tokens": {}},
+        \\  "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "ByteFallback"}, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        \\  "model": {
+        \\    "type": "BPE",
+        \\    "dropout": null,
+        \\    "unk_token": "<unk>",
+        \\    "continuing_subword_prefix": null,
+        \\    "end_of_word_suffix": null,
+        \\    "fuse_unk": true,
+        \\    "byte_fallback": true,
+        \\    "ignore_merges": false,
+        \\    "vocab": {
+        \\      "<unk>": 0, "<0x0A>": 1, "<0xF0>": 2, "<0x9F>": 3, "<0x98>": 4, "<0x80>": 5,
+        \\      "▁": 6, "h": 7, "i": 8, "▁hi": 9, "▁h": 10, "<0x55>": 11, "<0x9E>": 12
+        \\    },
+        \\    "merges": [["▁", "h"], ["▁h", "i"]]
+        \\  }
+        \\}
+    ;
+    var diag: Diagnostic = .{};
+    var tok = Tokenizer.init(gpa, spec, &diag) catch |err| {
+        std.debug.print("{s}\n", .{diag.message()});
+        return err;
+    };
+    defer tok.deinit();
+
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    // prepend_scheme = "first" adds ▁ at start of input and Strip trims one leading space on decode.
+    try tok.encode(gpa, "hi", &ids);
+    try std.testing.expectEqualSlices(u32, &.{9}, ids.items);
+    try tok.decode(gpa, ids.items, true, &out);
+    try std.testing.expectEqualStrings("hi", out.items);
+
+    // Non-normalized special tokens don't trigger prepend_scheme on following chunks.
+    ids.clearRetainingCapacity();
+    try tok.encode(gpa, "<|im_start|>hi<|im_end|>", &ids);
+    try std.testing.expectEqualSlices(u32, &.{ 13, 7, 8, 14 }, ids.items);
+    out.clearRetainingCapacity();
+    try tok.decode(gpa, ids.items, true, &out);
+    try std.testing.expectEqualStrings("hi", out.items);
+    out.clearRetainingCapacity();
+    try tok.decode(gpa, ids.items, false, &out);
+    try std.testing.expectEqualStrings("<|im_start|>hi<|im_end|>", out.items);
+
+    // ByteFallback decodes split multi-byte UTF-8 sequences via Stream cleanly.
+    ids.clearRetainingCapacity();
+    try tok.encode(gpa, "hi\n\u{1F600}", &ids);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 1, 2, 3, 4, 5 }, ids.items);
+    out.clearRetainingCapacity();
+    try tok.decode(gpa, ids.items, true, &out);
+    try std.testing.expectEqualStrings("hi\n\u{1F600}", out.items);
+
+    var stream: Stream = .{};
+    defer stream.deinit(gpa);
+    out.clearRetainingCapacity();
+    for (ids.items) |id| try stream.push(gpa, &tok, id, true, &out);
+    try stream.finish(gpa, &out);
+    try std.testing.expectEqualStrings("hi\n\u{1F600}", out.items);
+
+    // Invalid consecutive ByteFallback run turns every byte in the run to U+FFFD.
+    const bad_run = [_]u32{ 11, 12, 11 };
+    out.clearRetainingCapacity();
+    try tok.decode(gpa, &bad_run, true, &out);
+    try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", out.items);
+    var stream2: Stream = .{};
+    defer stream2.deinit(gpa);
+    out.clearRetainingCapacity();
+    for (bad_run) |id| try stream2.push(gpa, &tok, id, true, &out);
+    try stream2.finish(gpa, &out);
+    try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", out.items);
 }

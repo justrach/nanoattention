@@ -50,6 +50,25 @@ zig build -Doptimize=ReleaseFast
 # Word timestamps: "words":[{"text","start","end"},...] in seconds (or "start end word" lines without --json)
 ./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 clip.wav --timestamps --json
 
+# Live microphone / raw 16 kHz mono PCM streaming (s16le default, or --pcm-format=f32le)
+mic-stream | ./zig-out/bin/nano transcribe ./cohere-transcribe-2.0-nano-q8 --stdin --stream --lang=en
+mic-stream | ./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 --stdin --stream --json --timestamps
+
+# Batch stdin (WAV or raw 16 kHz mono PCM)
+cat audio.s16 | ./zig-out/bin/cohere transcribe ./cohere-transcribe-2.0-nano-q8 - --pcm-format=s16le
+```
+
+### Live PCM Streaming (`--stdin`, `--stream`)
+
+For live microphone pipes (Issue `#14`), `--stdin` (or `-` as the audio argument) reads incremental raw 16 kHz mono PCM (`--pcm-format=s16le` default or `f32le`) and `--stream` segments speech with an adaptive energy VAD (`480`-sample / 30 ms frames, 510 ms pre-roll, `--end-silence=1.0`, `--min-speech=0.25`, `--max-segment=20.0`, `--commit-holdback=2.0`):
+- Plain text `--stream` emits each finalized utterance on stdout as it finishes (add `--partials` to show live in-progress partial text on stderr without polluting stdout).
+- `--stream --json` emits newline-delimited JSON (`NDJSON`) flushed immediately per event (`--finals-only` suppresses `partial` events and skips partial inference):
+  ```json
+  {"type":"partial","text":"...","start_s":0.0,"end_s":1.23,"elapsed_s":0.015}
+  {"type":"final","text":"...","start_s":0.0,"end_s":2.46,"elapsed_s":0.021,"words":[{"text":"...","start":0.12,"end":0.48}]}
+  ```
+- `SIGINT` (`Ctrl-C`) and `SIGTERM` interrupt blocking `read()` cleanly and flush any in-progress speech segment before exiting.
+
 
 # Compare Metal encoder output against FP32 CPU reference or emit warm JSON timings
 ./zig-out/bin/cohere transcribe /path/to/cohere-q8-g64 clip.wav --lang=en --mode=verbatim --compare

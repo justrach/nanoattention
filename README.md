@@ -4,9 +4,9 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 
 | Command | What you can run |
 | --- | --- |
-| `./nano run`, `./nano chat` | Chat with Qwen4-35B-A3B (`--draft` with DFlash2), Liquid AI LFM3, or Thinking Machines Inkling 2 Mini. Qwen4 and Inkling also accept image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
+| `./nano run`, `./nano chat` | Chat with Nanbeige4.3-3B (`--draft` with DFlash2), Qwen4-35B-A3B (`--draft` with DFlash2), Liquid AI LFM3, or Thinking Machines Inkling 2 Mini. Qwen4 and Inkling also accept image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
 | `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
-| `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages with Cohere Transcribe 2.0 Nano. |
+| `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
 
 ## Transcribe a WAV file
 
@@ -23,9 +23,12 @@ For 14-language ASR (`ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh`) w
 ```sh
 curl -fLO https://codegraff.com/cohere-transcribe/download.sh && sh download.sh
 ./nano transcribe cohere-transcribe-2.0-nano-q8/ clip.wav
+
+# Stream live raw 16 kHz mono PCM from stdin (--pcm-format=s16le default or f32le)
+mic-stream | ./nano transcribe cohere-transcribe-2.0-nano-q8/ --stdin --stream --pcm-format=s16le
 ```
 
-To keep either checkpoint elsewhere, pass its path before the WAV or set `NANO_PARAKEET_MODEL`. Parakeet processes one clip at a time, up to about two minutes; Cohere Transcribe chunks longer audio automatically and compiles to a standalone iOS Metal static library (`libcohere.a`). [Parakeet guide and benchmarks](docs/PARAKEET.md) · [Cohere Transcribe guide and benchmarks](docs/COHERE_TRANSCRIBE.md)
+To keep either checkpoint elsewhere, pass its path before the WAV or set `NANO_PARAKEET_MODEL`. Parakeet processes one clip at a time, up to about two minutes; Cohere Transcribe chunks longer audio automatically, supports live `--stdin --stream` PCM transcription, and compiles to a standalone iOS Metal static library (`libcohere.a`). [Parakeet guide and benchmarks](docs/PARAKEET.md) · [Cohere Transcribe guide and benchmarks](docs/COHERE_TRANSCRIBE.md)
 
 ## Generate text
 
@@ -35,9 +38,10 @@ Download the [LFM3 4-bit checkpoint](https://huggingface.co/LiquidAI/LFM3-1.7B-M
 ./nano run /path/to/LFM3-1.7B-MLX-4bit "Why is the sky blue?"
 ```
 
-Use `./nano chat` with the same directory for an interactive session. For Qwen4-35B-A3B with DFlash2 speculative decoding:
+Use `./nano chat` with the same directory for an interactive session. For [Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) (BF16, `oQ8e`, or MLX 4-bit) or Qwen4-35B-A3B with DFlash2 speculative decoding:
 
 ```sh
+./nano run /path/to/Nanbeige4.3-3B-MLX-4bit --draft /path/to/Nanbeige4.3-3B-Dflash2 --knobs nanbeige "Write an LRU cache in Python"
 ./nano run /path/to/Qwen4-35B-A3B-MLX-4bit --draft /path/to/Qwen4-35B-A3B-Dflash2 "Write an LRU cache in Python"
 ```
 
@@ -65,7 +69,7 @@ See the [Qwen4-35B-A3B RTX PRO 6000 benchmark report](https://standardharness.co
 - To build the Mac CLI from source, run `zig build nano -Doptimize=ReleaseFast` with Zig 0.17.0, the macOS SDK, Lean/Lake 4.35.0 and Python 3.9+. The executable is `zig-out/bin/nano`.
 - [LFM3 command-line guide](docs/CLI.md) and [CodeGraff local provider setup](docs/CODEGRAFF.md)
 - [Engine design](docs/MEGAKERNEL.md) and [C API for embedding the engine](include/nano.h)
-- [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
+- [Nanbeige4.3-3B benchmarks](benchmarks/nanbeige-hillclimb.md), [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
 - [Lean proofs](proofs/README.md) for scheduling, indexing, and kernel launch geometry
 
 To link the engines into a Zig app, the package exports four modules: `parakeet` ([guide](docs/PARAKEET.md)), `cohere` ([guide](docs/COHERE_TRANSCRIBE.md)), `nano` ([guide](docs/API.md)) and `voice`, which tells speakers apart ([guide](docs/VOICE.md)).

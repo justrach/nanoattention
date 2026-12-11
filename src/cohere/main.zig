@@ -8,6 +8,9 @@ const builtin = @import("builtin");
 const asr = @import("asr.zig");
 const ios_io = @import("io.zig");
 
+extern "c" fn read(c_int, [*]u8, usize) isize;
+extern "c" fn write(c_int, [*]const u8, usize) isize;
+
 const transcribe_options =
     \\
     \\  --lang=CODE      auto (default), ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh
@@ -19,6 +22,20 @@ const transcribe_options =
     \\  --word-labels=FILE.json
     \\                   debug: align these words and CTC labels ([{"text":"..","labels":[..]},..],
     \\                   the processor's _alignment_targets) instead of the alignment tokenizer's
+    \\  --stdin          read audio from stdin (WAV or raw 16 kHz mono PCM; or pass `-` as the audio arg)
+    \\  --stream         live VAD-segmented streaming transcription over raw 16 kHz mono PCM
+    \\  --pcm-format=FMT raw PCM sample format for --stdin/--stream: s16le (default) or f32le
+    \\  --partials       show live in-progress partial updates on stderr in plain-text --stream mode
+    \\  --finals-only    suppress partial events in --stream --json mode (also skips partial inference)
+    \\  --end-silence=S  seconds of silence to finalize an utterance in --stream (default 1.0)
+    \\  --min-speech=S   minimum speech seconds to emit an utterance in --stream (default 0.25)
+    \\  --partial-interval=S
+    \\                   seconds of new speech between --stream partials (default 0.3)
+    \\  --max-segment=S  maximum seconds before forced commit in --stream (default 20.0)
+    \\  --commit-holdback=S
+    \\                   trailing seconds held back on --stream forced commit (default 2.0)
+    \\  --vad-threshold=RMS
+    \\                   minimum RMS floor for --stream VAD (default 0.006)
     \\  --reference      run on host CPU in float32
     \\  --compare        compare Metal encoder against host reference (outputs JSON)
     \\  --batch=N        decoder steps per GPU sync (default 8)
@@ -35,7 +52,7 @@ const transcribe_options =
     \\  --no-split-attn  use single-simdgroup decoder attention
     \\  --no-fast-dec    disable 256-thread rmsnorm_1d and fused decoder QKV
     \\  --repeats=N      transcribe N times and report the last run in JSON (N >= 1)
-    \\  --json           one JSON line with text, tokens, frames and timings
+    \\  --json           one JSON line with text, tokens, frames and timings (NDJSON with --stream)
     \\  --help           show this help
     \\
 ;
@@ -134,7 +151,7 @@ fn runConvert(init: std.process.Init, args: []const []const u8, comptime program
 }
 
 fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime program: []const u8) !void {
-    const help = "usage: " ++ program ++ " transcribe CHECKPOINT FILE.wav [options]\n";
+    const help = "usage: " ++ program ++ " transcribe CHECKPOINT FILE.wav|--stdin|- [options]\n";
     for (args) |arg| if (isHelp(arg)) return print(init.io, "{s}{s}", .{ help, transcribe_options });
 
     const gpa = init.gpa;
@@ -145,6 +162,12 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
     var json = false;
     var repeats: usize = 1;
     var word_labels_path: ?[]const u8 = null;
+    var use_stdin = false;
+    var streaming = false;
+    var pcm_format: asr.stream.PcmFormat = .s16le;
+    var show_partials = false;
+    var finals_only = false;
+    var stream_cfg: asr.stream.StreamConfig = .{};
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--lang=")) {
             opts.language = asr.Language.fromCode(arg["--lang=".len..]) orelse
@@ -159,6 +182,35 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
         } else if (std.mem.startsWith(u8, arg, "--word-labels=")) {
             word_labels_path = arg["--word-labels=".len..];
             opts.timestamps = true;
+        } else if (std.mem.eql(u8, arg, "--stdin")) {
+            use_stdin = true;
+        } else if (std.mem.eql(u8, arg, "--stream")) {
+            streaming = true;
+        } else if (std.mem.startsWith(u8, arg, "--pcm-format=")) {
+            pcm_format = asr.stream.PcmFormat.parse(arg["--pcm-format=".len..]) orelse
+                return fail("{s}: --pcm-format must be s16le or f32le\n", .{program});
+        } else if (std.mem.eql(u8, arg, "--partials")) {
+            show_partials = true;
+        } else if (std.mem.eql(u8, arg, "--finals-only")) {
+            finals_only = true;
+        } else if (std.mem.startsWith(u8, arg, "--end-silence=")) {
+            stream_cfg.end_silence_s = parseNonNegFloat(arg["--end-silence=".len..]) orelse
+                return fail("{s}: invalid --end-silence\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--min-speech=")) {
+            stream_cfg.min_speech_s = parseNonNegFloat(arg["--min-speech=".len..]) orelse
+                return fail("{s}: invalid --min-speech\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--partial-interval=")) {
+            stream_cfg.partial_interval_s = parsePosFloat(arg["--partial-interval=".len..]) orelse
+                return fail("{s}: invalid --partial-interval\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--max-segment=")) {
+            stream_cfg.max_segment_s = parsePosFloat(arg["--max-segment=".len..]) orelse
+                return fail("{s}: invalid --max-segment\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--commit-holdback=")) {
+            stream_cfg.commit_holdback_s = parsePosFloat(arg["--commit-holdback=".len..]) orelse
+                return fail("{s}: invalid --commit-holdback\n", .{program});
+        } else if (std.mem.startsWith(u8, arg, "--vad-threshold=")) {
+            stream_cfg.vad_min_rms = parseNonNegFloat(arg["--vad-threshold=".len..]) orelse
+                return fail("{s}: invalid --vad-threshold\n", .{program});
         } else if (std.mem.startsWith(u8, arg, "--repeats=")) {
             repeats = std.fmt.parseInt(usize, arg["--repeats=".len..], 10) catch
                 return fail("{s}: --repeats requires a positive integer\n", .{program});
@@ -203,6 +255,11 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
             json = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, arg, "-")) {
+            if (use_stdin or path_count == paths.len) return fail("{s}{s}", .{ help, transcribe_options });
+            paths[path_count] = arg;
+            path_count += 1;
+            use_stdin = true;
         } else if (std.mem.startsWith(u8, arg, "-") or path_count == paths.len) {
             return fail("{s}{s}", .{ help, transcribe_options });
         } else {
@@ -210,16 +267,14 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
             path_count += 1;
         }
     }
-    if (path_count != 2) return fail("{s}{s}", .{ help, transcribe_options });
+    const stdin_via_dash = path_count == 2 and std.mem.eql(u8, paths[1], "-");
+    if (use_stdin and !stdin_via_dash and path_count != 1) return fail("{s}{s}", .{ help, transcribe_options });
+    if (!use_stdin and path_count != 2) return fail("{s}{s}", .{ help, transcribe_options });
     const checkpoint = paths[0];
-    const wav_path = paths[1];
-
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, wav_path, gpa, .limited(1 << 30)) catch |err|
-        return fail(program ++ ": {s}: {s}\n", .{ wav_path, @errorName(err) });
-    defer gpa.free(bytes);
-    const pcm = asr.wav.decode(gpa, bytes) catch |err|
-        return fail(program ++ ": {s}: {s}\n", .{ wav_path, @errorName(err) });
-    defer gpa.free(pcm);
+    const wav_path: ?[]const u8 = if (use_stdin) null else paths[1];
+    if (streaming and (repeats > 1 or opts.compare)) {
+        return fail("{s}: --stream cannot be combined with --repeats or --compare\n", .{program});
+    }
 
     var word_labels: ?std.json.Parsed([]asr.align_text.Word) = null;
     defer if (word_labels) |*wl| wl.deinit();
@@ -231,6 +286,39 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
             return fail(program ++ ": {s}: {s} (want [{{\"text\":\"...\",\"labels\":[...]}},...])\n", .{ path, @errorName(err) });
         opts.word_labels = word_labels.?.value;
     }
+
+    if (streaming) {
+        const t0 = ios_io.now() catch 0;
+        const model = asr.Model.load(gpa, checkpoint) catch |err|
+            return fail(program ++ ": {s}: {s}\n", .{ checkpoint, @errorName(err) });
+        defer model.deinit();
+        _ = t0;
+        if (opts.timestamps) {
+            model.prepareTimestamps(opts) catch |err| return transcribeFailed(program, err);
+        }
+        stream_cfg.emit_partials = (json and !finals_only) or (!json and show_partials);
+        try runStream(gpa, io, model, wav_path, pcm_format, opts, stream_cfg, json, show_partials, finals_only, program);
+        return;
+    }
+
+    const pcm = if (wav_path) |path| blk: {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30)) catch |err|
+            return fail(program ++ ": {s}: {s}\n", .{ path, @errorName(err) });
+        defer gpa.free(bytes);
+        break :blk asr.wav.decode(gpa, bytes) catch |err|
+            return fail(program ++ ": {s}: {s}\n", .{ path, @errorName(err) });
+    } else blk: {
+        const bytes = readFdAll(gpa, 0, 1 << 30) catch |err|
+            return fail(program ++ ": stdin: {s}\n", .{@errorName(err)});
+        defer gpa.free(bytes);
+        if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WAVE")) {
+            break :blk asr.wav.decode(gpa, bytes) catch |err|
+                return fail(program ++ ": stdin: {s}\n", .{@errorName(err)});
+        }
+        break :blk asr.stream.decodeAllPcm(gpa, pcm_format, bytes) catch |err|
+            return fail(program ++ ": stdin: {s}\n", .{@errorName(err)});
+    };
+    defer gpa.free(pcm);
 
     const t0 = ios_io.now() catch 0;
     const model = asr.Model.load(gpa, checkpoint) catch |err|
@@ -279,6 +367,186 @@ fn runTranscribe(init: std.process.Init, args: []const []const u8, comptime prog
         .unaligned_words = if (opts.timestamps) @as(?usize, result.unaligned_words) else null,
         .alignment_error = result.alignment_error,
     }, .{ .emit_null_optional_fields = false })});
+}
+
+var stream_stop = std.atomic.Value(bool).init(false);
+
+fn onStreamStop(_: std.posix.SIG) callconv(.c) void {
+    stream_stop.store(true, .seq_cst);
+}
+
+fn installStreamSignals() void {
+    stream_stop.store(false, .seq_cst);
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onStreamStop },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0, // no SA_RESTART so blocking read() returns EINTR immediately
+    };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
+
+fn restoreDefaultSignals() void {
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
+
+fn runStream(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    model: *asr.Model,
+    audio_path: ?[]const u8,
+    pcm_format: asr.stream.PcmFormat,
+    opts: asr.Options,
+    stream_cfg: asr.stream.StreamConfig,
+    json: bool,
+    show_partials: bool,
+    finals_only: bool,
+    comptime program: []const u8,
+) !void {
+    var fd: c_int = 0;
+    var opened_file: ?std.Io.File = null;
+    defer if (opened_file) |f| f.close(io);
+    if (audio_path) |path| {
+        const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err|
+            return fail(program ++ ": {s}: {s}\n", .{ path, @errorName(err) });
+        opened_file = f;
+        fd = f.handle;
+    }
+
+    var adapter: asr.stream.ModelTranscriber = .{ .model = model, .opts = opts };
+    var session = asr.stream.Session.init(gpa, adapter.transcriber(), stream_cfg, opts.timestamps) catch |err|
+        return fail(program ++ ": stream init failed: {s}\n", .{@errorName(err)});
+    defer session.deinit();
+
+    var events: std.ArrayList(asr.stream.Event) = .empty;
+    defer {
+        asr.stream.freeEvents(gpa, &events);
+        events.deinit(gpa);
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    var stderr_has_partial = false;
+
+    installStreamSignals();
+    defer restoreDefaultSignals();
+
+    var chunk: [4096]u8 = undefined;
+    while (!stream_stop.load(.seq_cst)) {
+        const n = read(fd, &chunk, chunk.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) {
+                if (stream_stop.load(.seq_cst)) break;
+                continue;
+            }
+            return fail(program ++ ": stream read failed\n", .{});
+        }
+        if (n == 0) break;
+        try session.feedBytes(pcm_format, chunk[0..@intCast(n)]);
+        session.step(&events) catch |err| return transcribeFailed(program, err);
+        try emitStreamEvents(gpa, &out, &events, json, show_partials, finals_only, &stderr_has_partial);
+        asr.stream.freeEvents(gpa, &events);
+    }
+
+    session.finish(&events) catch |err| return transcribeFailed(program, err);
+    try emitStreamEvents(gpa, &out, &events, json, show_partials, finals_only, &stderr_has_partial);
+    if (!json and show_partials and stderr_has_partial) {
+        writeAllFd(2, "\r\x1b[2K\n");
+    }
+}
+
+fn emitStreamEvents(
+    gpa: std.mem.Allocator,
+    out: *std.Io.File.Writer,
+    events: *const std.ArrayList(asr.stream.Event),
+    json: bool,
+    show_partials: bool,
+    finals_only: bool,
+    stderr_has_partial: *bool,
+) !void {
+    const JsonWord = struct { text: []const u8, start: f64, end: f64 };
+    for (events.items) |ev| {
+        if (ev.kind == .partial and finals_only) continue;
+        if (!json) {
+            if (ev.kind == .partial) {
+                if (show_partials) {
+                    writeAllFd(2, "\r\x1b[2K");
+                    writeAllFd(2, ev.text);
+                    stderr_has_partial.* = true;
+                }
+            } else {
+                if (show_partials and stderr_has_partial.*) {
+                    writeAllFd(2, "\r\x1b[2K");
+                    stderr_has_partial.* = false;
+                }
+                try out.interface.print("{s}\n", .{ev.text});
+                try out.interface.flush();
+            }
+            continue;
+        }
+        const json_words: ?[]JsonWord = if (ev.kind == .final and ev.words.len > 0) blk: {
+            const jw = try gpa.alloc(JsonWord, ev.words.len);
+            for (ev.words, jw) |w, *o| o.* = .{ .text = w.text, .start = centi(w.start), .end = centi(w.end) };
+            break :blk jw;
+        } else null;
+        defer if (json_words) |jw| gpa.free(jw);
+        try out.interface.print("{f}\n", .{std.json.fmt(.{
+            .type = @tagName(ev.kind),
+            .text = ev.text,
+            .start_s = ev.start_s,
+            .end_s = ev.end_s,
+            .elapsed_s = ev.elapsed_s,
+            .words = json_words,
+        }, .{ .emit_null_optional_fields = false })});
+        try out.interface.flush();
+    }
+}
+
+fn readFdAll(gpa: std.mem.Allocator, fd: c_int, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var chunk: [65536]u8 = undefined;
+    while (true) {
+        const n = read(fd, &chunk, chunk.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return error.InputFailed;
+        }
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (out.items.len + count > max_bytes) return error.StreamTooLong;
+        try out.appendSlice(gpa, chunk[0..count]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn writeAllFd(fd: c_int, bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return;
+        }
+        if (n == 0) return;
+        off += @intCast(n);
+    }
+}
+
+fn parsePosFloat(s: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v) and v > 0) v else null;
+}
+
+fn parseNonNegFloat(s: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    return if (std.math.isFinite(v) and v >= 0) v else null;
 }
 
 /// Seconds rounded to 10 ms, as the processor reports them.

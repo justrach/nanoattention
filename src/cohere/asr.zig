@@ -23,6 +23,7 @@ const reference = @import("reference.zig");
 const heads_mod = @import("heads.zig");
 pub const align_mod = @import("align.zig");
 pub const align_text = @import("align_text.zig");
+pub const stream = @import("stream.zig");
 pub const convert = @import("convert.zig").convert;
 pub const ConvertOptions = @import("convert.zig").ConvertOptions;
 pub const wav = @import("wav");
@@ -288,7 +289,7 @@ pub const Model = struct {
     /// Binds the alignment heads and (unless `opts.word_labels`) loads the alignment tokenizer.
     /// `error.CheckpointLacksAlignmentHeads` / `error.CheckpointLacksAlignmentTokenizer` for
     /// checkpoints converted before word timestamps: re-convert them.
-    fn prepareTimestamps(m: *Model, opts: Options) !void {
+    pub fn prepareTimestamps(m: *Model, opts: Options) !void {
         if (m.heads == null) m.heads = try heads_mod.Heads.init(m.gpa, &m.store, &m.config);
         if (opts.word_labels == null and m.align_tokenizer == null) {
             const tok_json = try readCheckpointFile(m.gpa, m.dir, "tokenizer.json");
@@ -675,4 +676,5 @@ test {
     _ = @import("heads.zig");
     _ = @import("gpu.zig");
     _ = @import("kernel_tests.zig");
+    _ = @import("stream.zig");
 }

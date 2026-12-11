@@ -267,13 +267,17 @@ pub const Store = struct {
         if (!std.mem.eql(usize, shape[0..last], w.tensor.shape[0..last])) return error.WeightShapeMismatch;
         const row_bytes = w.tensor.shape[last] * @as(usize, if (w.tensor.dtype == .u8) 1 else 4);
         const bits = row_bytes * 8 / shape[last];
-        if ((bits != 4 and bits != 8) or row_bytes * 8 != shape[last] * bits or shape[last] % self.group_size != 0) return error.InvalidQuantizedWeight;
+        if ((bits != 4 and bits != 8) or row_bytes * 8 != shape[last] * bits) return error.InvalidQuantizedWeight;
         var buf: [256]u8 = undefined;
         const prefix = name[0 .. name.len - ".weight".len];
         const scales = (try self.find(try std.fmt.bufPrint(&buf, "{s}.scales", .{prefix}))) orelse return error.MissingQuantizationScales;
         const biases = (try self.find(try std.fmt.bufPrint(&buf, "{s}.biases", .{prefix}))) orelse return error.MissingQuantizationBiases;
         if (!floating(scales) or !floating(biases) or scales.tensor.shape.len != shape.len or !std.mem.eql(usize, scales.tensor.shape, biases.tensor.shape) or
-            !std.mem.eql(usize, shape[0..last], scales.tensor.shape[0..last]) or scales.tensor.shape[last] != shape[last] / self.group_size) return error.InvalidQuantizationScales;
+            !std.mem.eql(usize, shape[0..last], scales.tensor.shape[0..last])) return error.InvalidQuantizationScales;
+        const n_groups = scales.tensor.shape[last];
+        if (n_groups == 0 or shape[last] % n_groups != 0) return error.InvalidQuantizationScales;
+        const group_size = std.math.cast(u32, shape[last] / n_groups) orelse return error.InvalidQuantizationScales;
+        if (group_size != 32 and group_size != 64 and group_size != 128) return error.InvalidQuantizationScales;
         w.quant = .{
             .scales = scales.buffer,
             .biases = biases.buffer,
@@ -282,7 +286,7 @@ pub const Store = struct {
             .scale_dtype = @backingInt(scales.tensor.dtype),
             .bias_dtype = @backingInt(biases.tensor.dtype),
             .bits = @intCast(bits),
-            .group_size = self.group_size,
+            .group_size = group_size,
         };
         w.tensor.shape = try self.allocator.dupe(usize, shape);
         return w;
