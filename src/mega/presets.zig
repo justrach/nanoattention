@@ -2,11 +2,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Knobs = @import("knobs.zig").Knobs;
+const metal = @import("weights").metal;
 
 pub const exact = @embedFile("presets/exact.json");
 pub const mlx_prefill = @embedFile("presets/mlx-prefill.json");
 pub const inkling = @embedFile("presets/inkling.json");
+pub const inkling_cuda = if (metal.is_cuda) @embedFile("presets/inkling-cuda.json") else inkling;
 pub const qwen4 = @embedFile("presets/qwen4.json");
+pub const qwen4_cuda = if (metal.is_cuda) @embedFile("presets/qwen4-cuda.json") else qwen4;
 pub const qwen38 = @embedFile("presets/qwen38.json");
 pub const lfm_ios = @embedFile("presets/lfm-ios.json");
 pub const reference = "{}";
@@ -15,8 +18,8 @@ pub fn byName(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "reference")) return reference;
     if (std.mem.eql(u8, name, "exact")) return exact;
     if (std.mem.eql(u8, name, "mlx-prefill")) return mlx_prefill;
-    if (std.mem.eql(u8, name, "inkling")) return inkling;
-    if (std.mem.eql(u8, name, "qwen4")) return qwen4;
+    if (std.mem.eql(u8, name, "inkling")) return if (metal.is_cuda) inkling_cuda else inkling;
+    if (std.mem.eql(u8, name, "qwen4")) return if (metal.is_cuda) qwen4_cuda else qwen4;
     if (std.mem.eql(u8, name, "qwen38")) return qwen38;
     if (std.mem.eql(u8, name, "lfm-ios")) return lfm_ios;
     return null;

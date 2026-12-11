@@ -86,7 +86,7 @@ test "decode climb 2: gated embedding equals mk_embed bit for bit; a stale gener
             defer testing.allocator.free(expected);
             @memset(arena.floats()[4..][0..n], 12345);
             @memset(gate.structs(u32), 0);
-            gate.structs(u32)[0] = gen << 20 | token;
+            gate.structs(u32)[0] = (gen << 20) | token;
             p.every = gen;
             try gpu.dispatch(ctx, "mk_d2_embed_gated", &.{ tbuf, tbuf, tbuf, arena, gate }, &p, n, 64);
             try ctx.finish();
@@ -112,17 +112,17 @@ test "decode climb 2: the gate passes on its generation and gives up after its b
     arena.structs(u32)[0] = 0;
     for ([_][:0]const u8{"mk_d2_gate_packed"}) |kernel| {
         @memset(gate.structs(u32), 0);
-        gate.structs(u32)[0] = 5 << 20 | 1234;
+        gate.structs(u32)[0] = (5 << 20) | 1234;
         var p: gpu.Params = .{ .every = 5, .n = 1000 };
         try gpu.dispatch(ctx, kernel, &.{ gate, arena }, &p, 32, 32);
         try ctx.finish();
         try testing.expectEqual(@as(u32, 0), gate.structs(u32)[2]);
-        try testing.expectEqual(@as(u32, 5 << 20 | 1234), gate.structs(u32)[0]);
+        try testing.expectEqual(@as(u32, (5 << 20) | 1234), gate.structs(u32)[0]);
         p.every = 6;
         try gpu.dispatch(ctx, kernel, &.{ gate, arena }, &p, 32, 32);
         try ctx.finish();
         try testing.expectEqual(@as(u32, 1000), gate.structs(u32)[2]);
-        try testing.expectEqual(@as(u32, 5 << 20 | 1234), gate.structs(u32)[0]);
+        try testing.expectEqual(@as(u32, (5 << 20) | 1234), gate.structs(u32)[0]);
     }
 }
 

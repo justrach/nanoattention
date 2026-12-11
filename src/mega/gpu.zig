@@ -160,6 +160,9 @@ pub const flag_fixed_taps: u32 = 128;
 pub const flag_rows8_pad: u32 = 256;
 pub const flag_m1_bucket4: u32 = 512;
 pub const flag_moe_b28_dspark: u32 = 1024;
+/// CUDA rmsnorm epilogue flags (disjoint from Metal MMA linear flags).
+pub const flag_add_one: u32 = 256;
+pub const flag_full_weight: u32 = 512;
 
 comptime {
     if (@sizeOf(ExpertParams) != 96) @compileError("ExpertParams must match MKExpert in inkling_ops.metal");
@@ -168,10 +171,10 @@ comptime {
     if (@sizeOf(LSAParams) != 240) @compileError("LSAParams must match MKLSA in inkling_lsa.metal");
 }
 
-pub const lfm_source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
+pub const lfm_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal");
 
-pub const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
+pub const source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     // second climb: prefill in MLX arithmetic, decode, then exact prefill on the matrix units
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal");

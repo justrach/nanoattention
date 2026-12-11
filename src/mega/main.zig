@@ -131,6 +131,12 @@ fn runMain(init: std.process.Init) !void {
         while (args.next()) |v| try rest.append(a, v);
         return @import("mlxop.zig").run(a, rest.items);
     }
+    if (std.mem.eql(u8, command, "serve-bench")) {
+        if (!weights.metal.is_cuda) return error.UnsupportedBackend;
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |v| try rest.append(a, v);
+        return @import("serve_bench.zig").run(gpa, a, rest.items);
+    }
     const directory = args.next() orelse return error.MissingCheckpoint;
     var common: Common = .{};
     var tokens: ?[]u32 = null;

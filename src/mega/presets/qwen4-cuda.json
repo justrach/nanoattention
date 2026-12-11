@@ -1,0 +1,19 @@
+{
+  "batch": 512,
+  "scratch_reuse": true,
+  "tail_trim": 512,
+  "decode_argmax": 1,
+  "fuse_bf16_cast": true,
+  "fuse_add_norm": true,
+  "fuse_bf16_projections": true,
+  "rmsnorm_fast": true,
+  "bf16_prefill_tile": 8,
+  "bf16_linear_tile": true,
+  "bf16_decode_vec": true,
+  "bf16_decode_wide": true,
+  "bf16_decode_splitk": true,
+  "bf16_verify_mma": true,
+  "dflash_dcut": true,
+  "dflash_quant": 1,
+  "target_quant": 0
+}

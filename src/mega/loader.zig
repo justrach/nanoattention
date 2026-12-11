@@ -44,6 +44,10 @@ pub fn buildProgram(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []c
 }
 
 pub fn load(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, knobs: Knobs, context: u32, options: frontend.Options) !*Loaded {
+    return loadWithSlots(gpa, a, directory, knobs, context, options, 1);
+}
+
+pub fn loadWithSlots(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, knobs: Knobs, context: u32, options: frontend.Options, slots: u32) !*Loaded {
     const config = try readFile(a, try std.fs.path.join(a, &.{ directory, "config.json" }));
     const model_type = try exec.modelType(a, config);
     const ctx = try gpu.openForModel(model_type);
@@ -59,6 +63,6 @@ pub fn load(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8,
     const loaded = try gpa.create(Loaded);
     errdefer gpa.destroy(loaded);
     loaded.* = .{ .gpa = gpa, .ctx = ctx, .store = store, .program = program, .engine = undefined };
-    loaded.engine = try exec.Engine.init(gpa, program, ctx, store, knobs, context);
+    loaded.engine = try exec.Engine.initWithSlots(gpa, program, ctx, store, knobs, context, slots);
     return loaded;
 }

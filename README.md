@@ -49,6 +49,17 @@ For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [In
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 
+## NVIDIA CUDA (Linux)
+
+Starting in `v0.3.85`, nanoattention also builds a zero-Python native CUDA executable (`sm_120a` Blackwell default) on Linux while keeping CUDA completely disabled on non-CUDA targets (macOS, iOS, and Linux builds without `nvcc` or with `-Dcuda=false`).
+
+```sh
+zig build -Dcuda=true -Dcuda-arch=sm_120a -Doptimize=ReleaseFast
+./zig-out/bin/nano run /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-Dflash2 "Write an LRU cache in Python"
+```
+
+See the [Qwen4-35B-A3B RTX PRO 6000 benchmark report](https://standardharness.com/research/qwen4-rtx-pro-6000) for throughput, concurrency, and 1M-context QSA results.
+
 ## Documentation
 
 - To build the Mac CLI from source, run `zig build nano -Doptimize=ReleaseFast` with Zig 0.17.0, the macOS SDK, Lean/Lake 4.35.0 and Python 3.9+. The executable is `zig-out/bin/nano`.

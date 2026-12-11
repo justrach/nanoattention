@@ -19,7 +19,7 @@ const metal = @import("weights").metal;
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
 
-const version_str: [*:0]const u8 = "0.3.84";
+const version_str: [*:0]const u8 = "0.3.85";
 
 threadlocal var last_error_buf: [2048]u8 = @splat(0);
 
@@ -161,12 +161,16 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
     var tok: ?tokenizer.Tokenizer = null;
     errdefer if (tok) |*t| t.deinit();
     if (use_tokenizer) {
-        const tok_path = std.fs.path.join(a, &.{ dir, "tokenizer.json" }) catch {
+        const tok_primary = std.fs.path.join(a, &.{ dir, "tokenizer.json" }) catch {
             setError("out of memory joining tokenizer path");
             return null;
         };
-        const map = metal.Mapping.open(a, tok_path) catch |err| {
-            setErrorFmt("cannot read tokenizer \"{s}\": {s}", .{ tok_path, @errorName(err) });
+        const tok_compat = std.fs.path.join(a, &.{ dir, "tokenizer-compat", "tokenizer.json" }) catch {
+            setError("out of memory joining compat tokenizer path");
+            return null;
+        };
+        const map = metal.Mapping.open(a, tok_primary) catch metal.Mapping.open(a, tok_compat) catch |err| {
+            setErrorFmt("cannot read tokenizer \"{s}\": {s}", .{ tok_primary, @errorName(err) });
             return null;
         };
         defer map.deinit();
@@ -195,7 +199,7 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
 
     var vision: ?vision_mod.VisionEncoder = null;
     errdefer if (vision) |*v| v.deinit();
-    if (std.mem.eql(u8, mt, "inkling2_loop") or std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) {
+    if (!metal.is_cuda and (std.mem.eql(u8, mt, "inkling2_loop") or std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text"))) {
         const cfg_path = std.fs.path.join(a, &.{ dir, "config.json" }) catch null;
         if (cfg_path) |cp| {
             if (loader.readFile(a, cp)) |cfg_bytes| {

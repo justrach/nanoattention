@@ -787,10 +787,11 @@ pub fn writeFixture(a: std.mem.Allocator, p: *const ir.Program, path: []const u8
     var data: std.ArrayList(u8) = .empty;
     try header.append(a, '{');
     for (p.weights, 0..) |w, i| {
-        const kind: enum { f32, bf16, u32, other } = if (w.raw_dtype) |t| switch (t) {
+        const kind: enum { f32, bf16, u32, i64, other } = if (w.raw_dtype) |t| switch (t) {
             .u8, .f8_e4m3 => .other,
             .u32 => .u32,
             .f32 => .f32,
+            .i64 => .i64,
         } else if (std.mem.endsWith(u8, w.name, "gate.bias") or
             std.mem.endsWith(u8, w.name, "e_score_correction_bias") or
             std.mem.indexOf(u8, w.name, "queries") != null or
@@ -801,6 +802,7 @@ pub fn writeFixture(a: std.mem.Allocator, p: *const ir.Program, path: []const u8
             .u32 => "U32",
             .f8_e4m3 => "F8_E4M3",
             .f32 => "F32",
+            .i64 => "I64",
         } else switch (kind) {
             .f32 => "F32",
             .bf16 => "BF16",
@@ -840,6 +842,10 @@ pub fn writeFixture(a: std.mem.Allocator, p: *const ir.Program, path: []const u8
                 const values = [_]u8{ 0x18, 0x1a, 0x9c, 0x00, 0x21, 0xa0, 0x02 };
                 const out = try data.addManyAsSlice(a, count * 4);
                 for (0..count * 4) |byte_idx| out[byte_idx] = values[(byte_idx + byte_idx / 32 + i) % values.len];
+            },
+            .i64 => {
+                const out = try data.addManyAsSlice(a, count * 8);
+                @memset(out, 0);
             },
             .other => {
                 const out = try data.addManyAsSlice(a, count);
@@ -3810,6 +3816,7 @@ fn stDtypeStr(dt: @import("weights").st.DType) []const u8 {
         .u8 => "U8",
         .u32 => "U32",
         .f8_e4m3 => "F8_E4M3",
+        .i64 => "I64",
     };
 }
 
@@ -4064,6 +4071,7 @@ test "quantized MLX 4-bit Inkling fixture runs under reference and inkling prese
                     .u32 => 4,
                     .f32 => 4,
                     .f8_e4m3 => 1,
+                    .i64 => 8,
                 };
                 const buf = try a.alloc(u8, count * elem_bytes);
                 if (rt == .f32) {

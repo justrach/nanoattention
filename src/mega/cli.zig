@@ -22,7 +22,7 @@ const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.3.84";
+pub const version = "0.3.85";
 
 extern "c" fn isatty(c_int) c_int;
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -135,7 +135,7 @@ pub fn dispatch(init: std.process.Init, args_in: std.process.Args.Iterator, engi
         try io.out(engine_usage);
         return true;
     }
-    if (builtin.os.tag == .macos) {
+    if (!metal.is_cuda and builtin.os.tag == .macos) {
         if (eql(first, "flint")) {
             try @import("weights").flint_cli.run(init, args, "nano flint");
             return true;
@@ -409,14 +409,14 @@ fn exists(a: Allocator, dir: []const u8, name: []const u8) bool {
 fn resolveModel(ctx: *Context, o: *Options) ![]const u8 {
     if (o.positionals.items.len > 0) {
         const p = o.positionals.items[0];
-        if (exists(ctx.a, p, "config.json") or exists(ctx.a, p, "tokenizer.json")) {
+        if (exists(ctx.a, p, "config.json") or exists(ctx.a, p, "tokenizer.json") or exists(ctx.a, p, "tokenizer-compat/tokenizer.json")) {
             _ = o.positionals.orderedRemove(0);
             return p;
         }
     }
     for ([_][]const u8{ "NANO_MODEL", "LFM3_CHECKPOINT" }) |name| {
         if (ctx.env.get(name)) |v| if (v.len > 0) {
-            if (!exists(ctx.a, v, "config.json") and !exists(ctx.a, v, "tokenizer.json"))
+            if (!exists(ctx.a, v, "config.json") and !exists(ctx.a, v, "tokenizer.json") and !exists(ctx.a, v, "tokenizer-compat/tokenizer.json"))
                 return fail("${s} is \"{s}\", which is not a checkpoint folder (no config.json or tokenizer.json)", .{ name, v });
             return v;
         };
@@ -425,7 +425,9 @@ fn resolveModel(ctx: *Context, o: *Options) ![]const u8 {
 }
 
 fn loadTokenizer(ctx: *Context, dir: []const u8) !tokenizer.Tokenizer {
-    const path = try std.fs.path.join(ctx.a, &.{ dir, "tokenizer.json" });
+    const primary = try std.fs.path.join(ctx.a, &.{ dir, "tokenizer.json" });
+    const compat = try std.fs.path.join(ctx.a, &.{ dir, "tokenizer-compat", "tokenizer.json" });
+    const path = if (exists(ctx.a, dir, "tokenizer.json")) primary else if (exists(ctx.a, dir, "tokenizer-compat/tokenizer.json")) compat else primary;
     const map = metal.Mapping.open(ctx.a, path) catch return fail("cannot read {s}", .{path});
     defer map.deinit();
     var diag: tokenizer.Diagnostic = .{};
@@ -886,9 +888,9 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
         if (loader.readFile(ctx.a, cfg_path)) |cfg| {
             if (exec.modelType(ctx.a, cfg)) |mt| {
                 if (std.mem.eql(u8, mt, "inkling2_loop")) {
-                    preset_bytes = presets.inkling;
+                    preset_bytes = if (metal.is_cuda) presets.inkling_cuda else presets.inkling;
                 } else if (std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) {
-                    preset_bytes = presets.qwen4;
+                    preset_bytes = if (metal.is_cuda) presets.qwen4_cuda else presets.qwen4;
                 } else if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) {
                     preset_bytes = presets.qwen38;
                 }
@@ -943,6 +945,10 @@ fn loadDraft(ctx: *Context, engine: *exec.Engine, o: *const Options) !?*dflash2.
 }
 
 fn loadVision(ctx: *Context, dir: []const u8, loaded: *const loader.Loaded, required: bool) !?vision_mod.VisionEncoder {
+    if (metal.is_cuda) {
+        if (required) return fail("vision inputs are not supported with the CUDA backend", .{});
+        return null;
+    }
     const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
     const cfg_bytes = loader.readFile(ctx.a, cfg_path) catch |err| {
         if (required) return fail("cannot read {s}: {s}", .{ cfg_path, @errorName(err) });
@@ -1201,13 +1207,13 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     while (true) {
         if (in_tty) printErr("> ", .{});
         interrupted.store(false, .seq_cst);
-        const raw_line = reader.next(ctx.a) catch |err| switch (err) {
+        const raw_line = (reader.next(ctx.a) catch |err| switch (err) {
             error.Interrupted => {
                 printErr("\n", .{});
                 continue;
             },
             else => return err,
-        } orelse break;
+        }) orelse break;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (std.mem.trim(u8, line, " \t").len == 0) continue;
         var message = line;

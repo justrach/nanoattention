@@ -6,6 +6,8 @@ const inkling2_loop = @import("inkling2_loop.zig");
 pub const lfm3 = @import("lfm3.zig");
 const lfm2 = @import("lfm2.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
+const qwen4_cuda = @import("qwen4_cuda.zig");
+const metal = @import("weights").metal;
 
 pub const Checkpoint = lfm3.Checkpoint;
 
@@ -43,7 +45,7 @@ pub fn build(gpa: std.mem.Allocator, model_type: []const u8, config_bytes: []con
     if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) {
         if (has_loop_opts) return error.UnsupportedLoopOptions;
         if (options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedQwen4Options;
-        return qwen4_moe.build(gpa, config_bytes, checkpoint);
+        return if (metal.is_cuda) qwen4_cuda.build(gpa, config_bytes, checkpoint) else qwen4_moe.build(gpa, config_bytes, checkpoint);
     }
     if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         if (options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedInklingOptions;

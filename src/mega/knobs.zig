@@ -82,6 +82,14 @@ pub const Knobs = struct {
     dflash_max_block: u32 = 0,
     /// Enable history n-gram suffix copy drafting alongside DFlash2 when beneficial.
     dflash_history_copy: bool = false,
+    /// Target-model GPU on-the-fly BF16 decode quantization (0 = bf16, 1 = q8, 2 = q8 layers + nvfp4 head, 3 = nvfp4 layers + head, small/controller q8).
+    target_quant: u32 = 0,
+    /// Persistent KV cache storage format for attention states: 0 = f32 (default), 1 = bf16, 2 = fp8 E4M3 per-head scaled, 3 = nvfp4 E2M1 block-16 + fp8 scale.
+    kv_dtype: u32 = 0,
+    /// Persistent GDN recurrent state storage format: 0 = f32 (default), 1 = f16 storage with fp32 math.
+    gdn_dtype: u32 = 0,
+    /// Enable native Qwen Sparse Attention (QSA) indexer + sparse split-KV above 2,051 tokens when checkpoint has indexer weights.
+    qsa: bool = true,
     /// Fold an in-place BF16 cast into its producer without changing arithmetic.
     fuse_bf16_cast: bool = false,
     /// Inkling's short convolutions step the ring slot from tap to tap
@@ -324,7 +332,10 @@ pub const Knobs = struct {
         if (self.mm_group == 0 or self.mm_group % 32 != 0 or self.mm_group > 1024) return error.InvalidMmGroup;
         if (self.decode_attention != 0 and self.decode_attention != 2 and self.decode_attention != 3) return error.InvalidDecodeAttention;
         if (self.decode_argmax > 1) return error.InvalidDecodeArgmax;
-        if (self.dflash_quant > 3) return error.InvalidDflashQuant;
+        if (self.dflash_quant > 4) return error.InvalidDflashQuant;
+        if (self.target_quant > 3) return error.InvalidTargetQuant;
+        if (self.kv_dtype > 3) return error.InvalidKvDType;
+        if (self.gdn_dtype > 1) return error.InvalidGdnDType;
         if (self.dflash_max_block != 0 and (self.dflash_max_block < 2 or self.dflash_max_block > 16)) return error.InvalidDraftBlock;
         if (self.lsa_budget < 4 or self.lsa_budget > 16384 or self.lsa_budget % 4 != 0) return error.InvalidLsaBudget;
         if (self.lsa_window > 65536 or self.lsa_window % 4 != 0) return error.InvalidLsaWindow;

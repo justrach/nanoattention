@@ -1507,7 +1507,7 @@ test "tiled relative attention handles window wrap and a partial query tile" {
         const values = try ctx.alloc(capacity * dim);
         defer values.deinit();
         for (seq_end - capacity..seq_end) |t| for (0..dim) |d| {
-            const i = t % capacity * dim + d;
+            const i = (t % capacity) * dim + d;
             keys.floats()[i] = @as(f32, @floatFromInt(@as(i32, @intCast((t * 7 + d * 3) % 13)) - 6)) * 0.0625;
             values.floats()[i] = @as(f32, @floatFromInt(@as(i32, @intCast((t * 5 + d * 2) % 19)) - 9)) * 0.0625;
         };
@@ -1623,13 +1623,13 @@ test "the packed distance bias holds the tiled projection's bfloat16 values" {
     const arena = try ctx.alloc(packed_off + (rows + row0) * heads * extent);
     defer arena.deinit();
     const f = arena.floats();
-    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 7 % 23)) - 11)) * 0.03125;
+    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) * 0.03125;
     @memset(f[out_off..], -7);
     const weights = try ctx.alloc(16 * extent / 2 + 1);
     defer weights.deinit();
     const w16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(weights.floats()));
     for (w16[0 .. 16 * extent], 0..) |*h, i| {
-        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i * 5 % 29)) - 14)) * 0.0078125;
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 29)) - 14)) * 0.0078125;
         h.* = @intCast(@as(u32, @bitCast(v)) >> 16);
     }
     var p: gpu.Params = .{ .rows = rows, .row0 = row0, .x = x_off, .xs = heads * 16, .y = out_off, .ys = heads * extent, .n = heads * extent, .m = extent, .dim = 16, .dtype = 2, .taps = taps, .flags = gpu.flag_round_bf16 };
@@ -1667,12 +1667,12 @@ test "eight distances a thread give the tiled distance bias's bits, plain and pa
     const arena = try ctx.alloc(out_off + 4 * region);
     defer arena.deinit();
     const f = arena.floats();
-    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 7 % 23)) - 11)) * 0.03125;
+    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) * 0.03125;
     const weights = try ctx.alloc(16 * extent / 2);
     defer weights.deinit();
     const w16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(weights.floats()));
     for (w16[0 .. 16 * extent], 0..) |*h, i| {
-        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i * 5 % 29)) - 14)) * 0.0078125;
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 29)) - 14)) * 0.0078125;
         h.* = @intCast(@as(u32, @bitCast(v)) >> 16);
     }
     // A full extent, and causal prefixes that end inside and at the end of a block of eight.
@@ -1709,7 +1709,7 @@ test "striped relative attention matches the reference over 16-bit K and V, a wr
     const arena = try ctx.alloc(sink_off + (row0 + 1) * heads);
     defer arena.deinit();
     const f = arena.floats();
-    for (f[0 .. (row0 + 1) * stride], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 5 % 23)) - 11)) * 0.0625;
+    for (f[0 .. (row0 + 1) * stride], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 23)) - 11)) * 0.0625;
     for (f[bias_off..sink_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.125;
     for (f[sink_off..], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5;
     const out_off = (row0 + 1) * stride;
@@ -1997,11 +1997,11 @@ test "ring-stepped short convolutions give the reference kernels' bits on a wrap
     const capacity = 8;
     const ring = try ctx.alloc(capacity * C);
     defer ring.deinit();
-    for (ring.floats(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 5 % 13)) - 6)) * 0.0625;
+    for (ring.floats(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 13)) - 6)) * 0.0625;
     // Short: one weight per (channel, tap). Dynamic: one static weight per (tap, channel).
     const w = try ctx.alloc(C * taps);
     defer w.deinit();
-    for (w.floats(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 3 % 11)) - 5)) * 0.125;
+    for (w.floats(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 11)) - 5)) * 0.125;
     const T = rows + row0;
     const residual_off = 0;
     const dynamic_off = T * C;
@@ -2009,7 +2009,7 @@ test "ring-stepped short convolutions give the reference kernels' bits on a wrap
     const buf = try ctx.alloc(out_off + 2 * T * C);
     defer buf.deinit();
     const f = buf.floats();
-    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 7 % 17)) - 8)) * 0.03125;
+    for (f[0..out_off], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 17)) - 8)) * 0.03125;
     // Position 0 (taps before the sequence read zeros), then positions whose taps wrap the ring.
     for ([_]u32{ 0, 13 }) |pos| {
         for ([_][2][:0]const u8{ .{ "mk_inkling_short_conv", "mk_inkling_short_conv_ring" }, .{ "mk_inkling_dynamic_conv", "mk_inkling_dynamic_conv_ring" } }, 0..) |pair, kind| {

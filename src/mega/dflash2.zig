@@ -204,7 +204,10 @@ pub const DecodeResult = struct {
 /// (<4K, 4K-16K, 16K-64K, 64K+). Adapted from jundot/omlx
 /// (`omlx/speculative/dflash/depth.py`, Apache-2.0).
 pub const DCutState = struct {
-    pub const default_verify_ratios = [_]f64{
+    pub const default_verify_ratios = if (metal.is_cuda) [_]f64{
+        0.820, 0.850, 0.880, 0.910, 0.940, 0.960, 0.980, 1.000,
+        1.287, 1.332, 1.358, 1.376, 1.404, 1.434, 1.467, 1.498,
+    } else [_]f64{
         0.680, 0.705, 0.760, 0.815, 0.885, 0.936, 0.975, 1.000,
         1.287, 1.332, 1.358, 1.376, 1.404, 1.434, 1.467, 1.498,
     };
@@ -212,7 +215,7 @@ pub const DCutState = struct {
 
     adaptive: bool = true,
     draft_init: bool = false,
-    draft_ms: f64 = 2.4,
+    draft_ms: f64 = if (metal.is_cuda) 1.5 else 2.4,
     bucket_init: [num_ctx_buckets]bool = @splat(false),
     verify_ms: [num_ctx_buckets][16]f64 = @splat(initVerifyMs()),
     gamma_reject: f64 = 1.0,
@@ -221,7 +224,7 @@ pub const DCutState = struct {
 
     fn initVerifyMs() [16]f64 {
         var v: [16]f64 = undefined;
-        const base_8: f64 = 18.875;
+        const base_8: f64 = if (metal.is_cuda) 6.0 else 18.875;
         for (0..16) |i| {
             const ratio = if (i < default_verify_ratios.len) default_verify_ratios[i] else (1.0 + 0.08 * @as(f64, @floatFromInt(i + 1 - default_verify_ratios.len)));
             v[i] = base_8 * ratio;
@@ -599,6 +602,7 @@ pub const QuantMode = enum(u32) {
     q8 = 1,
     q4 = 2,
     q4_q8head = 3,
+    q8_q4head = 4,
 };
 
 pub const QuantSlice = struct {
@@ -958,13 +962,15 @@ pub const Draft = struct {
         const rope_tables = try target.ctx.alloc(cfg.head_dim / 2);
         errdefer rope_tables.deinit();
         {
-            const inv = rope_tables.floats();
+            const inv = if (metal.is_cuda) try gpa.alloc(f32, cfg.head_dim / 2) else rope_tables.floats();
+            defer if (metal.is_cuda) gpa.free(inv);
             const d_f64: f64 = @floatFromInt(cfg.head_dim);
             const theta_f64: f64 = @floatCast(cfg.rope_theta);
             for (0..cfg.head_dim / 2) |j| {
                 const exp: f64 = @as(f64, @floatFromInt(2 * j)) / d_f64;
                 inv[j] = @floatCast(1.0 / std.math.pow(f64, theta_f64, exp));
             }
+            if (metal.is_cuda) try rope_tables.upload(target.ctx, 0, std.mem.sliceAsBytes(inv));
         }
 
         const top_part_vals = try target.ctx.alloc(P * shards * (cfg.selector_top_k + 2));
@@ -1053,9 +1059,11 @@ pub const Draft = struct {
                 raw_quant = 2;
             } else if (std.mem.eql(u8, s, "q4_q8head") or std.mem.eql(u8, s, "3")) {
                 raw_quant = 3;
+            } else if (std.mem.eql(u8, s, "q8_q4head") or std.mem.eql(u8, s, "4")) {
+                raw_quant = 4;
             } else return error.InvalidDflashQuant;
         }
-        if (raw_quant > 3) return error.InvalidDflashQuant;
+        if (raw_quant > 4) return error.InvalidDflashQuant;
         var quant_mode: QuantMode = @enumFromInt(raw_quant);
 
         var q_buf: ?metal.Buffer = null;
@@ -1083,7 +1091,7 @@ pub const Draft = struct {
                 break :blk true;
             };
             if (can_quant) {
-                const layers_q8 = quant_mode == .q8;
+                const layers_q8 = quant_mode == .q8 or quant_mode == .q8_q4head;
                 const head_q8 = quant_mode == .q8 or quant_mode == .q4_q8head;
                 var q_cur: u64 = 0;
                 var s_cur: u64 = 0;
@@ -1297,6 +1305,7 @@ pub const Draft = struct {
         const kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
         const ring_words: usize = (@as(usize, self.ring_cap) * kv_dim + 1) / 2;
         const ring_bytes: usize = ring_words * 4;
+        if (metal.is_cuda) return error.UnsupportedBackend;
         const total_len: usize = 32 + self.layers.len * 2 * ring_bytes;
         const out = try a.alloc(u8, total_len);
         @memcpy(out[0..8], "NANODF01");
@@ -1317,6 +1326,7 @@ pub const Draft = struct {
     }
 
     pub fn saveCartridge(self: *const Draft, a: std.mem.Allocator, path: []const u8) !void {
+        if (metal.is_cuda) return error.UnsupportedBackend;
         const kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
         const ring_words: usize = (@as(usize, self.ring_cap) * kv_dim + 1) / 2;
         const tmp = try std.fmt.allocPrintSentinel(a, "{s}.tmp", .{path}, 0);
@@ -1351,6 +1361,7 @@ pub const Draft = struct {
     }
 
     pub fn loadCartridgeFromBytes(self: *Draft, raw: []const u8, expected_pos: u32) !void {
+        if (metal.is_cuda) return error.UnsupportedBackend;
         const kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
         const ring_words: usize = (@as(usize, self.ring_cap) * kv_dim + 1) / 2;
         const ring_bytes: usize = ring_words * 4;
@@ -1426,7 +1437,7 @@ pub const Draft = struct {
             .flags = (if (round_in) gpu.flag_round_bf16 else 0) | (if (round_out) gpu.flag_round_out else 0),
         };
         if (w.quant) |q| {
-            if (rows <= 16 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+            if (!metal.is_cuda and rows <= 16 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                 p.s = q.scale_offset;
                 p.b = q.bias_offset;
                 p.sdtype = q.scale_dtype;
@@ -1472,6 +1483,11 @@ pub const Draft = struct {
                 return;
             }
             return error.UnsupportedQuantizedDraftLinear;
+        }
+        if (metal.is_cuda) {
+            const threads = ((@as(usize, m) + 15) / 16) * 128;
+            try gpu.dispatch(first_ctx, "df_bf16_linear", &.{ src_buf, w.buffer, dst_buf }, &p, threads, 128);
+            return;
         }
         if (rows <= 16) {
             const w_rows: u32 = @intCast(w.tensor.shape[0]);
@@ -1544,6 +1560,7 @@ pub const Draft = struct {
     }
 
     fn useDfBodyDspark() bool {
+        if (metal.is_cuda) return false;
         if (std.c.getenv("NANO_DF_BODY_DSPARK")) |v| return v[0] != '0';
         return true;
     }
@@ -1681,7 +1698,7 @@ pub const Draft = struct {
                         try gpu.dispatch(ctx, if (lq.k_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                     }
                 } else {
-                    const can_multi_kv = chunk <= 16 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
+                    const can_multi_kv = !metal.is_cuda and chunk <= 16 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
                         lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
                         H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
                         lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
@@ -1779,10 +1796,16 @@ pub const Draft = struct {
         return true;
     }
 
-    pub fn readDraftOutput(self: *const Draft, verify_size: u32, out_block: []u32, out_confs: ?[]f32) !void {
+    pub fn readDraftOutput(self: *const Draft, ctx: metal.Context, verify_size: u32, out_block: []u32, out_confs: ?[]f32) !void {
         if (verify_size < 2 or out_block.len < verify_size) return error.InvalidDraftBlock;
         const P = verify_size - 1;
-        const out_u32 = self.out_tokens.structs(u32);
+        var host_out: [64]u32 = undefined;
+        const need = verify_size + (if (out_confs != null) P else 0);
+        if (metal.is_cuda) {
+            if (need > host_out.len) return error.InvalidDraftBlock;
+            try self.out_tokens.download(ctx, 0, std.mem.sliceAsBytes(host_out[0..need]));
+        }
+        const out_u32: []const u32 = if (metal.is_cuda) host_out[0..need] else self.out_tokens.structs(u32);
         for (0..verify_size) |i| {
             const tok = out_u32[i];
             if (tok >= self.valid_vocab) return error.InvalidDraftToken;
@@ -1798,12 +1821,20 @@ pub const Draft = struct {
     /// and optionally writes post-selector top-1 confidence for each proposed token to `out_confs[0..verify_size-1]`.
     pub fn propose(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, out_block: []u32, out_confs: ?[]f32) !void {
         if (verify_size < 2 or verify_size > self.max_block or out_block.len < verify_size) return error.InvalidDraftBlock;
-        const tok_words = self.arena.structs(u32);
-        tok_words[self.off_tokens] = anchor;
-        for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
+        if (metal.is_cuda) {
+            var tmp_toks: [32]u32 = undefined;
+            if (verify_size > tmp_toks.len) return error.InvalidDraftBlock;
+            tmp_toks[0] = anchor;
+            for (1..verify_size) |i| tmp_toks[i] = self.cfg.mask_token_id;
+            try ctx.uploadTokens(self.arena, self.off_tokens, 1, tmp_toks[0..verify_size]);
+        } else {
+            const tok_words = self.arena.structs(u32);
+            tok_words[self.off_tokens] = anchor;
+            for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
+        }
         try self.proposeCore(ctx, anchor, verify_size, fresh_cmd, false, self.ctx_pos, out_confs != null, 0, 0);
         try gpu.finishWait(ctx, self.d2_spin, null);
-        try self.readDraftOutput(verify_size, out_block, out_confs);
+        try self.readDraftOutput(ctx, verify_size, out_block, out_confs);
     }
 
     pub fn proposeCore(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, use_pipe_state: bool, min_ctx_pos: u32, want_confs: bool, done_slot: u32, done_val: u32) !void {
@@ -1896,7 +1927,7 @@ pub const Draft = struct {
                     try gpu.dispatch(ctx, if (lq.q_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                 }
             } else {
-                const can_multi_qkv = B <= 16 and
+                const can_multi_qkv = !metal.is_cuda and B <= 16 and
                     lw.q_proj.buffer.handle == lw.k_proj.buffer.handle and
                     lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
                     lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
@@ -2006,7 +2037,8 @@ pub const Draft = struct {
             else
                 0;
             const span = (ctx_pos_eff - min_ctx_start) + B;
-            if ((can_gqa4 or can_gqa8) and B <= 16 and span >= 64) {
+            const span_min: u32 = if (metal.is_cuda and can_gqa8) 16 else 64;
+            if ((can_gqa4 or can_gqa8) and B <= 16 and (span >= span_min or (metal.is_cuda and can_gqa8 and use_pipe_state))) {
                 const num_tiles = (span + 15) / 16;
                 const max_stripes: u32 = if (Hkv <= 2) 32 else 16;
                 const stripes: u32 = if (use_pipe_state)
@@ -2016,7 +2048,7 @@ pub const Draft = struct {
                 att_p.taps = stripes;
                 att_p.pad_r = B;
                 const mma_tg: usize = if (can_gqa8) 256 else 128;
-                const use_half_attn = if (std.c.getenv("NANO_DF_ATTN_HALF")) |v| v[0] != '0' else true;
+                const use_half_attn = if (metal.is_cuda) false else if (std.c.getenv("NANO_DF_ATTN_HALF")) |v| v[0] != '0' else true;
                 const kname = if (can_gqa8)
                     (if (use_half_attn)
                         (if (use_pipe_state) "df_attention_gqa8_half_mma_keys_dyn" else "df_attention_gqa8_half_mma_keys")
@@ -2041,7 +2073,7 @@ pub const Draft = struct {
                 att_p.row0 = 0;
                 att_p.rows = B;
                 try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ self.arena, self.att_partials }, &att_p, @as(usize, B) * Hq * 32, 128);
-            } else if (can_gqa8) {
+            } else if (!metal.is_cuda and can_gqa8) {
                 if (use_pipe_state) {
                     try gpu.dispatch(ctx, "df_attention_gqa8_dyn", &.{ self.arena, k_ring, v_ring, self.pipe_state }, &att_p, @as(usize, B) * Hkv * 128, 128);
                 } else {
@@ -2054,7 +2086,11 @@ pub const Draft = struct {
                     try gpu.dispatch(ctx, "df_attention_gqa4", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hkv * 256, 256);
                 }
             } else {
-                try gpu.dispatch(ctx, "df_attention", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hq * 256, 256);
+                if (use_pipe_state) {
+                    try gpu.dispatch(ctx, "df_attention_dyn", &.{ self.arena, k_ring, v_ring, self.pipe_state }, &att_p, @as(usize, B) * Hq * 256, 256);
+                } else {
+                    try gpu.dispatch(ctx, "df_attention", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hq * 256, 256);
+                }
             }
 
             if (has_q and q_dim % 128 == 0 and H % 16 == 0 and self.off_att % 4 == 0 and self.off_proj % 4 == 0) {
@@ -2256,7 +2292,7 @@ pub const Draft = struct {
             .pad_k = done_slot,
             .pad_r = done_val,
         };
-        const fast_sel = self.cfg.selector_rank == 256 and self.cfg.selector_top_k <= 16 and
+        const fast_sel = !metal.is_cuda and self.cfg.selector_rank == 256 and self.cfg.selector_top_k <= 16 and
             self.sel_pred_cb.tensor.dtype == .bf16 and self.sel_succ_cb.tensor.dtype == .bf16 and
             self.sel_pred_cb.tensor.offset % 16 == 0 and self.sel_succ_cb.tensor.offset % 16 == 0 and
             self.off_hsel % 4 == 0 and self.off_sel_scratch % 4 == 0;
@@ -2386,6 +2422,29 @@ pub const Draft = struct {
         }
     }
 
+    fn encodePipeStep(self: *Draft, target: *exec.Engine, verify_size: u32, max_block: u32, old_ctx_pos: u32, done_slot: u32, done_val: u32) !void {
+        const nv = target.nextTokenView();
+        var mctx = target.ctx;
+        mctx.nano_dispatch_flags = gpu.d2_concurrent;
+        var ap_p: gpu.Params = .{
+            .rows = verify_size,
+            .n = max_block,
+            .m = self.valid_vocab,
+            .pos = old_ctx_pos,
+            .x = nv.off,
+            .xs = nv.stride,
+            .y = self.off_tokens,
+            .pad_k = self.cfg.mask_token_id,
+        };
+        try gpu.dispatch(mctx, "df_accept_and_prepare", &.{ target.arena, self.out_tokens, self.arena, self.pipe_state }, &ap_p, 32, 32);
+        mctx.nano_dispatch_flags = null;
+
+        self.ctx_pos = old_ctx_pos;
+        try self.commitContext(target.ctx, verify_size, false);
+        self.ctx_pos = old_ctx_pos;
+        try self.proposeCore(target.ctx, 0, max_block, false, true, old_ctx_pos + 1, self.dcut_enabled, done_slot, done_val);
+    }
+
     pub fn decodeGreedy(
         self: *Draft,
         target: *exec.Engine,
@@ -2415,8 +2474,7 @@ pub const Draft = struct {
         }
 
         const done_slot: u32 = 2 * self.max_block;
-        const out_u32 = self.out_tokens.structs(u32);
-        out_u32[done_slot] = 0;
+        if (!metal.is_cuda) self.out_tokens.structs(u32)[done_slot] = 0;
         var pipe_gen: u32 = 1;
         var prev_pipe: PipePending = .{};
         errdefer if (gpu.pending(target.ctx) != 0) gpu.drain(target.ctx, 0) catch {};
@@ -2636,31 +2694,58 @@ pub const Draft = struct {
                 dispatches += target.last.dispatches;
                 const split_count = gpu.pending(target.ctx);
 
-                const nv = target.nextTokenView();
-                var mctx = target.ctx;
-                mctx.nano_dispatch_flags = gpu.d2_concurrent;
-                var ap_p: gpu.Params = .{
-                    .rows = verify_size,
-                    .n = max_block,
-                    .m = self.valid_vocab,
-                    .pos = old_ctx_pos,
-                    .x = nv.off,
-                    .xs = nv.stride,
-                    .y = self.off_tokens,
-                    .pad_k = self.cfg.mask_token_id,
-                };
-                try gpu.dispatch(mctx, "df_accept_and_prepare", &.{ target.arena, self.out_tokens, self.arena, self.pipe_state }, &ap_p, 32, 32);
-                mctx.nano_dispatch_flags = null;
-
-                try self.commitContext(target.ctx, verify_size, false);
-                self.ctx_pos = old_ctx_pos;
                 const use_sentinel = self.d2_spin and gpu.canSpinAsync(target.ctx);
                 const expected_gen: u32 = if (use_sentinel) pipe_gen else 0;
                 if (use_sentinel) {
                     pipe_gen +%= 1;
                     if (pipe_gen == 0) pipe_gen = 1;
                 }
-                try self.proposeCore(target.ctx, 0, max_block, false, true, old_ctx_pos + 1, self.dcut_enabled, if (use_sentinel) done_slot else 0, expected_gen);
+                const done_arg = if (use_sentinel) done_slot else 0;
+                const Hq = self.cfg.num_attention_heads;
+                const Hkv = self.cfg.num_key_value_heads;
+                const D = self.cfg.head_dim;
+                const q_dim = Hq * D;
+                const kv_dim = Hkv * D;
+                const can_gqa4_pipe = (Hq == inkling_plan.dflash_gqa4_ratio * Hkv or Hq == 8 * Hkv) and (D == inkling_plan.dflash_head_dim) and
+                    (kv_dim % 4 == 0) and (q_dim % 4 == 0) and
+                    (self.off_q % 4 == 0) and (self.off_k % 4 == 0) and (self.off_v % 4 == 0) and (self.off_att % 4 == 0);
+                const ctx_pos_eff = old_ctx_pos + 1;
+                const min_ctx_start_pipe: u32 = if (self.cfg.sliding_window != 0 and ctx_pos_eff + 1 > self.cfg.sliding_window)
+                    ctx_pos_eff + 1 - self.cfg.sliding_window
+                else
+                    0;
+                const span_pipe = (ctx_pos_eff - min_ctx_start_pipe) + max_block;
+                const draft_use_mma = can_gqa4_pipe and max_block <= 16 and (Hq == 8 * Hkv or span_pipe >= 64);
+                const can_draft_graph = metal.is_cuda and target.cuda_graph_enabled and verify_size <= self.commit_chunk and max_block <= 8;
+
+                if (can_draft_graph) {
+                    var h: u64 = 14695981039346656037;
+                    const mix = struct {
+                        fn add(st: *u64, v: u64) void {
+                            st.* = (st.* ^ v) *% 1099511628211;
+                        }
+                    }.add;
+                    mix(&h, 2);
+                    mix(&h, @intFromPtr(self.arena.handle));
+                    mix(&h, @intFromPtr(target.arena.handle));
+                    mix(&h, verify_size);
+                    mix(&h, max_block);
+                    mix(&h, @intFromBool(draft_use_mma));
+                    mix(&h, @intFromBool(self.dcut_enabled));
+                    try target.ctx.graphSetPos(old_ctx_pos);
+                    switch (try target.ctx.graphTryLaunch(h, 3)) {
+                        .launched => {},
+                        .capture => {
+                            try target.ctx.graphBeginCapture(h);
+                            errdefer target.ctx.graphAbortCapture();
+                            try self.encodePipeStep(target, verify_size, max_block, old_ctx_pos, done_arg, expected_gen);
+                            try target.ctx.graphEndAndLaunch();
+                        },
+                        .eager => try self.encodePipeStep(target, verify_size, max_block, old_ctx_pos, done_arg, expected_gen),
+                    }
+                } else {
+                    try self.encodePipeStep(target, verify_size, max_block, old_ctx_pos, done_arg, expected_gen);
+                }
 
                 var deferred_retire = false;
                 var n_cbs: usize = 0;
@@ -2668,17 +2753,18 @@ pub const Draft = struct {
                 var v_gpu: f64 = 0;
                 var d_gpu: f64 = 0;
                 if (use_sentinel) {
-                    try gpu.commitAndSpin(target.ctx, &out_u32[done_slot], expected_gen, &n_cbs, &wake_s);
+                    try gpu.commitAndSpin(target.ctx, &self.out_tokens.structs(u32)[done_slot], expected_gen, &n_cbs, &wake_s);
                     deferred_retire = true;
                 } else {
                     try gpu.finishWaitSplit(target.ctx, self.d2_spin, split_count, &v_gpu, &d_gpu);
                 }
                 const pipe_dt = (try io.now()) - t_pipe0;
 
+                var next_ids: [16]u32 = undefined;
+                try target.nextBatch(verify_size, next_ids[0..verify_size]);
                 var acc: u32 = 0;
                 while (acc + 1 < verify_size) : (acc += 1) {
-                    const expected = try target.next(acc);
-                    if (block[1 + acc] != expected) break;
+                    if (block[1 + acc] != next_ids[acc]) break;
                 }
                 if (deferred_retire) {
                     prev_pipe.cbs = n_cbs;
@@ -2742,7 +2828,7 @@ pub const Draft = struct {
                 }
                 self.observeVocabTokens(out_tokens[emit_start .. emit_start + kept]);
                 last_row = kept - 1;
-                const bonus = try target.next(last_row);
+                const bonus = next_ids[last_row];
                 next_token = bonus;
 
                 if (kept < verify_size) {
@@ -2752,7 +2838,11 @@ pub const Draft = struct {
                         try target.rewind(pos_before + kept);
                     }
                 }
-                const ps = self.pipe_state.structs(u32);
+                var host_ps: [4]u32 = undefined;
+                if (metal.is_cuda) {
+                    try self.pipe_state.download(target.ctx, 0, std.mem.sliceAsBytes(&host_ps));
+                }
+                const ps: []const u32 = if (metal.is_cuda) &host_ps else self.pipe_state.structs(u32);
                 if (ps[2] != acc) return error.PipelineStateMismatch;
                 if (!eos) {
                     if (ps[3] != kept or ps[0] != old_ctx_pos + kept or ps[1] != bonus) return error.PipelineStateMismatch;
@@ -2763,7 +2853,7 @@ pub const Draft = struct {
                 if (eos or count >= limit) break;
                 if (!spec_disabled) {
                     const conf_next: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. max_block - 1] else null;
-                    try self.readDraftOutput(max_block, block[0..max_block], conf_next);
+                    try self.readDraftOutput(target.ctx, max_block, block[0..max_block], conf_next);
                     prefetched = true;
                     prefetched_size = max_block;
                 }
@@ -2797,6 +2887,7 @@ pub const Draft = struct {
 
                 var acc: u32 = 0;
                 var rejected_bonus: ?u32 = null;
+                var greedy_next_ids: [16]u32 = undefined;
                 if (opts.sampler) |smp| {
                     const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
                     smp.observeGenerated(&.{anchor});
@@ -2814,8 +2905,9 @@ pub const Draft = struct {
                         }
                     }
                 } else {
+                    try target.nextBatch(verify_size, greedy_next_ids[0..verify_size]);
                     while (acc + 1 < verify_size) : (acc += 1) {
-                        const expected = try target.next(acc);
+                        const expected = greedy_next_ids[acc];
                         if (block_buf[1 + acc] != expected) break;
                         const exp_stop = (opts.stop_on_eos and isEos(target, expected)) or (opts.stop_token != null and expected == opts.stop_token.?);
                         if (exp_stop) {
@@ -2875,7 +2967,7 @@ pub const Draft = struct {
                     if (rejected_bonus) |rb| break :blk rb;
                     const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
                     break :blk try smp.sample(s_gpa, try target.logits(last_row));
-                } else try target.next(last_row);
+                } else greedy_next_ids[last_row];
                 next_token = bonus;
 
                 if (kept < verify_size) try target.rewind(pos_before + kept);

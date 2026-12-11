@@ -60,7 +60,7 @@ pub const Weight = struct {
             .f32 => @bitCast(std.mem.readInt(u32, p[i * 4 ..][0..4], .little)),
             .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[i * 2 ..][0..2], .little)))),
             .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, p[i * 2 ..][0..2], .little)) << 16),
-            .u8, .u32, .f8_e4m3 => unreachable,
+            .u8, .u32, .f8_e4m3, .i64 => unreachable,
         };
     }
     pub fn expert(self: Weight, index: usize) Weight {
@@ -85,11 +85,18 @@ fn floating(w: Weight) bool {
     return w.tensor.dtype == .f32 or w.tensor.dtype == .f16 or w.tensor.dtype == .bf16;
 }
 
+pub const HostWeight = struct {
+    weight: Weight,
+    host: []const u8,
+};
+
 const Shard = struct {
     mapping: metal.Mapping,
     buffer: metal.Buffer,
     header: st.Header,
-    fn deinit(self: *Shard) void {
+    gpu_offsets: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    fn deinit(self: *Shard, allocator: std.mem.Allocator) void {
+        self.gpu_offsets.deinit(allocator);
         self.header.deinit();
         self.buffer.deinit();
         self.mapping.deinit();
@@ -149,16 +156,63 @@ pub const Store = struct {
         errdefer mapping.deinit();
         var header = try st.Header.parse(self.allocator, mapping.bytes);
         errdefer header.deinit();
-        const buffer = try ctx.wrap(mapping);
+        var gpu_offsets: std.AutoHashMapUnmanaged(usize, usize) = .empty;
+        errdefer gpu_offsets.deinit(self.allocator);
+        const buffer = if (metal.is_cuda) blk: {
+            const Span = struct {
+                src_off: u64,
+                len: u64,
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    return a.src_off < b.src_off;
+                }
+            };
+            var spans: std.ArrayList(Span) = .empty;
+            defer spans.deinit(self.allocator);
+            var it = header.tensors.valueIterator();
+            while (it.next()) |tp| {
+                if (tp.len != 0) {
+                    try spans.append(self.allocator, .{
+                        .src_off = @intCast(tp.offset),
+                        .len = @intCast(tp.len),
+                    });
+                }
+            }
+            if (spans.items.len > 0) {
+                std.mem.sort(Span, spans.items, {}, Span.lessThan);
+                const src_offs = try self.allocator.alloc(u64, spans.items.len);
+                defer self.allocator.free(src_offs);
+                const dst_offs = try self.allocator.alloc(u64, spans.items.len);
+                defer self.allocator.free(dst_offs);
+                const lens = try self.allocator.alloc(u64, spans.items.len);
+                defer self.allocator.free(lens);
+                var cursor: usize = 0;
+                for (spans.items, 0..) |sp, i| {
+                    const dst_off = (cursor + 255) & ~@as(usize, 255);
+                    try gpu_offsets.put(self.allocator, @intCast(sp.src_off), dst_off);
+                    src_offs[i] = sp.src_off;
+                    dst_offs[i] = @intCast(dst_off);
+                    lens[i] = sp.len;
+                    cursor = dst_off + @as(usize, @intCast(sp.len));
+                }
+                const total_gpu_bytes = (cursor + 255) & ~@as(usize, 255);
+                break :blk try ctx.wrapAligned(mapping, src_offs, dst_offs, lens, total_gpu_bytes);
+            }
+            break :blk try ctx.wrap(mapping);
+        } else try ctx.wrap(mapping);
         errdefer buffer.deinit();
-        try self.shards.append(self.allocator, .{ .mapping = mapping, .header = header, .buffer = buffer });
+        try self.shards.append(self.allocator, .{
+            .mapping = mapping,
+            .header = header,
+            .buffer = buffer,
+            .gpu_offsets = gpu_offsets,
+        });
         self.bytes += mapping.bytes.len;
     }
     pub fn resident(self: *const Store, ctx: metal.Context) !void {
         for (self.shards.items) |shard| try ctx.resident(shard.buffer);
     }
     pub fn deinit(self: *Store) void {
-        for (self.shards.items) |*shard| shard.deinit();
+        for (self.shards.items) |*shard| shard.deinit(self.allocator);
         self.shards.deinit(self.allocator);
     }
     pub fn find(self: *const Store, name: []const u8) !?Weight {
@@ -166,7 +220,24 @@ pub const Store = struct {
         for (self.shards.items) |*shard| {
             if (shard.header.get(name)) |tensor| {
                 if (result != null) return error.DuplicateWeight;
-                result = .{ .buffer = shard.buffer, .tensor = tensor };
+                var t = tensor;
+                if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
+                result = .{ .buffer = shard.buffer, .tensor = t };
+            }
+        }
+        return result;
+    }
+    pub fn findWithHost(self: *const Store, name: []const u8) !?HostWeight {
+        var result: ?HostWeight = null;
+        for (self.shards.items) |*shard| {
+            if (shard.header.get(name)) |tensor| {
+                if (result != null) return error.DuplicateWeight;
+                var t = tensor;
+                if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
+                result = .{
+                    .weight = .{ .buffer = shard.buffer, .tensor = t },
+                    .host = shard.mapping.bytes[tensor.offset..][0..tensor.len],
+                };
             }
         }
         return result;
@@ -186,7 +257,7 @@ pub const Store = struct {
             std.debug.print("Missing checkpoint tensor: {s}\n", .{name});
             return error.MissingWeight;
         };
-        if (w.tensor.dtype == .f8_e4m3) return error.PackedFormatRequiresSpecializedBinding;
+        if (w.tensor.dtype == .f8_e4m3 or w.tensor.dtype == .i64) return error.PackedFormatRequiresSpecializedBinding;
         if (floating(w)) {
             if (!std.mem.eql(usize, shape, w.tensor.shape)) return error.WeightShapeMismatch;
             return w;

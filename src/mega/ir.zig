@@ -62,7 +62,7 @@ pub const State = struct {
     }
 };
 
-pub const RawWeightDType = enum(u8) { u8, u32, f8_e4m3, f32 };
+pub const RawWeightDType = enum(u8) { u8, u32, f8_e4m3, f32, i64 };
 
 pub const PackedProjection = struct {
     payload: WeightId,
@@ -97,19 +97,32 @@ pub const RowTransform = union(enum) {
     log_position_scale: struct { floor: u32, alpha: f32 },
 };
 
+pub const Qsa = struct {
+    iq: View,
+    ik: View,
+    k_norm: WeightId,
+    freqs: TableId,
+    n_heads: u32,
+    dim: u32,
+    rot: u32,
+    compress: u32,
+    budget: u32,
+    eps: f32,
+};
+
 pub const Op = union(enum) {
     /// out[r] = table[tokens[r]] (dense or affine-quantized table).
     embed: struct { table: WeightId, tokens: View, out: View, round: Round = .none },
     /// RMSNorm over consecutive groups of `group` words: whole vector, per head, or per group.
-    rmsnorm: struct { x: View, weight: ?WeightId, out: View, group: u32, eps: f32, round_normalized: Round = .none, per_group_weight: bool = false },
+    rmsnorm: struct { x: View, weight: ?WeightId, out: View, group: u32, eps: f32, round_normalized: Round = .none, per_group_weight: bool = false, add_one: bool = false, per_channel: bool = false },
     /// out[r] = W x[r]; W is [out.width, x.width], dense or affine-quantized.
     linear: struct { w: WeightId, x: View, out: View, input_bf16: bool = false },
     /// out = act_a(a) (+|*|-) act_b(b[i / b_every]).
     binary: struct { kind: BinaryKind, a: View, b: View, out: View, a_act: Act = .identity, b_act: Act = .identity, b_every: u32 = 1 },
     /// Concatenate two row views into one row.
     concat: struct { a: View, b: View, out: View },
-    /// Apply a pointwise activation to a row view.
-    activate: struct { kind: Act, x: View, out: View },
+    /// Apply a pointwise activation to a row view (optionally pre-scaled).
+    activate: struct { kind: Act, x: View, out: View, scale: f32 = 1.0 },
     /// Copy, optionally narrow to a prefix, or apply a pointwise transform.
     row_transform: struct { x: View, out: View, transform: RowTransform = .copy, round: Round = .none },
     /// Apply the same dense [input, output] matrix to each contiguous group.
@@ -125,7 +138,7 @@ pub const Op = union(enum) {
     store: struct { src: View, dst: StateId },
     /// Depthwise causal conv over a ring of past inputs; weight is [channels, taps].
     /// Positions before 0 read zeros. The ring must already hold this batch's rows.
-    conv: struct { src: StateId, weight: WeightId, out: View, taps: u32 },
+    conv: struct { src: StateId, weight: WeightId, out: View, taps: u32, dilation: u32 = 1 },
     /// Inkling short convolution: (depthwise causal conv + residual) / sqrt(taps + 1).
     inkling_short_conv: struct { src: StateId, weight: WeightId, residual: View, out: View, taps: u32, round: Round = .none },
     /// Inkling dynamic short convolution: per-head projected taps + per-channel static taps.
@@ -137,7 +150,7 @@ pub const Op = union(enum) {
     rope: struct { x: View, heads: u32, dim: u32, rot: u32, freqs: TableId, fast_trig: bool = false },
     /// Grouped-query causal attention reading cached K/V of positions
     /// [max(0, p - window + 1), p] (window 0 = unbounded) for row position p.
-    attention: struct { q: View, keys: StateId, values: StateId, out: View, heads: u32, kv_heads: u32, dim: u32, window: u32, scale: f32 },
+    attention: struct { q: View, keys: StateId, values: StateId, out: View, heads: u32, kv_heads: u32, dim: u32, window: u32, scale: f32, qsa: ?Qsa = null },
     /// Relative-position attention with one denominator-only sink logit per head.
     relative_attention: struct { q: View, bias: View, sink: View, keys: StateId, values: StateId, out: View, heads: u32, kv_heads: u32, dim: u32, relative_extent: u32, window: u32, scale: f32 },
     /// Route top_k experts by corrected sigmoid score, normalize uncorrected scores.
@@ -245,6 +258,20 @@ pub const Op = union(enum) {
         eps: f32,
         scale: f32,
     },
+    /// Broadcast a [hidden] vector across `hc` contiguous hyper-connection streams [hc * hidden].
+    hc_broadcast: struct { x: View, out: View, hc: u32 },
+    /// Collapse `hc` hyper-connection streams: out[d] = (1/hc) * sum_c xn[c*h+d] * sigmoid(g[c*h+d]).
+    hc_mix: struct { xn: View, g: View, out: View, hc: u32 },
+    /// Residual branch update: r[c*h+d] += bo[d] * (2 * sigmoid(inj[c] / hc)).
+    hc_write: struct { r: View, bo: View, inj: View, hc: u32 },
+    /// CUDA Qwen4 per-layer n-gram embedding gather across sharded FP8 E4M3 tables.
+    ple_gather_cuda: struct { tok_ring: StateId, out: View, prefix: []const u8, ngram_size: u32, heads_per_ngram: u32, head_dim: u32, shard_parts: u32, eos_token_id: u32 },
+    /// CUDA Qwen4 PLE scalar cross-group gate & broadcast onto `hc` streams.
+    ple_gate_broadcast: struct { nk: View, nq: View, val: View, out: View, hc: u32 },
+    /// Softmax over `experts` logits followed by top_k selection and sum-normalized weights.
+    route_softmax_topk: struct { logits: View, out: View, experts: u32, top_k: u32, eps: f32 },
+    /// CUDA Qwen4 ModelOpt NVFP4 routed MoE (`gate_proj`, `up_proj`, `down_proj`).
+    expert_moe_modelopt: struct { x: View, routes: View, out: View, layer_prefix: []const u8, experts: u32, top_k: u32, hidden: u32, intermediate: u32 },
 
     pub fn name(self: Op) []const u8 {
         return @tagName(std.meta.activeTag(self));
@@ -350,7 +377,7 @@ pub const Program = struct {
                 if (n.x.width != n.out.width or n.group == 0 or n.x.width % n.group != 0) return error.ShapeMismatch;
                 if (n.weight) |id| {
                     const w = try self.weight(id);
-                    const expect_w = if (n.per_group_weight) n.x.width else n.group;
+                    const expect_w = if (n.per_group_weight or n.per_channel) n.x.width else n.group;
                     if (w.shape.len != 1 or w.shape[0] != expect_w) return error.ShapeMismatch;
                 }
                 if (!(n.eps > 0)) return error.InvalidEpsilon;
@@ -422,7 +449,10 @@ pub const Program = struct {
                 if (d.out.state == d.bank.state or d.out.state == d.partial.state) return error.DepthAttentionAliasing;
             },
             .store => |s| {
-                try self.checkView(s.src, .scratch);
+                if (s.src.state >= self.states.len) return error.InvalidState;
+                const src_s = self.states[s.src.state];
+                if (src_s.kind != .scratch and src_s.kind != .tokens) return error.InvalidViewKind;
+                if (s.src.width == 0 or @as(u64, s.src.col) + s.src.width > src_s.width) return error.ViewOutOfBounds;
                 const d = try self.checkCache(s.dst);
                 if (d.width != s.src.width) return error.ShapeMismatch;
             },
@@ -430,9 +460,13 @@ pub const Program = struct {
                 const s = try self.checkCache(c.src);
                 try self.checkView(c.out, .scratch);
                 const w = try self.weight(c.weight);
-                if (c.taps == 0 or s.width != c.out.width or w.shape.len < 2 or w.shape[0] != s.width or w.shape[1] != c.taps) return error.ShapeMismatch;
-                if (w.shape.len == 3 and w.shape[2] != 1) return error.ShapeMismatch;
-                if (s.kind == .ring and s.horizon < c.taps - 1) return error.RingTooShort;
+                if (c.taps == 0 or c.dilation == 0 or s.width != c.out.width or (w.shape.len != 2 and w.shape.len != 3) or w.shape[0] != s.width) return error.ShapeMismatch;
+                if (w.shape.len == 2) {
+                    if (w.shape[1] != c.taps) return error.ShapeMismatch;
+                } else if (!((w.shape[1] == c.taps and w.shape[2] == 1) or (w.shape[1] == 1 and w.shape[2] == c.taps))) {
+                    return error.ShapeMismatch;
+                }
+                if (s.kind == .ring and s.horizon < (c.taps - 1) * c.dilation) return error.RingTooShort;
             },
             .inkling_short_conv => |c| {
                 const s = try self.checkCache(c.src);
@@ -484,6 +518,16 @@ pub const Program = struct {
                 if (a.q.width != a.heads * a.dim or a.out.width != a.q.width or k.width != a.kv_heads * a.dim or v.width != k.width or k.kind != v.kind) return error.ShapeMismatch;
                 if (k.kind == .ring and (a.window == 0 or k.horizon + 1 < a.window or v.horizon != k.horizon)) return error.RingTooShort;
                 if (a.q.state == a.out.state) return error.AttentionAliasing;
+                if (a.qsa) |q| {
+                    try self.checkView(q.iq, .scratch);
+                    try self.checkView(q.ik, .scratch);
+                    if (q.n_heads == 0 or q.dim == 0 or q.iq.width != q.n_heads * q.dim or q.ik.width != q.dim) return error.ShapeMismatch;
+                    const kn = try self.weight(q.k_norm);
+                    if (kn.shape.len != 1 or kn.shape[0] != q.dim) return error.ShapeMismatch;
+                    if (q.freqs >= self.tables.len) return error.InvalidTable;
+                    if (q.rot == 0 or q.rot % 2 != 0 or q.rot > q.dim or self.tables[q.freqs].len != q.rot / 2) return error.ShapeMismatch;
+                    if (q.compress != 4 or q.budget == 0 or q.budget % q.compress != 0 or !(q.eps > 0)) return error.ShapeMismatch;
+                }
             },
             .relative_attention => |a| {
                 try self.checkView(a.q, .scratch);
@@ -684,6 +728,54 @@ pub const Program = struct {
                 const ikn = try self.weight(a.idx_k_norm);
                 if (qn.shape.len != 1 or qn.shape[0] != a.dim or kn.shape.len != 1 or kn.shape[0] != a.dim) return error.ShapeMismatch;
                 if (iqn.shape.len != 1 or iqn.shape[0] != a.idx_dim or ikn.shape.len != 1 or ikn.shape[0] != a.idx_dim) return error.ShapeMismatch;
+            },
+            .hc_broadcast => |h| {
+                try self.checkView(h.x, .scratch);
+                try self.checkView(h.out, .scratch);
+                if (h.hc == 0 or h.out.width != @as(u64, h.hc) * h.x.width) return error.ShapeMismatch;
+                if (h.x.state == h.out.state) return error.ActivationAliasing;
+            },
+            .hc_mix => |h| {
+                try self.checkView(h.xn, .scratch);
+                try self.checkView(h.g, .scratch);
+                try self.checkView(h.out, .scratch);
+                if (h.hc == 0 or h.xn.width != h.g.width or h.xn.width != @as(u64, h.hc) * h.out.width) return error.ShapeMismatch;
+                if (h.out.state == h.xn.state or h.out.state == h.g.state) return error.ActivationAliasing;
+            },
+            .hc_write => |h| {
+                try self.checkView(h.r, .scratch);
+                try self.checkView(h.bo, .scratch);
+                try self.checkView(h.inj, .scratch);
+                if (h.hc == 0 or h.r.width != @as(u64, h.hc) * h.bo.width or h.inj.width != h.hc) return error.ShapeMismatch;
+                if (h.r.state == h.bo.state or h.r.state == h.inj.state) return error.ActivationAliasing;
+            },
+            .ple_gather_cuda => |g| {
+                const tr = try self.checkCache(g.tok_ring);
+                if (tr.kind != .ring or tr.width != 1 or g.ngram_size < 2 or g.ngram_size > 4 or tr.horizon < g.ngram_size - 1) return error.ShapeMismatch;
+                try self.checkView(g.out, .scratch);
+                if (g.heads_per_ngram == 0 or g.head_dim == 0 or g.shard_parts == 0 or g.shard_parts > 128) return error.ShapeMismatch;
+                if (g.out.width != @as(u64, g.ngram_size - 1) * g.heads_per_ngram * g.head_dim) return error.ShapeMismatch;
+            },
+            .ple_gate_broadcast => |g| {
+                try self.checkView(g.nk, .scratch);
+                try self.checkView(g.nq, .scratch);
+                try self.checkView(g.val, .scratch);
+                try self.checkView(g.out, .scratch);
+                if (g.hc == 0 or g.nk.width != g.nq.width or g.nk.width != g.out.width or g.nk.width != @as(u64, g.hc) * g.val.width) return error.ShapeMismatch;
+                if (g.out.state == g.nk.state or g.out.state == g.nq.state or g.out.state == g.val.state) return error.ActivationAliasing;
+            },
+            .route_softmax_topk => |r| {
+                try self.checkView(r.logits, .scratch);
+                try self.checkView(r.out, .scratch);
+                if (r.experts == 0 or r.experts > 256 or r.top_k == 0 or r.top_k > 32 or r.top_k > r.experts or
+                    r.logits.width != r.experts or r.out.width != 2 * r.top_k or
+                    !std.math.isFinite(r.eps) or !(r.eps > 0)) return error.ShapeMismatch;
+                if (r.out.state == r.logits.state) return error.ActivationAliasing;
+            },
+            .expert_moe_modelopt => |e| {
+                try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
+                if (e.hidden == 0 or e.intermediate == 0 or e.hidden % 16 != 0 or e.intermediate % 16 != 0 or
+                    e.x.width != e.hidden or e.out.width != e.hidden) return error.ShapeMismatch;
             },
         }
     }

@@ -1,5 +1,6 @@
 //! Minimal libc I/O: stdout, whole-file writes, a monotonic clock.
 const std = @import("std");
+const builtin = @import("builtin");
 
 extern "c" fn write(c_int, [*]const u8, usize) isize;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
@@ -29,8 +30,9 @@ pub fn print(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !voi
 pub fn writeFile(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     const tmp = try std.fmt.allocPrintSentinel(a, "{s}.tmp", .{path}, 0);
     const final = try a.dupeSentinel(u8, path, 0);
-    // Darwin: O_WRONLY | O_CREAT | O_TRUNC.
-    const fd = open(tmp, 0x1 | 0x200 | 0x400, @as(c_uint, 0o644));
+    // POSIX: O_WRONLY | O_CREAT | O_TRUNC differs between Darwin and Linux.
+    const flags: c_int = if (builtin.os.tag == .linux) (0x1 | 0x40 | 0x200) else (0x1 | 0x200 | 0x400);
+    const fd = open(tmp, flags, @as(c_uint, 0o644));
     if (fd < 0) return error.CannotCreateFile;
     writeAll(fd, bytes) catch |err| {
         _ = close(fd);
@@ -43,7 +45,8 @@ pub fn writeFile(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !voi
 /// Darwin CLOCK_MONOTONIC seconds, as the Flint session and benchmarks use.
 pub fn now() !f64 {
     var ts: Timespec = undefined;
-    if (clock_gettime(6, &ts) != 0) return error.ClockFailed;
+    const clk: c_int = if (builtin.os.tag == .linux) 1 else 6;
+    if (clock_gettime(clk, &ts) != 0) return error.ClockFailed;
     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
 }
 

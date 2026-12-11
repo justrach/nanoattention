@@ -55,6 +55,103 @@ fn addSmokeExe(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const cuda_opt = b.option(bool, "cuda", "Enable NVIDIA CUDA backend (Linux only; automatically disabled on non-CUDA targets)");
+    const cuda_arch = b.option([]const u8, "cuda-arch", "NVIDIA CUDA architecture (default sm_120a)") orelse "sm_120a";
+    const cuda_path = b.option([]const u8, "cuda-path", "CUDA toolkit root path") orelse "/usr/local/cuda";
+
+    const nvcc_detected: ?[]const u8 = if (target.result.os.tag == .linux)
+        b.findProgram(.{ .names = &.{ b.pathJoin(&.{ cuda_path, "bin", "nvcc" }), "nvcc" } })
+    else
+        null;
+
+    const enable_cuda: bool = if (target.result.os.tag != .linux) blk: {
+        if (cuda_opt == true) @panic("nanoattention CUDA backend is only supported on Linux (disabled on macOS/iOS)");
+        break :blk false;
+    } else blk: {
+        const want = cuda_opt orelse (nvcc_detected != null);
+        if (!want) @panic("nanoattention Linux build has CUDA disabled (no nvcc found or -Dcuda=false); non-CUDA Linux targets are not supported");
+        break :blk true;
+    };
+
+    const build_opts = b.addOptions();
+    build_opts.addOption(bool, "cuda", enable_cuda);
+    const build_opts_mod = build_opts.createModule();
+
+    if (enable_cuda) {
+        const nvcc_bin = nvcc_detected orelse @panic("CUDA enabled (-Dcuda=true) but nvcc not found; install CUDA toolkit or pass -Dcuda-path=...");
+        const cu_srcs = [_]struct { src: []const u8, obj: []const u8 }{
+            .{ .src = "src/cuda.cu", .obj = "cuda.o" },
+            .{ .src = "src/mega/cuda_kernels.cu", .obj = "cuda_kernels.o" },
+            .{ .src = "src/mega/cuda_dflash2.cu", .obj = "cuda_dflash2.o" },
+        };
+        var cu_objs: [cu_srcs.len]std.Build.LazyPath = undefined;
+        for (cu_srcs, 0..) |item, i| {
+            const nvcc = b.addSystemCommand(&.{
+                nvcc_bin,
+                "-O3",
+                "-std=c++17",
+                b.fmt("-arch={s}", .{cuda_arch}),
+                "-Xcompiler",
+                "-fPIC",
+                "-Isrc",
+                "-Isrc/mega",
+                "-c",
+            });
+            nvcc.addFileArg(b.path(item.src));
+            nvcc.addFileInput(b.path("src/cuda_abi.cuh"));
+            nvcc.addArg("-o");
+            cu_objs[i] = nvcc.addOutputFileArg(item.obj);
+        }
+        const addCuda = struct {
+            fn apply(builder: *std.Build, mod: *std.Build.Module, objs: []const std.Build.LazyPath, cpath: []const u8, arch_tag: std.Target.Cpu.Arch) void {
+                mod.addCSourceFile(.{ .file = builder.path("src/image_stub.c"), .flags = &.{"-std=c11"} });
+                for (objs) |o| mod.addObjectFile(o);
+                mod.addLibraryPath(.{ .cwd_relative = builder.pathJoin(&.{ cpath, "lib64" }) });
+                const target_sub = if (arch_tag == .aarch64) "targets/sbsa-linux/lib" else "targets/x86_64-linux/lib";
+                mod.addLibraryPath(.{ .cwd_relative = builder.pathJoin(&.{ cpath, target_sub }) });
+                mod.linkSystemLibrary("cudart", .{});
+                mod.linkSystemLibrary("cublas", .{});
+                mod.linkSystemLibrary("cublasLt", .{});
+                mod.linkSystemLibrary("stdc++", .{});
+                mod.linkSystemLibrary("m", .{});
+                mod.linkSystemLibrary("pthread", .{});
+                mod.linkSystemLibrary("dl", .{});
+            }
+        }.apply;
+        const shared = b.createModule(.{
+            .root_source_file = b.path("src/weights.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+        });
+        const nano_lib_module = b.createModule(.{
+            .root_source_file = b.path("src/mega/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "weights", .module = shared }},
+        });
+        addCuda(b, nano_lib_module, &cu_objs, cuda_path, target.result.cpu.arch);
+        const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
+        b.installArtifact(nano_lib);
+        b.getInstallStep().dependOn(&b.addInstallFile(b.path("include/nano.h"), "include/nano.h").step);
+
+        const nano_module = b.createModule(.{
+            .root_source_file = b.path("src/mega/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "weights", .module = shared }},
+        });
+        addCuda(b, nano_module, &cu_objs, cuda_path, target.result.cpu.arch);
+        const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
+        const install_nano = b.addInstallArtifact(nano, .{});
+        b.getInstallStep().dependOn(&install_nano.step);
+        b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
+        return;
+    }
+
     if ((target.result.os.tag != .macos and target.result.os.tag != .ios) or target.result.cpu.arch != .aarch64)
         @panic("nanoattention Metal currently requires Apple Silicon macOS or iOS");
     const sdk: ?[]const u8 = if (b.option([]const u8, "sdk", "Apple SDK path for non-native target builds")) |s|
@@ -74,6 +171,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
     });
     // The Metal bridge (src/metal.m) is compiled into this one module, which
     // every engine below imports: a program that links two of them (an app
@@ -174,6 +272,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
     });
     addMetalSdk(b, module, sdk);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = module });
@@ -184,6 +283,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
     });
     addMetalSdk(b, bench_module, sdk);
     const bench = b.addExecutable(.{ .name = "flint-bench", .root_module = bench_module });
@@ -194,6 +294,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
     });
     addMetalSdk(b, speculative_module, sdk);
     const speculative_bench = b.addExecutable(.{ .name = "flint-speculative-bench", .root_module = speculative_module });

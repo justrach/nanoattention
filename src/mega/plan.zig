@@ -193,6 +193,10 @@ pub fn access(op: ir.Op, reads: *[3]?ir.View, writes: *?ir.View) void {
         },
         .attention => |a| {
             reads[0] = a.q;
+            if (a.qsa) |q| {
+                reads[1] = q.iq;
+                reads[2] = q.ik;
+            }
             writes.* = a.out;
         },
         .relative_attention => |a| {
@@ -288,6 +292,39 @@ pub fn access(op: ir.Op, reads: *[3]?ir.View, writes: *?ir.View) void {
         .qsa_attention => |a| {
             reads[0] = a.in;
             writes.* = a.out;
+        },
+        .hc_broadcast => |h| {
+            reads[0] = h.x;
+            writes.* = h.out;
+        },
+        .hc_mix => |h| {
+            reads[0] = h.xn;
+            reads[1] = h.g;
+            writes.* = h.out;
+        },
+        .hc_write => |h| {
+            reads[0] = h.r;
+            reads[1] = h.bo;
+            reads[2] = h.inj;
+            writes.* = h.r;
+        },
+        .ple_gather_cuda => |g| {
+            writes.* = g.out;
+        },
+        .ple_gate_broadcast => |g| {
+            reads[0] = g.nk;
+            reads[1] = g.nq;
+            reads[2] = g.val;
+            writes.* = g.out;
+        },
+        .route_softmax_topk => |r| {
+            reads[0] = r.logits;
+            writes.* = r.out;
+        },
+        .expert_moe_modelopt => |e| {
+            reads[0] = e.x;
+            reads[1] = e.routes;
+            writes.* = e.out;
         },
     }
 }
@@ -636,7 +673,7 @@ fn matchNorms(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
         .rmsnorm => |n| n,
         else => return false,
     };
-    if (n1.weight == null or n2.weight == null or n1.per_group_weight or n2.per_group_weight) return false;
+    if (n1.weight == null or n2.weight == null or n1.add_one or n1.per_group_weight or n1.per_channel or n2.add_one or n2.per_group_weight or n2.per_channel) return false;
     if (n1.round_normalized != .none or n2.round_normalized != .none) return false;
     if (info[n1.weight.?].buffer == 0 or info[n1.weight.?].buffer != info[n2.weight.?].buffer) return false;
     if (n1.group != n1.x.width or n2.group != n2.x.width or n1.group != n2.group or n1.eps != n2.eps) return false;
@@ -669,7 +706,7 @@ fn matchAddNorm(p: *const ir.Program, i: u32) ?@FieldType(Step, "add_norm") {
         else => return null,
     };
     const w = norm.group;
-    if (w == 0 or norm.per_group_weight or (w != 2048 and (w % 4 != 0 or w > 4096)) or !sameView(norm.x, add.out)) return null;
+    if (w == 0 or norm.add_one or norm.per_group_weight or norm.per_channel or (w != 2048 and (w % 4 != 0 or w > 4096)) or !sameView(norm.x, add.out)) return null;
     if (norm.weight == null and w == 2048) return null;
     if (add.a.width != w or add.b.width != w or add.out.width != w) return null;
     if (overlaps(add.a, add.out) and !sameView(add.a, add.out)) return null;
@@ -742,7 +779,7 @@ fn matchGdnPrepConvSilu(p: *const ir.Program, i: u32) bool {
         .activate => |v| v,
         else => return false,
     };
-    if (p.states[st.dst].kind != .ring or cv.src != st.dst or cv.taps == 0 or cv.taps > 8) return false;
+    if (cv.dilation != 1 or p.states[st.dst].kind != .ring or cv.src != st.dst or cv.taps == 0 or cv.taps > 8) return false;
     if (st.src.width != p.states[cv.src].width or cv.out.width != st.src.width) return false;
     if (act.kind != .silu or !sameView(act.x, cv.out) or overlaps(act.out, st.src)) return false;
     return deadAfter(p, cv.out, i + 2);
@@ -773,7 +810,7 @@ fn matchGdnNormGate(p: *const ir.Program, i: u32) bool {
         .binary => |v| v,
         else => return false,
     };
-    if (n.per_group_weight or n.weight == null or n.round_normalized != .none) return false;
+    if (n.add_one or n.per_group_weight or n.per_channel or n.weight == null or n.round_normalized != .none) return false;
     if (n.group != 128 or n.x.width % 128 != 0 or !sameView(b.a, n.out)) return false;
     if (b.kind != .mul or b.a_act != .identity or (b.b_act != .silu and b.b_act != .sigmoid) or b.b_every != 1 or b.b.width != n.x.width) return false;
     if (overlaps(b.out, n.x) or overlaps(b.out, b.b)) return false;
@@ -825,13 +862,14 @@ fn matchConv(p: *const ir.Program, i: u32) bool {
         .binary => |b| b,
         else => return false,
     };
+    if (cv.dilation != 1) return false;
     if (m0.kind != .mul or m0.b_every != 1 or m1.kind != .mul or m1.b_every != 1) return false;
     if (!sameView(st.src, m0.out) or st.dst != cv.src or p.states[cv.src].kind != .ring) return false;
     const conv_left = sameView(m1.a, cv.out);
     if (!conv_left and !sameView(m1.b, cv.out)) return false;
     const other = if (conv_left) m1.b else m1.a;
     // The per-channel thread reads a, b, other and writes out at its own channel only.
-    if (overlaps(m1.out, m0.a) or overlaps(m1.out, m0.b) or overlaps(m1.out, other) and !sameView(m1.out, other)) return false;
+    if (overlaps(m1.out, m0.a) or overlaps(m1.out, m0.b) or (overlaps(m1.out, other) and !sameView(m1.out, other))) return false;
     if (m0.out.width != cv.out.width or other.width != cv.out.width) return false;
     return deadAfter(p, m0.out, i + 1) and deadAfter(p, cv.out, i + 3);
 }
@@ -842,6 +880,7 @@ fn matchGate(p: *const ir.Program, i: u32) bool {
         .attention => |a| a,
         else => return false,
     };
+    if (a.qsa != null) return false;
     const b = switch (p.ops[i + 1]) {
         .binary => |b| b,
         else => return false,
@@ -973,7 +1012,7 @@ fn matchAttnPrep(p: *const ir.Program, i: u32) bool {
         .store => |st| st,
         else => return false,
     };
-    if (n1.weight == null or n2.weight == null or n1.per_group_weight or n2.per_group_weight or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
+    if (n1.weight == null or n2.weight == null or n1.add_one or n1.per_group_weight or n1.per_channel or n2.add_one or n2.per_group_weight or n2.per_channel or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
     if (n1.round_normalized != .none or n2.round_normalized != .none) return false;
     if (n1.eps != n2.eps or n1.group != r1.dim or n2.group != r1.dim) return false;
     if (!sameView(r1.x, n1.x) or !sameView(r2.x, n2.x) or r2.dim != r1.dim or r2.rot != r1.rot or r2.freqs != r1.freqs or r2.fast_trig != r1.fast_trig) return false;
@@ -989,7 +1028,7 @@ fn matchAttnPrep(p: *const ir.Program, i: u32) bool {
 fn matchBf16Cast(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
     if (!sameSide(p, i, 2)) return false;
     const out = switch (p.ops[i]) {
-        .rmsnorm => |n| if (n.per_group_weight) return false else n.out,
+        .rmsnorm => |n| if (n.add_one or n.per_group_weight or n.per_channel) return false else n.out,
         .linear => |l| if (info[l.w].dense) l.out else return false,
         .binary => |b| b.out,
         .l2_clip => |c| c.out,

@@ -2,6 +2,7 @@
 //! Stores persistent state rows in chronological logical order (`first_pos .. first_pos + rows - 1`)
 //! so cartridges are independent of engine batch size and rebuild derived caches on load.
 const std = @import("std");
+const builtin = @import("builtin");
 const exec = @import("exec.zig");
 const io = @import("io.zig");
 const ir = @import("ir.zig");
@@ -87,7 +88,8 @@ pub fn writeFileAtomic(a: std.mem.Allocator, path: []const u8, bytes: []const u8
     defer a.free(tmp);
     const final = try a.dupeSentinel(u8, path, 0);
     defer a.free(final);
-    const fd = open(tmp, 0x1 | 0x200 | 0x400, @as(c_uint, 0o644));
+    const flags: c_int = if (builtin.os.tag == .linux) (0x1 | 0x40 | 0x200) else (0x1 | 0x200 | 0x400);
+    const fd = open(tmp, flags, @as(c_uint, 0o644));
     if (fd < 0) return error.CannotCreateFile;
     errdefer {
         _ = close(fd);
@@ -188,7 +190,12 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
     for (entries.items) |e| {
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-        const floats = buf.floats();
+        const floats = if (metal.is_cuda) blk: {
+            const tmp_f = try a.alloc(f32, buf.wordLen());
+            try buf.download(engine.ctx, 0, std.mem.sliceAsBytes(tmp_f));
+            break :blk tmp_f;
+        } else buf.floats();
+        defer if (metal.is_cuda) a.free(floats);
         const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
         if (e.rows > cap) return error.CartridgeCapacityExceeded;
@@ -505,8 +512,9 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
 
     const tmp = try std.fmt.allocPrintSentinel(a, "{s}.tmp", .{path}, 0);
     const final = try a.dupeSentinel(u8, path, 0);
-    // Darwin: O_WRONLY | O_CREAT | O_TRUNC.
-    const fd = open(tmp, 0x1 | 0x200 | 0x400, @as(c_uint, 0o644));
+    // POSIX: O_WRONLY | O_CREAT | O_TRUNC differs between Darwin and Linux.
+    const flags: c_int = if (builtin.os.tag == .linux) (0x1 | 0x40 | 0x200) else (0x1 | 0x200 | 0x400);
+    const fd = open(tmp, flags, @as(c_uint, 0o644));
     if (fd < 0) return error.CannotCreateFile;
     errdefer {
         _ = close(fd);
@@ -550,7 +558,12 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
     for (entries.items) |e| {
         if (e.rows > 0) {
             const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-            const floats = buf.floats();
+            const floats = if (metal.is_cuda) blk: {
+                const tmp_f = try a.alloc(f32, buf.wordLen());
+                try buf.download(engine.ctx, 0, std.mem.sliceAsBytes(tmp_f));
+                break :blk tmp_f;
+            } else buf.floats();
+            defer if (metal.is_cuda) a.free(floats);
             const cap = engine.stateCapacity(@intCast(e.state_id));
             const width: usize = e.s.width;
             if (e.rows > cap) return error.CartridgeCapacityExceeded;
@@ -710,12 +723,14 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
 
     engine.reset();
     try engine.ensureSequenceCapacity(pos);
-    for (engine.caches) |c| if (c) |buf| @memset(buf.floats(), 0);
+    for (engine.caches) |c| if (c) |buf| try buf.zero(engine.ctx);
 
     for (entries) |e| {
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-        const dst = buf.floats();
+        const dst = if (metal.is_cuda) try a.alloc(f32, buf.wordLen()) else buf.floats();
+        defer if (metal.is_cuda) a.free(dst);
+        if (metal.is_cuda) @memset(dst, 0);
         const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
         const src_bytes = raw[e.data_offset..][0..e.data_bytes];
@@ -741,6 +756,7 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
                 }
             }
         }
+        if (metal.is_cuda) try buf.upload(engine.ctx, 0, std.mem.sliceAsBytes(dst));
     }
 
     try engine.syncDerivedCaches(pos);

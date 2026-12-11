@@ -1,4 +1,26 @@
 const std = @import("std");
+pub const is_cuda = @import("build_options").cuda;
+
+const cuda_abi = if (is_cuda) struct {
+    extern fn fc_zero(*anyopaque, *anyopaque, usize, usize) c_int;
+    extern fn fc_upload(*anyopaque, *anyopaque, usize, *const anyopaque, usize) c_int;
+    extern fn fc_download(*anyopaque, *anyopaque, usize, *anyopaque, usize) c_int;
+    extern fn fc_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
+    extern fn fc_upload_tokens(*anyopaque, *anyopaque, u32, u32, [*]const u32, u32) c_int;
+    extern fn fc_pdl_enabled(*anyopaque) c_int;
+    extern fn fc_set_target_quant(*anyopaque, u32) void;
+    extern fn fc_set_kv_dtype(*anyopaque, u32) void;
+    extern fn fc_set_gdn_dtype(*anyopaque, u32) void;
+    extern fn fc_set_slot_mode(*anyopaque, u32, ?[*]const u32, u32) c_int;
+    extern fn fc_fill_kv_seed(*anyopaque, *anyopaque, u32, u64, u32, u32) c_int;
+    extern fn fc_graph_set_pos(*anyopaque, u32) c_int;
+    extern fn fc_graph_try_launch(*anyopaque, u64, u32) c_int;
+    extern fn fc_graph_begin_capture(*anyopaque, u64) c_int;
+    extern fn fc_graph_end_and_launch(*anyopaque) c_int;
+    extern fn fc_graph_abort_capture(*anyopaque) void;
+    extern fn fc_wrap_aligned(*anyopaque, *const anyopaque, [*]const u64, [*]const u64, [*]const u64, usize, usize) ?*anyopaque;
+} else struct {};
+
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_close(*anyopaque) void;
 extern fn fm_is_m3_ultra(*anyopaque) c_int;
@@ -107,10 +129,65 @@ pub const Buffer = struct {
     pub fn deinit(self: Buffer) void {
         fm_release(self.handle);
     }
+    pub fn wordLen(self: Buffer) usize {
+        return self.len / @sizeOf(f32);
+    }
+    pub fn zero(self: Buffer, ctx: Context) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_zero(ctx.handle, self.handle, 0, self.len) == 0) return failure();
+        } else {
+            @memset(@as([*]u8, @ptrCast(fm_contents(self.handle)))[0..self.len], 0);
+        }
+    }
+    pub fn zeroRange(self: Buffer, ctx: Context, byte_off: usize, bytes: usize) !void {
+        if (bytes == 0) return;
+        if (byte_off + bytes > self.len) return error.InvalidDispatch;
+        if (is_cuda) {
+            if (cuda_abi.fc_zero(ctx.handle, self.handle, byte_off, bytes) == 0) return failure();
+        } else {
+            @memset(@as([*]u8, @ptrCast(fm_contents(self.handle)))[byte_off..][0..bytes], 0);
+        }
+    }
+    pub fn upload(self: Buffer, ctx: Context, byte_off: usize, data: []const u8) !void {
+        if (data.len == 0) return;
+        if (byte_off + data.len > self.len) return error.InvalidDispatch;
+        if (is_cuda) {
+            if (cuda_abi.fc_upload(ctx.handle, self.handle, byte_off, data.ptr, data.len) == 0) return failure();
+        } else {
+            const dst: [*]u8 = @ptrCast(fm_contents(self.handle));
+            @memcpy(dst[byte_off..][0..data.len], data);
+        }
+    }
+    pub fn download(self: Buffer, ctx: Context, byte_off: usize, dst: []u8) !void {
+        if (dst.len == 0) return;
+        if (byte_off + dst.len > self.len) return error.InvalidDispatch;
+        if (is_cuda) {
+            if (cuda_abi.fc_download(ctx.handle, self.handle, byte_off, dst.ptr, dst.len) == 0) return failure();
+        } else {
+            const src: [*]const u8 = @ptrCast(fm_contents(self.handle));
+            @memcpy(dst, src[byte_off..][0..dst.len]);
+        }
+    }
+    pub fn copyFrom(self: Buffer, ctx: Context, dst_off: usize, src: Buffer, src_off: usize, bytes: usize) !void {
+        if (bytes == 0) return;
+        if (dst_off + bytes > self.len or src_off + bytes > src.len) return error.InvalidDispatch;
+        if (is_cuda) {
+            if (cuda_abi.fc_copy(ctx.handle, self.handle, dst_off, src.handle, src_off, bytes) == 0) return failure();
+        } else {
+            const d: [*]u8 = @ptrCast(fm_contents(self.handle));
+            const s: [*]const u8 = @ptrCast(fm_contents(src.handle));
+            @memcpy(d[dst_off..][0..bytes], s[src_off..][0..bytes]);
+        }
+    }
     // Reading/writing shared memory is only valid after Context.finish().
     pub fn floats(self: Buffer) []f32 {
         const ptr: [*]f32 = @ptrCast(@alignCast(fm_contents(self.handle)));
         return ptr[0 .. self.len / @sizeOf(f32)];
+    }
+    pub fn fillKvSeed(self: Buffer, ctx: Context, kv_dtype: u32, total_rows: u64, kv_heads: u32, head_dim: u32) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_fill_kv_seed(self.handle, ctx.handle, kv_dtype, total_rows, kv_heads, head_dim) == 0) return failure();
+        }
     }
 };
 
@@ -123,6 +200,7 @@ pub const Context = struct {
         return initMatched(false);
     }
     pub fn initMatched(matched: bool) !Context {
+        if (is_cuda) return .{ .handle = fm_open("") orelse return failure() };
         const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("resident_plan.metal") ++ "\n" ++ @embedFile("row_tiling.metal") ++ "\n" ++ @embedFile("row_tiling_affine.metal") ++ "\n" ++ @embedFile("row_tiling_prepared.metal") ++ "\n" ++ @embedFile("row_tiling_prepared_fused.metal") ++ "\n" ++ @embedFile("row_tiling_fixed.metal") ++ "\n" ++ @embedFile("routing.metal") ++ "\n" ++ @embedFile("dense_matvec.metal") ++ "\n" ++ @embedFile("attention_parallel.metal") ++ "\n" ++ @embedFile("attention_split.metal") ++ "\n" ++ @embedFile("attention_ordered.metal") ++ "\n" ++ @embedFile("attention_mlx.metal") ++ "\n" ++ @embedFile("attention_mlx_wide.metal") ++ "\n" ++ @embedFile("attention_mlx_ring.metal") ++ "\n" ++ @embedFile("attention_mlx_fixed.metal") ++ "\n" ++ @embedFile("attention_gqa_reuse.metal") ++ "\n" ++ @embedFile("attention_gqa_stream.metal") ++ "\n" ++ @embedFile("attention_gqa_grouped.metal") ++ "\n" ++ @embedFile("normalization.metal") ++ "\n" ++ @embedFile("normalization_aligned.metal") ++ "\n" ++ @embedFile("normalization_prepared.metal") ++ "\n" ++ @embedFile("kv_bf16.metal") ++ "\n" ++ @embedFile("resident.metal") ++ "\n" ++ @embedFile("token_batch.metal") ++ "\n" ++ @embedFile("token_batch_attention.metal") ++ "\n" ++ @embedFile("token_batch_weight_reuse.metal") ++ "\n" ++ @embedFile("token_batch_greedy.metal") ++ "\n" ++ @embedFile("token_batch_mlp_weight_reuse.metal") ++ "\n" ++ @embedFile("row_tiling_fast_g32.metal") ++ "\n" ++ @embedFile("attention_gqa8_fast.metal");
         return .{ .handle = fm_open(if (matched) "#define FLINT_MLX_MATH 1\n" ++ source else source) orelse return failure() };
     }
@@ -193,6 +271,89 @@ pub const Context = struct {
     }
     pub fn wrap(self: Context, mapping: Mapping) !Buffer {
         return .{ .handle = fm_wrap(self.handle, mapping.bytes.ptr, mapping.mapped_length) orelse return failure(), .len = mapping.bytes.len };
+    }
+    pub fn wrapAligned(
+        self: Context,
+        mapping: Mapping,
+        src_offs: []const u64,
+        dst_offs: []const u64,
+        lens: []const u64,
+        total_gpu_bytes: usize,
+    ) !Buffer {
+        if (is_cuda) {
+            return .{
+                .handle = cuda_abi.fc_wrap_aligned(
+                    self.handle,
+                    mapping.bytes.ptr,
+                    src_offs.ptr,
+                    dst_offs.ptr,
+                    lens.ptr,
+                    src_offs.len,
+                    total_gpu_bytes,
+                ) orelse return failure(),
+                .len = total_gpu_bytes,
+            };
+        }
+        return self.wrap(mapping);
+    }
+    pub fn uploadTokens(self: Context, buffer: Buffer, word_off: u32, stride: u32, toks: []const u32) !void {
+        if (toks.len == 0) return;
+        if (is_cuda) {
+            if (cuda_abi.fc_upload_tokens(self.handle, buffer.handle, word_off, stride, toks.ptr, @intCast(toks.len)) == 0) return failure();
+        } else {
+            const words_ = buffer.structs(u32);
+            for (toks, 0..) |t, i| words_[word_off + i * stride] = t;
+        }
+    }
+    pub fn pdlEnabled(self: Context) bool {
+        if (is_cuda) return cuda_abi.fc_pdl_enabled(self.handle) != 0;
+        return false;
+    }
+    pub fn setTargetQuant(self: Context, mode: u32) void {
+        if (is_cuda) cuda_abi.fc_set_target_quant(self.handle, mode);
+    }
+    pub fn setKvDtype(self: Context, mode: u32) void {
+        if (is_cuda) cuda_abi.fc_set_kv_dtype(self.handle, mode);
+    }
+    pub fn setGdnDtype(self: Context, mode: u32) void {
+        if (is_cuda) cuda_abi.fc_set_gdn_dtype(self.handle, mode);
+    }
+    pub fn setSlotMode(self: Context, slots: u32, positions: []const u32, max_pos: u32) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_set_slot_mode(self.handle, slots, positions.ptr, max_pos) == 0) return failure();
+        }
+    }
+    pub fn clearSlotMode(self: Context) void {
+        if (is_cuda) _ = cuda_abi.fc_set_slot_mode(self.handle, 0, null, 0);
+    }
+    pub fn graphSetPos(self: Context, pos: u32) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_graph_set_pos(self.handle, pos) == 0) return failure();
+        }
+    }
+    pub const GraphLaunchStatus = enum { eager, launched, capture };
+    pub fn graphTryLaunch(self: Context, key: u64, min_hits: u32) !GraphLaunchStatus {
+        if (is_cuda) {
+            const rc = cuda_abi.fc_graph_try_launch(self.handle, key, min_hits);
+            if (rc < 0) return failure();
+            if (rc == 1) return .launched;
+            if (rc == 2) return .capture;
+            return .eager;
+        }
+        return .eager;
+    }
+    pub fn graphBeginCapture(self: Context, key: u64) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_graph_begin_capture(self.handle, key) == 0) return failure();
+        }
+    }
+    pub fn graphEndAndLaunch(self: Context) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_graph_end_and_launch(self.handle) == 0) return failure();
+        }
+    }
+    pub fn graphAbortCapture(self: Context) void {
+        if (is_cuda) cuda_abi.fc_graph_abort_capture(self.handle);
     }
     pub fn dispatch(self: Context, kernel: [:0]const u8, buffers: []const Buffer, p: Params, threads: usize, group: usize) !void {
         if (buffers.len > 8 or threads == 0) return error.InvalidDispatch;
