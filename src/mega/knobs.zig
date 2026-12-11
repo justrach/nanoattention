@@ -78,6 +78,8 @@ pub const Knobs = struct {
     dflash_dcut: bool = false,
     /// Draft-only GPU on-load quantization for DFlash2 (0 = bf16, 1 = q8, 2 = q4, 3 = q4 layers + q8 head).
     dflash_quant: u32 = 0,
+    /// Stream large PLE n-gram embedding tables from SSD via pread + CPU hot-row cache instead of GPU mmap.
+    stream_ple: bool = false,
     /// Optional causal DFlash2 maximum speculative block width (0 = checkpoint default, up to 16).
     dflash_max_block: u32 = 0,
     /// Enable history n-gram suffix copy drafting alongside DFlash2 when beneficial.

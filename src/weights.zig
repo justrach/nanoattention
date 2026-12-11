@@ -90,16 +90,66 @@ pub const HostWeight = struct {
     host: []const u8,
 };
 
-const Shard = struct {
+pub fn isStreamedPleName(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".ple_embedding.ngram_embedding.") != null;
+}
+
+pub const StreamedSlice = struct {
+    base: [*]const u8,
+    len: usize,
+    dtype: st.DType,
+    shape: []const usize,
+};
+
+pub const StreamedQuant = struct {
+    scales: StreamedSlice,
+    biases: StreamedSlice,
+    bits: u32,
+    group_size: u32,
+};
+
+pub const StreamedWeight = struct {
+    tensor: StreamedSlice,
+    quant: ?StreamedQuant = null,
+};
+
+pub const StoreOptions = struct {
+    /// Exclude large PLE n-gram embedding tables from GPU mmap/MTLBuffer residency and stream rows via CPU read-only mapping.
+    stream_ple: bool = false,
+};
+
+const Segment = struct {
+    file_start: usize,
+    file_end: usize,
     mapping: metal.Mapping,
     buffer: metal.Buffer,
+
+    fn deinit(self: *Segment) void {
+        self.buffer.deinit();
+        self.mapping.deinit();
+    }
+};
+
+const Shard = struct {
+    mapping: metal.Mapping = undefined,
+    buffer: metal.Buffer = undefined,
+    segmented: bool = false,
+    segments: std.ArrayList(Segment) = .empty,
+    ro_mapping: ?metal.ReadOnlyMapping = null,
     header: st.Header,
     gpu_offsets: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+
     fn deinit(self: *Shard, allocator: std.mem.Allocator) void {
         self.gpu_offsets.deinit(allocator);
         self.header.deinit();
-        self.buffer.deinit();
-        self.mapping.deinit();
+        if (self.segmented) {
+            for (self.segments.items) |*seg| seg.deinit();
+            self.segments.deinit(allocator);
+        } else {
+            self.buffer.deinit();
+            self.mapping.deinit();
+        }
+        if (self.ro_mapping) |rm| rm.deinit();
     }
 };
 
@@ -107,10 +157,16 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     shards: std.ArrayList(Shard) = .empty,
     bytes: usize = 0,
+    streamed_bytes: usize = 0,
     group_size: u32,
+    stream_ple: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: metal.Context, directory: []const u8, group_size: u32) !Store {
-        var self: Store = .{ .allocator = allocator, .group_size = group_size };
+        return initOpts(allocator, ctx, directory, group_size, .{});
+    }
+
+    pub fn initOpts(allocator: std.mem.Allocator, ctx: metal.Context, directory: []const u8, group_size: u32, opts: StoreOptions) !Store {
+        var self: Store = .{ .allocator = allocator, .group_size = group_size, .stream_ple = opts.stream_ple and !metal.is_cuda };
         errdefer self.deinit();
         const index_path = try std.fs.path.join(allocator, &.{ directory, "model.safetensors.index.json" });
         defer allocator.free(index_path);
@@ -149,9 +205,101 @@ pub const Store = struct {
         }
         return self;
     }
+
     fn add(self: *Store, ctx: metal.Context, directory: []const u8, name: []const u8) !void {
         const path = try std.fs.path.join(self.allocator, &.{ directory, name });
         defer self.allocator.free(path);
+
+        if (self.stream_ple) {
+            // Read only the tiny safetensors JSON header via pread first so PLE-only shards are never mmap'd!
+            const rf = try metal.ReadFile.open(self.allocator, path);
+            defer rf.close();
+            if (rf.size < 8) return error.TruncatedFile;
+            var len_buf: [8]u8 = undefined;
+            try rf.preadAll(&len_buf, 0);
+            const h_u64 = std.mem.readInt(u64, &len_buf, .little);
+            if (h_u64 == 0 or h_u64 > 100_000_000) return error.InvalidHeaderLength;
+            const data_start: usize = @intCast(8 + h_u64);
+            const file_len: usize = @intCast(rf.size);
+            if (data_start > file_len) return error.TruncatedFile;
+            const hdr_buf = try self.allocator.alloc(u8, data_start);
+            defer self.allocator.free(hdr_buf);
+            try rf.preadAll(hdr_buf, 0);
+            var header = try st.Header.parseSized(self.allocator, hdr_buf, file_len);
+            errdefer header.deinit();
+
+            var has_ple = false;
+            var ple_bytes: usize = 0;
+            const Span = struct { start: usize, end: usize };
+            var spans: std.ArrayList(Span) = .empty;
+            defer spans.deinit(self.allocator);
+
+            var it = header.tensors.iterator();
+            while (it.next()) |entry| {
+                const t = entry.value_ptr.*;
+                if (isStreamedPleName(entry.key_ptr.*)) {
+                    has_ple = true;
+                    ple_bytes += t.len;
+                } else if (t.len > 0) {
+                    try spans.append(self.allocator, .{ .start = t.offset, .end = t.offset + t.len });
+                }
+            }
+
+            if (has_ple) {
+                const page = metal.pageSize();
+                const merge_gap: usize = 4 * 1024 * 1024; // merge non-PLE spans separated by < 4 MiB
+                std.mem.sort(Span, spans.items, {}, struct {
+                    fn lt(_: void, a: Span, b: Span) bool {
+                        return a.start < b.start;
+                    }
+                }.lt);
+                var segments: std.ArrayList(Segment) = .empty;
+                errdefer {
+                    for (segments.items) |*seg| seg.deinit();
+                    segments.deinit(self.allocator);
+                }
+                var mapped_total: usize = 0;
+                var idx: usize = 0;
+                while (idx < spans.items.len) {
+                    const seg_start = spans.items[idx].start & ~(page - 1);
+                    var seg_end = @min(file_len, (spans.items[idx].end + page - 1) & ~(page - 1));
+                    idx += 1;
+                    while (idx < spans.items.len) : (idx += 1) {
+                        const next_start = spans.items[idx].start & ~(page - 1);
+                        const next_end = @min(file_len, (spans.items[idx].end + page - 1) & ~(page - 1));
+                        if (next_start <= seg_end + merge_gap) {
+                            if (next_end > seg_end) seg_end = next_end;
+                        } else break;
+                    }
+                    const seg_len = seg_end - seg_start;
+                    const smap = try metal.Mapping.openRange(self.allocator, path, seg_start, seg_len);
+                    errdefer smap.deinit();
+                    const sbuf = try ctx.wrap(smap);
+                    errdefer sbuf.deinit();
+                    try segments.append(self.allocator, .{
+                        .file_start = seg_start,
+                        .file_end = seg_end,
+                        .mapping = smap,
+                        .buffer = sbuf,
+                    });
+                    mapped_total += seg_len;
+                }
+                const ro_map = try metal.ReadOnlyMapping.openRandom(self.allocator, path);
+                errdefer ro_map.deinit();
+                try self.shards.append(self.allocator, .{
+                    .segmented = true,
+                    .segments = segments,
+                    .ro_mapping = ro_map,
+                    .header = header,
+                });
+                self.bytes += mapped_total;
+                self.streamed_bytes += ple_bytes;
+                return;
+            }
+            // No PLE tables in this shard: fall through to standard whole-shard mmap!
+            header.deinit();
+        }
+
         const mapping = try metal.Mapping.open(self.allocator, path);
         errdefer mapping.deinit();
         var header = try st.Header.parse(self.allocator, mapping.bytes);
@@ -208,21 +356,49 @@ pub const Store = struct {
         });
         self.bytes += mapping.bytes.len;
     }
+
     pub fn resident(self: *const Store, ctx: metal.Context) !void {
-        for (self.shards.items) |shard| try ctx.resident(shard.buffer);
+        for (self.shards.items) |shard| {
+            if (!shard.segmented) try ctx.resident(shard.buffer)
+            else for (shard.segments.items) |seg| try ctx.resident(seg.buffer);
+        }
     }
+
     pub fn deinit(self: *Store) void {
         for (self.shards.items) |*shard| shard.deinit(self.allocator);
         self.shards.deinit(self.allocator);
     }
+
+    /// True if `name` exists in any shard (resident OR streamed).
+    pub fn has(self: *const Store, name: []const u8) bool {
+        for (self.shards.items) |*shard| {
+            if (shard.header.get(name) != null) return true;
+        }
+        return false;
+    }
+
     pub fn find(self: *const Store, name: []const u8) !?Weight {
         var result: ?Weight = null;
         for (self.shards.items) |*shard| {
             if (shard.header.get(name)) |tensor| {
                 if (result != null) return error.DuplicateWeight;
-                var t = tensor;
-                if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
-                result = .{ .buffer = shard.buffer, .tensor = t };
+                if (!shard.segmented) {
+                    var t = tensor;
+                    if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
+                    result = .{ .buffer = shard.buffer, .tensor = t };
+                } else {
+                    if (isStreamedPleName(name)) return error.StreamedWeightNotMapped;
+                    var matched: ?Weight = null;
+                    for (shard.segments.items) |seg| {
+                        if (tensor.offset >= seg.file_start and tensor.offset + tensor.len <= seg.file_end) {
+                            var rel = tensor;
+                            rel.offset = tensor.offset - seg.file_start;
+                            matched = .{ .buffer = seg.buffer, .tensor = rel };
+                            break;
+                        }
+                    }
+                    result = matched orelse return error.StreamedWeightNotMapped;
+                }
             }
         }
         return result;
@@ -232,16 +408,85 @@ pub const Store = struct {
         for (self.shards.items) |*shard| {
             if (shard.header.get(name)) |tensor| {
                 if (result != null) return error.DuplicateWeight;
-                var t = tensor;
-                if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
+                if (!shard.segmented) {
+                    var t = tensor;
+                    if (shard.gpu_offsets.get(tensor.offset)) |go| t.offset = go;
+                    result = .{
+                        .weight = .{ .buffer = shard.buffer, .tensor = t },
+                        .host = shard.mapping.bytes[tensor.offset..][0..tensor.len],
+                    };
+                } else {
+                    if (isStreamedPleName(name)) return error.StreamedWeightNotMapped;
+                    var matched: ?Weight = null;
+                    for (shard.segments.items) |seg| {
+                        if (tensor.offset >= seg.file_start and tensor.offset + tensor.len <= seg.file_end) {
+                            var rel = tensor;
+                            rel.offset = tensor.offset - seg.file_start;
+                            matched = .{ .buffer = seg.buffer, .tensor = rel };
+                            break;
+                        }
+                    }
+                    const w = matched orelse return error.StreamedWeightNotMapped;
+                    const rm = shard.ro_mapping orelse return error.WeightNotStreamed;
+                    if (tensor.offset + tensor.len > rm.bytes.len) return error.InvalidDataLayout;
+                    result = .{
+                        .weight = w,
+                        .host = rm.bytes[tensor.offset..][0..tensor.len],
+                    };
+                }
+            }
+        }
+        return result;
+    }
+
+    pub fn findStreamedSlice(self: *const Store, name: []const u8) !?StreamedSlice {
+        var result: ?StreamedSlice = null;
+        for (self.shards.items) |*shard| {
+            if (shard.header.get(name)) |tensor| {
+                if (result != null) return error.DuplicateWeight;
+                const rm = shard.ro_mapping orelse return error.WeightNotStreamed;
+                if (tensor.offset + tensor.len > rm.bytes.len) return error.InvalidDataLayout;
                 result = .{
-                    .weight = .{ .buffer = shard.buffer, .tensor = t },
-                    .host = shard.mapping.bytes[tensor.offset..][0..tensor.len],
+                    .base = rm.bytes.ptr + tensor.offset,
+                    .len = tensor.len,
+                    .dtype = tensor.dtype,
+                    .shape = tensor.shape,
                 };
             }
         }
         return result;
     }
+
+    pub fn getStreamed(self: *const Store, name: []const u8, shape: []const usize) !StreamedWeight {
+        var w: StreamedWeight = .{
+            .tensor = (try self.findStreamedSlice(name)) orelse return error.MissingWeight,
+        };
+        if (w.tensor.dtype.isFloat()) {
+            if (!std.mem.eql(usize, shape, w.tensor.shape)) return error.WeightShapeMismatch;
+            return w;
+        }
+        if (self.group_size == 0 or shape.len < 2 or shape.len != w.tensor.shape.len or !std.mem.endsWith(u8, name, ".weight")) return error.InvalidQuantizedWeight;
+        const last = shape.len - 1;
+        if (!std.mem.eql(usize, shape[0..last], w.tensor.shape[0..last])) return error.WeightShapeMismatch;
+        const row_bytes = w.tensor.shape[last] * @as(usize, if (w.tensor.dtype == .u8) 1 else 4);
+        const bits = row_bytes * 8 / shape[last];
+        if ((bits != 4 and bits != 8) or row_bytes * 8 != shape[last] * bits or shape[last] % self.group_size != 0) return error.InvalidQuantizedWeight;
+        var buf: [256]u8 = undefined;
+        const prefix = name[0 .. name.len - ".weight".len];
+        const scales = (try self.findStreamedSlice(try std.fmt.bufPrint(&buf, "{s}.scales", .{prefix}))) orelse return error.MissingQuantizationScales;
+        const biases = (try self.findStreamedSlice(try std.fmt.bufPrint(&buf, "{s}.biases", .{prefix}))) orelse return error.MissingQuantizationBiases;
+        if (!scales.dtype.isFloat() or !biases.dtype.isFloat() or scales.shape.len != shape.len or !std.mem.eql(usize, scales.shape, biases.shape) or
+            !std.mem.eql(usize, shape[0..last], scales.shape[0..last]) or scales.shape[last] != shape[last] / self.group_size) return error.InvalidQuantizationScales;
+        w.quant = .{
+            .scales = scales,
+            .biases = biases,
+            .bits = @intCast(bits),
+            .group_size = self.group_size,
+        };
+        w.tensor.shape = try self.allocator.dupe(usize, shape);
+        return w;
+    }
+
     /// Bind a tensor as already-packed storage, with no affine-quant interpretation.
     pub fn getRaw(self: *const Store, name: []const u8, shape: []const usize, dtype: st.DType) !Weight {
         const w = (try self.find(name)) orelse {
@@ -252,6 +497,7 @@ pub const Store = struct {
         if (!std.mem.eql(usize, shape, w.tensor.shape)) return error.WeightShapeMismatch;
         return w;
     }
+
     pub fn get(self: *const Store, name: []const u8, shape: []const usize) !Weight {
         var w = (try self.find(name)) orelse {
             std.debug.print("Missing checkpoint tensor: {s}\n", .{name});

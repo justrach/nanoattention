@@ -39,8 +39,16 @@ extern fn fm_address(*anyopaque) u64;
 extern fn fm_resident(*anyopaque, *anyopaque) c_int;
 extern fn fm_resident_write(*anyopaque, *anyopaque) c_int;
 extern fn fm_stats(*anyopaque, *Stats) void;
-extern fn fm_recommended_working_set_size(*anyopaque) u64;
-extern fn fm_available_memory_bytes(*anyopaque) u64;
+const metal_abi = if (!is_cuda) struct {
+    extern fn fm_recommended_working_set_size(*anyopaque) u64;
+    extern fn fm_available_memory_bytes(*anyopaque) u64;
+    extern fn fm_page_size() usize;
+    extern fn fm_map_range([*:0]const u8, usize, usize, *usize) ?[*]u8;
+    extern fn fm_open_ro([*:0]const u8, *u64) c_int;
+    extern fn fm_pread_all(c_int, *anyopaque, usize, u64) c_int;
+    extern fn fm_close_fd(c_int) void;
+    extern fn fm_map_ro_random([*:0]const u8, *usize) ?[*]const u8;
+} else struct {};
 extern fn fm_blit_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
 
 pub const Stats = extern struct { submissions: u64, dispatches: u64, barriers: u64, gpu_seconds: f64 = 0 };
@@ -110,8 +118,66 @@ pub const Mapping = struct {
         const ptr = fm_map(z, &len, &mapped) orelse return error.FileMappingFailed;
         return .{ .bytes = ptr[0..len], .mapped_length = mapped };
     }
+    pub fn openRange(allocator: std.mem.Allocator, path: []const u8, file_offset: usize, length: usize) !Mapping {
+        if (is_cuda) return error.FileMappingFailed;
+        const z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(z);
+        var mapped: usize = 0;
+        const ptr = metal_abi.fm_map_range(z, file_offset, length, &mapped) orelse return error.FileMappingFailed;
+        return .{ .bytes = ptr[0..length], .mapped_length = mapped };
+    }
     pub fn deinit(self: Mapping) void {
         fm_unmap(self.bytes.ptr, self.mapped_length);
+    }
+};
+
+pub fn pageSize() usize {
+    if (is_cuda) return 4096;
+    return metal_abi.fm_page_size();
+}
+
+pub const ReadOnlyMapping = struct {
+    bytes: []const u8,
+
+    pub fn openRandom(allocator: std.mem.Allocator, path: []const u8) !ReadOnlyMapping {
+        if (is_cuda) return error.FileMappingFailed;
+        const z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(z);
+        var len: usize = 0;
+        const ptr = metal_abi.fm_map_ro_random(z, &len) orelse return error.FileMappingFailed;
+        return .{ .bytes = ptr[0..len] };
+    }
+    pub fn deinit(self: ReadOnlyMapping) void {
+        fm_unmap(@constCast(self.bytes.ptr), self.bytes.len);
+    }
+};
+
+pub const ReadFile = struct {
+    fd: c_int,
+    size: u64,
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !ReadFile {
+        if (is_cuda) return error.FileMappingFailed;
+        const z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(z);
+        var sz: u64 = 0;
+        const fd = metal_abi.fm_open_ro(z, &sz);
+        if (fd < 0) return error.FileMappingFailed;
+        return .{ .fd = fd, .size = sz };
+    }
+    pub fn preadAll(self: ReadFile, dst: []u8, offset: u64) !void {
+        if (is_cuda) return error.FileReadFailed;
+        if (dst.len == 0) return;
+        if (metal_abi.fm_pread_all(self.fd, dst.ptr, dst.len, offset) == 0) return error.FileReadFailed;
+    }
+    pub fn preadFd(fd: c_int, dst: []u8, offset: u64) !void {
+        if (is_cuda) return error.FileReadFailed;
+        if (dst.len == 0) return;
+        if (metal_abi.fm_pread_all(fd, dst.ptr, dst.len, offset) == 0) return error.FileReadFailed;
+    }
+    pub fn close(self: ReadFile) void {
+        if (is_cuda) return;
+        metal_abi.fm_close_fd(self.fd);
     }
 };
 
@@ -261,10 +327,12 @@ pub const Context = struct {
         return .{ .handle = fm_alloc(self.handle, bytes) orelse return failure(), .len = bytes };
     }
     pub fn recommendedWorkingSetSize(self: Context) u64 {
-        return fm_recommended_working_set_size(self.handle);
+        if (is_cuda) return 0;
+        return metal_abi.fm_recommended_working_set_size(self.handle);
     }
     pub fn availableMemoryBytes(self: Context) u64 {
-        return fm_available_memory_bytes(self.handle);
+        if (is_cuda) return 0;
+        return metal_abi.fm_available_memory_bytes(self.handle);
     }
     pub fn blitCopy(self: Context, src: Buffer, src_off: usize, dst: Buffer, dst_off: usize, size: usize) !void {
         if (fm_blit_copy(self.handle, src.handle, src_off, dst.handle, dst_off, size) == 0) return failure();

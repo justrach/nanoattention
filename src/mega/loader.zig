@@ -16,7 +16,23 @@ pub fn readFile(a: std.mem.Allocator, path: []const u8) ![]u8 {
 
 fn storeHas(context: *const anyopaque, name: []const u8) bool {
     const store: *const weights.Store = @ptrCast(@alignCast(context));
-    return (store.find(name) catch return false) != null;
+    return store.has(name);
+}
+
+fn wantStreamPle(model_type: []const u8, ctx: metal.Context, knobs: Knobs) bool {
+    if (metal.is_cuda) return false;
+    if (std.c.getenv("NANO_STREAM_PLE")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) return false;
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) return true;
+    }
+    if (knobs.stream_ple) return true;
+    // Auto-enable on <= 36 GiB Macs (GPU memory budget < 34 GiB) for Qwen4-35B-A3B so 32 GB M2 Pro works out of the box.
+    if (std.mem.eql(u8, model_type, "qwen4_moe")) {
+        const budget = ctx.availableMemoryBytes();
+        if (budget > 0 and budget < @as(u64, 34) * 1024 * 1024 * 1024) return true;
+    }
+    return false;
 }
 
 pub const Loaded = struct {
@@ -54,7 +70,7 @@ pub fn loadWithSlots(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []
     errdefer ctx.deinit();
     const store = try gpa.create(weights.Store);
     errdefer gpa.destroy(store);
-    store.* = try weights.Store.init(a, ctx, directory, try exec.quantGroup(a, config));
+    store.* = try weights.Store.initOpts(a, ctx, directory, try exec.quantGroup(a, config), .{ .stream_ple = wantStreamPle(model_type, ctx, knobs) });
     errdefer store.deinit();
     const program = try gpa.create(ir.Program);
     errdefer gpa.destroy(program);

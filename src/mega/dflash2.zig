@@ -672,6 +672,10 @@ pub const Draft = struct {
     top_vals: metal.Buffer,
     top_ids: metal.Buffer,
     out_tokens: metal.Buffer,
+    sample_buf: metal.Buffer,
+    pen_seen_buf: ?metal.Buffer = null,
+    pen_gen_buf: ?metal.Buffer = null,
+    pen_counts_buf: ?metal.Buffer = null,
     pipe_state: metal.Buffer,
     splitk_buf: metal.Buffer,
     att_partials: metal.Buffer,
@@ -995,6 +999,8 @@ pub const Draft = struct {
         errdefer top_ids.deinit();
         const out_tokens = try target.ctx.alloc(2 * B + 16);
         errdefer out_tokens.deinit();
+        const sample_buf = try target.ctx.alloc(32 + 16 * 32);
+        errdefer sample_buf.deinit();
         const pipe_state = try target.ctx.alloc(16);
         errdefer pipe_state.deinit();
         const splitk_max_m: u32 = @max(H, q_dim);
@@ -1198,6 +1204,7 @@ pub const Draft = struct {
             .top_vals = top_vals,
             .top_ids = top_ids,
             .out_tokens = out_tokens,
+            .sample_buf = sample_buf,
             .pipe_state = pipe_state,
             .splitk_buf = splitk_buf,
             .att_partials = att_partials,
@@ -1248,6 +1255,10 @@ pub const Draft = struct {
         self.att_partials.deinit();
         self.splitk_buf.deinit();
         self.pipe_state.deinit();
+        if (self.pen_counts_buf) |b| b.deinit();
+        if (self.pen_gen_buf) |b| b.deinit();
+        if (self.pen_seen_buf) |b| b.deinit();
+        self.sample_buf.deinit();
         self.out_tokens.deinit();
         self.top_ids.deinit();
         self.top_vals.deinit();
@@ -1875,6 +1886,13 @@ pub const Draft = struct {
         }
     }
 
+    pub fn canSampleFast(self: *const Draft) bool {
+        return !metal.is_cuda and self.cfg.selector_rank == 256 and self.cfg.selector_top_k <= 16 and
+            self.sel_pred_cb.tensor.dtype == .bf16 and self.sel_succ_cb.tensor.dtype == .bf16 and
+            self.sel_pred_cb.tensor.offset % 16 == 0 and self.sel_succ_cb.tensor.offset % 16 == 0 and
+            self.off_hsel % 4 == 0 and self.off_sel_scratch % 4 == 0;
+    }
+
     /// Propose `verify_size - 1` draft tokens after `anchor`; writes `[anchor, d0, ...]` to `out_block[0..verify_size]`,
     /// and optionally writes post-selector top-1 confidence for each proposed token to `out_confs[0..verify_size-1]`.
     pub fn propose(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, out_block: []u32, out_confs: ?[]f32) !void {
@@ -1890,12 +1908,86 @@ pub const Draft = struct {
             tok_words[self.off_tokens] = anchor;
             for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
         }
-        try self.proposeCore(ctx, anchor, verify_size, fresh_cmd, false, self.ctx_pos, out_confs != null, 0, 0);
+        try self.proposeCoreImpl(ctx, anchor, verify_size, fresh_cmd, false, self.ctx_pos, out_confs != null, 0, 0, false);
         try gpu.finishWait(ctx, self.d2_spin, null);
         try self.readDraftOutput(ctx, verify_size, out_block, out_confs);
     }
 
+    /// Propose `verify_size - 1` conditionally sampled draft tokens for lossless T > 0 speculative / block verification.
+    pub fn proposeSampled(
+        self: *Draft,
+        ctx: metal.Context,
+        anchor: u32,
+        verify_size: u32,
+        fresh_cmd: bool,
+        smp: *sample_mod.Sampler,
+        gpa: std.mem.Allocator,
+        out_block: []u32,
+        out_confs: ?[]f32,
+        out_dists: []sample_mod.Distribution,
+    ) !void {
+        if (metal.is_cuda) return error.UnsupportedBackend;
+        if (verify_size < 2 or verify_size > self.max_block or verify_size > 17 or out_block.len < verify_size) return error.InvalidDraftBlock;
+        const P = verify_size - 1;
+        if (out_dists.len < P) return error.InvalidDraftBlock;
+        const sb = self.sample_buf.structs(u32);
+        // Slightly sharper draft proposal (0.75 * T) preserves DFlash2's parallel hidden-state
+        // coherence across the block while keeping lossless speculative rejection sampling exact.
+        const draft_temp: f32 = @max(1e-4, smp.params.temperature * 0.75);
+        sb[0] = @bitCast(draft_temp);
+        sb[1] = smp.params.top_k;
+        sb[2] = @bitCast(smp.params.top_p);
+        sb[3] = @bitCast(smp.params.min_p);
+        for (0..P) |i| {
+            const uf: f32 = @floatCast(smp.drawUniform());
+            sb[4 + i] = @bitCast(uf);
+        }
+        const pen_scale: f32 = draft_temp / smp.params.temperature;
+        sb[20] = @bitCast(smp.params.presence_penalty * pen_scale);
+        sb[21] = @bitCast(smp.params.frequency_penalty * pen_scale);
+        sb[22] = @bitCast(smp.params.repetition_penalty);
+        sb[23] = self.valid_vocab;
+        if (smp.hasPenalty()) {
+            const bit_u32s = (self.valid_vocab + 31) / 32;
+            const bit_words = @max(@as(usize, 1), bit_u32s);
+            if (smp.params.repetition_penalty != 1) {
+                if (self.pen_seen_buf == null) self.pen_seen_buf = try ctx.alloc(bit_words);
+                smp.copySeenBits(self.pen_seen_buf.?.structs(u32)[0..bit_u32s]);
+            }
+            if (smp.params.presence_penalty != 0) {
+                if (self.pen_gen_buf == null) self.pen_gen_buf = try ctx.alloc(bit_words);
+                smp.copyGenSeenBits(self.pen_gen_buf.?.structs(u32)[0..bit_u32s]);
+            }
+            if (smp.params.frequency_penalty != 0) {
+                const cnt_words = (self.valid_vocab + 1) / 2;
+                if (self.pen_counts_buf == null) self.pen_counts_buf = try ctx.alloc(@max(@as(usize, 1), cnt_words));
+                smp.copyGenCountsU16(self.pen_counts_buf.?.structs(u16)[0..self.valid_vocab]);
+            }
+        }
+        const tok_words = self.arena.structs(u32);
+        tok_words[self.off_tokens] = anchor;
+        for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
+        try self.proposeCoreImpl(ctx, anchor, verify_size, fresh_cmd, false, self.ctx_pos, out_confs != null, 0, 0, true);
+        try gpu.finishWait(ctx, self.d2_spin, null);
+        try self.readDraftOutput(ctx, verify_size, out_block, out_confs);
+        const top_k = @min(self.cfg.selector_top_k, @as(u32, 16));
+        var ids_tmp: [16]u32 = undefined;
+        var probs_tmp: [16]f32 = undefined;
+        for (0..P) |pos| {
+            const base = 32 + pos * 32;
+            for (0..top_k) |k| {
+                ids_tmp[k] = sb[base + k];
+                probs_tmp[k] = @bitCast(sb[base + 16 + k]);
+            }
+            try out_dists[pos].setFromUnsorted(gpa, ids_tmp[0..top_k], probs_tmp[0..top_k]);
+        }
+    }
+
     pub fn proposeCore(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, use_pipe_state: bool, min_ctx_pos: u32, want_confs: bool, done_slot: u32, done_val: u32) !void {
+        return self.proposeCoreImpl(ctx, anchor, verify_size, fresh_cmd, use_pipe_state, min_ctx_pos, want_confs, done_slot, done_val, false);
+    }
+
+    fn proposeCoreImpl(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, use_pipe_state: bool, min_ctx_pos: u32, want_confs: bool, done_slot: u32, done_val: u32, use_sample_buf: bool) !void {
         if (verify_size < 2 or verify_size > self.max_block) return error.InvalidDraftBlock;
         if (use_pipe_state and !self.canPipeline()) return error.UnsupportedPipelineConfig;
         var mctx = ctx;
@@ -2373,6 +2465,12 @@ pub const Draft = struct {
             if (use_pipe_state) {
                 try gpu.dispatch(ctx, "df_select_path_prep_dyn", &.{ self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_ids, self.arena, self.pipe_state }, &sp_p, sel_rows_cur * 32, 32);
                 try gpu.dispatch(ctx, "df_select_path_fast_dyn", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens, self.pipe_state }, &sp_p, 512, 512);
+            } else if (use_sample_buf) {
+                try gpu.dispatch(ctx, "df_select_path_prep", &.{ self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_ids, self.arena }, &sp_p, sel_rows_cur * 32, 32);
+                const b_seen = self.pen_seen_buf orelse self.sample_buf;
+                const b_gen = self.pen_gen_buf orelse self.sample_buf;
+                const b_cnt = self.pen_counts_buf orelse self.sample_buf;
+                try gpu.dispatch(ctx, "df_select_path_sample", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens, self.sample_buf, b_seen, b_gen, b_cnt }, &sp_p, 512, 512);
             } else {
                 try gpu.dispatch(ctx, "df_select_path_prep", &.{ self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_ids, self.arena }, &sp_p, sel_rows_cur * 32, 32);
                 try gpu.dispatch(ctx, "df_select_path_fast", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens }, &sp_p, 512, 512);
@@ -2531,6 +2629,10 @@ pub const Draft = struct {
         }
         var block_buf: [16]u32 = undefined;
         var conf_buf: [16]f32 = undefined;
+        var draft_dists: [16]sample_mod.Distribution = @splat(.{});
+        defer if (opts.sampler_gpa) |s_gpa| {
+            for (&draft_dists) |*d| d.deinit(s_gpa);
+        };
         if (self.max_block > block_buf.len) return error.InvalidDraftBlock;
         const block = &block_buf;
         var verify_cap: u32 = if (target.m1_tuned) @min(self.max_block, @as(u32, 8)) else self.max_block;
@@ -2653,6 +2755,7 @@ pub const Draft = struct {
             const copy_cap: u32 = @intCast(@min(@as(usize, 16), @min(@as(usize, self.commit_chunk), @min(@as(usize, target.batch), @min(remaining, avail_ctx)))));
             var verify_size: u32 = propose_size;
             var draft_dt: f64 = 0;
+            var sampled_draft = false;
 
             var used_copy = false;
             if (self.history_copy and opts.sampler == null and copy_cap >= 4) {
@@ -2721,7 +2824,13 @@ pub const Draft = struct {
                         pending_commit = 0;
                     }
                     const conf_slice: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. propose_size - 1] else null;
-                    try self.propose(target.ctx, anchor, propose_size, fresh_cmd, block[0..propose_size], conf_slice);
+                    if (opts.sampler != null and opts.sampler.?.params.temperature > 0 and self.canSampleFast() and propose_size <= 17) {
+                        const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
+                        try self.proposeSampled(target.ctx, anchor, propose_size, fresh_cmd, opts.sampler.?, s_gpa, block[0..propose_size], conf_slice, draft_dists[0 .. propose_size - 1]);
+                        sampled_draft = true;
+                    } else {
+                        try self.propose(target.ctx, anchor, propose_size, fresh_cmd, block[0..propose_size], conf_slice);
+                    }
                     draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
                     draft_dt = (try io.now()) - td0;
                     draft_seconds += draft_dt;
@@ -2961,17 +3070,36 @@ pub const Draft = struct {
                 if (opts.sampler) |smp| {
                     const s_gpa = opts.sampler_gpa orelse return error.MissingSamplerAllocator;
                     smp.observeGenerated(&.{anchor});
-                    while (acc + 1 < verify_size) : (acc += 1) {
-                        const drawn = try smp.sample(s_gpa, try target.logits(acc));
-                        if (block_buf[1 + acc] != drawn) {
-                            rejected_bonus = drawn;
-                            break;
+                    if (sampled_draft and verify_size > 1) {
+                        // Zero-sort, zero-lookahead exact speculative rejection sampling over DFlash2's
+                        // conditionally sampled top-16 proposal distributions `draft_dists[0..D-1]`.
+                        const D = verify_size - 1;
+                        while (acc < D) : (acc += 1) {
+                            const x_d = block_buf[1 + acc];
+                            if (try smp.verifyDraftToken(s_gpa, try target.logits(acc), x_d, &draft_dists[acc])) |repl| {
+                                rejected_bonus = repl;
+                                break;
+                            }
+                            smp.observeGenerated(&.{x_d});
+                            const acc_stop = (opts.stop_on_eos and isEos(target, x_d)) or (opts.stop_token != null and x_d == opts.stop_token.?);
+                            if (acc_stop) {
+                                acc += 1;
+                                break;
+                            }
                         }
-                        smp.observeGenerated(&.{drawn});
-                        const drawn_stop = (opts.stop_on_eos and isEos(target, drawn)) or (opts.stop_token != null and drawn == opts.stop_token.?);
-                        if (drawn_stop) {
-                            acc += 1;
-                            break;
+                    } else {
+                        while (acc + 1 < verify_size) : (acc += 1) {
+                            const drawn = try smp.sample(s_gpa, try target.logits(acc));
+                            if (block_buf[1 + acc] != drawn) {
+                                rejected_bonus = drawn;
+                                break;
+                            }
+                            smp.observeGenerated(&.{drawn});
+                            const drawn_stop = (opts.stop_on_eos and isEos(target, drawn)) or (opts.stop_token != null and drawn == opts.stop_token.?);
+                            if (drawn_stop) {
+                                acc += 1;
+                                break;
+                            }
                         }
                     }
                 } else {

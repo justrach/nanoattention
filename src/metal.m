@@ -1224,6 +1224,67 @@ void *fm_map(const char *path, size_t *length, size_t *mapped_length) {
 }
 void fm_unmap(void *bytes, size_t length) { munmap(bytes, length); }
 
+size_t fm_page_size(void) { return (size_t)getpagesize(); }
+
+void *fm_map_range(const char *path, size_t file_offset, size_t length, size_t *mapped_length) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { snprintf(fm_error_text, sizeof(fm_error_text), "Cannot open checkpoint file"); return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return NULL; }
+    size_t page = (size_t)getpagesize();
+    if ((file_offset & (page - 1u)) != 0u || file_offset >= (size_t)st.st_size) { close(fd); return NULL; }
+    size_t avail = (size_t)st.st_size - file_offset;
+    size_t req = length > avail ? avail : length;
+    if (req == 0 || req > SIZE_MAX - page + 1) { close(fd); return NULL; }
+    *mapped_length = (req + page - 1) / page * page;
+    void *p = mmap(NULL, *mapped_length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, (off_t)file_offset);
+    close(fd);
+    if (p == MAP_FAILED) { snprintf(fm_error_text, sizeof(fm_error_text), "Cannot map checkpoint range"); return NULL; }
+    return p;
+}
+
+int fm_open_ro(const char *path, uint64_t *file_size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -1; }
+    if (file_size) *file_size = (uint64_t)st.st_size;
+    return fd;
+}
+
+int fm_pread_all(int fd, void *buf, size_t count, uint64_t offset) {
+    unsigned char *dst = (unsigned char *)buf;
+    size_t done = 0;
+    while (done < count) {
+        ssize_t n = pread(fd, dst + done, count - done, (off_t)(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        done += (size_t)n;
+    }
+    return 1;
+}
+
+void fm_close_fd(int fd) {
+    if (fd >= 0) close(fd);
+}
+
+void *fm_map_ro_random(const char *path, size_t *length) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return NULL; }
+    size_t len = (size_t)st.st_size;
+    void *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    madvise(p, len, MADV_RANDOM);
+    *length = len;
+    return p;
+}
+
 // ---- decode climb 2 (c2-decode): asynchronous commits, waits and the probes'
 // dispatch policy. Additive: nothing above calls these, and fm_dispatch /
 // fm_finish behave exactly as before. Profiled or replaying contexts are refused

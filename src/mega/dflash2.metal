@@ -3814,6 +3814,212 @@ kernel void df_select_path_fast_dyn(
     df_select_path_fast_impl(arena, top_vals, top_ids, out_tokens, p, pipe_state[1], simd, lane, tid, tg_scores, tg_cands, &tg_prev_slot);
 }
 
+
+// Conditional top-k draft sampler for lossless T > 0 speculative / block verification:
+// sample_buf layout (u32 words):
+//   [0] = as_type<uint>(temperature)
+//   [1] = smp_top_k (0 = off)
+//   [2] = as_type<uint>(top_p)
+//   [3] = as_type<uint>(min_p)
+//   [4 .. 4 + p.rows - 1] = as_type<uint>(u[pos]) uniform draws in [0, 1)
+//   [32 + pos * 32 + 0..15]  = top_ids for pos (output)
+//   [32 + pos * 32 + 16..31] = as_type<uint>(q_pos[0..15]) normalized proposal probs (output)
+kernel void df_select_path_sample(
+    device const float *arena [[buffer(0)]],
+    device const float *top_vals [[buffer(1)]],
+    device const uint *top_ids [[buffer(2)]],
+    device uint *out_tokens [[buffer(3)]],
+    device uint *sample_buf [[buffer(4)]],
+    device const uint *pen_seen [[buffer(5)]],
+    device const uint *pen_gen [[buffer(6)]],
+    device const ushort *pen_counts [[buffer(7)]],
+    constant MK &p [[buffer(8)]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_scores[32];
+    threadgroup float tg_raw_scores[32];
+    threadgroup uint tg_cands[32];
+    threadgroup uint tg_prev_slot;
+
+    const uint top_k = p.m;
+    const uint n_pred = 1u + (p.rows - 1u) * top_k;
+    const device uint4 *pred_base = reinterpret_cast<const device uint4 *>(arena + p.y);
+    const device uint4 *succ_base = pred_base + ulong(n_pred) * 32ul;
+    if (tid == 0u) {
+        tg_prev_slot = 0u;
+        out_tokens[0] = p.pos;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float temperature = as_type<float>(sample_buf[0]);
+    const uint smp_top_k = sample_buf[1];
+    const float smp_top_p = as_type<float>(sample_buf[2]);
+    const float smp_min_p = as_type<float>(sample_buf[3]);
+    const float pen_pres = as_type<float>(sample_buf[20]);
+    const float pen_freq = as_type<float>(sample_buf[21]);
+    const float pen_rep = as_type<float>(sample_buf[22]);
+    const uint pen_vocab = sample_buf[23];
+    const bool has_pen = (pen_pres != 0.0f || pen_freq != 0.0f || pen_rep != 1.0f);
+
+    for (uint pos = 0u; pos < p.rows; ++pos) {
+        const uint prev_slot = tg_prev_slot;
+        if (simd < top_k) {
+            const uint4 pr_u = pred_base[ulong(prev_slot) * 32ul + lane];
+            const uint4 sc_u = succ_base[ulong(pos * top_k + simd) * 32ul + lane];
+            const device float4 *hs4 = reinterpret_cast<const device float4 *>(arena + ulong(p.x) + ulong(pos) * p.xs);
+            const float4 hs0 = hs4[lane * 2u];
+            const float4 hs1 = hs4[lane * 2u + 1u];
+            const float4 pr0 = as_type<float4>(uint4(as_type<ushort4>(pr_u.xy)) << 16);
+            const float4 pr1 = as_type<float4>(uint4(as_type<ushort4>(pr_u.zw)) << 16);
+            const float4 sc0 = as_type<float4>(uint4(as_type<ushort4>(sc_u.xy)) << 16);
+            const float4 sc1 = as_type<float4>(uint4(as_type<ushort4>(sc_u.zw)) << 16);
+            const float edge = simd_sum(dot(pr0 * hs0, sc0) + dot(pr1 * hs1, sc1));
+            if (lane == 0u) {
+                const float raw = top_vals[ulong(pos) * top_k + simd] + edge;
+                float sc = (p.eps > 0.0f) ? (p.eps * tanh(raw / p.eps)) : raw;
+                tg_raw_scores[simd] = sc;
+                const uint cid = top_ids[ulong(pos) * top_k + simd];
+                if (has_pen && cid < pen_vocab) {
+                    uint in_block = 0u;
+                    for (uint prev = 0u; prev <= pos; ++prev) {
+                        if (out_tokens[prev] == cid) in_block += 1u;
+                    }
+                    if (pen_rep != 1.0f) {
+                        const bool is_seen = (in_block > 0u) || (((pen_seen[cid >> 5u] >> (cid & 31u)) & 1u) != 0u);
+                        if (is_seen) sc = (sc < 0.0f) ? (sc * pen_rep) : (sc / pen_rep);
+                    }
+                    if (pen_pres != 0.0f) {
+                        const bool is_gen = (in_block > 0u) || (((pen_gen[cid >> 5u] >> (cid & 31u)) & 1u) != 0u);
+                        if (is_gen) sc -= pen_pres;
+                    }
+                    if (pen_freq != 0.0f) {
+                        const uint gc = uint(pen_counts[cid]) + in_block;
+                        if (gc > 0u) sc -= pen_freq * float(gc);
+                    }
+                }
+                tg_scores[simd] = sc;
+                tg_cands[simd] = cid;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint ord[16];
+            for (uint k = 0u; k < top_k; ++k) ord[k] = k;
+            // Insertion sort descending by score (tie-break smaller token ID).
+            for (uint i = 1u; i < top_k; ++i) {
+                const uint key = ord[i];
+                const float ks = tg_scores[key];
+                const uint kc = tg_cands[key];
+                int j = int(i) - 1;
+                while (j >= 0) {
+                    const uint oj = ord[j];
+                    const float os = tg_scores[oj];
+                    if (os > ks || (os == ks && tg_cands[oj] < kc)) break;
+                    ord[j + 1] = oj;
+                    j -= 1;
+                }
+                ord[j + 1] = key;
+            }
+            const float max_s = tg_scores[ord[0]];
+
+            if (p.kind != 0u) {
+                float raw_max = -INFINITY;
+                for (uint k = 0u; k < top_k; ++k) raw_max = max(raw_max, tg_raw_scores[k]);
+                const float tail_lse = top_vals[ulong(p.rows) * top_k + pos];
+                float m = raw_max;
+                if (tail_lse > -1e29f && tail_lse > m) m = tail_lse;
+                float z = (tail_lse > -1e29f) ? metal::precise::exp(tail_lse - m) : 0.0f;
+                for (uint k = 0u; k < top_k; ++k) {
+                    z += metal::precise::exp(tg_raw_scores[k] - m);
+                }
+                const float raw_conf = (z > 0.0f) ? clamp(metal::precise::exp(raw_max - m) / z, 0.0f, 1.0f) : 0.0f;
+                out_tokens[p.rows + 1u + pos] = as_type<uint>(raw_conf);
+            }
+
+            const uint n_keep = (smp_top_k > 0u && smp_top_k < top_k) ? smp_top_k : top_k;
+            float w[16];
+            float sum_w = 0.0f;
+            for (uint i = 0u; i < top_k; ++i) {
+                if (i < n_keep) {
+                    const float v = metal::precise::exp((tg_scores[ord[i]] - max_s) / temperature);
+                    w[i] = (isfinite(v) && v > 0.0f) ? v : 0.0f;
+                } else {
+                    w[i] = 0.0f;
+                }
+                sum_w += w[i];
+            }
+            if (smp_min_p > 0.0f && sum_w > 0.0f) {
+                float new_sum = 0.0f;
+                for (uint i = 0u; i < n_keep; ++i) {
+                    if (i > 0u && w[i] < smp_min_p) w[i] = 0.0f;
+                    new_sum += w[i];
+                }
+                sum_w = new_sum;
+            }
+            if (smp_top_p < 1.0f && sum_w > 0.0f) {
+                const float target_mass = smp_top_p * sum_w;
+                float cum = 0.0f;
+                uint cut = n_keep;
+                for (uint i = 0u; i < n_keep; ++i) {
+                    cum += w[i];
+                    if (cum >= target_mass) {
+                        cut = i + 1u;
+                        break;
+                    }
+                }
+                float new_sum = 0.0f;
+                for (uint i = 0u; i < n_keep; ++i) {
+                    if (i >= cut) w[i] = 0.0f;
+                    new_sum += w[i];
+                }
+                sum_w = new_sum;
+            }
+
+            float q_out[16];
+            for (uint k = 0u; k < 16u; ++k) q_out[k] = 0.0f;
+            if (sum_w > 0.0f) {
+                const float inv_s = 1.0f / sum_w;
+                for (uint i = 0u; i < n_keep; ++i) {
+                    q_out[ord[i]] = w[i] * inv_s;
+                }
+            } else {
+                q_out[ord[0]] = 1.0f;
+            }
+
+            // Sample chosen_k from q using uniform draw sample_buf[4 + pos].
+            float r = as_type<float>(sample_buf[4u + pos]);
+            uint chosen_k = ord[0];
+            uint last_pos_k = ord[0];
+            bool picked = false;
+            for (uint i = 0u; i < n_keep; ++i) {
+                const uint k = ord[i];
+                const float qk = q_out[k];
+                if (qk > 0.0f) {
+                    last_pos_k = k;
+                    r -= qk;
+                    if (r < 0.0f) {
+                        chosen_k = k;
+                        picked = true;
+                        break;
+                    }
+                }
+            }
+            if (!picked) chosen_k = last_pos_k;
+
+            const uint base = 32u + pos * 32u;
+            for (uint k = 0u; k < 16u; ++k) {
+                sample_buf[base + k] = (k < top_k) ? tg_cands[k] : 0u;
+                sample_buf[base + 16u + k] = as_type<uint>((k < top_k) ? q_out[k] : 0.0f);
+            }
+            tg_prev_slot = 1u + pos * top_k + chosen_k;
+            out_tokens[1u + pos] = tg_cands[chosen_k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // ---- Draft-only on-load Q4_0 / Q8_0 quantization & K=128 hardware half->float MMA kernels ----
 
 template <bool IsQ8>
