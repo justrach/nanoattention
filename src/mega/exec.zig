@@ -215,6 +215,221 @@ pub const Tap = struct {
     }
 };
 
+const PleStreamer = struct {
+    gpa: std.mem.Allocator,
+    tables: []weights.StreamedWeight,
+    n_heads: u32,
+    head_dim: u32,
+    bits: u32,
+    group_size: u32,
+    w_dtype: u32,
+    s_dtype: u32,
+    b_dtype: u32,
+    row_w_bytes: usize,
+    row_s_bytes: usize,
+    row_b_bytes: usize,
+    history_state: ir.StateId,
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    eos_token: u32,
+    multipliers: []const u64,
+    vocabs: []const u32,
+    row_ids: std.ArrayList(u32) = .empty,
+    stage_cap_rows: u32 = 0,
+    stage_slot: u1 = 0,
+    stage_w: [2]?metal.Buffer = .{ null, null },
+    stage_s: [2]?metal.Buffer = .{ null, null },
+    stage_b: [2]?metal.Buffer = .{ null, null },
+
+    fn init(
+        gpa: std.mem.Allocator,
+        store: *const weights.Store,
+        program: *const ir.Program,
+    ) !?*PleStreamer {
+        if (!store.stream_ple) return null;
+        var hash_op: ?@FieldType(ir.Op, "ple_hash") = null;
+        var gather_op: ?@FieldType(ir.Op, "ple_gather") = null;
+        for (program.ops) |op| {
+            switch (op) {
+                .ple_hash => |h| hash_op = h,
+                .ple_gather => |g| gather_op = g,
+                else => {},
+            }
+        }
+        const h = hash_op orelse return null;
+        const g = gather_op orelse return null;
+        if (g.tables.len == 0) return null;
+
+        const n_heads: u32 = @intCast(g.tables.len);
+        const head_dim: u32 = g.out.width / n_heads;
+        const tables = try gpa.alloc(weights.StreamedWeight, n_heads);
+        errdefer gpa.free(tables);
+        for (g.tables, 0..) |tid, hi| {
+            const spec = program.weights[tid];
+            tables[hi] = try store.getStreamed(spec.name, spec.shape);
+        }
+        const t0 = tables[0];
+        const bits: u32 = if (t0.quant) |q| q.bits else 0;
+        const group_size: u32 = if (t0.quant) |q| q.group_size else 1;
+        const w_dtype: u32 = @backingInt(t0.tensor.dtype);
+        const s_dtype: u32 = if (t0.quant) |q| @backingInt(q.scales.dtype) else 0;
+        const b_dtype: u32 = if (t0.quant) |q| @backingInt(q.biases.dtype) else 0;
+        const row_w_bytes: usize = if (bits > 0) @as(usize, head_dim) * bits / 8 else @as(usize, head_dim) * t0.tensor.dtype.byteSize();
+        const row_s_bytes: usize = if (t0.quant) |q| (@as(usize, head_dim) / group_size) * q.scales.dtype.byteSize() else 0;
+        const row_b_bytes: usize = if (t0.quant) |q| (@as(usize, head_dim) / group_size) * q.biases.dtype.byteSize() else 0;
+
+        const self = try gpa.create(PleStreamer);
+        self.* = .{
+            .gpa = gpa,
+            .tables = tables,
+            .n_heads = n_heads,
+            .head_dim = head_dim,
+            .bits = bits,
+            .group_size = group_size,
+            .w_dtype = w_dtype,
+            .s_dtype = s_dtype,
+            .b_dtype = b_dtype,
+            .row_w_bytes = row_w_bytes,
+            .row_s_bytes = row_s_bytes,
+            .row_b_bytes = row_b_bytes,
+            .history_state = h.history,
+            .ngram_size = h.ngram_size,
+            .heads_per_ngram = h.heads_per_ngram,
+            .eos_token = h.eos_token,
+            .multipliers = h.multipliers,
+            .vocabs = h.head_vocabs,
+        };
+        return self;
+    }
+
+    fn deinit(self: *PleStreamer) void {
+        for (0..2) |i| {
+            if (self.stage_w[i]) |b| b.deinit();
+            if (self.stage_s[i]) |b| b.deinit();
+            if (self.stage_b[i]) |b| b.deinit();
+        }
+        self.row_ids.deinit(self.gpa);
+        self.gpa.free(self.tables);
+        self.gpa.destroy(self);
+    }
+
+    fn ensureStageCapacity(self: *PleStreamer, ctx: metal.Context, rows: u32) !void {
+        if (rows <= self.stage_cap_rows) return;
+        const new_cap: u32 = @max(rows, @max(@as(u32, 16), self.stage_cap_rows * 2));
+        const total_rows = @as(usize, new_cap) * self.n_heads;
+        const w_words = (total_rows * self.row_w_bytes + 3) / 4;
+        const s_words = @max(@as(usize, 1), (total_rows * self.row_s_bytes + 3) / 4);
+        const b_words = @max(@as(usize, 1), (total_rows * self.row_b_bytes + 3) / 4);
+        for (0..2) |i| {
+            const nw = try ctx.alloc(@max(w_words, 1));
+            errdefer nw.deinit();
+            const ns = try ctx.alloc(s_words);
+            errdefer ns.deinit();
+            const nb = try ctx.alloc(b_words);
+            errdefer nb.deinit();
+            if (self.stage_w[i]) |old| old.deinit();
+            if (self.stage_s[i]) |old| old.deinit();
+            if (self.stage_b[i]) |old| old.deinit();
+            self.stage_w[i] = nw;
+            self.stage_s[i] = ns;
+            self.stage_b[i] = nb;
+        }
+        self.stage_cap_rows = new_cap;
+    }
+
+    inline fn pleTokenAt(tokens: []const u32, pos0: i64, history: []const u32, cap: u32, abs_pos: i64, eos: u32) u32 {
+        if (abs_pos < 0) return eos;
+        if (abs_pos >= pos0) return tokens[@intCast(abs_pos - pos0)];
+        return history[@intCast(@as(u64, @intCast(abs_pos)) % cap)];
+    }
+
+    fn copyHeadRange(
+        self: *const PleStreamer,
+        rows: usize,
+        h_begin: usize,
+        h_end: usize,
+        dst_w: [*]u8,
+        dst_s: [*]u8,
+        dst_b: [*]u8,
+    ) void {
+        const n_heads = @as(usize, self.n_heads);
+        const rids = self.row_ids.items;
+        const rw = self.row_w_bytes;
+        const rs = self.row_s_bytes;
+        const rb = self.row_b_bytes;
+
+        for (h_begin..h_end) |hi| {
+            const tbl = self.tables[hi];
+            const w_base = tbl.tensor.base;
+            const s_base = if (tbl.quant) |q| q.scales.base else w_base;
+            const b_base = if (tbl.quant) |q| q.biases.base else w_base;
+            for (0..rows) |r| {
+                const slot = r * n_heads + hi;
+                const rid: usize = rids[slot];
+                @memcpy(dst_w[slot * rw ..][0..rw], w_base[rid * rw ..][0..rw]);
+                if (rs > 0) @memcpy(dst_s[slot * rs ..][0..rs], s_base[rid * rs ..][0..rs]);
+                if (rb > 0) @memcpy(dst_b[slot * rb ..][0..rb], b_base[rid * rb ..][0..rb]);
+            }
+        }
+    }
+
+    fn prepare(self: *PleStreamer, ctx: metal.Context, tokens: []const u32, pos0: u32, history: []const u32, cap: u32) !void {
+        const rows = tokens.len;
+        const n_heads = @as(usize, self.n_heads);
+        try self.ensureStageCapacity(ctx, @intCast(rows));
+        self.stage_slot ^= 1;
+
+        try self.row_ids.resize(self.gpa, rows * n_heads);
+        const rids = self.row_ids.items;
+        const p0: i64 = @intCast(pos0);
+        for (0..rows) |r| {
+            const abs_pos = p0 + @as(i64, @intCast(r));
+            const tok0 = tokens[r];
+            var prev_tok = tok0;
+            var mixed: u64 = @as(u64, tok0) *% self.multipliers[0];
+            var s: u32 = 1;
+            while (s < self.ngram_size) : (s += 1) {
+                const ts: u32 = if (s == 1)
+                    pleTokenAt(tokens, p0, history, cap, abs_pos - 1, self.eos_token)
+                else blk: {
+                    const older = pleTokenAt(tokens, p0, history, cap, abs_pos - @as(i64, s), self.eos_token);
+                    break :blk if (prev_tok == self.eos_token) self.eos_token else older;
+                };
+                prev_tok = ts;
+                mixed ^= @as(u64, ts) *% self.multipliers[s];
+                const base_h = (s - 1) * self.heads_per_ngram;
+                for (0..self.heads_per_ngram) |k| {
+                    const hi = base_h + k;
+                    rids[r * n_heads + hi] = @intCast(mixed % @as(u64, self.vocabs[hi]));
+                }
+            }
+        }
+
+        const si: usize = self.stage_slot;
+        const dst_w: [*]u8 = @ptrCast(self.stage_w[si].?.floats().ptr);
+        const dst_s: [*]u8 = @ptrCast(self.stage_s[si].?.floats().ptr);
+        const dst_b: [*]u8 = @ptrCast(self.stage_b[si].?.floats().ptr);
+
+        if (rows >= 32 and n_heads >= 4) {
+            const n_threads = @min(@as(usize, 8), n_heads);
+            var threads: [8]?std.Thread = @splat(null);
+            const per = (n_heads + n_threads - 1) / n_threads;
+            for (0..n_threads) |t| {
+                const hb = t * per;
+                const he = @min(n_heads, hb + per);
+                if (hb >= he) continue;
+                threads[t] = std.Thread.spawn(.{}, copyHeadRange, .{ self, rows, hb, he, dst_w, dst_s, dst_b }) catch blk: {
+                    self.copyHeadRange(rows, hb, he, dst_w, dst_s, dst_b);
+                    break :blk null;
+                };
+            }
+            for (threads) |mt| if (mt) |th| th.join();
+        } else {
+            self.copyHeadRange(rows, 0, n_heads, dst_w, dst_s, dst_b);
+        }
+    }
+};
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     program: *const ir.Program,
@@ -378,6 +593,7 @@ pub const Engine = struct {
     /// Qwen4 PLE metadata buffer + per-op byte offsets into `ple_meta`.
     ple_meta: ?metal.Buffer = null,
     ple_meta_offsets: ?[]u32 = null,
+    ple_streamer: ?*PleStreamer = null,
     /// QSA scratch buffers (allocated only when program contains `.qsa_attention`).
     qsa_q: ?metal.Buffer = null,
     qsa_iq: ?metal.Buffer = null,
@@ -598,7 +814,18 @@ pub const Engine = struct {
         for (program.tables, 0..) |t, i| try tables.upload(ctx, @as(usize, table_offsets[i]) * @sizeOf(f32), std.mem.sliceAsBytes(t));
         const bound = try gpa.alloc(weights.Weight, program.weights.len);
         errdefer gpa.free(bound);
-        for (program.weights, 0..) |w, i| bound[i] = try bindWeight(store, w);
+        for (program.weights, 0..) |w, i| {
+            if (store.stream_ple and weights.isStreamedPleName(w.name)) {
+                bound[i] = .{
+                    .buffer = tables,
+                    .tensor = .{ .dtype = .u32, .shape = w.shape, .offset = 0, .len = 0 },
+                };
+            } else {
+                bound[i] = try bindWeight(store, w);
+            }
+        }
+        const ple_streamer = try PleStreamer.init(gpa, store, program);
+        errdefer if (ple_streamer) |ps| ps.deinit();
         var aligned_q4_buf: ?metal.Buffer = null;
         errdefer if (aligned_q4_buf) |b| b.deinit();
         if (!metal.is_cuda and knobs.q4_verify_mma and bound.len > 0) {
@@ -980,7 +1207,7 @@ pub const Engine = struct {
         const splitk_mma: ?metal.Buffer = if (knobs.bf16_verify_mma or knobs.q4_verify_mma) try ctx.alloc(8 * 8 * 4096) else null;
         errdefer if (splitk_mma) |b| b.deinit();
         // decode climb 2 (knob d2_gate): the packed token word needs vocab <= d2_max_vocab.
-        const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, cache_caps, context)) try ctx.alloc(16) else null;
+        const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and ple_streamer == null and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, cache_caps, context)) try ctx.alloc(16) else null;
         errdefer if (d2_gate_buf) |b| b.deinit();
         if (d2_gate_buf) |b| try b.zero(ctx);
         const d2_logits: ?[]f32 = if (d2_gate_buf != null) try gpa.alloc(f32, program.logits.width) else null;
@@ -1735,6 +1962,7 @@ pub const Engine = struct {
             .lsa_layout = lsa_layout,
             .ple_meta = ple_meta,
             .ple_meta_offsets = ple_meta_offsets,
+            .ple_streamer = ple_streamer,
             .qsa_q = qsa_q,
             .qsa_iq = qsa_iq,
             .qsa_sel = qsa_sel,
@@ -1870,6 +2098,7 @@ pub const Engine = struct {
             self.gpa.free(ls);
         }
         if (self.ple_meta_offsets) |po| self.gpa.free(po);
+        if (self.ple_streamer) |ps| ps.deinit();
         if (self.ple_meta) |pb| pb.deinit();
         if (self.qsa_scores) |b| b.deinit();
         if (self.qsa_partials) |b| b.deinit();
@@ -2525,6 +2754,11 @@ pub const Engine = struct {
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
         self.prep_key = null;
         self.x2_key = null; // climb 2, exact prefill
+        if (self.ple_streamer) |ps| {
+            const hist_buf = self.caches[ps.history_state] orelse return error.MissingPleMetadata;
+            const hist_cap = self.stateCapacity(ps.history_state);
+            try ps.prepare(self.ctx, tokens, self.position, hist_buf.structs(u32)[0..hist_cap], hist_cap);
+        }
         self.expert_routes = null;
         self.expert_up_bf16 = null;
         self.bias16 = null;
@@ -5053,24 +5287,45 @@ pub const Engine = struct {
                 const iv = self.words(g.indices);
                 const ov = self.words(g.out);
                 const head_dim = g.out.width / @as(u32, @intCast(g.tables.len));
-                const saved_flags = self.ctx.nano_dispatch_flags;
-                defer self.ctx.nano_dispatch_flags = saved_flags;
-                for (g.tables, 0..) |tid, hi| {
-                    const w = self.bound[tid];
-                    const qb = quantBuffers(w);
-                    var gp: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position };
-                    quantParams(&gp, w);
-                    gp.x = iv.off + @as(u32, @intCast(hi));
-                    gp.xs = iv.stride;
-                    gp.y = ov.off + @as(u32, @intCast(hi)) * head_dim;
-                    gp.ys = ov.stride;
-                    gp.n = head_dim;
-                    // Head 0 synchronizes after ple_hash; remaining heads run concurrently on disjoint output slices.
-                    self.ctx.nano_dispatch_flags = if (hi == 0) saved_flags else if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
-                    const total = @as(usize, rows) * head_dim;
-                    try gpu.dispatch(self.ctx, "mk_embed", &.{ qb[0], qb[1], qb[2], self.arena }, &gp, total, @min(total, 256));
+                if (self.ple_streamer) |ps| {
+                    const si: usize = ps.stage_slot;
+                    var gp: gpu.Params = .{
+                        .rows = rows,
+                        .row0 = row0,
+                        .pos = self.position,
+                        .heads = ps.n_heads,
+                        .n = head_dim,
+                        .bits = ps.bits,
+                        .group = ps.group_size,
+                        .dtype = ps.w_dtype,
+                        .sdtype = ps.s_dtype,
+                        .bdtype = ps.b_dtype,
+                        .y = ov.off,
+                        .ys = ov.stride,
+                        .flags = 0,
+                    };
+                    const total = @as(usize, rows) * ps.n_heads * head_dim;
+                    try gpu.dispatch(self.ctx, "mk_ple_gather_staged", &.{ ps.stage_w[si].?, ps.stage_s[si].?, ps.stage_b[si].?, self.arena }, &gp, total, @min(total, 256));
+                } else {
+                    const saved_flags = self.ctx.nano_dispatch_flags;
+                    defer self.ctx.nano_dispatch_flags = saved_flags;
+                    for (g.tables, 0..) |tid, hi| {
+                        const w = self.bound[tid];
+                        const qb = quantBuffers(w);
+                        var gp: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position };
+                        quantParams(&gp, w);
+                        gp.x = iv.off + @as(u32, @intCast(hi));
+                        gp.xs = iv.stride;
+                        gp.y = ov.off + @as(u32, @intCast(hi)) * head_dim;
+                        gp.ys = ov.stride;
+                        gp.n = head_dim;
+                        // Head 0 synchronizes after ple_hash; remaining heads run concurrently on disjoint output slices.
+                        self.ctx.nano_dispatch_flags = if (hi == 0) saved_flags else if (!self.cur_traced and self.tap == null) gpu.d2_concurrent else null;
+                        const total = @as(usize, rows) * head_dim;
+                        try gpu.dispatch(self.ctx, "mk_embed", &.{ qb[0], qb[1], qb[2], self.arena }, &gp, total, @min(total, 256));
+                    }
+                    self.force_barrier = true;
                 }
-                self.force_barrier = true;
             },
             .ple_gate_conv => |g| {
                 const kv = self.words(g.key);

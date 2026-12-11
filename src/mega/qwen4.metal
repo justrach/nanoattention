@@ -325,6 +325,39 @@ kernel void mk_ple_hash(device float *arena [[buffer(0)]], device float *history
     }
 }
 
+// Bit-exact staged PLE n-gram gather (reads packed rows fetched via CPU pread/cache, 1 dispatch for all heads).
+// Buffers: 0=staged_w, 1=staged_s, 2=staged_b, 3=arena.
+// p.rows=rows, p.row0=row0, p.heads=n_heads, p.n=head_dim, p.bits=bits, p.group=group_size,
+// p.dtype/sdtype/bdtype, p.y=out_off, p.ys=out_stride, p.flags=MK_ROUND_BF16.
+kernel void mk_ple_gather_staged(device const uchar *staged_w [[buffer(0)]],
+                                 device const uchar *staged_s [[buffer(1)]],
+                                 device const uchar *staged_b [[buffer(2)]],
+                                 device float *arena [[buffer(3)]],
+                                 constant MK &p [[buffer(8)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const uint row_width = p.heads * p.n;
+    const uint r = gid / row_width;
+    if (r >= p.rows) return;
+    const uint rem = gid - r * row_width;
+    const uint hi = rem / p.n;
+    const uint c = rem - hi * p.n;
+    const uint row = p.row0 + r;
+    const ulong slot = ulong(row) * p.heads + hi;
+    const ulong index = slot * p.n + c;
+    float v;
+    if (p.bits == 0u) {
+        v = mk_load(staged_w, 0ul, p.dtype, index);
+    } else {
+        const ulong group = index / p.group;
+        const float scale = mk_load(staged_s, 0ul, p.sdtype, group);
+        const float bias = mk_load(staged_b, 0ul, p.bdtype, group);
+        const float code = mk_code(staged_w, 0ul, p.bits, index);
+        if (p.flags & MK_ROUND_BF16) v = mk_bf16(mk_bf16(scale * code) + bias);
+        else v = scale * code + bias;
+    }
+    arena[p.y + ulong(row) * p.ys + ulong(hi) * p.n + c] = v;
+}
+
 // Phase 1 of ple_gate_conv: per-(row, stream) RMSNorm(key), RMSNorm(streams), signed-sqrt-sigmoid gate,
 // in-place `streams += gated`, and RMSNorm(gated) -> conv_ring[abs_pos % capacity].
 // Buffers: 0=arena, 1=conv_ring, 2=norm_key, 3=norm_query, 4=norm_conv.

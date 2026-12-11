@@ -46,14 +46,20 @@ pub const Header = struct {
     tensors: std.StringHashMapUnmanaged(Tensor),
 
     pub fn parse(allocator: std.mem.Allocator, file_bytes: []const u8) !Header {
-        if (file_bytes.len < 8) return error.TruncatedFile;
-        const header_u64 = std.mem.readInt(u64, file_bytes[0..8], .little);
+        return parseSized(allocator, file_bytes, file_bytes.len);
+    }
+
+    /// Parses a safetensors header from `prefix_bytes` (only `[0..8+header_len]` needed)
+    /// validated against the full `file_len` on disk without mapping the tensor payload.
+    pub fn parseSized(allocator: std.mem.Allocator, prefix_bytes: []const u8, file_len: usize) !Header {
+        if (prefix_bytes.len < 8 or file_len < 8) return error.TruncatedFile;
+        const header_u64 = std.mem.readInt(u64, prefix_bytes[0..8], .little);
         // Safetensors' standard 100 MB cap prevents metadata allocation bombs.
         if (header_u64 == 0 or header_u64 > 100_000_000) return error.InvalidHeaderLength;
         const header_len = std.math.cast(usize, header_u64) orelse return error.InvalidHeaderLength;
         const data_start = std.math.add(usize, 8, header_len) catch return error.InvalidHeaderLength;
-        if (data_start > file_bytes.len) return error.TruncatedFile;
-        const bytes = file_bytes[8..data_start];
+        if (data_start > prefix_bytes.len or data_start > file_len) return error.TruncatedFile;
+        const bytes = prefix_bytes[8..data_start];
         if (bytes[0] != '{') return error.InvalidHeader;
         const json = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{
             .allocate = .alloc_always,
@@ -70,7 +76,7 @@ pub const Header = struct {
         while (fields.next()) |field| {
             const name = field.key_ptr.*;
             if (std.mem.eql(u8, name, "__metadata__")) continue;
-            const tensor = try parseTensor(a, field.value_ptr.*, data_start, file_bytes.len);
+            const tensor = try parseTensor(a, field.value_ptr.*, data_start, file_len);
             try tensors.put(a, name, tensor);
             if (tensor.len != 0) try ranges.append(a, tensor);
         }
@@ -83,7 +89,7 @@ pub const Header = struct {
             if (tensor.offset != cursor) return error.InvalidDataLayout;
             cursor = try std.math.add(usize, tensor.offset, tensor.len);
         }
-        if (cursor != file_bytes.len) return error.InvalidDataLayout;
+        if (cursor != file_len) return error.InvalidDataLayout;
         return .{ .json = json, .arena = arena, .tensors = tensors };
     }
 
