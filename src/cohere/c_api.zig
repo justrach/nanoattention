@@ -55,7 +55,7 @@ fn setErrFmt(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub export fn cohere_asr_version() callconv(.c) [*:0]const u8 {
-    return "0.3.85";
+    return "0.3.86";
 }
 
 pub export fn cohere_asr_last_error() callconv(.c) [*:0]const u8 {
