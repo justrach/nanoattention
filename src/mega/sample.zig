@@ -113,6 +113,30 @@ pub const Sampler = struct {
         return self.rng.random().float(f64);
     }
 
+    /// Copies the bitset words into `dst` (u32 words, little-endian bit order: bit `id` is `(dst[id>>5] >> (id&31)) & 1`).
+    fn copyBitsetU32(bs: *const std.DynamicBitSetUnmanaged, dst: []u32) void {
+        const n_u64 = (bs.bit_length + 63) / 64;
+        const src_bytes = std.mem.sliceAsBytes(bs.masks[0..n_u64]);
+        const dst_bytes = std.mem.sliceAsBytes(dst);
+        const n = @min(src_bytes.len, dst_bytes.len);
+        @memcpy(dst_bytes[0..n], src_bytes[0..n]);
+        if (dst_bytes.len > n) @memset(dst_bytes[n..], 0);
+    }
+
+    pub fn copySeenBits(self: *const Sampler, dst: []u32) void {
+        copyBitsetU32(&self.seen, dst);
+    }
+
+    pub fn copyGenSeenBits(self: *const Sampler, dst: []u32) void {
+        copyBitsetU32(&self.gen_seen, dst);
+    }
+
+    pub fn copyGenCountsU16(self: *const Sampler, dst: []u16) void {
+        const n = @min(self.gen_counts.len, dst.len);
+        @memcpy(dst[0..n], self.gen_counts[0..n]);
+        if (dst.len > n) @memset(dst[n..], 0);
+    }
+
     pub fn reset(self: *Sampler) void {
         self.seen.unsetAll();
         self.gen_seen.unsetAll();
@@ -720,4 +744,26 @@ test "speculative verifyDraftToken: exact lossless target marginal with sharpene
     // Acceptance rate should be near sum_x min(p(x), q(x)) and strictly above greedy p_exact[0]!
     const emp_acc = @as(f64, @floatFromInt(accepts)) / @as(f64, @floatFromInt(N));
     try std.testing.expect(emp_acc > p_exact[0] + 0.15);
+}
+
+
+test "sampler: copySeenBits and copyGenSeenBits little-endian u32 layout" {
+    const gpa = std.testing.allocator;
+    var s = try Sampler.init(gpa, .{ .temperature = 0.7, .presence_penalty = 1.5 }, 130);
+    defer s.deinit(gpa);
+    s.observe(&.{ 0, 31, 32, 63, 64, 129 });
+    s.observeGenerated(&.{ 5, 33, 65, 129 });
+    var seen_u32: [6]u32 = undefined;
+    var gen_u32: [6]u32 = undefined;
+    s.copySeenBits(&seen_u32);
+    s.copyGenSeenBits(&gen_u32);
+    for ([_]u32{ 0, 5, 31, 32, 33, 63, 64, 65, 129 }) |id| {
+        try std.testing.expectEqual(@as(u32, 1), (seen_u32[id >> 5] >> @intCast(id & 31)) & 1);
+    }
+    try std.testing.expectEqual(@as(u32, 0), (seen_u32[1 >> 5] >> 1) & 1);
+    for ([_]u32{ 5, 33, 65, 129 }) |id| {
+        try std.testing.expectEqual(@as(u32, 1), (gen_u32[id >> 5] >> @intCast(id & 31)) & 1);
+    }
+    try std.testing.expectEqual(@as(u32, 0), (gen_u32[0] >> 0) & 1);
+    try std.testing.expectEqual(@as(u32, 0), (gen_u32[32 >> 5] >> 0) & 1);
 }

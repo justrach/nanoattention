@@ -673,6 +673,9 @@ pub const Draft = struct {
     top_ids: metal.Buffer,
     out_tokens: metal.Buffer,
     sample_buf: metal.Buffer,
+    pen_seen_buf: ?metal.Buffer = null,
+    pen_gen_buf: ?metal.Buffer = null,
+    pen_counts_buf: ?metal.Buffer = null,
     pipe_state: metal.Buffer,
     splitk_buf: metal.Buffer,
     att_partials: metal.Buffer,
@@ -1252,6 +1255,9 @@ pub const Draft = struct {
         self.att_partials.deinit();
         self.splitk_buf.deinit();
         self.pipe_state.deinit();
+        if (self.pen_counts_buf) |b| b.deinit();
+        if (self.pen_gen_buf) |b| b.deinit();
+        if (self.pen_seen_buf) |b| b.deinit();
         self.sample_buf.deinit();
         self.out_tokens.deinit();
         self.top_ids.deinit();
@@ -1936,6 +1942,28 @@ pub const Draft = struct {
             const uf: f32 = @floatCast(smp.drawUniform());
             sb[4 + i] = @bitCast(uf);
         }
+        const pen_scale: f32 = draft_temp / smp.params.temperature;
+        sb[20] = @bitCast(smp.params.presence_penalty * pen_scale);
+        sb[21] = @bitCast(smp.params.frequency_penalty * pen_scale);
+        sb[22] = @bitCast(smp.params.repetition_penalty);
+        sb[23] = self.valid_vocab;
+        if (smp.hasPenalty()) {
+            const bit_u32s = (self.valid_vocab + 31) / 32;
+            const bit_words = @max(@as(usize, 1), bit_u32s);
+            if (smp.params.repetition_penalty != 1) {
+                if (self.pen_seen_buf == null) self.pen_seen_buf = try ctx.alloc(bit_words);
+                smp.copySeenBits(self.pen_seen_buf.?.structs(u32)[0..bit_u32s]);
+            }
+            if (smp.params.presence_penalty != 0) {
+                if (self.pen_gen_buf == null) self.pen_gen_buf = try ctx.alloc(bit_words);
+                smp.copyGenSeenBits(self.pen_gen_buf.?.structs(u32)[0..bit_u32s]);
+            }
+            if (smp.params.frequency_penalty != 0) {
+                const cnt_words = (self.valid_vocab + 1) / 2;
+                if (self.pen_counts_buf == null) self.pen_counts_buf = try ctx.alloc(@max(@as(usize, 1), cnt_words));
+                smp.copyGenCountsU16(self.pen_counts_buf.?.structs(u16)[0..self.valid_vocab]);
+            }
+        }
         const tok_words = self.arena.structs(u32);
         tok_words[self.off_tokens] = anchor;
         for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
@@ -2439,7 +2467,10 @@ pub const Draft = struct {
                 try gpu.dispatch(ctx, "df_select_path_fast_dyn", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens, self.pipe_state }, &sp_p, 512, 512);
             } else if (use_sample_buf) {
                 try gpu.dispatch(ctx, "df_select_path_prep", &.{ self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_ids, self.arena }, &sp_p, sel_rows_cur * 32, 32);
-                try gpu.dispatch(ctx, "df_select_path_sample", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens, self.sample_buf }, &sp_p, 512, 512);
+                const b_seen = self.pen_seen_buf orelse self.sample_buf;
+                const b_gen = self.pen_gen_buf orelse self.sample_buf;
+                const b_cnt = self.pen_counts_buf orelse self.sample_buf;
+                try gpu.dispatch(ctx, "df_select_path_sample", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens, self.sample_buf, b_seen, b_gen, b_cnt }, &sp_p, 512, 512);
             } else {
                 try gpu.dispatch(ctx, "df_select_path_prep", &.{ self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_ids, self.arena }, &sp_p, sel_rows_cur * 32, 32);
                 try gpu.dispatch(ctx, "df_select_path_fast", &.{ self.arena, self.top_vals, self.top_ids, self.out_tokens }, &sp_p, 512, 512);

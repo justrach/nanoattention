@@ -3830,11 +3830,15 @@ kernel void df_select_path_sample(
     device const uint *top_ids [[buffer(2)]],
     device uint *out_tokens [[buffer(3)]],
     device uint *sample_buf [[buffer(4)]],
+    device const uint *pen_seen [[buffer(5)]],
+    device const uint *pen_gen [[buffer(6)]],
+    device const ushort *pen_counts [[buffer(7)]],
     constant MK &p [[buffer(8)]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float tg_scores[32];
+    threadgroup float tg_raw_scores[32];
     threadgroup uint tg_cands[32];
     threadgroup uint tg_prev_slot;
 
@@ -3852,6 +3856,11 @@ kernel void df_select_path_sample(
     const uint smp_top_k = sample_buf[1];
     const float smp_top_p = as_type<float>(sample_buf[2]);
     const float smp_min_p = as_type<float>(sample_buf[3]);
+    const float pen_pres = as_type<float>(sample_buf[20]);
+    const float pen_freq = as_type<float>(sample_buf[21]);
+    const float pen_rep = as_type<float>(sample_buf[22]);
+    const uint pen_vocab = sample_buf[23];
+    const bool has_pen = (pen_pres != 0.0f || pen_freq != 0.0f || pen_rep != 1.0f);
 
     for (uint pos = 0u; pos < p.rows; ++pos) {
         const uint prev_slot = tg_prev_slot;
@@ -3868,8 +3877,29 @@ kernel void df_select_path_sample(
             const float edge = simd_sum(dot(pr0 * hs0, sc0) + dot(pr1 * hs1, sc1));
             if (lane == 0u) {
                 const float raw = top_vals[ulong(pos) * top_k + simd] + edge;
-                tg_scores[simd] = (p.eps > 0.0f) ? (p.eps * tanh(raw / p.eps)) : raw;
-                tg_cands[simd] = top_ids[ulong(pos) * top_k + simd];
+                float sc = (p.eps > 0.0f) ? (p.eps * tanh(raw / p.eps)) : raw;
+                tg_raw_scores[simd] = sc;
+                const uint cid = top_ids[ulong(pos) * top_k + simd];
+                if (has_pen && cid < pen_vocab) {
+                    uint in_block = 0u;
+                    for (uint prev = 0u; prev <= pos; ++prev) {
+                        if (out_tokens[prev] == cid) in_block += 1u;
+                    }
+                    if (pen_rep != 1.0f) {
+                        const bool is_seen = (in_block > 0u) || (((pen_seen[cid >> 5u] >> (cid & 31u)) & 1u) != 0u);
+                        if (is_seen) sc = (sc < 0.0f) ? (sc * pen_rep) : (sc / pen_rep);
+                    }
+                    if (pen_pres != 0.0f) {
+                        const bool is_gen = (in_block > 0u) || (((pen_gen[cid >> 5u] >> (cid & 31u)) & 1u) != 0u);
+                        if (is_gen) sc -= pen_pres;
+                    }
+                    if (pen_freq != 0.0f) {
+                        const uint gc = uint(pen_counts[cid]) + in_block;
+                        if (gc > 0u) sc -= pen_freq * float(gc);
+                    }
+                }
+                tg_scores[simd] = sc;
+                tg_cands[simd] = cid;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3895,14 +3925,16 @@ kernel void df_select_path_sample(
             const float max_s = tg_scores[ord[0]];
 
             if (p.kind != 0u) {
+                float raw_max = -INFINITY;
+                for (uint k = 0u; k < top_k; ++k) raw_max = max(raw_max, tg_raw_scores[k]);
                 const float tail_lse = top_vals[ulong(p.rows) * top_k + pos];
-                float m = max_s;
+                float m = raw_max;
                 if (tail_lse > -1e29f && tail_lse > m) m = tail_lse;
                 float z = (tail_lse > -1e29f) ? metal::precise::exp(tail_lse - m) : 0.0f;
                 for (uint k = 0u; k < top_k; ++k) {
-                    z += metal::precise::exp(tg_scores[k] - m);
+                    z += metal::precise::exp(tg_raw_scores[k] - m);
                 }
-                const float raw_conf = (z > 0.0f) ? clamp(metal::precise::exp(max_s - m) / z, 0.0f, 1.0f) : 0.0f;
+                const float raw_conf = (z > 0.0f) ? clamp(metal::precise::exp(raw_max - m) / z, 0.0f, 1.0f) : 0.0f;
                 out_tokens[p.rows + 1u + pos] = as_type<uint>(raw_conf);
             }
 
