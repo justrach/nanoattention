@@ -106,21 +106,44 @@ pub const Frontend = struct {
         @memset(stats, 0);
         const means = stats[0..f.mels];
         const deviations = stats[f.mels..];
-        // Accumulate each bin in time order, scanning consecutive samples.
+        const V8f = @Vector(8, f32);
+        const V8d = @Vector(8, f64);
+        // Accumulate each bin in time order, scanning consecutive samples across SIMD lanes.
         for (0..count) |t| {
-            for (means, out[t * f.mels ..][0..f.mels]) |*mean, value| mean.* += value;
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                means[m..][0..8].* = @as(V8d, means[m..][0..8].*) + v;
+            }
+            while (m < f.mels) : (m += 1) means[m] += row[m];
         }
-        for (means) |*mean| mean.* /= @floatFromInt(count);
+        const count_f: f64 = @floatFromInt(count);
+        for (means) |*mean| mean.* /= count_f;
         for (0..count) |t| {
-            for (deviations, means, out[t * f.mels ..][0..f.mels]) |*sq, mean, value| {
-                const delta = value - mean;
-                sq.* += delta * delta;
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                const delta = v - @as(V8d, means[m..][0..8].*);
+                deviations[m..][0..8].* = @mulAdd(V8d, delta, delta, deviations[m..][0..8].*);
+            }
+            while (m < f.mels) : (m += 1) {
+                const delta = @as(f64, row[m]) - means[m];
+                deviations[m] += delta * delta;
             }
         }
         for (deviations) |*sq| sq.* = @sqrt(sq.* / @as(f64, @floatFromInt(count - 1))) + 1e-5;
         for (0..count) |t| {
-            for (deviations, means, out[t * f.mels ..][0..f.mels]) |dev, mean, *value| {
-                value.* = @floatCast((value.* - mean) / dev);
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                const normed = (v - @as(V8d, means[m..][0..8].*)) / @as(V8d, deviations[m..][0..8].*);
+                row[m..][0..8].* = @as(V8f, @floatCast(normed));
+            }
+            while (m < f.mels) : (m += 1) {
+                row[m] = @floatCast((@as(f64, row[m]) - means[m]) / deviations[m]);
             }
         }
         return out;

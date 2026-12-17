@@ -1,12 +1,18 @@
-//! Shared Firelang FP32 greedy argmax + finiteness check used by both `flint` and `nano`.
+//! Shared Firelang FP32 greedy argmax + NEON threshold scan/filter used across `flint`, `nano`, `cohere`, and `parakeet`.
 const std = @import("std");
 const build_options = @import("build_options");
 
 pub const has_fire = build_options.has_fire;
+pub const has_fire_filter = build_options.has_fire and !build_options.fire_baseline;
 
 const Extern = struct {
     extern fn fire_greedy_f32(logits: [*]const f32, len: usize) callconv(.c) u64;
 };
+
+const FilterExtern = if (has_fire_filter) struct {
+    extern fn fire_next_ge_f32(logits: [*]const f32, start: usize, len: usize, thresh_key: u64) callconv(.c) u64;
+    extern fn fire_filter_ge_f32(logits: [*]const f32, len: usize, thresh_key: u64, out: [*]u32, cap: usize) callconv(.c) u64;
+} else struct {};
 
 var cached_enabled: std.atomic.Value(u8) = .init(0);
 
@@ -30,6 +36,21 @@ pub fn enabled() bool {
     return on;
 }
 
+/// Returns true when Firelang NEON threshold scan/filter kernels are compiled in and enabled.
+pub fn filterEnabled() bool {
+    if (!has_fire_filter) return false;
+    return enabled();
+}
+
+/// Maps any IEEE-754 FP32 value to a strictly order-preserving unsigned key (-0.0 == +0.0).
+pub inline fn f32ToKey(v: f32) u64 {
+    const bits: u32 = @bitCast(v);
+    return if (bits < 0x8000_0000)
+        @as(u64, bits) + 0x8000_0000
+    else
+        @as(u64, 0x1_0000_0000) - @as(u64, bits);
+}
+
 /// Computes the earliest index of the maximum finite FP32 value, rejecting any NaN/Inf.
 pub fn greedy(logits: []const f32) !u32 {
     if (!has_fire) unreachable;
@@ -45,4 +66,58 @@ pub fn greedyRaw(logits: []const f32) ?u32 {
     const res = Extern.fire_greedy_f32(logits.ptr, logits.len);
     if (res >= logits.len) return null;
     return @intCast(res);
+}
+
+/// Returns the first index `>= start` where `logits[idx] >= thresh` (or `logits.len`).
+pub fn nextGe(logits: []const f32, start: usize, thresh: f32) usize {
+    if (start >= logits.len) return logits.len;
+    if (has_fire_filter) {
+        if (enabled() and std.math.isFinite(thresh)) {
+            const res = FilterExtern.fire_next_ge_f32(logits.ptr, start, logits.len, f32ToKey(thresh));
+            return @intCast(@min(res, logits.len));
+        }
+    }
+    for (start..logits.len) |i| {
+        if (logits[i] >= thresh) return i;
+    }
+    return logits.len;
+}
+
+/// Returns the first index `>= start` where `logits[idx] > thresh` (or `logits.len`).
+pub fn nextGt(logits: []const f32, start: usize, thresh: f32) usize {
+    if (start >= logits.len) return logits.len;
+    if (has_fire_filter) {
+        if (enabled() and std.math.isFinite(thresh)) {
+            const res = FilterExtern.fire_next_ge_f32(logits.ptr, start, logits.len, f32ToKey(thresh) + 1);
+            return @intCast(@min(res, logits.len));
+        }
+    }
+    for (start..logits.len) |i| {
+        if (logits[i] > thresh) return i;
+    }
+    return logits.len;
+}
+
+pub const FilterPrefixResult = struct {
+    count: usize,
+    overflow: bool,
+};
+
+/// Writes up to `out.len` finite indices `>= thresh` into `out`.
+/// Returns `null` when disabled, `thresh` is non-finite, or `out.len == 0`.
+pub fn filterGePrefix(logits: []const f32, thresh: f32, out: []u32) ?FilterPrefixResult {
+    if (logits.len == 0) return .{ .count = 0, .overflow = false };
+    if (!has_fire_filter or out.len == 0) return null;
+    if (!enabled() or !std.math.isFinite(thresh)) return null;
+    const count = FilterExtern.fire_filter_ge_f32(logits.ptr, logits.len, f32ToKey(thresh), out.ptr, out.len);
+    if (count > out.len) return .{ .count = out.len, .overflow = true };
+    return .{ .count = @intCast(count), .overflow = false };
+}
+
+/// Writes all indices with finite `logits[i] >= thresh` into `out[0..cap]`.
+/// Returns the written count, or `null` when disabled, `thresh` is non-finite, or `out` overflows.
+pub fn filterGe(logits: []const f32, thresh: f32, out: []u32) ?usize {
+    const res = filterGePrefix(logits, thresh, out) orelse return null;
+    if (res.overflow) return null;
+    return res.count;
 }

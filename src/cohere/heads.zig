@@ -184,7 +184,14 @@ pub const Heads = struct {
         defer gpa.free(x);
         for (0..F) |f| {
             const row = x[f * H ..][0..H];
-            for (row, proj[(f / S) * H ..][0..H], h.sub[(f % S) * H ..][0..H], h.enc_b, h.mel_b) |*o, p, e, eb, mb| o.* = p + eb + e + mb;
+            const pr = proj[(f / S) * H ..][0..H];
+            const sr = h.sub[(f % S) * H ..][0..H];
+            var c: usize = 0;
+            while (c + 8 <= H) : (c += 8) {
+                row[c..][0..8].* = (@as(Vf, pr[c..][0..8].*) + @as(Vf, h.enc_b[c..][0..8].*)) +
+                    (@as(Vf, sr[c..][0..8].*) + @as(Vf, h.mel_b[c..][0..8].*));
+            }
+            while (c < H) : (c += 1) row[c] = pr[c] + h.enc_b[c] + sr[c] + h.mel_b[c];
         }
         convSame(mel, F, h.mels, H, K, 1, h.mel_w, x);
 
@@ -198,9 +205,14 @@ pub const Heads = struct {
             for (0..F) |f| @memcpy(mid[f * H ..][0..H], b.conv_b);
             convSame(normed, F, H, H, K, b.dilation, b.conv_w, mid);
             geluInPlace(mid);
-            for (0..F) |f| for (x[f * H ..][0..H], b.pw_b) |*o, pb| {
-                o.* += pb;
-            };
+            for (0..F) |f| {
+                const xr = x[f * H ..][0..H];
+                var c: usize = 0;
+                while (c + 8 <= H) : (c += 8) {
+                    xr[c..][0..8].* = @as(Vf, xr[c..][0..8].*) + @as(Vf, b.pw_b[c..][0..8].*);
+                }
+                while (c < H) : (c += 1) xr[c] += b.pw_b[c];
+            }
             gemmNT(F, H, H, mid, b.pw_w, x, true);
         }
         for (0..F) |f| {
@@ -264,23 +276,49 @@ fn im2col(x: []const f32, F: usize, C: usize, K: usize, dilation: usize, cols: [
     }
 }
 
+const Vd = @Vector(8, f64);
+
 /// GroupNorm with one group over [F][C] (statistics over all of it, biased variance), per-channel affine.
-fn groupNorm1(x: []const f32, F: usize, C: usize, w: []const f32, b: []const f32, eps: f32, out: []f32) void {
+pub fn groupNorm1(x: []const f32, F: usize, C: usize, w: []const f32, b: []const f32, eps: f32, out: []f32) void {
     const n = F * C;
-    var sum: f64 = 0;
-    for (x[0..n]) |v| sum += v;
+    var sv: Vd = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const xv: Vd = @floatCast(@as(Vf, x[i..][0..8].*));
+        sv += xv;
+    }
+    var sum: f64 = @reduce(.Add, sv);
+    while (i < n) : (i += 1) sum += x[i];
     const mean = sum / @as(f64, @floatFromInt(n));
-    var sq: f64 = 0;
-    for (x[0..n]) |v| {
-        const dv = v - mean;
+    const mv_d: Vd = @splat(mean);
+    var sqv: Vd = @splat(0);
+    i = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const dv = @as(Vd, @floatCast(@as(Vf, x[i..][0..8].*))) - mv_d;
+        sqv = @mulAdd(Vd, dv, dv, sqv);
+    }
+    var sq: f64 = @reduce(.Add, sqv);
+    while (i < n) : (i += 1) {
+        const dv = x[i] - mean;
         sq += dv * dv;
     }
     const variance = sq / @as(f64, @floatFromInt(n));
     const inv: f32 = @floatCast(1.0 / @sqrt(variance + eps));
     const m: f32 = @floatCast(mean);
-    for (0..F) |f| for (out[f * C ..][0..C], x[f * C ..][0..C], w, b) |*o, v, wc, bc| {
-        o.* = (v - m) * inv * wc + bc;
-    };
+    const mv: Vf = @splat(m);
+    const iv: Vf = @splat(inv);
+    for (0..F) |f| {
+        const xr = x[f * C ..][0..C];
+        const orow = out[f * C ..][0..C];
+        var c: usize = 0;
+        while (c + 8 <= C) : (c += 8) {
+            const normv = (@as(Vf, xr[c..][0..8].*) - mv) * iv;
+            orow[c..][0..8].* = @mulAdd(Vf, normv, w[c..][0..8].*, b[c..][0..8].*);
+        }
+        while (c < C) : (c += 1) {
+            orow[c] = (xr[c] - m) * inv * w[c] + b[c];
+        }
+    }
 }
 
 /// Exact (erf) GELU, as torch's default.

@@ -57,6 +57,34 @@ def f32NegKey(bits: u64) : u64
   requires bits <= 4286578687
 := 4294967296 - bits
 
+def validAsrHop(hop: u64) : bool :=
+  hop = 160 || hop = 256 || hop = 320 || hop = 512
+
+def validCtcSubsampling(s: u64) : bool :=
+  s = 2 || s = 4 || s = 8
+
+def melFrames(samples: u64, hop: u64) : u64
+  requires validAsrHop(hop) && samples <= 4294967295
+  ensures result <= samples
+:=
+  if hop = 160 then samples / 160
+  else if hop = 256 then samples / 256
+  else if hop = 320 then samples / 320
+  else samples / 512
+
+def ctcSubsampledFrames(mel_frames: u64, subsampling: u64) : u64
+  requires validCtcSubsampling(subsampling) && mel_frames <= 4294967295
+  ensures result <= mel_frames
+:=
+  if subsampling = 2 then (mel_frames + 1) / 2
+  else if subsampling = 4 then (mel_frames + 3) / 4
+  else (mel_frames + 7) / 8
+
+def ctcStates(labels: u64) : u64
+  requires labels <= 1048576
+  ensures result >= 1
+:= 2 * labels + 1
+
 theorem signed_zero_equal() :
   f32PosKey(0) = f32NegKey(2147483648) := by decide
 
@@ -65,3 +93,7 @@ theorem ring_wraps(n: u64) :
 
 theorem large_blocks_valid(len: u64) :
   validMlxAttentionBlocks(mlxLargeDeviceBlocks(len)) := by decide
+
+theorem accept_pack_disjoint(nextTok: nat, acc: nat, hasNext: nat, eos: nat) :
+  nextTok < 4294967296 → acc < 256 → hasNext <= 1 → eos <= 1 →
+  ((nextTok + acc * 4294967296 + hasNext * 1099511627776 + eos * 2199023255552) / 4294967296) % 256 = acc := by decide

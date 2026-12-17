@@ -72,6 +72,8 @@ pub const Sampler = struct {
     gen_seen: std.DynamicBitSetUnmanaged,
     gen_counts: []u16,
     scratch: []f32,
+    heap_scratch: std.ArrayList(f32) = .empty,
+    filter_idx: std.ArrayList(u32) = .empty,
     candidates: std.ArrayList(Candidate) = .empty,
 
     pub fn init(gpa: Allocator, params: Params, vocab: u32) !Sampler {
@@ -91,6 +93,8 @@ pub const Sampler = struct {
         self.gen_seen.deinit(gpa);
         gpa.free(self.gen_counts);
         gpa.free(self.scratch);
+        self.heap_scratch.deinit(gpa);
+        self.filter_idx.deinit(gpa);
         self.candidates.deinit(gpa);
     }
     /// Tokens entering the sequence (prompt and generated), for repetition_penalty.
@@ -114,50 +118,59 @@ pub const Sampler = struct {
     pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
         if (logits.len == 0) return 0;
         const p = self.params;
-        const x = self.scratch[0..logits.len];
         const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
         var max_raw: f32 = -std.math.inf(f32);
         var best_idx: u32 = 0;
-        if (fire_sampling.enabled()) {
-            const raw_best = try fire_sampling.greedy(logits);
-            if (!has_penalty and p.temperature == 0) return raw_best;
-            @memcpy(x, logits);
-            best_idx = raw_best;
-            max_raw = x[raw_best];
-        } else {
-            for (logits, 0..) |v, i| {
-                if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-                x[i] = v;
-                if (v > max_raw) {
-                    max_raw = v;
-                    best_idx = @intCast(i);
+        const x: []const f32 = if (!has_penalty) blk: {
+            if (fire_sampling.enabled()) {
+                best_idx = try fire_sampling.greedy(logits);
+                if (p.temperature == 0) return best_idx;
+                max_raw = logits[best_idx];
+            } else {
+                for (logits, 0..) |v, i| {
+                    if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                    if (v > max_raw) {
+                        max_raw = v;
+                        best_idx = @intCast(i);
+                    }
+                }
+                if (p.temperature == 0) return best_idx;
+            }
+            break :blk logits;
+        } else blk: {
+            const xm = self.scratch[0..logits.len];
+            if (fire_sampling.enabled()) {
+                _ = try fire_sampling.greedy(logits);
+                @memcpy(xm, logits);
+            } else {
+                for (logits, 0..) |v, i| {
+                    if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                    xm[i] = v;
                 }
             }
-        }
-        if (p.repetition_penalty != 1) {
-            var it = self.seen.iterator(.{});
-            while (it.next()) |id| {
-                if (id >= x.len) break;
-                x[id] = if (x[id] < 0) x[id] * p.repetition_penalty else x[id] / p.repetition_penalty;
+            if (p.repetition_penalty != 1) {
+                var it = self.seen.iterator(.{});
+                while (it.next()) |id| {
+                    if (id >= xm.len) break;
+                    xm[id] = if (xm[id] < 0) xm[id] * p.repetition_penalty else xm[id] / p.repetition_penalty;
+                }
             }
-        }
-        if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
-            var it = self.gen_seen.iterator(.{});
-            while (it.next()) |id| {
-                if (id >= x.len) break;
-                if (p.presence_penalty != 0) x[id] -= p.presence_penalty;
-                if (p.frequency_penalty != 0) x[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
+            if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
+                var it = self.gen_seen.iterator(.{});
+                while (it.next()) |id| {
+                    if (id >= xm.len) break;
+                    if (p.presence_penalty != 0) xm[id] -= p.presence_penalty;
+                    if (p.frequency_penalty != 0) xm[id] -= p.frequency_penalty * @as(f32, @floatFromInt(self.gen_counts[id]));
+                }
             }
-        }
-        if (has_penalty) {
             if (fire_sampling.enabled()) {
-                if (fire_sampling.greedyRaw(x)) |idx| {
+                if (fire_sampling.greedyRaw(xm)) |idx| {
                     best_idx = idx;
-                    max_raw = x[idx];
+                    max_raw = xm[idx];
                 } else {
                     max_raw = -std.math.inf(f32);
                     best_idx = 0;
-                    for (x, 0..) |v, i| {
+                    for (xm, 0..) |v, i| {
                         if (v > max_raw) {
                             max_raw = v;
                             best_idx = @intCast(i);
@@ -167,15 +180,16 @@ pub const Sampler = struct {
             } else {
                 max_raw = -std.math.inf(f32);
                 best_idx = 0;
-                for (x, 0..) |v, i| {
+                for (xm, 0..) |v, i| {
                     if (v > max_raw) {
                         max_raw = v;
                         best_idx = @intCast(i);
                     }
                 }
             }
-        }
-        if (p.temperature == 0) return best_idx;
+            if (p.temperature == 0) return best_idx;
+            break :blk xm;
+        };
         // Pre-filter logits on raw scores before dividing/exponentiating, avoiding full-vocab scaling + exp.
         const min_p_cut: f32 = if (p.min_p > 0)
             @floatCast(@as(f64, max_raw) + @as(f64, p.temperature) * (@log(@as(f64, p.min_p)) - 1e-3))
@@ -184,23 +198,32 @@ pub const Sampler = struct {
         const c = &self.candidates;
         c.clearRetainingCapacity();
         var total: f64 = 0;
-        if (p.top_k > 0 and p.top_k < x.len) {
-            const kth = try kthLargest(gpa, x, p.top_k);
-            const thresh = @max(kth, min_p_cut);
-            for (x, 0..) |v, i| if (v >= thresh) {
-                const w: f32 = @exp((v - max_raw) / p.temperature);
-                try c.append(gpa, .{ .id = @intCast(i), .logit = w });
-                total += w;
-            };
-        } else {
+        const thresh: f32 = if (p.top_k > 0 and p.top_k < x.len)
+            @max(try kthLargest(&self.heap_scratch, gpa, x, p.top_k), min_p_cut)
+        else blk: {
             const base_cut: f32 = @floatCast(@as(f64, max_raw) - 30.0 * @as(f64, p.temperature));
-            const cutoff_raw = @max(base_cut, min_p_cut);
-            for (x, 0..) |v, i| if (v >= cutoff_raw) {
-                const w: f32 = @exp((v - max_raw) / p.temperature);
-                try c.append(gpa, .{ .id = @intCast(i), .logit = w });
-                total += w;
-            };
+            break :blk @max(base_cut, min_p_cut);
+        };
+        const fire_filter_cap: usize = @min(x.len, 2048);
+        var tail_start: usize = 0;
+        if (fire_sampling.filterEnabled() and std.math.isFinite(thresh) and fire_filter_cap > 0) {
+            try self.filter_idx.ensureTotalCapacity(gpa, fire_filter_cap);
+            const fslice = self.filter_idx.allocatedSlice()[0..fire_filter_cap];
+            if (fire_sampling.filterGePrefix(x, thresh, fslice)) |res| {
+                try c.ensureUnusedCapacity(gpa, res.count);
+                for (fslice[0..res.count]) |id| {
+                    const w: f32 = @exp((x[id] - max_raw) / p.temperature);
+                    c.appendAssumeCapacity(.{ .id = id, .logit = w });
+                    total += w;
+                }
+                tail_start = if (res.overflow) fslice[res.count - 1] + 1 else x.len;
+            }
         }
+        for (x[tail_start..], tail_start..) |v, i| if (v >= thresh) {
+            const w: f32 = @exp((v - max_raw) / p.temperature);
+            try c.append(gpa, .{ .id = @intCast(i), .logit = w });
+            total += w;
+        };
         if (p.min_p > 0) {
             // After exp(logit - max), max element has e.logit == 1.0, so p_i >= min_p * p_max <=> e.logit >= min_p.
             var n_keep: usize = 0;
@@ -277,33 +300,47 @@ pub fn argmax(x: []const f32) u32 {
     return best;
 }
 
-/// The k-th largest value, through a size-k min-heap.
-fn kthLargest(gpa: Allocator, x: []const f32, k: u32) !f32 {
-    var h: std.ArrayList(f32) = .empty;
-    defer h.deinit(gpa);
+inline fn siftDownMinHeap(items: []f32, v: f32) void {
+    items[0] = v;
+    const k = items.len;
+    var i: usize = 0;
+    while (true) {
+        const l = 2 * i + 1;
+        if (l >= k) break;
+        var m = l;
+        if (l + 1 < k and items[l + 1] < items[l]) m = l + 1;
+        if (items[i] <= items[m]) break;
+        std.mem.swap(f32, &items[i], &items[m]);
+        i = m;
+    }
+}
+
+/// The k-th largest value, through a reusable size-k min-heap accelerated by Fire NEON `nextGt`.
+fn kthLargest(h: *std.ArrayList(f32), gpa: Allocator, x: []const f32, k: u32) !f32 {
+    h.clearRetainingCapacity();
     try h.ensureTotalCapacity(gpa, k);
-    for (x) |v| {
-        if (h.items.len < k) {
-            h.appendAssumeCapacity(v);
-            var i = h.items.len - 1;
-            while (i > 0) {
-                const parent = (i - 1) / 2;
-                if (h.items[parent] <= h.items[i]) break;
-                std.mem.swap(f32, &h.items[parent], &h.items[i]);
-                i = parent;
-            }
-        } else if (v > h.items[0]) {
-            h.items[0] = v;
-            var i: usize = 0;
-            while (true) {
-                const l = 2 * i + 1;
-                if (l >= k) break;
-                var m = l;
-                if (l + 1 < k and h.items[l + 1] < h.items[l]) m = l + 1;
-                if (h.items[i] <= h.items[m]) break;
-                std.mem.swap(f32, &h.items[i], &h.items[m]);
-                i = m;
-            }
+    for (x[0..k]) |v| {
+        h.appendAssumeCapacity(v);
+        var idx = h.items.len - 1;
+        while (idx > 0) {
+            const parent = (idx - 1) / 2;
+            if (h.items[parent] <= h.items[idx]) break;
+            std.mem.swap(f32, &h.items[parent], &h.items[idx]);
+            idx = parent;
+        }
+    }
+    if (fire_sampling.filterEnabled()) {
+        var pos: usize = k;
+        while (pos < x.len) {
+            pos = fire_sampling.nextGt(x, pos, h.items[0]);
+            if (pos >= x.len) break;
+            const v = x[pos];
+            pos += 1;
+            if (v > h.items[0]) siftDownMinHeap(h.items, v);
+        }
+    } else {
+        for (x[k..]) |v| {
+            if (v > h.items[0]) siftDownMinHeap(h.items, v);
         }
     }
     return h.items[0];
@@ -370,7 +407,9 @@ fn bruteForceSampleRef(gpa: Allocator, p: Params, rng: *std.Random.DefaultPrng, 
     var c: std.ArrayList(Candidate) = .empty;
     defer c.deinit(gpa);
     if (p.top_k > 0 and p.top_k < x.len) {
-        const kth = try kthLargest(gpa, x, p.top_k);
+        var ref_heap: std.ArrayList(f32) = .empty;
+        defer ref_heap.deinit(gpa);
+        const kth = try kthLargest(&ref_heap, gpa, x, p.top_k);
         for (x, 0..) |v, i| if (v >= kth) try c.append(gpa, .{ .id = @intCast(i), .logit = v });
     } else {
         try c.ensureTotalCapacity(gpa, x.len);
@@ -536,7 +575,11 @@ test "Sampler matches bruteForceSampleRef with Fire NEON enabled across vocab ti
     const cfgs = [_]Params{
         .{ .temperature = 0 },
         .{ .temperature = 0, .repetition_penalty = 1.4, .presence_penalty = 2.0, .frequency_penalty = 1.0 },
-        .{ .temperature = 0.7, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .seed = 123 },
+        .{ .temperature = 0.6, .top_p = 0.95, .seed = 101 },
+        .{ .temperature = 0.6, .top_k = 10, .top_p = 0.95, .seed = 102 },
+        .{ .temperature = 0.7, .top_k = 50, .top_p = 0.9, .min_p = 0.05, .seed = 123 },
+        .{ .temperature = 0.8, .top_k = 200, .top_p = 1.0, .seed = 124 },
+        .{ .temperature = 0.6, .top_p = 0.95, .min_p = 0.1, .seed = 125 },
         .{ .temperature = 0.7, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .repetition_penalty = 1.3, .presence_penalty = 0.5, .frequency_penalty = 0.4, .seed = 456 },
     };
     for (cfgs) |cfg| {
@@ -580,5 +623,30 @@ test "Sampler matches bruteForceSampleRef with Fire NEON enabled across vocab ti
     for ([_]f32{ std.math.nan(f32), -std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
         bad_logits[33] = bad;
         try std.testing.expectError(error.NonFiniteLogits, s_nan.sample(gpa, &bad_logits));
+    }
+
+    // Overflow growth path when more than initial filter_idx capacity (1024) survive cutoff.
+    var wide_s = try Sampler.init(gpa, .{ .temperature = 0.6, .top_p = 0.95, .seed = 777 }, V);
+    defer wide_s.deinit(gpa);
+    const flat_logits = try gpa.alloc(f32, V);
+    defer gpa.free(flat_logits);
+    @memset(flat_logits, -5.0);
+    for (0..3500) |k| flat_logits[k * 41] = 1.0;
+    flat_logits[0] = -0.0;
+    flat_logits[16384] = 0.0;
+    var ref_s = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+    defer ref_s.deinit(gpa);
+    var ref_gs = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+    defer ref_gs.deinit(gpa);
+    const ref_gc = try gpa.alloc(u16, V);
+    defer gpa.free(ref_gc);
+    @memset(ref_gc, 0);
+    var ref_prng = std.Random.DefaultPrng.init(777);
+    const zero_counts: []const u16 = ref_gc;
+    for (0..4) |_| {
+        try std.testing.expectEqual(
+            try bruteForceSampleRef(gpa, .{ .temperature = 0.6, .top_p = 0.95, .seed = 777 }, &ref_prng, &ref_s, &ref_gs, zero_counts, flat_logits),
+            try wide_s.sample(gpa, flat_logits),
+        );
     }
 }

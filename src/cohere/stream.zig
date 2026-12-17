@@ -9,6 +9,7 @@
 //!     or quietest 150 ms window (`commit_holdback_s`), preserving sentence continuity,
 //!   - EOF / interrupt `finish()` flush of any active speech segment.
 const std = @import("std");
+const builtin = @import("builtin");
 const asr = @import("asr.zig");
 
 pub const PcmFormat = enum {
@@ -133,8 +134,28 @@ pub fn decodePcmBytes(
     const full = rem_bytes / sb;
     if (full > 0) {
         const dst = try out.addManyAsSlice(gpa, full);
-        for (dst, 0..) |*d, i| {
-            d.* = decodeOneSample(format, raw[idx + i * sb ..][0..sb]);
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            switch (format) {
+                .s16le => {
+                    const Vi16 = @Vector(8, i16);
+                    const Vf32 = @Vector(8, f32);
+                    const inv_scale: Vf32 = @splat(1.0 / 32768.0);
+                    var i: usize = 0;
+                    while (i + 8 <= full) : (i += 8) {
+                        const raw16: *const [16]u8 = @ptrCast(raw[idx + i * 2 ..].ptr);
+                        const iv: Vi16 = @bitCast(raw16.*);
+                        dst[i..][0..8].* = @as(Vf32, @floatFromInt(iv)) * inv_scale;
+                    }
+                    while (i < full) : (i += 1) {
+                        dst[i] = decodeOneSample(.s16le, raw[idx + i * 2 ..][0..2]);
+                    }
+                },
+                .f32le => @memcpy(std.mem.sliceAsBytes(dst), raw[idx..][0 .. full * 4]),
+            }
+        } else {
+            for (dst, 0..) |*d, i| {
+                d.* = decodeOneSample(format, raw[idx + i * sb ..][0..sb]);
+            }
         }
         idx += full * sb;
     }
@@ -333,8 +354,14 @@ pub const Session = struct {
     }
 
     fn isSpeech(s: *Session, frame: []const f32) bool {
-        var sum: f64 = 0;
-        for (frame) |x| sum += @as(f64, x) * x;
+        var sv: @Vector(8, f64) = @splat(0);
+        var i: usize = 0;
+        while (i + 8 <= frame.len) : (i += 8) {
+            const vf: @Vector(8, f64) = @floatCast(@as(@Vector(8, f32), frame[i..][0..8].*));
+            sv = @mulAdd(@Vector(8, f64), vf, vf, sv);
+        }
+        var sum: f64 = @reduce(.Add, sv);
+        while (i < frame.len) : (i += 1) sum += @as(f64, frame[i]) * frame[i];
         const rms = @sqrt(sum / @as(f64, @floatFromInt(frame.len)));
         const thresh = if (s.recent_len >= 10) s.currentNoiseThreshold() else s.cfg.vad_min_rms;
         const speech = rms > thresh;
@@ -905,4 +932,27 @@ test "Session forceCommitAtQuietest matches prefix without sentence punctuation"
     try sess.step(&events);
     try std.testing.expectEqual(@as(usize, 1), events.items.len);
     try std.testing.expectEqualStrings("Some dive to catch their prey,", events.items[0].text);
+}
+
+test "decodePcmBytes SIMD matches scalar across unaligned lengths and s16le extremes" {
+    const gpa = std.testing.allocator;
+    const vals = [_]i16{ -32768, -12345, -1, 0, 1, 16384, 32767, -32768, 42, -99, 1000, -1000, 777, -777, 3, -3, 127 };
+    var raw: [vals.len * 2]u8 = undefined;
+    for (vals, 0..) |v, i| std.mem.writeInt(i16, raw[i * 2 ..][0..2], v, .little);
+
+    for (0..raw.len + 1) |byte_len| {
+        const out = try decodeAllPcm(gpa, .s16le, raw[0..byte_len]);
+        defer gpa.free(out);
+        try std.testing.expectEqual(byte_len / 2, out.len);
+        for (out, 0..) |got, i| {
+            try std.testing.expectEqual(decodeOneSample(.s16le, raw[i * 2 ..][0..2]), got);
+        }
+    }
+
+    const fvals = [_]f32{ -1.0, -0.25, 0.0, 0.5, 1.0, -0.75, 0.125, -0.001, 0.99 };
+    var fraw: [fvals.len * 4]u8 = undefined;
+    for (fvals, 0..) |v, i| std.mem.writeInt(u32, fraw[i * 4 ..][0..4], @bitCast(v), .little);
+    const fout = try decodeAllPcm(gpa, .f32le, &fraw);
+    defer gpa.free(fout);
+    try std.testing.expectEqualSlices(f32, &fvals, fout);
 }

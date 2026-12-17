@@ -77,6 +77,18 @@ fn byteLevelDecode(a: Allocator, s: []const u8) ![]const u8 {
 
 // ---- UTF-8 ----
 
+/// Counts the leading contiguous ASCII bytes (< 0x80) using a 16-byte SIMD check.
+fn countAsciiPrefix(bytes: []const u8) usize {
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const chunk: V = bytes[i..][0..16].*;
+        if (@reduce(.Max, chunk) >= 0x80) break;
+    }
+    while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+    return i;
+}
+
 /// Append `bytes` as UTF-8, each maximal invalid subpart replaced by U+FFFD (the
 /// Unicode-recommended practice: Python's "replace", Rust's from_utf8_lossy).
 /// With `final` false an incomplete, so far valid sequence at the end is left
@@ -86,8 +98,9 @@ pub fn appendLossy(gpa: Allocator, out: *std.ArrayList(u8), bytes: []const u8, f
     while (i < bytes.len) {
         const b = bytes[i];
         if (b < 0x80) {
-            try out.append(gpa, b);
-            i += 1;
+            const run = 1 + countAsciiPrefix(bytes[i + 1 ..]);
+            try out.appendSlice(gpa, bytes[i..][0..run]);
+            i += run;
             continue;
         }
         const need: usize, const lo: u8, const hi: u8 = switch (b) {
@@ -124,14 +137,14 @@ pub fn appendLossy(gpa: Allocator, out: *std.ArrayList(u8), bytes: []const u8, f
     return i;
 }
 
-fn validUtf8(bytes: []const u8) bool {
+pub fn validUtf8(bytes: []const u8) bool {
     var i: usize = 0;
     while (i < bytes.len) {
-        const b = bytes[i];
-        if (b < 0x80) {
-            i += 1;
+        if (bytes[i] < 0x80) {
+            i += 1 + countAsciiPrefix(bytes[i + 1 ..]);
             continue;
         }
+        const b = bytes[i];
         const need: usize, const lo: u8, const hi: u8 = switch (b) {
             0xC2...0xDF => .{ 1, 0x80, 0xBF },
             0xE0 => .{ 2, 0xA0, 0xBF },
@@ -1427,4 +1440,33 @@ test "metaspace byte-fallback tokenizer matches SentencePiece prepend_scheme=fir
     for (bad_run) |id| try stream2.push(gpa, &tok, id, true, &out);
     try stream2.finish(gpa, &out);
     try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}\u{FFFD}", out.items);
+}
+
+test "tokenizer SIMD UTF-8 validation and lossy append match across 16-byte boundaries" {
+    const gpa = std.testing.allocator;
+    var buf: [96]u8 = undefined;
+    for (0..66) |n| {
+        @memset(buf[0..n], 'a');
+        try std.testing.expect(validUtf8(buf[0..n]));
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const consumed = try appendLossy(gpa, &out, buf[0..n], true);
+        try std.testing.expectEqual(n, consumed);
+        try std.testing.expectEqualStrings(buf[0..n], out.items);
+
+        // Place valid and invalid UTF-8 right on the tail/boundary at index n.
+        var mixed = try gpa.alloc(u8, n + 4);
+        defer gpa.free(mixed);
+        @memcpy(mixed[0..n], buf[0..n]);
+        @memcpy(mixed[n..][0..4], "\xF0\x9F\x98\x80");
+        try std.testing.expect(validUtf8(mixed));
+
+        mixed[n + 3] = 0xFF;
+        try std.testing.expect(!validUtf8(mixed));
+        out.clearRetainingCapacity();
+        const c2 = try appendLossy(gpa, &out, mixed, true);
+        try std.testing.expectEqual(mixed.len, c2);
+        try std.testing.expectEqualStrings(buf[0..n], out.items[0..n]);
+        try std.testing.expectEqualStrings("\u{FFFD}\u{FFFD}", out.items[n..]);
+    }
 }

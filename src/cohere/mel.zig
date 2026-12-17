@@ -222,20 +222,42 @@ pub const Frontend = struct {
         @memset(stats, 0);
         const means = stats[0..f.mels];
         const deviations = stats[f.mels..];
+        const V8f = @Vector(8, f32);
+        const V8d = @Vector(8, f64);
         for (0..count) |t| {
-            for (means, out[t * f.mels ..][0..f.mels]) |*mean, value| mean.* += value;
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                means[m..][0..8].* = @as(V8d, means[m..][0..8].*) + v;
+            }
+            while (m < f.mels) : (m += 1) means[m] += row[m];
         }
         for (means) |*mean| mean.* /= @floatFromInt(count);
         for (0..count) |t| {
-            for (deviations, means, out[t * f.mels ..][0..f.mels]) |*sq, mean, value| {
-                const delta = value - mean;
-                sq.* += delta * delta;
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                const delta = v - @as(V8d, means[m..][0..8].*);
+                deviations[m..][0..8].* = @mulAdd(V8d, delta, delta, deviations[m..][0..8].*);
+            }
+            while (m < f.mels) : (m += 1) {
+                const delta = @as(f64, row[m]) - means[m];
+                deviations[m] += delta * delta;
             }
         }
         for (deviations) |*sq| sq.* = @sqrt(sq.* / @as(f64, @floatFromInt(count - 1))) + 1e-5;
         for (0..count) |t| {
-            for (deviations, means, out[t * f.mels ..][0..f.mels]) |dev, mean, *value| {
-                value.* = @floatCast((value.* - mean) / dev);
+            const row = out[t * f.mels ..][0..f.mels];
+            var m: usize = 0;
+            while (m + 8 <= f.mels) : (m += 8) {
+                const v: V8d = @floatCast(@as(V8f, row[m..][0..8].*));
+                const normed = (v - @as(V8d, means[m..][0..8].*)) / @as(V8d, deviations[m..][0..8].*);
+                row[m..][0..8].* = @as(V8f, @floatCast(normed));
+            }
+            while (m < f.mels) : (m += 1) {
+                row[m] = @floatCast((@as(f64, row[m]) - means[m]) / deviations[m]);
             }
         }
         return out;
@@ -365,8 +387,15 @@ pub fn splitChunksEnergy(gpa: std.mem.Allocator, pcm: []const f32, c: *const Con
             var best_e = std.math.inf(f64);
             var pos = search_start;
             while (pos + win < search_end) : (pos += win) {
-                var ss: f64 = 0;
-                for (pcm[pos..][0..win]) |v| ss += @as(f64, v) * @as(f64, v);
+                const slice = pcm[pos..][0..win];
+                var sv: @Vector(8, f64) = @splat(0);
+                var j: usize = 0;
+                while (j + 8 <= win) : (j += 8) {
+                    const vf: @Vector(8, f64) = @floatCast(@as(@Vector(8, f32), slice[j..][0..8].*));
+                    sv = @mulAdd(@Vector(8, f64), vf, vf, sv);
+                }
+                var ss: f64 = @reduce(.Add, sv);
+                while (j < win) : (j += 1) ss += @as(f64, slice[j]) * @as(f64, slice[j]);
                 const rms = @sqrt(ss / @as(f64, @floatFromInt(win)));
                 if (rms < best_e) {
                     best_e = rms;

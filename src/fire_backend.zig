@@ -231,6 +231,80 @@ test "Fire resident_plan contracts match Zig resident_plan" {
     try std.testing.expectEqual(@as(u64, zig_plan.stagedQkvLocalTile(5, 4, 2)), try resident_plan.stagedQkvLocalTile(5, 4, 2));
     try std.testing.expectEqual(@as(u64, 512), try resident_plan.ringSlot(1025, 513));
     try std.testing.expectEqual(@as(u64, 48096), try resident_plan.tiledThreads(3005, 2));
+    try std.testing.expectEqual(@as(u64, 100), try resident_plan.melFrames(16000, 160));
+    try std.testing.expectEqual(@as(u64, 25), try resident_plan.ctcSubsampledFrames(200, 8));
+    try std.testing.expectEqual(@as(u64, 15), try resident_plan.ctcStates(7));
+}
+
+test "Fire nextGe, nextGt, and filterGe match scalar across edges and vocab size" {
+    if (!fire_sampling.has_fire_filter) return;
+    var values: [97]f32 = undefined;
+    var state: u32 = 0x51a7beef;
+    var out_buf: [128]u32 = undefined;
+    for (0..values.len + 1) |len| {
+        for (values[0..len]) |*value| {
+            state = state *% 1664525 +% 1013904223;
+            var bits = state;
+            if (bits & 0x7f800000 == 0x7f800000) bits ^= 0x00800000;
+            value.* = @as(f32, @floatFromInt(@as(i32, @bitCast(bits)))) * 1e-8;
+        }
+        const slice = values[0..len];
+        const thresh: f32 = if (len > 0) slice[len / 2] else 0.0;
+        var s_ge: usize = len;
+        for (slice, 0..) |v, idx| {
+            if (v >= thresh) {
+                s_ge = idx;
+                break;
+            }
+        }
+        try std.testing.expectEqual(s_ge, fire_sampling.nextGe(slice, 0, thresh));
+
+        var s_gt: usize = len;
+        for (slice, 0..) |v, idx| {
+            if (v > thresh) {
+                s_gt = idx;
+                break;
+            }
+        }
+        try std.testing.expectEqual(s_gt, fire_sampling.nextGt(slice, 0, thresh));
+
+        if (fire_sampling.filterGe(slice, thresh, &out_buf)) |cnt| {
+            var expected_cnt: usize = 0;
+            for (slice, 0..) |v, idx| {
+                if (v >= thresh) {
+                    try std.testing.expectEqual(@as(u32, @intCast(idx)), out_buf[expected_cnt]);
+                    expected_cnt += 1;
+                }
+            }
+            try std.testing.expectEqual(expected_cnt, cnt);
+        } else return error.UnexpectedFilterOverflow;
+    }
+
+    // Signed zero parity and overflow reporting.
+    var ties: [65]f32 = @splat(-1.0);
+    ties[32] = -0.0;
+    ties[40] = 0.0;
+    ties[64] = 1.0;
+    try std.testing.expectEqual(@as(usize, 32), fire_sampling.nextGe(&ties, 0, 0.0));
+    try std.testing.expectEqual(@as(usize, 64), fire_sampling.nextGt(&ties, 0, -0.0));
+    var small_out: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(?usize, null), fire_sampling.filterGe(&ties, 0.0, &small_out));
+    try std.testing.expectEqual(@as(?usize, 3), fire_sampling.filterGe(&ties, 0.0, out_buf[0..3]));
+    try std.testing.expectEqualSlices(u32, &.{ 32, 40, 64 }, out_buf[0..3]);
+
+    const vocab = try std.testing.allocator.alloc(f32, 150144);
+    defer std.testing.allocator.free(vocab);
+    @memset(vocab, -20.0);
+    vocab[0] = 1.0;
+    vocab[31] = 2.0;
+    vocab[32] = 3.0;
+    vocab[131072] = 4.0;
+    vocab[150143] = 5.0;
+    try std.testing.expectEqual(@as(usize, 31), fire_sampling.nextGt(vocab, 0, 1.0));
+    try std.testing.expectEqual(@as(usize, 131072), fire_sampling.nextGe(vocab, 33, 4.0));
+    const n = fire_sampling.filterGe(vocab, 1.0, &out_buf).?;
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 31, 32, 131072, 150143 }, out_buf[0..n]);
 }
 
 test "Fire greedy matches Zig greedy across edges, NaNs, and vocab size" {

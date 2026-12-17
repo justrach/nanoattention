@@ -126,6 +126,10 @@ pub fn build(b: *std.Build) void {
         const firec = firec_opt.?;
         const greedy_src = if (fire_baseline) "fire/baseline/greedy_baseline.fire" else "fire/greedy.fire";
         fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_greedy_f32", greedy_src, "fire_greedy.o"));
+        if (!fire_baseline) {
+            fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_next_ge_f32", "fire/next_ge.fire", "fire_next_ge.o"));
+            fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_filter_ge_f32", "fire/filter_ge.fire", "fire_filter_ge.o"));
+        }
     }
 
     if (enable_cuda) {
@@ -302,6 +306,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     cohere_lib_module.linkFramework("Accelerate", .{}); // word-timestamp heads (src/cohere/heads.zig)
@@ -316,6 +321,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     cohere_pkg.linkFramework("Accelerate", .{});
@@ -353,6 +359,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     nano_module.addImport("parakeet_cli", parakeet_cli);
@@ -364,6 +371,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     cohere_cli.linkFramework("Accelerate", .{});
@@ -422,6 +430,21 @@ pub fn build(b: *std.Build) void {
     const fire_bench = b.addExecutable(.{ .name = "flint-fire-bench", .root_module = fire_bench_module });
     fire_bench.step.dependOn(&proofs.step);
     b.installArtifact(fire_bench);
+
+    const cpu_bench_module = b.createModule(.{
+        .root_source_file = b.path("src/cpu_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
+    });
+    cpu_bench_module.linkFramework("Accelerate", .{});
+    const cpu_bench_exe = b.addExecutable(.{ .name = "cpu-bench", .root_module = cpu_bench_module });
+    b.step("cpu-bench", "Build standalone CPU microbenchmark binary").dependOn(&b.addInstallArtifact(cpu_bench_exe, .{}).step);
     const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
     const skip_proofs = b.option(bool, "skip-proofs", "Skip Lean proof check") orelse false;
     if (!skip_proofs) nano.step.dependOn(&proofs.step);
@@ -449,6 +472,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     parakeet_module.linkFramework("Accelerate", .{});
@@ -462,6 +486,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     parakeet_lib.linkFramework("Accelerate", .{});
@@ -517,6 +542,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "weights", .module = shared },
             .{ .name = "wav", .module = wav_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
     cohere_module.linkFramework("Accelerate", .{}); // word-timestamp heads (src/cohere/heads.zig)

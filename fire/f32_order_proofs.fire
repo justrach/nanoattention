@@ -17,3 +17,21 @@ theorem neg_order(a: nat, b: nat) :
 
 theorem pos_gt_neg(a: nat, b: nat) :
   a <= 2139095039 → 2147483648 < b → b <= 4286578687 → f32KeyNat(b) < f32KeyNat(a) := by decide
+
+theorem threshold_ge_monotone_pos(a: nat, b: nat) :
+  a <= b → b <= 2139095039 → f32KeyNat(a) <= f32KeyNat(b) := by decide
+
+theorem threshold_ge_monotone_neg(a: nat, b: nat) :
+  2147483648 <= b → b <= a → a <= 4286578687 → f32KeyNat(a) <= f32KeyNat(b) := by decide
+
+theorem neg_inf_below_finite_pos(a: nat) :
+  a <= 2139095039 → 8388608 < f32KeyNat(a) := by decide
+
+theorem neg_inf_below_finite_neg(a: nat) :
+  2147483648 <= a → a <= 4286578687 → 8388608 < f32KeyNat(a) := by decide
+
+theorem pos_inf_above_finite_pos(a: nat) :
+  a <= 2139095039 → f32KeyNat(a) < 4286578688 := by decide
+
+theorem pos_inf_above_finite_neg(a: nat) :
+  2147483648 <= a → a <= 4286578687 → f32KeyNat(a) < 4286578688 := by decide

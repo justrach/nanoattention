@@ -12,8 +12,19 @@
 //! predictor state; blank moves to the next frame, anything else is emitted
 //! and advances the predictor. At most `max_symbols` are emitted per frame.
 const std = @import("std");
+const fire_sampling = @import("fire_sampling");
 const Config = @import("config.zig").Config;
 const host = @import("host.zig");
+
+const V8 = @Vector(8, f32);
+
+fn scalarArgmax(logits: []const f32) u32 {
+    var best: u32 = 0;
+    for (logits, 0..) |value, idx| if (value > logits[best]) {
+        best = @intCast(idx);
+    };
+    return best;
+}
 
 // Accelerate's LP64 CBLAS ABI uses 32-bit matrix dimensions.
 const BlasOrder = enum(c_int) { row_major = 101 };
@@ -54,7 +65,12 @@ fn project(weight: []const f32, bias: []const f32, input: []const f32, output: [
     const inner: c_int = @intCast(weight.len / bias.len);
     cblas_sgemm(.row_major, .no_transpose, .no_transpose, @intCast(rows), cols, inner, 1, input.ptr, inner, weight.ptr, cols, 0, output.ptr, cols);
     for (0..rows) |row| {
-        for (output[row * bias.len ..][0..bias.len], bias) |*o, b| o.* += b;
+        const yr = output[row * bias.len ..][0..bias.len];
+        var c: usize = 0;
+        while (c + 8 <= bias.len) : (c += 8) {
+            yr[c..][0..8].* = @as(V8, yr[c..][0..8].*) + @as(V8, bias[c..][0..8].*);
+        }
+        while (c < bias.len) : (c += 1) yr[c] += bias[c];
     }
 }
 
@@ -261,18 +277,25 @@ pub const Decoder = struct {
             // Any rows after the first emission must be recomputed using
             // its new predictor, including when the per-frame limit fires.
             const rows = @min(T - t, block);
+            const zero8: V8 = @splat(0);
             for (0..rows) |i| {
                 const row = hidden[i * J ..][0..J];
-                for (row, frames[(t + i) * J ..][0..J], pred) |*o, f, g| o.* = @max(0, f + g);
+                const frame_row = frames[(t + i) * J ..][0..J];
+                var j: usize = 0;
+                while (j + 8 <= J) : (j += 8) {
+                    const sum = @as(V8, frame_row[j..][0..8].*) + @as(V8, pred[j..][0..8].*);
+                    row[j..][0..8].* = @max(zero8, sum);
+                }
+                while (j < J) : (j += 1) row[j] = @max(0, frame_row[j] + pred[j]);
             }
             project(d.out_w, d.out_b, hidden, logits_batch, rows);
             var best = d.c.blank;
             for (0..rows) |i| {
                 const logits = logits_batch[i * V ..][0..V];
-                best = 0;
-                for (logits, 0..) |value, idx| if (value > logits[best]) {
-                    best = @intCast(idx);
-                };
+                best = if (fire_sampling.enabled())
+                    fire_sampling.greedyRaw(logits) orelse scalarArgmax(logits)
+                else
+                    scalarArgmax(logits);
                 if (best != d.c.blank) break;
                 t += 1;
                 emitted = 0;
@@ -380,4 +403,78 @@ test "blank lookahead preserves partial blocks and the per-frame emission cap" {
         try std.testing.expectEqual(case.emitted, ids.len);
         for (ids) |id| try std.testing.expectEqual(@as(u32, 0), id);
     }
+}
+
+test "parakeet decoder matches scalar argmax across large tied vocab under Fire" {
+    const gpa = std.testing.allocator;
+    const V = 1025;
+    var c: Config = undefined;
+    c.pred_hidden = 8;
+    c.joint_hidden = 8;
+    c.pred_layers = 1;
+    c.vocab_size = V;
+    c.blank = 1024;
+    c.d_model = 8;
+
+    const embed = try gpa.alloc(f32, V * 8);
+    defer gpa.free(embed);
+    @memset(embed, 0);
+    const gates = try gpa.alloc(f32, 4 * 8 * 8);
+    defer gpa.free(gates);
+    @memset(gates, 0);
+    const gbias = try gpa.alloc(f32, 4 * 8);
+    defer gpa.free(gbias);
+    @memset(gbias, 0);
+    const first = try gpa.alloc(f32, V * 4 * 8);
+    defer gpa.free(first);
+    const seen = try gpa.alloc(bool, V);
+    defer gpa.free(seen);
+    @memset(seen, false);
+    const enc_w = try gpa.alloc(f32, 8 * 8);
+    defer gpa.free(enc_w);
+    @memset(enc_w, 0);
+    const enc_b = try gpa.alloc(f32, 8);
+    defer gpa.free(enc_b);
+    @memset(enc_b, 0);
+    const pred_w = try gpa.alloc(f32, 8 * 8);
+    defer gpa.free(pred_w);
+    @memset(pred_w, 0);
+    const pred_b = try gpa.alloc(f32, 8);
+    defer gpa.free(pred_b);
+    @memset(pred_b, 0);
+    const out_w = try gpa.alloc(f32, V * 8);
+    defer gpa.free(out_w);
+    @memset(out_w, 0);
+    const out_b = try gpa.alloc(f32, V);
+    defer gpa.free(out_b);
+    @memset(out_b, -5.0);
+    // Earliest winner across a 32-element SIMD boundary (900 == 1000 < blank 1024).
+    out_b[900] = 3.5;
+    out_b[1000] = 3.5;
+
+    var d: Decoder = .{
+        .gpa = gpa,
+        .c = &c,
+        .embed = embed,
+        .first = first,
+        .seen = seen,
+        .enc_w = enc_w,
+        .enc_b = enc_b,
+        .pred_w = pred_w,
+        .pred_b = pred_b,
+        .out_w = out_w,
+        .out_b = out_b,
+        .pool = .{ .io = std.testing.io },
+    };
+    d.wx[0] = gates;
+    d.wh[0] = gates;
+    d.bias[0] = gbias;
+
+    const enc = try gpa.alloc(f32, 2 * 8);
+    defer gpa.free(enc);
+    @memset(enc, 0);
+    const ids = try d.decode(gpa, enc, 2);
+    defer gpa.free(ids);
+    try std.testing.expectEqual(@as(usize, 2 * max_symbols), ids.len);
+    for (ids) |id| try std.testing.expectEqual(@as(u32, 900), id);
 }
