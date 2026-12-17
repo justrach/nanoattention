@@ -2,6 +2,7 @@
 //! No sockets, prompt replay, implicit resets, or GPU work in the CPU-only tests.
 const std = @import("std");
 const Model = @import("model.zig").Model;
+const fire_sampling = @import("fire_sampling");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -165,6 +166,10 @@ fn kvBytes(model: *const Model, position: u32) !KvBytes {
 
 fn finiteLogits(logits: []const f32, vocab_size: u32) !void {
     if (logits.len != vocab_size) return error.InvalidLogitCount;
+    if (fire_sampling.enabled() and logits.len > 0) {
+        _ = try fire_sampling.greedy(logits);
+        return;
+    }
     for (logits) |value| if (!std.math.isFinite(value)) return error.NonFiniteLogits;
 }
 

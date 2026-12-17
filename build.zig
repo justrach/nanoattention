@@ -18,6 +18,36 @@ fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void 
     module.linkFramework("ImageIO", .{});
 }
 
+fn compileFireSystem(
+    b: *std.Build,
+    firec: []const u8,
+    symbol: []const u8,
+    src_rel: []const u8,
+    out_name: []const u8,
+) std.Build.LazyPath {
+    const cmd = b.addSystemCommand(&.{"python3"});
+    cmd.addFileArg(b.path("tools/compile_fire.py"));
+    cmd.addArgs(&.{ "system", "--firec" });
+    cmd.addFileArg(b.graph.cwdRelativePath(firec));
+    cmd.addArgs(&.{ "--symbol", symbol, "--src" });
+    cmd.addFileArg(b.path(src_rel));
+    cmd.addArg("--out");
+    return cmd.addOutputFileArg(out_name);
+}
+
+const FireFlintDeps = struct {
+    resident_plan_mod: ?*std.Build.Module = null,
+    objs: [3]std.Build.LazyPath = undefined,
+    has_fire: bool = false,
+
+    fn attach(self: @This(), mod: *std.Build.Module) void {
+        if (self.has_fire) {
+            mod.addImport("fire_resident_plan", self.resident_plan_mod.?);
+            for (self.objs) |obj| mod.addObjectFile(obj);
+        }
+    }
+};
+
 fn addSmokeExe(
     b: *std.Build,
     name: []const u8,
@@ -58,6 +88,12 @@ pub fn build(b: *std.Build) void {
     const cuda_opt = b.option(bool, "cuda", "Enable NVIDIA CUDA backend (Linux only; automatically disabled on non-CUDA targets)");
     const cuda_arch = b.option([]const u8, "cuda-arch", "NVIDIA CUDA architecture (default sm_120a)") orelse "sm_120a";
     const cuda_path = b.option([]const u8, "cuda-path", "CUDA toolkit root path") orelse "/usr/local/cuda";
+    const firec_opt = b.option([]const u8, "firec", "Path to firec compiler binary");
+    const fire_cli_opt = b.option([]const u8, "fire", "Path to fire CLI script (for zig-lib)");
+    const fire_baseline = b.option(bool, "fire-baseline", "Compile baseline .fire kernels (pre-PRs)") orelse false;
+    const has_fire = firec_opt != null;
+    if (has_fire and (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
+        @panic("Firelang backend (-Dfirec) currently requires Apple Silicon macOS");
 
     const nvcc_detected: ?[]const u8 = if (target.result.os.tag == .linux)
         b.findProgram(.{ .names = &.{ b.pathJoin(&.{ cuda_path, "bin", "nvcc" }), "nvcc" } })
@@ -75,7 +111,22 @@ pub fn build(b: *std.Build) void {
 
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "cuda", enable_cuda);
+    build_opts.addOption(bool, "has_fire", has_fire);
+    build_opts.addOption(bool, "fire_baseline", fire_baseline);
     const build_opts_mod = build_opts.createModule();
+
+    const fire_sampling_mod = b.createModule(.{
+        .root_source_file = b.path("src/fire_sampling.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+    });
+    if (has_fire) {
+        const firec = firec_opt.?;
+        const greedy_src = if (fire_baseline) "fire/baseline/greedy_baseline.fire" else "fire/greedy.fire";
+        fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_greedy_f32", greedy_src, "fire_greedy.o"));
+    }
 
     if (enable_cuda) {
         const nvcc_bin = nvcc_detected orelse @panic("CUDA enabled (-Dcuda=true) but nvcc not found; install CUDA toolkit or pass -Dcuda-path=...");
@@ -123,14 +174,20 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+            .imports = &.{
+                .{ .name = "build_options", .module = build_opts_mod },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
         });
         const nano_lib_module = b.createModule(.{
             .root_source_file = b.path("src/mega/c_api.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "weights", .module = shared }},
+            .imports = &.{
+                .{ .name = "weights", .module = shared },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
         });
         addCuda(b, nano_lib_module, &cu_objs, cuda_path, target.result.cpu.arch);
         const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
@@ -142,7 +199,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "weights", .module = shared }},
+            .imports = &.{
+                .{ .name = "weights", .module = shared },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
         });
         addCuda(b, nano_module, &cu_objs, cuda_path, target.result.cpu.arch);
         const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
@@ -164,6 +224,38 @@ pub fn build(b: *std.Build) void {
     proofs.addFileArg(b.path("tools/check_resident_proofs.py"));
     b.step("proofs", "Build Lean proofs and check exact Zig/Metal plan bindings").dependOn(&proofs.step);
 
+    var fire_flint_deps: FireFlintDeps = .{ .has_fire = has_fire };
+    if (firec_opt) |firec| {
+        const fire_cli = fire_cli_opt orelse @panic("Pass -Dfire=/path/to/fire alongside -Dfirec=...");
+        const rp = b.addSystemCommand(&.{"python3"});
+        rp.addFileArg(b.path("tools/compile_fire.py"));
+        rp.addArgs(&.{ "zig-lib", "--fire" });
+        rp.addFileArg(b.graph.cwdRelativePath(fire_cli));
+        rp.addArg("--src");
+        rp.addFileArg(b.path("fire/resident_plan.fire"));
+        rp.addArg("--out-obj");
+        const rp_obj = rp.addOutputFileArg("fire_resident_plan.o");
+        rp.addArg("--out-zig");
+        const rp_zig = rp.addOutputFileArg("fire_resident_plan.zig");
+
+        const rp_mod = b.createModule(.{
+            .root_source_file = rp_zig,
+            .target = target,
+            .optimize = optimize,
+        });
+        rp_mod.addObjectFile(rp_obj);
+        fire_flint_deps.resident_plan_mod = rp_mod;
+
+        const propose_src = if (fire_baseline) "fire/baseline/speculative_propose_baseline.fire" else "fire/speculative_propose.fire";
+        const accept_src = if (fire_baseline) "fire/baseline/speculative_accept_baseline.fire" else "fire/speculative_accept.fire";
+        const forward_src = if (fire_baseline) "fire/baseline/forward_baseline.fire" else "fire/forward.fire";
+        fire_flint_deps.objs = .{
+            compileFireSystem(b, firec, "fire_propose", propose_src, "fire_propose.o"),
+            compileFireSystem(b, firec, "fire_accept", accept_src, "fire_accept.o"),
+            compileFireSystem(b, firec, "fire_forward_token", forward_src, "fire_forward.o"),
+        };
+    }
+
     // nano: the model-agnostic megakernel. Shares the weights/metal/safetensors
     // files through one module so their types are identical to Flint's.
     const shared = b.createModule(.{
@@ -171,8 +263,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+        .imports = &.{
+            .{ .name = "build_options", .module = build_opts_mod },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
     });
+    fire_flint_deps.attach(shared);
     // The Metal bridge (src/metal.m) is compiled into this one module, which
     // every engine below imports: a program that links two of them (an app
     // with both the `parakeet` and the `nano` module) gets it once.
@@ -182,7 +278,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
     });
     const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
     nano_lib.step.dependOn(&proofs.step);
@@ -226,7 +325,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
     });
 
     if (target.result.os.tag == .ios) {
@@ -267,14 +369,20 @@ pub fn build(b: *std.Build) void {
     cohere_cli.linkFramework("Accelerate", .{});
     nano_module.addImport("cohere_cli", cohere_cli);
 
+    const flint_imports = [_]std.Build.Module.Import{
+        .{ .name = "build_options", .module = build_opts_mod },
+        .{ .name = "fire_sampling", .module = fire_sampling_mod },
+    };
+
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+        .imports = &flint_imports,
     });
     addMetalSdk(b, module, sdk);
+    fire_flint_deps.attach(module);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = module });
     exe.step.dependOn(&proofs.step);
     b.installArtifact(exe);
@@ -283,9 +391,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+        .imports = &flint_imports,
     });
     addMetalSdk(b, bench_module, sdk);
+    fire_flint_deps.attach(bench_module);
     const bench = b.addExecutable(.{ .name = "flint-bench", .root_module = bench_module });
     bench.step.dependOn(&proofs.step);
     b.installArtifact(bench);
@@ -294,12 +403,25 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "build_options", .module = build_opts_mod }},
+        .imports = &flint_imports,
     });
     addMetalSdk(b, speculative_module, sdk);
+    fire_flint_deps.attach(speculative_module);
     const speculative_bench = b.addExecutable(.{ .name = "flint-speculative-bench", .root_module = speculative_module });
     speculative_bench.step.dependOn(&proofs.step);
     b.installArtifact(speculative_bench);
+    const fire_bench_module = b.createModule(.{
+        .root_source_file = b.path("src/fire_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &flint_imports,
+    });
+    addMetalSdk(b, fire_bench_module, sdk);
+    fire_flint_deps.attach(fire_bench_module);
+    const fire_bench = b.addExecutable(.{ .name = "flint-fire-bench", .root_module = fire_bench_module });
+    fire_bench.step.dependOn(&proofs.step);
+    b.installArtifact(fire_bench);
     const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
     const skip_proofs = b.option(bool, "skip-proofs", "Skip Lean proof check") orelse false;
     if (!skip_proofs) nano.step.dependOn(&proofs.step);
@@ -351,7 +473,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "weights", .module = shared }},
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
     });
     // Its own tests only: the engine's, in the files it imports, are test-mega's.
     const api_tests = b.addTest(.{ .root_module = nano_api, .filters = &.{"api.test."} });

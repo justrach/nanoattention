@@ -3,6 +3,7 @@ const metal = @import("metal.zig");
 const config = @import("config.zig");
 const Model = @import("model.zig").Model;
 const sampling = @import("sampling.zig");
+const fire_backend = @import("fire_backend.zig");
 extern "c" fn write(c_int, [*]const u8, usize) isize;
 
 fn output(bytes: []const u8) !void {
@@ -177,6 +178,7 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
     defer ctx.deinit();
     var model = try Model.initWithKv(init.gpa, ctx, directory, context, kv_bf16);
     defer model.deinit();
+    model.use_fire = fire_backend.defaultEnabled();
     if (resident_workers != 0) {
         try model.enableResident(resident_workers);
         try model.setResidentRowTile(resident_row_tile);
@@ -222,7 +224,7 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
     }
     try output("{\"tokens\":[");
     for (0..max_tokens) |i| {
-        const token = try sampling.greedy(logits);
+        const token = if (model.use_fire) try fire_backend.greedy(logits) else try sampling.greedy(logits);
         if (i > 0) try output(",");
         try print("{d}", .{token});
         if (std.mem.indexOfScalar(u32, model.cfg.eos_token_id, token) != null) break;

@@ -1,0 +1,154 @@
+-- Fire Metal token forward driver (post-PRs: rtWord/rtSetWord + pointer-stepped loops + x19..x26 params).
+-- Executes the complete 49-layer Flint forward pass via sys_fm_* calls.
+
+partial def declareResident(ctx: u64, shards: u64, i: u64, count: u64) : bool :=
+  if i >= count then true else
+  if sys_fm_resident(ctx, rtLoad(shards + i * 8)) % 4294967296 = 0 then false else
+  declareResident(ctx, shards, i + 1, count)
+
+partial def dispatchOp(ctx: u64, op: u64) : bool :=
+  sys_fm_dispatch(ctx, rtLoad(op), op + 8, rtLoad(op + 72), op + 96, 88, rtLoad(op + 80), rtLoad(op + 88)) % 4294967296 != 0
+
+partial def dispatchRange(ctx: u64, op: u64, end: u64) : bool :=
+  if op >= end then true else
+  if sys_fm_dispatch(ctx, rtLoad(op), op + 8, rtLoad(op + 72), op + 96, 88, rtLoad(op + 80), rtLoad(op + 88)) % 4294967296 = 0 then false else
+  dispatchRange(ctx, op + 184, end)
+
+partial def mlxBlocks(len: u64) : u64 :=
+  if len < 16384 then 128 else if len < 65536 then 512 else 1024
+
+partial def dispatchMlxSplit(ctx: u64, layer: u64, pos: u64, len: u64) : bool :=
+  let flags := rtLoad(layer + 3192);
+  let kvBf16 := flags % 2 != 0;
+  let bf16Blocks := rtLoad(layer + 3216);
+  let k := if kvBf16 && bf16Blocks != 0 then bf16Blocks else mlxBlocks(len);
+  let capacity := rtLoad(layer + 3160);
+  let linearShape := (flags / 2) % 2 != 0;
+  let linear := linearShape && pos < 262144 && pos + 1 <= capacity && (k = 128 || k = 512 || k = 1024);
+  let reqReuse := rtLoad(layer + 3200);
+  let askedReuse := if reqReuse = 0 && len >= 16384 then 2 else reqReuse;
+  let reuse := if linear && (askedReuse = 2 || askedReuse = 4) then askedReuse else 1;
+  let effReuse := if kvBf16 then 2 else reuse;
+  let threads := if effReuse = 2 then rtLoad(layer + 3232) else if effReuse = 4 then rtLoad(layer + 3240) else rtLoad(layer + 3224);
+  let gqaBlocks := rtLoad(layer + 3208);
+  let blocks := if kvBf16 then 1 else if (reuse = 2 && (gqaBlocks = 2 || gqaBlocks = 4)) || (reuse = 4 && gqaBlocks = 4) then gqaBlocks else 1;
+  let splitKernel := if kvBf16 || reuse = 2 then rtLoad(layer + 3312) else if reuse = 4 then rtLoad(layer + 3320) else if linear && (flags / 32) % 2 != 0 then rtLoad(layer + 3304) else rtLoad(layer + 3296);
+  let a0 := layer + 928;
+  let a1 := layer + 1112;
+  let s0 := rtStore(a0, splitKernel);
+  let s1 := rtStore(a0 + 40, rtLoad(layer + 3384));
+  let s2 := rtStore(a0 + 72, 5);
+  let s3 := rtStore(a0 + 80, rtLoad(layer + 3176) * k * threads);
+  let s4 := rtStore(a0 + 88, threads * blocks);
+  let s5 := rtSetWord(a0 + 128, k);
+  let s6 := rtSetWord(a0 + 136, pos);
+  let s7 := rtSetWord(a0 + 160, if kvBf16 then 1 else 0);
+  if !dispatchOp(ctx, a0) then false else
+  let m0 := rtStore(a1, rtLoad(layer + 3328));
+  let m1 := rtStore(a1 + 8, rtLoad(layer + 3384));
+  let m2 := rtStore(a1 + 16, rtLoad(layer + 3392));
+  let m3 := rtStore(a1 + 72, 2);
+  let m4 := rtStore(a1 + 80, rtLoad(layer + 3168) * rtLoad(layer + 3336));
+  let m5 := rtStore(a1 + 88, rtLoad(layer + 3336));
+  let m6 := rtSetWord(a1 + 128, k);
+  let m7 := rtSetWord(a1 + 136, pos);
+  dispatchOp(ctx, a1)
+
+partial def dispatchMlx(ctx: u64, layer: u64, pos: u64) : bool :=
+  let window := rtLoad(layer + 3152);
+  let len := if window = 0 || pos + 1 < window then pos + 1 else window;
+  if len >= 1024 then dispatchMlxSplit(ctx, layer, pos, len) else
+  let flags := rtLoad(layer + 3192);
+  let ringActive := (flags / 4) % 2 != 0 && rtLoad(layer + 3160) = 513 && window = 513 && pos >= 512;
+  let kernel := if ringActive then rtLoad(layer + 3288) else rtLoad(layer + 3280);
+  let a0 := layer + 928;
+  let s0 := rtStore(a0, kernel);
+  let s1 := rtStore(a0 + 40, rtLoad(layer + 3392));
+  let s2 := rtStore(a0 + 72, 5);
+  let s3 := rtStore(a0 + 80, rtLoad(layer + 3168) * rtLoad(layer + 3336));
+  let s4 := rtStore(a0 + 88, rtLoad(layer + 3336));
+  let s5 := rtSetWord(a0 + 136, pos);
+  sys_fm_dispatch(ctx, rtLoad(a0), a0 + 8, rtLoad(a0 + 72), a0 + 96, 88, rtLoad(a0 + 80), rtLoad(a0 + 88)) % 4294967296 != 0
+
+partial def dispatchDefaultAttn(ctx: u64, layer: u64, pos: u64) : bool :=
+  let a0 := layer + 928;
+  let par := pos >= 4;
+  let group := if par then 256 else 32;
+  let s0 := rtStore(a0, rtLoad(layer + (if par then 3256 else 3248)));
+  let s1 := rtStore(a0 + 24, rtLoad(layer + 3368));
+  let s2 := rtStore(a0 + 32, rtLoad(layer + 3376));
+  let s3 := rtStore(a0 + 40, rtLoad(layer + 3392));
+  let s4 := rtStore(a0 + 72, 5);
+  let s5 := rtStore(a0 + 80, rtLoad(layer + 3168) * group);
+  let s6 := rtStore(a0 + 88, group);
+  let s7 := rtSetWord(a0 + 136, pos);
+  let s8 := rtSetWord(a0 + 128, 0);
+  let s9 := rtSetWord(a0 + 160, 0);
+  dispatchOp(ctx, a0)
+
+partial def dispatchChunkAttn(ctx: u64, layer: u64, pos: u64) : bool :=
+  let window := rtLoad(layer + 3152);
+  let len := if window = 0 || pos + 1 < window then pos + 1 else window;
+  if len < 512 then dispatchDefaultAttn(ctx, layer, pos) else
+  let chunk := rtLoad(layer + 3184);
+  let blocks := (len + chunk - 1) / chunk;
+  let heads := rtLoad(layer + 3168);
+  let th := rtLoad(layer + 3344);
+  let a0 := layer + 928;
+  let a1 := layer + 1112;
+  let s0 := rtStore(a0, rtLoad(layer + 3264));
+  let s1 := rtStore(a0 + 24, rtLoad(layer + 3384));
+  let s2 := rtStore(a0 + 72, 3);
+  let s3 := rtStore(a0 + 80, heads * blocks * th);
+  let s4 := rtStore(a0 + 88, th);
+  let s5 := rtSetWord(a0 + 128, blocks);
+  let s6 := rtSetWord(a0 + 136, pos);
+  let s7 := rtSetWord(a0 + 160, chunk);
+  if !dispatchOp(ctx, a0) then false else
+  let m0 := rtStore(a1, rtLoad(layer + 3272));
+  let m1 := rtStore(a1 + 8, rtLoad(layer + 3384));
+  let m2 := rtStore(a1 + 16, rtLoad(layer + 3368));
+  let m3 := rtStore(a1 + 24, rtLoad(layer + 3376));
+  let m4 := rtStore(a1 + 32, rtLoad(layer + 3392));
+  let m5 := rtStore(a1 + 72, 4);
+  let m6 := rtStore(a1 + 80, heads * th);
+  let m7 := rtStore(a1 + 88, th);
+  let m8 := rtSetWord(a1 + 128, blocks);
+  let m9 := rtSetWord(a1 + 136, pos);
+  let m10 := rtSetWord(a1 + 160, chunk);
+  dispatchOp(ctx, a1)
+
+partial def dispatchAttention(ctx: u64, layer: u64, pos: u64) : bool :=
+  let mode := rtLoad(layer + 3144);
+  if mode = 2 then dispatchMlx(ctx, layer, pos) else
+  if mode = 1 then dispatchChunkAttn(ctx, layer, pos) else
+  dispatchDefaultAttn(ctx, layer, pos)
+
+partial def runLayer(ctx: u64, layer: u64, pos: u64) : bool :=
+  if !dispatchRange(ctx, layer, layer + rtLoad(layer + 736) * 184) then false else
+  let qk := rtSetWord(layer + 880, pos);
+  let qkop := layer + 744;
+  if sys_fm_dispatch(ctx, rtLoad(qkop), qkop + 8, rtLoad(qkop + 72), qkop + 96, 88, rtLoad(qkop + 80), rtLoad(qkop + 88)) % 4294967296 = 0 then false else
+  if !dispatchAttention(ctx, layer, pos) then false else
+  let postOps := layer + 1296;
+  dispatchRange(ctx, postOps, postOps + rtLoad(layer + 3136) * 184)
+
+partial def runLayers(ctx: u64, layer: u64, end: u64, pos: u64) : bool :=
+  if layer >= end then true else
+  if !runLayer(ctx, layer, pos) then false else
+  runLayers(ctx, layer + 3400, end, pos)
+
+-- Returns: 0 = ok, 1 = MetalFailure, 2 = NonFiniteLogits.
+partial def main(plan: u64, token: u64, pos: u64, emitLogits: u64) : u64 :=
+  let errPtr := rtLoad(plan + 24);
+  let clr := rtSetWord(errPtr, 0);
+  let ctx := rtLoad(plan);
+  if !declareResident(ctx, rtLoad(plan + 8), 0, rtLoad(plan + 16)) then 1 else
+  let tok := rtSetWord(plan + 192, token);
+  if !dispatchOp(ctx, plan + 56) then 1 else
+  let layers := rtLoad(plan + 32);
+  if !runLayers(ctx, layers, layers + rtLoad(plan + 40) * 3400, pos) then 1 else
+  let postOps := plan + 240;
+  if emitLogits != 0 && !dispatchRange(ctx, postOps, postOps + rtLoad(plan + 48) * 184) then 1 else
+  if sys_fm_finish(ctx) % 4294967296 = 0 then 1 else
+  if rtWord(errPtr) != 0 then 2 else 0

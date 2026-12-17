@@ -5,6 +5,7 @@
 //! penalty is greedy, which the CLI serves from the engine's GPU argmax and
 //! never through this file.
 const std = @import("std");
+const fire_sampling = @import("fire_sampling");
 const Allocator = std.mem.Allocator;
 
 pub const Params = struct {
@@ -114,17 +115,25 @@ pub const Sampler = struct {
         if (logits.len == 0) return 0;
         const p = self.params;
         const x = self.scratch[0..logits.len];
+        const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
         var max_raw: f32 = -std.math.inf(f32);
         var best_idx: u32 = 0;
-        for (logits, 0..) |v, i| {
-            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-            x[i] = v;
-            if (v > max_raw) {
-                max_raw = v;
-                best_idx = @intCast(i);
+        if (fire_sampling.enabled()) {
+            const raw_best = try fire_sampling.greedy(logits);
+            if (!has_penalty and p.temperature == 0) return raw_best;
+            @memcpy(x, logits);
+            best_idx = raw_best;
+            max_raw = x[raw_best];
+        } else {
+            for (logits, 0..) |v, i| {
+                if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                x[i] = v;
+                if (v > max_raw) {
+                    max_raw = v;
+                    best_idx = @intCast(i);
+                }
             }
         }
-        const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
         if (p.repetition_penalty != 1) {
             var it = self.seen.iterator(.{});
             while (it.next()) |id| {
@@ -141,12 +150,28 @@ pub const Sampler = struct {
             }
         }
         if (has_penalty) {
-            max_raw = -std.math.inf(f32);
-            best_idx = 0;
-            for (x, 0..) |v, i| {
-                if (v > max_raw) {
-                    max_raw = v;
-                    best_idx = @intCast(i);
+            if (fire_sampling.enabled()) {
+                if (fire_sampling.greedyRaw(x)) |idx| {
+                    best_idx = idx;
+                    max_raw = x[idx];
+                } else {
+                    max_raw = -std.math.inf(f32);
+                    best_idx = 0;
+                    for (x, 0..) |v, i| {
+                        if (v > max_raw) {
+                            max_raw = v;
+                            best_idx = @intCast(i);
+                        }
+                    }
+                }
+            } else {
+                max_raw = -std.math.inf(f32);
+                best_idx = 0;
+                for (x, 0..) |v, i| {
+                    if (v > max_raw) {
+                        max_raw = v;
+                        best_idx = @intCast(i);
+                    }
                 }
             }
         }
@@ -242,6 +267,9 @@ pub const Sampler = struct {
 
 /// Lowest index of the maximum.
 pub fn argmax(x: []const f32) u32 {
+    if (fire_sampling.enabled() and x.len > 0) {
+        if (fire_sampling.greedyRaw(x)) |idx| return idx;
+    }
     var best: u32 = 0;
     for (x, 0..) |v, i| if (v > x[best]) {
         best = @intCast(i);
@@ -489,4 +517,68 @@ test "sampler: logit-cutoff pre-filter matches brute-force reference across regi
     defer s_pen.deinit(gpa);
     s_pen.observeGenerated(&.{77});
     try std.testing.expectEqual(@as(u32, 512), try s_pen.sample(gpa, logits));
+}
+
+test "Sampler matches bruteForceSampleRef with Fire NEON enabled across vocab ties, penalties, and NaNs" {
+    const gpa = std.testing.allocator;
+    const V = 151_936;
+    const logits = try gpa.alloc(f32, V);
+    defer gpa.free(logits);
+    var gen_rng = std.Random.DefaultPrng.init(987654);
+    for (logits, 0..) |*v, i| {
+        v.* = -30.0 + 35.0 * gen_rng.random().float(f32);
+        if (i % 257 == 0) v.* += 10.0;
+    }
+    logits[131_071] = 18.25;
+    logits[131_072] = 18.25; // cross-32-block tie test (earliest wins)
+    logits[V - 17] = 17.5;
+
+    const cfgs = [_]Params{
+        .{ .temperature = 0 },
+        .{ .temperature = 0, .repetition_penalty = 1.4, .presence_penalty = 2.0, .frequency_penalty = 1.0 },
+        .{ .temperature = 0.7, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .seed = 123 },
+        .{ .temperature = 0.7, .top_k = 40, .top_p = 0.9, .min_p = 0.05, .repetition_penalty = 1.3, .presence_penalty = 0.5, .frequency_penalty = 0.4, .seed = 456 },
+    };
+    for (cfgs) |cfg| {
+        var s = try Sampler.init(gpa, cfg, V);
+        defer s.deinit(gpa);
+        var ref_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+        defer ref_seen.deinit(gpa);
+        var ref_gen_seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, V);
+        defer ref_gen_seen.deinit(gpa);
+        const ref_gen_counts = try gpa.alloc(u16, V);
+        defer gpa.free(ref_gen_counts);
+        @memset(ref_gen_counts, 0);
+        var ref_rng = std.Random.DefaultPrng.init(cfg.seed);
+
+        if (cfg.repetition_penalty != 1) {
+            const prompt_ids = [_]u32{ 131_071, 131_072 };
+            s.observe(&prompt_ids);
+            for (prompt_ids) |id| ref_seen.set(id);
+            const gen_ids = [_]u32{ 131_071, 131_071, V - 17 };
+            s.observeGenerated(&gen_ids);
+            for (gen_ids) |id| {
+                ref_seen.set(id);
+                ref_gen_seen.set(id);
+                ref_gen_counts[id] +|= 1;
+            }
+        }
+        const steps: usize = if (cfg.temperature == 0) 1 else 8;
+        for (0..steps) |_| {
+            const got = try s.sample(gpa, logits);
+            const want = try bruteForceSampleRef(gpa, cfg, &ref_rng, &ref_seen, &ref_gen_seen, ref_gen_counts, logits);
+            try std.testing.expectEqual(want, got);
+        }
+        if (cfg.temperature == 0 and cfg.repetition_penalty == 1) {
+            try std.testing.expectEqual(@as(u32, 131_071), argmax(logits));
+        }
+    }
+
+    var bad_logits: [65]f32 = @splat(1.0);
+    var s_nan = try Sampler.init(gpa, .{ .temperature = 0 }, bad_logits.len);
+    defer s_nan.deinit(gpa);
+    for ([_]f32{ std.math.nan(f32), -std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        bad_logits[33] = bad;
+        try std.testing.expectError(error.NonFiniteLogits, s_nan.sample(gpa, &bad_logits));
+    }
 }
