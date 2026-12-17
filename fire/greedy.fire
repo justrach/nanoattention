@@ -1,13 +1,12 @@
--- Fire greedy FP32 argmax + nonfinite rejection (post-PRs: rtWord + 32-lane NEON argmax).
--- Returns winning index 0..len-1 (earliest on ties, -0.0 == +0.0), or UINT64_MAX on NaN/Inf.
--- Caller rejects len = 0.
-partial def greedyScan(p: u64, i: u64, n: u64, bestKey: u64, bestIdx: u64) : u64 :=
-  if i >= n then bestIdx else
-  let bits := rtWord(p + i * 4);
+-- Checked default-Fire FP32 greedy argmax + nonfinite rejection (Words + 32-lane NEON umax.4s/fmax.4s).
+-- Returns u64::MAX - 1 on empty, u64::MAX on NaN / +-Inf, else earliest max index.
+partial def greedyScan(logits: Words, i: u64, bestKey: u64, bestIdx: u64) : u64 :=
+  if i >= wordLen(logits) then bestIdx else
+  let bits := wordGet(logits, i);
   if (bits / 8388608) % 256 = 255 then 18446744073709551615 else
   let key := if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
   let win := key > bestKey;
-  greedyScan(p, i + 1, n, if win then key else bestKey, if win then i else bestIdx)
+  greedyScan(logits, i + 1, if win then key else bestKey, if win then i else bestIdx)
 
-partial def main(logits: u64, len: u64) : u64 :=
-  if len = 0 then 0 else greedyScan(logits, 0, len, 0, 0)
+partial def main(logits: Words) : u64 :=
+  if wordLen(logits) = 0 then 18446744073709551614 else greedyScan(logits, 0, 0, 0)

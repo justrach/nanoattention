@@ -1,16 +1,29 @@
--- Fire greedy speculative acceptance (post-PRs: zero-wrapper tail thunk + 4-lane NEON prefix match + packed u64 return).
+-- Checked default-Fire greedy speculative acceptance (Words + 4-lane NEON cmeq.4s/bic.16b + packed u64 return).
 -- Packed u64: next (bits 0..31) | accepted (bits 32..39) | hasNext (bit 40) | eos (bit 41).
-partial def acceptLoop(proposed: u64, afterEach: u64, eosEnc: u64, limit: u64, budget: u64, idx: u64, expected: u64) : u64 :=
+-- Sentinels: u64::MAX - 1 (DraftTooLong), u64::MAX - 2 (InvalidPredictionCount), u64::MAX - 3 (InvalidExpected).
+partial def acceptLoop(proposed: Words, afterEach: Words, eosEnc: u64, limit: u64, budget: u64, idx: u64, expected: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(afterEach)
+  requires idx <= limit
+  requires limit <= budget
+  requires limit <= 255
+  requires expected <= 4294967295
+:=
   if idx >= limit then (
     if idx < budget then
       expected + idx * 4294967296 + 1099511627776 + (if expected = eosEnc then 2199023255552 else 0)
     else idx * 4294967296) else
-  let token := rtWord(proposed + idx * 4);
+  let token := wordGet(proposed, idx);
   if token != expected then
     expected + idx * 4294967296 + 1099511627776 + (if expected = eosEnc then 2199023255552 else 0) else
   if token = eosEnc then
     (idx + 1) * 4294967296 + 2199023255552 else
-  acceptLoop(proposed, afterEach, eosEnc, limit, budget, idx + 1, rtWord(afterEach + idx * 4))
+  acceptLoop(proposed, afterEach, eosEnc, limit, budget, idx + 1, wordGet(afterEach, idx))
 
-partial def main(proposed: u64, afterEach: u64, eosEnc: u64, limit: u64, budget: u64, idx: u64, expected: u64) : u64 :=
-  acceptLoop(proposed, afterEach, eosEnc, limit, budget, idx, expected)
+partial def main(proposed: Words, afterEach: Words, eosEnc: u64, budget: u64, expected: u64) : u64 :=
+  let plen := wordLen(proposed);
+  if plen > 32 then 18446744073709551614 else
+  if wordLen(afterEach) != plen then 18446744073709551613 else
+  if expected > 4294967295 then 18446744073709551612 else
+  let limit := if plen < budget then plen else budget;
+  acceptLoop(proposed, afterEach, eosEnc, limit, budget, 0, expected)

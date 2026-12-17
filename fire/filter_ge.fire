@@ -1,18 +1,24 @@
--- Fire FP32 threshold index filter using 32-float NEON fcmgt.4s scanner.
--- Writes matching u32 indices into out[0..cap] and returns count (or cap + 1 on overflow).
-partial def nextGeF32(p: u64, i: u64, n: u64, threshKey: u64) : u64 :=
-  if i >= n then n else
-  let bits := rtWord(p + i * 4);
-  let key := if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
-  if key >= threshKey then i else nextGeF32(p, i + 1, n, threshKey)
+-- Checked default-Fire FP32 threshold index filter (Words/MutWords + 32-float NEON fcmgt.4s).
+-- Writes matching indices into out[0..cap] and returns count (or cap + 1 on overflow).
+def f32Key(bits: u64) : u64
+  requires bits <= 4294967295
+:= if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits
 
-partial def collectGe(p: u64, i: u64, n: u64, threshKey: u64, out: u64, count: u64, cap: u64) : u64 :=
-  if i >= n then count else
-  let hit := nextGeF32(p, i, n, threshKey);
-  if hit >= n then count else
-  if count >= cap then count + 1 else
-  let w := rtSetWord(out + count * 4, hit);
-  collectGe(p, hit + 1, n, threshKey, out, count + 1, cap)
+partial def nextGeScan(logits: Words, i: u64, threshKey: u64) : u64 :=
+  if i >= wordLen(logits) then wordLen(logits) else
+  let bits := wordGet(logits, i);
+  let key := if bits % 2147483648 > 2139095040 then 0
+             else if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
+  if key >= threshKey then i else nextGeScan(logits, i + 1, threshKey)
 
-partial def main(logits: u64, len: u64, threshKey: u64, out: u64, cap: u64) : u64 :=
-  if len = 0 then 0 else collectGe(logits, 0, len, threshKey, out, 0, cap)
+partial def collectGe(logits: Words, i: u64, threshKey: u64, out: MutWords, count: u64) : u64 :=
+  if i >= wordLen(logits) then count else
+  let hit := nextGeScan(logits, i, threshKey);
+  if hit >= wordLen(logits) then count else
+  if count >= wordLen(out) then wordLen(out) + 1 else
+  let w := wordSet(out, count, hit);
+  collectGe(logits, hit + 1, threshKey, out, count + 1)
+
+partial def main(logits: Words, threshBits: u64, out: MutWords) : u64 :=
+  if wordLen(logits) = 0 || threshBits > 4294967295 || (threshBits % 2147483648 > 2139095040) then 0 else
+  collectGe(logits, 0, f32Key(threshBits), out, 0)

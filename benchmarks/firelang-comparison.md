@@ -4,92 +4,98 @@ Model workload: synthetic 49-layer Flint-architecture INT4 (`group_size=64`, `U3
 
 ## CPU Kernel Microbenchmarks (median ns/op across rotated paired rounds)
 
-| Benchmark | Zig ReleaseSafe (ns) | Zig ReleaseFast (ns) | Fire Baseline (ns) | Fire Improved (ns) | Improved vs Baseline | Improved vs Zig Fast |
+Measured on `v0.3.89` using default checked Fire (`Words`/`MutWords`, `--lib` ABI, Z3 bounds/aliasing proofs, checked ARM64 NEON lowering via `justrach/firelang` `v0.0.3`):
+
+| Benchmark | Zig ReleaseSafe (ns) | Zig ReleaseFast (ns) | Fire Baseline (ns) | Fire Checked `v0.3.89` (ns) | Checked vs Baseline | Checked vs Zig Fast |
 |---|---:|---:|---:|---:|---:|---:|
-| `accept_24` | 5.3 | 5.2 | 48.6 | 4.0 | 12.31x | 1.32x |
-| `greedy_150144_monotone_ties` | 19,100.0 | 18,785.0 | 124,465.0 | 7,442.5 | 16.72x | 2.52x |
-| `greedy_150144_rand` | 19,082.5 | 23,520.0 | 121,850.0 | 7,167.5 | 17.00x | 3.28x |
-| `propose_16384_hit` | 13,850.0 | 9,275.0 | 22,875.0 | 700.0 | 32.68x | 13.25x |
-| `propose_16384_miss` | 13,760.0 | 9,160.0 | 22,660.0 | 640.0 | 35.41x | 14.31x |
-| `propose_4096_hit` | 3,510.0 | 2,350.0 | 5,750.0 | 210.0 | 27.38x | 11.19x |
+| `accept_24` | 5.3 | 5.1 | 48.4 | 8.0 | 6.08x | 0.64x |
+| `greedy_150144_monotone_ties` | 19,225.0 | 18,557.5 | 123,195.0 | 7,360.0 | 16.74x | 2.52x |
+| `greedy_150144_rand` | 22,897.5 | 23,162.5 | 124,127.5 | 6,997.5 | 17.74x | 3.31x |
+| `propose_16384_hit` | 13,725.0 | 9,300.0 | 21,775.0 | 725.0 | 30.03x | 12.83x |
+| `propose_16384_miss` | 13,770.0 | 9,120.0 | 22,810.0 | 650.0 | 35.09x | 14.03x |
+| `propose_4096_hit` | 3,480.0 | 2,450.0 | 5,820.0 | 260.0 | 22.38x | 9.42x |
+
+Note: `accept_24` (`8.0 ns` vs `5.1 ns` Zig `ReleaseFast`, still `6.08x` faster than Fire Baseline `48.4 ns`) reflects ~3 ns of default checked `--lib` runtime ABI enforcement (descriptor non-null/length/non-wraparound/disjointness + `requires` validation + `FireResult` return) on a 24-word scan, whereas all vocab-scale and search kernels (`greedy_150144_*`, `propose_*`) retain full NEON throughput parity with zero `rtWord`/`--system` bypasses.
 
 ## End-to-End 49-Layer Metal Decode (`staged_row_tile=2`, `mlx_attention=true`)
 
 | Variant | Bitwise Parity | Dispatches/tok | Wall (s/tok) | GPU (s/tok) | Host Overhead (s/tok) | tok/s (median) |
 |---|---|---:|---:|---:|---:|---:|
-| Zig ReleaseSafe | reference | 489 | 0.004759 | 0.003985 | 0.000787 | 210.15 |
-| Zig ReleaseFast | reference | 489 | 0.004781 | 0.003998 | 0.000790 | 209.14 |
-| Zig ReleaseFast (paired w/ Fire Base) | reference | 489 | 0.004658 | 0.003970 | 0.000689 | 214.67 |
-| Fire Baseline (pre-PRs) | 0 mismatches (150,144 vocab) | 489 | 0.004870 | 0.003984 | 0.000886 | 205.32 |
-| Zig ReleaseFast (paired w/ Fire Impr) | reference | 489 | 0.004688 | 0.003961 | 0.000732 | 213.30 |
-| Fire Improved (post-PRs) | 0 mismatches (150,144 vocab) | 489 | 0.004587 | 0.003971 | 0.000586 | 217.99 |
+| Zig ReleaseSafe | reference | 489 | 0.004803 | 0.004006 | 0.000803 | 208.21 |
+| Zig ReleaseFast | reference | 489 | 0.004817 | 0.004028 | 0.000848 | 207.61 |
+| Zig ReleaseFast (paired w/ Fire Base) | reference | 489 | 0.004718 | 0.003960 | 0.000751 | 211.96 |
+| Fire Baseline (pre-PRs) | 0 mismatches (150,144 vocab) | 489 | 0.004845 | 0.003994 | 0.000879 | 206.42 |
+| Zig ReleaseFast (paired w/ Checked Fire) | reference | 489 | 0.004754 | 0.003981 | 0.000767 | 210.35 |
+| Fire Checked `v0.3.89` (post-PRs) | 0 mismatches (150,144 vocab) | 489 | 0.004772 | 0.003978 | 0.000799 | 209.56 |
 
-## CPU Hot-Path Benchmarks (`v0.3.88`, `cpu-bench`)
+## CPU Hot-Path Benchmarks (`v0.3.89`, `cpu-bench`)
 
-Measured on Apple M3 Ultra (`ReleaseFast`, Firelang `v0.0.2.2` `firec` + Zig SIMD).
+Measured on Apple M3 Ultra (`ReleaseFast`, Firelang `v0.0.3` default checked `Words`/`MutWords` + Zig SIMD).
 
-### Fire NEON Threshold Kernels & `Sampler.sample` (Fire ON vs `NANO_USE_FIRE=0`)
+### Checked Fire NEON Threshold Kernels & `Sampler.sample` (`NANO_USE_FIRE=1` vs `0`)
 
 Rotated A/B rounds on `150,144` vocab logits; exact hash parity verified across all sampler runs.
 
-| Benchmark | Fire NEON | Scalar Fallback (`NANO_USE_FIRE=0` / Scalar) | Speedup | Parity |
+| Benchmark | Fire Checked NEON | Scalar Fallback (`NANO_USE_FIRE=0` / Scalar) | Speedup | Parity |
 |---|---:|---:|---:|---|
-| `next_ge_late_hit` (`V - 17`) | 6,015.0–6,030.0 ns | 41,860.0–42,070.0 ns | 6.96x–6.98x | exact index match |
-| `filter_ge_64_hits` (65 hits) | 6,885.0–6,940.0 ns | 42,800.0–43,035.0 ns | 6.20x–6.22x | exact index slice |
-| `filter_ge_512_hits` (513 hits) | 10,430.0–10,530.0 ns | 48,010.0–48,050.0 ns | 4.56x–4.61x | exact index slice |
-| `sample_150k_top_p_dense` | 394.30 µs | 447.75 µs | 1.14x | `0x709c993073458b78` |
-| `sample_150k_top_p_peaked` | 14.60 µs | 107.65 µs | 7.37x | `0x6a85ca3fa37cef90` |
-| `sample_150k_top_p_rep` | 29.75 µs | 138.50 µs | 4.66x | `0x17c3750f54b2daed` |
-| `sample_150k_top_k50_p` | 28.10 µs | 158.70 µs | 5.65x | `0x709c993073458b78` |
-| `sample_150k_min_p` | 12.90 µs | 105.75 µs | 8.20x | `0x5664a7cd057d1061` |
+| `next_ge_late_hit` (`V - 17`) | 6,010.0 ns | 42,145.0 ns | 7.01x | exact index match |
+| `filter_ge_late_hit` (`1` hit) | 6,080.0 ns | 42,135.0 ns | 6.93x | exact index slice |
+| `filter_ge_64_hits` (`65` hits) | 6,910.0 ns | 43,100.0 ns | 6.24x | exact index slice |
+| `filter_ge_512_hits` (`513` hits) | 10,635.0 ns | 48,230.0 ns | 4.54x | exact index slice |
+| `sample_150k_top_p_dense` | 368.15 µs | 436.45 µs | 1.19x | `0x709c993073458b78` |
+| `sample_150k_top_p_peaked` | 14.20 µs | 106.50 µs | 7.50x | `0x6a85ca3fa37cef90` |
+| `sample_150k_top_p_rep` | 30.55 µs | 139.10 µs | 4.55x | `0x17c3750f54b2daed` |
+| `sample_150k_top_k50_p` | 27.55 µs | 157.10 µs | 5.70x | `0x709c993073458b78` |
+| `sample_150k_min_p` | 12.80 µs | 102.60 µs | 8.02x | `0x5664a7cd057d1061` |
 
-### ASR & Tokenizer Kernels (`Fire` / Zig `@Vector` SIMD vs Scalar)
+### ASR & Tokenizer Kernels (Checked Fire / Zig `@Vector` SIMD vs Scalar)
 
 | Benchmark | Accelerated (Fire / SIMD) | Scalar Reference | Speedup |
 |---|---:|---:|---:|
-| `parakeet_argmax_1025` (Fire `greedyRaw`) | 131.0–132.5 ns | 2,188.0–2,222.0 ns | 16.70x–16.77x |
-| `parakeet_argmax_8193` (Fire `greedyRaw`) | 443.0–452.0 ns | 4,889.0–4,922.0 ns | 10.89x–11.04x |
-| `parakeet_mel_10s` (SIMD mel norm) | 1.915–1.922 ms | — | — |
-| `cohere_decode_pcm_30s` (`s16le` SIMD) | 0.078–0.081 ms | 0.161–0.164 ms | 2.02x–2.06x |
-| `cohere_split_60s` (SIMD energy RMS) | 0.010 ms | 0.054–0.057 ms | 5.40x–5.70x |
-| `cohere_groupnorm_3000x256` (SIMD GroupNorm) | 0.223–0.245 ms | 1.284–1.427 ms | 5.76x–5.82x |
-| `tokenizer_utf8_16kb` (16B ASCII scan) | 770.0 ns | 18,325.0–18,345.0 ns | 23.80x–23.82x |
+| `parakeet_argmax_1025` (Fire `greedyRaw`) | 133.5 ns | 2,192.0 ns | 16.42x |
+| `parakeet_argmax_8193` (Fire `greedyRaw`) | 446.0 ns | 4,905.0 ns | 11.00x |
+| `parakeet_mel_10s` (SIMD mel norm) | 1.933 ms | — | — |
+| `cohere_decode_pcm_30s` (`s16le` SIMD) | 0.082 ms | 0.151 ms | 1.84x |
+| `cohere_split_60s` (SIMD energy RMS) | 0.010 ms | 0.058 ms | 5.80x |
+| `cohere_groupnorm_3000x256` (SIMD GroupNorm) | 0.244 ms | 1.330 ms | 5.45x |
+| `tokenizer_utf8_16kb` (16B ASCII scan) | 770.0 ns | 18,360.0 ns | 23.84x |
 
-## Real Cached Model End-to-End Benchmarks (`v0.3.88`, Apple M3 Ultra)
+## Real Cached Model End-to-End Benchmarks (`v0.3.89`, Apple M3 Ultra)
 
-### `Nanbeige4.3-3B` (`nano run`, 128 generated tokens, `--no-think --seed 42`, rotated paired rounds)
+### `Nanbeige4.3-3B` (`nano run`, 128 generated tokens, `--no-think --seed 42`, 3 rotated paired rounds)
 
 | Variant | Config | Fire ON (tok/s) | `NANO_USE_FIRE=0` (tok/s) | Ratio | Parity |
 |---|---|---:|---:|---:|---|
-| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_p=0.95` | 87.48 | 86.72 | 1.009x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_k=50, top_p=0.95` | 87.50 | 86.72 | 1.009x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_p=0.95, rep=1.1` | 86.98 | 86.40 | 1.007x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0, rep=1.1` | 87.26 | 86.90 | 1.004x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `+DFlash2` (`mean_step=2.84`) | 122.59 | 124.19 | 0.987x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_p=0.95` | 62.49 | 61.92 | 1.009x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_k=50, top_p=0.95` | 62.25 | 61.64 | 1.010x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_p=0.95, rep=1.1` | 62.31 | 61.58 | 1.012x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_p=0.95` | 45.09 | 44.89 | 1.004x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_k=50, top_p=0.95` | 45.08 | 44.90 | 1.004x | 128/128 (`reply_ids`) |
-| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_p=0.95, rep=1.1` | 44.99 | 43.45 | 1.036x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_p=0.95` | 87.18 | 86.48 | 1.008x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_k=50, top_p=0.95` | 87.12 | 85.89 | 1.014x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0.6, top_p=0.95, rep=1.1` | 87.04 | 85.93 | 1.013x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `T=0, rep=1.1` | 86.95 | 86.35 | 1.007x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-MLX-4bit` (`3.0G`) | `+DFlash2` (`mean_step=2.72`) | 119.95 | 119.67 | 1.002x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_p=0.95` | 62.26 | 61.60 | 1.011x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_k=50, top_p=0.95` | 61.95 | 61.50 | 1.007x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B-oQ8e` (`4.1G`) | `T=0.6, top_p=0.95, rep=1.1` | 61.97 | 61.29 | 1.011x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_p=0.95` | 44.18 | 41.30 | 1.070x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_k=50, top_p=0.95` | 44.91 | 44.69 | 1.005x | 128/128 (`reply_ids`) |
+| `Nanbeige4.3-3B` (`BF16`, `7.8G`) | `T=0.6, top_p=0.95, rep=1.1` | 44.77 | 44.69 | 1.002x | 128/128 (`reply_ids`) |
 
 ### `CohereLabs/cohere-transcribe-2.0-nano` (`cohere convert --group-size=64`, `--sync-encode --repeats=5`)
 
+Measured with two 16 kHz mono PCM WAV clips (`clip1.wav` `8.80s` / `34` tokens, `clip2.wav` `9.74s` / `43` tokens, `23` words):
+
 | Clip | Mode | Fire ON | `NANO_USE_FIRE=0` | Parity |
 |---|---|---:|---:|---|
-| `fleurs-en.wav` (`10.56s`) | `plain` | 0.01978s (`533.87x` RT) | 0.01982s (`532.88x` RT) | exact text & 26 tokens |
-| `fleurs-en.wav` (`10.56s`) | `--timestamps` (19 words) | 0.02092s (`align_s=0.000139s`) | 0.01961s (`align_s=0.000142s`) | exact text, tokens & words |
-| `fleurs-en.wav` (`10.56s`) | `--stdin --stream --pcm-format=s16le` | 0.147s CLI median | 0.144s CLI median | exact 3 finalized segments |
-| `jfk.wav` (`11.00s`) | `plain` | 0.01978s (`556.00x` RT) | 0.01983s (`554.77x` RT) | exact text & 25 tokens |
-| `jfk.wav` (`11.00s`) | `--timestamps` (22 words) | 0.02106s (`align_s=0.000136s`) | 0.02032s (`align_s=0.000152s`) | exact text, tokens & words |
-| `jfk.wav` (`11.00s`) | `--stdin --stream --pcm-format=s16le` | 0.139s CLI median | 0.142s CLI median | exact 2 finalized segments |
+| `clip1.wav` (`8.80s`) | `plain` | 0.01904s (`462.37x` RT) | 0.01916s (`459.42x` RT) | exact text & 34 tokens |
+| `clip1.wav` (`8.80s`) | `--timestamps` (21 words) | 0.02083s (`align_s=0.000155s`) | 0.02092s (`align_s=0.000148s`) | exact text, tokens & words |
+| `clip2.wav` (`9.74s`) | `plain` | 0.02274s (`428.23x` RT) | 0.02428s (`401.08x` RT) | exact text & 43 tokens |
+| `clip2.wav` (`9.74s`) | `--timestamps` (23 words) | 0.02360s (`align_s=0.000160s`) | 0.02355s (`align_s=0.000163s`) | exact text, tokens & words |
 
-## Upstream Firelang `v0.0.2.2` Safety & Compiler Verification
+## Default Checked Firelang `v0.0.3` Safety & Compiler Verification
 
-- Upstream `justrach/firelang` `v0.0.2.2` (`main` @ `deba619`) includes PRs #11–#18:
-  - PR #11–#16: 32-bit word intrinsics, indexed `[Xn, Xm, lsl #k]` loops, callee-saved frame params, early-exit 16/32-lane NEON word scan + FP32 argmax (`fmax.4s`/`umax.4s`), immediate/offset folding, zero-frame 4-lane `accept`.
-  - PR #17 (`bench/check_neon_safety.py`): ARM64 AAPCS64 register canary trampoline (`x19..x28`, `d8..d15`, `x29`, `sp`), dual `mmap`/`mprotect(PROT_NONE)` guard-page pinning, and `--system` NEON vs `--system-scalar` vs C11 oracle fuzzing.
-  - PR #18 (`bootstrap/neon.fire`): 32-float/iter NEON `fcmgt.4s` + `and.16b` + `shrn.8b`/`rbit`/`clz` FP32 threshold scan (`fire_next_ge_f32` / `fire_filter_ge_f32`), verified with `4,060` guard-page + `8,112` fuzz checks and `260,939` / `262,144` stripped bootstrap bytes.
+- Upstream `justrach/firelang` `v0.0.3` (`main` @ `12d1aae`, PRs #19–#20) promotes all CPU add-ons into default checked Fire:
+  - **Default checked slices**: zero-copy `Words` (read-only) and `MutWords` (exclusive writable) slice types with Z3 SMT bounds (`wordLen`/`wordGet`/`wordSet`) and `MutWords` non-aliasing proofs (`ownCheckNoMutDup`).
+  - **Checked `--lib` C ABI & `fire zig-lib --symbol`**: `firec build --lib` and `fire zig-lib --symbol` emit `FireResult { value, ok }` entry points enforcing non-null descriptors/buffers, length limits, non-wraparound, pairwise `(MutWords, slice)` disjointness, and runtime `requires` contracts, with generated Zig wrappers (`Words.fromSlice`/`Words.fromF32`/`MutWords.fromSlice`, `call`, `callRaw`).
+  - **Checked ARM64 NEON lowering**: enables NEON search, argmax, word accept, and NaN-safe FP32 threshold scanning directly in checked `Words` loops (`--reference` and `--lib-reference` stay scalar); verified across `bench/check_checked_slices.py` and `bench/check_neon_safety.py` (`4,612` guard-page checks, `15,612` differential/fuzz checks, AAPCS64 canaries clean).
+- All 5 CPU kernels (`fire/greedy.fire`, `fire/next_ge.fire`, `fire/filter_ge.fire`, `fire/speculative_propose.fire`, `fire/speculative_accept.fire`) run in default checked Fire with zero `rtWord`/`rtSetWord` or Zig edge-case/bounds shims; only Metal ObjC FFI (`fire/forward.fire`) and legacy opt-in `-Dfire-baseline=true` kernels (`fire/baseline/*`) use `--system`.
 - Z3 + Lean4 contracts (`fire verify`):
   - `fire/resident_plan.fire`: `Z3 + Lean=48, Lean only=0, witnesses=11`
   - `fire/f32_order_proofs.fire`: `Z3 + Lean=27, Lean only=0, witnesses=1`

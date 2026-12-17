@@ -1,10 +1,19 @@
--- Fire FP32 threshold scan (uses ARM64 PR #18 32-float NEON fcmgt.4s loop).
--- Returns first index in start..len-1 where f32Key(logits[i]) >= threshKey, or len if none.
-partial def nextGeF32(p: u64, i: u64, n: u64, threshKey: u64) : u64 :=
-  if i >= n then n else
-  let bits := rtWord(p + i * 4);
-  let key := if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
-  if key >= threshKey then i else nextGeF32(p, i + 1, n, threshKey)
+-- Checked default-Fire FP32 threshold scan (Words + 32-float NEON fcmgt.4s).
+-- Owns start >= len, strict > vs >=, -0.0 == +0.0, NaN skipping, and +-Inf edges.
+def f32Key(bits: u64) : u64
+  requires bits <= 4294967295
+:= if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits
 
-partial def main(logits: u64, start: u64, len: u64, threshKey: u64) : u64 :=
-  if start >= len then len else nextGeF32(logits, start, len, threshKey)
+partial def nextGeScan(logits: Words, i: u64, threshKey: u64) : u64 :=
+  if i >= wordLen(logits) then wordLen(logits) else
+  let bits := wordGet(logits, i);
+  let key := if bits % 2147483648 > 2139095040 then 0
+             else if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
+  if key >= threshKey then i else nextGeScan(logits, i + 1, threshKey)
+
+partial def main(logits: Words, start: u64, threshBits: u64, strict: bool) : u64 :=
+  let n := wordLen(logits);
+  if start >= n || threshBits > 4294967295 || (threshBits % 2147483648 > 2139095040) then n else
+  let bk := f32Key(threshBits);
+  if strict then (if bk >= 4286578688 then n else nextGeScan(logits, start, bk + 1))
+  else nextGeScan(logits, start, bk)

@@ -35,15 +35,56 @@ fn compileFireSystem(
     return cmd.addOutputFileArg(out_name);
 }
 
+fn compileFireCheckedLib(
+    b: *std.Build,
+    fire_cli: []const u8,
+    firec: []const u8,
+    symbol: []const u8,
+    src_rel: []const u8,
+    base_name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const cmd = b.addSystemCommand(&.{"python3"});
+    cmd.addFileArg(b.path("tools/compile_fire.py"));
+    cmd.addArgs(&.{ "checked-lib", "--fire" });
+    cmd.addFileArg(b.graph.cwdRelativePath(fire_cli));
+    cmd.addArg("--firec");
+    cmd.addFileArg(b.graph.cwdRelativePath(firec));
+    cmd.addArgs(&.{ "--symbol", symbol, "--src" });
+    cmd.addFileArg(b.path(src_rel));
+    cmd.addArg("--out-obj");
+    const out_obj = cmd.addOutputFileArg(b.fmt("{s}.o", .{base_name}));
+    cmd.addArg("--out-zig");
+    const out_zig = cmd.addOutputFileArg(b.fmt("{s}.zig", .{base_name}));
+    const mod = b.createModule(.{
+        .root_source_file = out_zig,
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addObjectFile(out_obj);
+    return mod;
+}
+
 const FireFlintDeps = struct {
     resident_plan_mod: ?*std.Build.Module = null,
-    objs: [3]std.Build.LazyPath = undefined,
+    propose_mod: ?*std.Build.Module = null,
+    accept_mod: ?*std.Build.Module = null,
+    forward_obj: ?std.Build.LazyPath = null,
+    baseline_objs: [3]std.Build.LazyPath = undefined,
     has_fire: bool = false,
+    fire_baseline: bool = false,
 
     fn attach(self: @This(), mod: *std.Build.Module) void {
         if (self.has_fire) {
             mod.addImport("fire_resident_plan", self.resident_plan_mod.?);
-            for (self.objs) |obj| mod.addObjectFile(obj);
+            if (self.fire_baseline) {
+                for (self.baseline_objs) |obj| mod.addObjectFile(obj);
+            } else {
+                mod.addImport("fire_propose", self.propose_mod.?);
+                mod.addImport("fire_accept", self.accept_mod.?);
+                mod.addObjectFile(self.forward_obj.?);
+            }
         }
     }
 };
@@ -94,6 +135,7 @@ pub fn build(b: *std.Build) void {
     const has_fire = firec_opt != null;
     if (has_fire and (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
         @panic("Firelang backend (-Dfirec) currently requires Apple Silicon macOS");
+    const fire_cli_val = if (has_fire) (fire_cli_opt orelse @panic("Pass -Dfire=/path/to/fire alongside -Dfirec=...")) else "";
 
     const nvcc_detected: ?[]const u8 = if (target.result.os.tag == .linux)
         b.findProgram(.{ .names = &.{ b.pathJoin(&.{ cuda_path, "bin", "nvcc" }), "nvcc" } })
@@ -124,11 +166,12 @@ pub fn build(b: *std.Build) void {
     });
     if (has_fire) {
         const firec = firec_opt.?;
-        const greedy_src = if (fire_baseline) "fire/baseline/greedy_baseline.fire" else "fire/greedy.fire";
-        fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_greedy_f32", greedy_src, "fire_greedy.o"));
-        if (!fire_baseline) {
-            fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_next_ge_f32", "fire/next_ge.fire", "fire_next_ge.o"));
-            fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_filter_ge_f32", "fire/filter_ge.fire", "fire_filter_ge.o"));
+        if (fire_baseline) {
+            fire_sampling_mod.addObjectFile(compileFireSystem(b, firec, "fire_greedy_f32", "fire/baseline/greedy_baseline.fire", "fire_greedy.o"));
+        } else {
+            fire_sampling_mod.addImport("fire_greedy", compileFireCheckedLib(b, fire_cli_val, firec, "fire_greedy_f32", "fire/greedy.fire", "fire_greedy", target, optimize));
+            fire_sampling_mod.addImport("fire_next_ge", compileFireCheckedLib(b, fire_cli_val, firec, "fire_next_ge_f32", "fire/next_ge.fire", "fire_next_ge", target, optimize));
+            fire_sampling_mod.addImport("fire_filter_ge", compileFireCheckedLib(b, fire_cli_val, firec, "fire_filter_ge_f32", "fire/filter_ge.fire", "fire_filter_ge", target, optimize));
         }
     }
 
@@ -228,13 +271,12 @@ pub fn build(b: *std.Build) void {
     proofs.addFileArg(b.path("tools/check_resident_proofs.py"));
     b.step("proofs", "Build Lean proofs and check exact Zig/Metal plan bindings").dependOn(&proofs.step);
 
-    var fire_flint_deps: FireFlintDeps = .{ .has_fire = has_fire };
+    var fire_flint_deps: FireFlintDeps = .{ .has_fire = has_fire, .fire_baseline = fire_baseline };
     if (firec_opt) |firec| {
-        const fire_cli = fire_cli_opt orelse @panic("Pass -Dfire=/path/to/fire alongside -Dfirec=...");
         const rp = b.addSystemCommand(&.{"python3"});
         rp.addFileArg(b.path("tools/compile_fire.py"));
         rp.addArgs(&.{ "zig-lib", "--fire" });
-        rp.addFileArg(b.graph.cwdRelativePath(fire_cli));
+        rp.addFileArg(b.graph.cwdRelativePath(fire_cli_val));
         rp.addArg("--src");
         rp.addFileArg(b.path("fire/resident_plan.fire"));
         rp.addArg("--out-obj");
@@ -250,14 +292,17 @@ pub fn build(b: *std.Build) void {
         rp_mod.addObjectFile(rp_obj);
         fire_flint_deps.resident_plan_mod = rp_mod;
 
-        const propose_src = if (fire_baseline) "fire/baseline/speculative_propose_baseline.fire" else "fire/speculative_propose.fire";
-        const accept_src = if (fire_baseline) "fire/baseline/speculative_accept_baseline.fire" else "fire/speculative_accept.fire";
-        const forward_src = if (fire_baseline) "fire/baseline/forward_baseline.fire" else "fire/forward.fire";
-        fire_flint_deps.objs = .{
-            compileFireSystem(b, firec, "fire_propose", propose_src, "fire_propose.o"),
-            compileFireSystem(b, firec, "fire_accept", accept_src, "fire_accept.o"),
-            compileFireSystem(b, firec, "fire_forward_token", forward_src, "fire_forward.o"),
-        };
+        if (fire_baseline) {
+            fire_flint_deps.baseline_objs = .{
+                compileFireSystem(b, firec, "fire_propose", "fire/baseline/speculative_propose_baseline.fire", "fire_propose.o"),
+                compileFireSystem(b, firec, "fire_accept", "fire/baseline/speculative_accept_baseline.fire", "fire_accept.o"),
+                compileFireSystem(b, firec, "fire_forward_token", "fire/baseline/forward_baseline.fire", "fire_forward.o"),
+            };
+        } else {
+            fire_flint_deps.propose_mod = compileFireCheckedLib(b, fire_cli_val, firec, "fire_propose", "fire/speculative_propose.fire", "fire_propose", target, optimize);
+            fire_flint_deps.accept_mod = compileFireCheckedLib(b, fire_cli_val, firec, "fire_accept", "fire/speculative_accept.fire", "fire_accept", target, optimize);
+            fire_flint_deps.forward_obj = compileFireSystem(b, firec, "fire_forward_token", "fire/forward.fire", "fire_forward.o");
+        }
     }
 
     // nano: the model-agnostic megakernel. Shares the weights/metal/safetensors

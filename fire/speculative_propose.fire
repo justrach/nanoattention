@@ -1,37 +1,53 @@
--- Fire speculative history draft proposer (post-PRs: rtWord/rtSetWord + NEON search + indexed addressing + x19..x26 params).
-partial def findPrevWord(history: u64, cur: u64, stop: u64, target: u64) : u64 :=
+-- Checked default-Fire speculative history draft proposer (Words/MutWords + Z3 bounds + NEON cmeq.4s search).
+partial def findPrevWord(history: Words, cur: u64, stop: u64, target: u64) : u64
+  requires cur <= wordLen(history)
+:=
   if cur <= stop then stop else
-  let w := rtWord(history + (cur - 1) * 4);
+  let w := wordGet(history, cur - 1);
   if w = target then cur else findPrevWord(history, cur - 1, stop, target)
 
-partial def matchBack(history: u64, aIdx: u64, bIdx: u64, len: u64) : u64 :=
-  if aIdx = 0 then len else
-  let a := rtWord(history + (aIdx - 1) * 4);
-  let b := rtWord(history + (bIdx - 1) * 4);
+partial def matchBack(history: Words, aIdx: u64, bIdx: u64, len: u64) : u64
+  requires aIdx <= wordLen(history)
+  requires bIdx <= wordLen(history)
+  requires len <= wordLen(history)
+:=
+  if aIdx = 0 || bIdx = 0 || len >= wordLen(history) then len else
+  let a := wordGet(history, aIdx - 1);
+  let b := wordGet(history, bIdx - 1);
   if a != b then len else matchBack(history, aIdx - 1, bIdx - 1, len + 1)
 
-partial def proposeLoop(history: u64, hlen: u64, end: u64, bestLen: u64, bestEnd: u64, last: u64) : u64 :=
+partial def proposeLoop(history: Words, end: u64, bestLen: u64, bestEnd: u64, last: u64) : u64
+  requires end <= wordLen(history)
+  requires bestLen <= wordLen(history)
+  requires bestEnd <= wordLen(history)
+:=
   if end <= bestLen then bestEnd else
   let hit := findPrevWord(history, end, bestLen, last);
-  if hit <= bestLen then bestEnd else
-  if bestLen != 0 && rtWord(history + (hit - 1 - bestLen) * 4) != rtWord(history + (hlen - 1 - bestLen) * 4) then
-    proposeLoop(history, hlen, hit - 1, bestLen, bestEnd, last) else
-  let len := matchBack(history, hit - 1, hlen - 1, 1);
-  let better := len > bestLen;
-  proposeLoop(history, hlen, hit - 1, if better then len else bestLen, if better then hit else bestEnd, last)
+  if hit <= bestLen || hit > end then bestEnd else
+  if bestLen != 0 && wordGet(history, hit - 1 - bestLen) != wordGet(history, wordLen(history) - 1 - bestLen) then
+    proposeLoop(history, hit - 1, bestLen, bestEnd, last) else
+  let len := matchBack(history, hit - 1, wordLen(history) - 1, 1);
+  let clamped := if len > wordLen(history) then wordLen(history) else len;
+  let better := clamped > bestLen;
+  proposeLoop(history, hit - 1, if better then clamped else bestLen, if better then hit else bestEnd, last)
 
-partial def copyWords(src: u64, dst: u64, i: u64, n: u64) : u64 :=
-  if i >= n then 0 else
-  let w := rtSetWord(dst + i * 4, rtWord(src + i * 4));
-  copyWords(src, dst, i + 1, n)
+partial def copyWords(src: Words, base: u64, dst: MutWords, i: u64, n: u64) : u64
+  requires base <= wordLen(src)
+  requires n <= wordLen(src) - base
+  requires n <= wordLen(dst)
+:=
+  if i >= n then i else
+  let w := wordSet(dst, i, wordGet(src, base + i));
+  copyWords(src, base, dst, i + 1, n)
 
-partial def main(history: u64, hlen: u64, out: u64, outLen: u64) : u64 :=
+partial def main(history: Words, out: MutWords) : u64 :=
+  let hlen := wordLen(history);
+  let outLen := wordLen(out);
   if hlen < 2 || outLen = 0 then 0 else
-  let last := rtWord(history + (hlen - 1) * 4);
-  let bestEnd := proposeLoop(history, hlen, hlen - 1, 0, 0, last);
-  if bestEnd = 0 then 0 else
+  let last := wordGet(history, hlen - 1);
+  let bestEnd := proposeLoop(history, hlen - 1, 0, 0, last);
+  if bestEnd = 0 || bestEnd > hlen then 0 else
   let rem := hlen - bestEnd;
   let cap := if 32 < outLen then 32 else outLen;
   let count := if rem < cap then rem else cap;
-  let copied := copyWords(history + bestEnd * 4, out, 0, count);
-  count
+  copyWords(history, bestEnd, out, 0, count)

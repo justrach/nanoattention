@@ -9,6 +9,8 @@ const fire_sampling = @import("fire_sampling");
 
 pub const has_fire = build_options.has_fire;
 pub const resident_plan = if (has_fire) @import("fire_resident_plan") else struct {};
+const fire_propose_mod = if (has_fire and !build_options.fire_baseline) @import("fire_propose") else struct {};
+const fire_accept_mod = if (has_fire and !build_options.fire_baseline) @import("fire_accept") else struct {};
 
 pub const FireDispatch = extern struct {
     kernel_name: u64 = 0,
@@ -136,12 +138,12 @@ const Symbols = if (has_fire) struct {
     extern fn fire_propose(history: [*]const u32, len: usize, out: [*]u32, out_len: usize) callconv(.c) usize;
     extern fn fire_accept(
         proposed: [*]const u32,
-        a1: if (build_options.fire_baseline) usize else [*]const u32,
-        a2: if (build_options.fire_baseline) u32 else u64,
-        a3: if (build_options.fire_baseline) [*]const u32 else usize,
-        a4: if (build_options.fire_baseline) u64 else usize,
+        a1: usize,
+        a2: u32,
+        a3: [*]const u32,
+        a4: u64,
         a5: usize,
-        a6: if (build_options.fire_baseline) *[4]u64 else u32,
+        a6: *[4]u64,
     ) callconv(.c) u64;
     extern fn fire_forward_token(plan: *ForwardPlan, token: u32, pos: u32, emit_logits: u64) callconv(.c) u64;
 } else struct {};
@@ -161,7 +163,11 @@ pub fn greedy(logits: []const f32) !u32 {
 
 pub fn propose(history: []const u32, out: []u32) usize {
     if (!has_fire) unreachable;
-    return Symbols.fire_propose(history.ptr, history.len, out.ptr, out.len);
+    if (build_options.fire_baseline) {
+        return Symbols.fire_propose(history.ptr, history.len, out.ptr, out.len);
+    }
+    const count = fire_propose_mod.call(fire_propose_mod.Words.fromSlice(history), fire_propose_mod.MutWords.fromSlice(out)) catch return 0;
+    return @intCast(count);
 }
 
 pub fn accept(
@@ -172,10 +178,10 @@ pub fn accept(
     budget: usize,
 ) error{ DraftTooLong, InvalidPredictionCount }!speculative.Acceptance {
     if (!has_fire) unreachable;
-    if (proposed.len > speculative.max_draft) return error.DraftTooLong;
-    if (after_each.len != proposed.len) return error.InvalidPredictionCount;
     const eos_enc: u64 = if (eos) |e| e else std.math.maxInt(u64);
     if (build_options.fire_baseline) {
+        if (proposed.len > speculative.max_draft) return error.DraftTooLong;
+        if (after_each.len != proposed.len) return error.InvalidPredictionCount;
         var raw: [4]u64 = undefined;
         _ = Symbols.fire_accept(proposed.ptr, proposed.len, first, after_each.ptr, eos_enc, budget, &raw);
         return .{
@@ -184,8 +190,15 @@ pub fn accept(
             .eos = raw[3] != 0,
         };
     }
-    const limit = @min(proposed.len, budget);
-    const packed_res = Symbols.fire_accept(proposed.ptr, after_each.ptr, eos_enc, limit, budget, 0, first);
+    const packed_res = fire_accept_mod.call(
+        fire_accept_mod.Words.fromSlice(proposed),
+        fire_accept_mod.Words.fromSlice(after_each),
+        eos_enc,
+        budget,
+        first,
+    ) catch return error.DraftTooLong;
+    if (packed_res == std.math.maxInt(u64) - 1) return error.DraftTooLong;
+    if (packed_res == std.math.maxInt(u64) - 2) return error.InvalidPredictionCount;
     return .{
         .accepted = @intCast((packed_res >> 32) & 0xff),
         .next = if ((packed_res & (@as(u64, 1) << 40)) != 0) @as(u32, @truncate(packed_res)) else null,
@@ -291,6 +304,24 @@ test "Fire nextGe, nextGt, and filterGe match scalar across edges and vocab size
     try std.testing.expectEqual(@as(?usize, null), fire_sampling.filterGe(&ties, 0.0, &small_out));
     try std.testing.expectEqual(@as(?usize, 3), fire_sampling.filterGe(&ties, 0.0, out_buf[0..3]));
     try std.testing.expectEqualSlices(u32, &.{ 32, 40, 64 }, out_buf[0..3]);
+
+    // Fire-owned IEEE-754 edges, bounds, and checked MutWords aliasing defenses.
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var edge_vals = [_]f32{ -10.0, nan, -0.0, 0.0, 1.5, inf };
+    try std.testing.expectEqual(@as(usize, 6), fire_sampling.nextGe(&edge_vals, 0, nan));
+    try std.testing.expectEqual(@as(usize, 6), fire_sampling.nextGt(&edge_vals, 0, nan));
+    try std.testing.expectEqual(@as(usize, 5), fire_sampling.nextGe(&edge_vals, 0, inf));
+    try std.testing.expectEqual(@as(usize, 6), fire_sampling.nextGt(&edge_vals, 0, inf));
+    try std.testing.expectEqual(@as(usize, 0), fire_sampling.nextGe(&edge_vals, 0, -inf));
+    try std.testing.expectEqual(@as(usize, 2), fire_sampling.nextGe(&edge_vals, 1, -inf)); // skips NaN!
+    try std.testing.expectEqual(@as(usize, 6), fire_sampling.nextGe(&edge_vals, 100, 0.0));
+    try std.testing.expectEqual(@as(?usize, 0), fire_sampling.filterGe(&edge_vals, nan, &out_buf));
+    var cap0: [0]u32 = .{};
+    try std.testing.expectEqual(@as(?fire_sampling.FilterPrefixResult, null), fire_sampling.filterGePrefix(&edge_vals, 0.0, &cap0));
+    try std.testing.expectEqual(@as(?usize, 0), fire_sampling.filterGe(edge_vals[0..1], 0.0, &cap0));
+    const alias_out: [*]u32 = @ptrCast(&edge_vals);
+    try std.testing.expectEqual(@as(?fire_sampling.FilterPrefixResult, null), fire_sampling.filterGePrefix(&edge_vals, 0.0, alias_out[0..edge_vals.len]));
 
     const vocab = try std.testing.allocator.alloc(f32, 150144);
     defer std.testing.allocator.free(vocab);
@@ -416,4 +447,12 @@ test "Fire speculative propose and accept match Zig speculative" {
     try std.testing.expectEqual(try speculative.accept(&.{ 1, 2, 3 }, 1, &.{ 2, 3, 9 }, 9, 9), try accept(&.{ 1, 2, 3 }, 1, &.{ 2, 3, 9 }, 9, 9));
     try std.testing.expectEqual(try speculative.accept(&.{}, 9, &.{}, 9, 1), try accept(&.{}, 9, &.{}, 9, 1));
     try std.testing.expectEqual(try speculative.accept(&.{9}, 4, &.{9}, 9, 1), try accept(&.{9}, 4, &.{9}, 9, 1));
+    try std.testing.expectEqual(try speculative.accept(&.{ 1, 2, 3 }, 1, &.{ 2, 3, 9 }, null, 10000), try accept(&.{ 1, 2, 3 }, 1, &.{ 2, 3, 9 }, null, 10000));
+
+    // Fire-owned speculative guards & overlapping MutWords rejection.
+    var over_hist = [_]u32{ 1, 2, 3, 1, 2, 3, 4 };
+    try std.testing.expectEqual(@as(usize, 0), propose(&over_hist, over_hist[0..4]));
+    var draft33: [33]u32 = @splat(1);
+    try std.testing.expectError(error.DraftTooLong, accept(&draft33, 1, &draft33, null, 33));
+    try std.testing.expectError(error.InvalidPredictionCount, accept(&.{ 1, 2 }, 1, &.{2}, null, 2));
 }
