@@ -1,0 +1,37 @@
+-- Fire speculative history draft proposer (post-PRs: rtWord/rtSetWord + NEON search + indexed addressing + x19..x26 params).
+partial def findPrevWord(history: u64, cur: u64, stop: u64, target: u64) : u64 :=
+  if cur <= stop then stop else
+  let w := rtWord(history + (cur - 1) * 4);
+  if w = target then cur else findPrevWord(history, cur - 1, stop, target)
+
+partial def matchBack(history: u64, aIdx: u64, bIdx: u64, len: u64) : u64 :=
+  if aIdx = 0 then len else
+  let a := rtWord(history + (aIdx - 1) * 4);
+  let b := rtWord(history + (bIdx - 1) * 4);
+  if a != b then len else matchBack(history, aIdx - 1, bIdx - 1, len + 1)
+
+partial def proposeLoop(history: u64, hlen: u64, end: u64, bestLen: u64, bestEnd: u64, last: u64) : u64 :=
+  if end <= bestLen then bestEnd else
+  let hit := findPrevWord(history, end, bestLen, last);
+  if hit <= bestLen then bestEnd else
+  if bestLen != 0 && rtWord(history + (hit - 1 - bestLen) * 4) != rtWord(history + (hlen - 1 - bestLen) * 4) then
+    proposeLoop(history, hlen, hit - 1, bestLen, bestEnd, last) else
+  let len := matchBack(history, hit - 1, hlen - 1, 1);
+  let better := len > bestLen;
+  proposeLoop(history, hlen, hit - 1, if better then len else bestLen, if better then hit else bestEnd, last)
+
+partial def copyWords(src: u64, dst: u64, i: u64, n: u64) : u64 :=
+  if i >= n then 0 else
+  let w := rtSetWord(dst + i * 4, rtWord(src + i * 4));
+  copyWords(src, dst, i + 1, n)
+
+partial def main(history: u64, hlen: u64, out: u64, outLen: u64) : u64 :=
+  if hlen < 2 || outLen = 0 then 0 else
+  let last := rtWord(history + (hlen - 1) * 4);
+  let bestEnd := proposeLoop(history, hlen, hlen - 1, 0, 0, last);
+  if bestEnd = 0 then 0 else
+  let rem := hlen - bestEnd;
+  let cap := if 32 < outLen then 32 else outLen;
+  let count := if rem < cap then rem else cap;
+  let copied := copyWords(history + bestEnd * 4, out, 0, count);
+  count

@@ -1,0 +1,17 @@
+-- Baseline Fire greedy FP32 argmax + nonfinite rejection (pre-PRs: uses rtHalf).
+-- Returns winning index 0..len-1 (earliest on ties, -0.0 == +0.0), or UINT64_MAX on NaN/Inf.
+-- Caller rejects len = 0.
+partial def greedyScan(p: u64, end: u64, idx: u64, bestIdx: u64, bestKey: u64, bad: u64) : u64 :=
+  if p = end then (if bad != 0 then 18446744073709551615 else bestIdx) else
+  let bits := rtHalf(p) + rtHalf(p + 2) * 65536;
+  let exp := (bits / 8388608) % 256;
+  let bad2 := if exp = 255 then 1 else bad;
+  let posKey := bits + 2147483648;
+  let negKey := 4294967296 - bits;
+  let key := if bits < 2147483648 then posKey else negKey;
+  let nextIdx := if key > bestKey then idx else bestIdx;
+  let nextKey := if key > bestKey then key else bestKey;
+  greedyScan(p + 4, end, idx + 1, nextIdx, nextKey, bad2)
+
+partial def main(logits: u64, len: u64) : u64 :=
+  if len = 0 then 0 else greedyScan(logits, logits + len * 4, 0, 0, 0, 0)

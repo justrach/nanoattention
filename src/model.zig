@@ -3,8 +3,20 @@ const metal = @import("metal.zig");
 const config = @import("config.zig");
 const weights = @import("weights.zig");
 const resident = @import("resident.zig");
+const fire_backend = @import("fire_backend.zig");
 const Weight = weights.Weight;
 const Buffer = metal.Buffer;
+
+const FireOpSink = struct {
+    ops: []fire_backend.FireDispatch,
+    count: *u64,
+
+    fn push(self: FireOpSink, kernel: [:0]const u8, buffers: []const Buffer, p: metal.Params, threads: usize, group: usize) !void {
+        if (self.count.* >= self.ops.len) return error.TooManyFireDispatches;
+        self.ops[self.count.*] = try fire_backend.makeDispatch(kernel, buffers, p, threads, group);
+        self.count.* += 1;
+    }
+};
 
 const MLP = struct { gate: Weight, up: Weight, down: Weight };
 const Layer = struct {
@@ -134,6 +146,8 @@ pub const Model = struct {
     attention_chunk: u32 = 0,
     mlx_attention: bool = false,
     trace_position: ?u32 = null,
+    use_fire: bool = false,
+    fire_plan: ?fire_backend.ForwardPlan = null,
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, directory: []const u8, context: u32) !Model {
         return initWithKv(gpa, ctx, directory, context, false);
@@ -167,6 +181,7 @@ pub const Model = struct {
             .store = try weights.Store.init(a, ctx, directory, if (cfg.quantization) |q| q.group_size else 0),
             .context = context,
             .kv_bf16 = kv_bf16,
+            .use_fire = fire_backend.envEnabled(),
         };
         errdefer {
             for (self.buffers.items) |b| b.deinit();
@@ -303,6 +318,7 @@ pub const Model = struct {
     /// Candidate-only scratch and descriptor validation, outside decode timing.
     pub fn prepareQuantInputs(self: *Model) !void {
         if (self.quant_prepared != null) return;
+        self.fire_plan = null;
         if (!self.mlx_attention or self.resident_execution != null or self.batch != null) return error.PreparedInputsRequireOrdinaryMatched;
         if (self.head.matrix().reserved != 1) return error.UnsupportedPreparedWeights;
         for (self.layers) |layer| {
@@ -319,17 +335,30 @@ pub const Model = struct {
         const activation = self.scratch.activation.len / @sizeOf(f32);
         self.activation_prepared = try self.alloc(try std.math.add(usize, activation, activation / 16));
     }
+    fn emitOp(self: *const Model, sink: anytype, kernel: [:0]const u8, buffers: []const Buffer, p: metal.Params, threads: usize, group: usize) !void {
+        if (@TypeOf(sink) == void) {
+            try self.ctx.dispatch(kernel, buffers, p, threads, group);
+        } else {
+            try sink.push(kernel, buffers, p, threads, group);
+        }
+    }
     fn prepareQuant(self: *const Model, raw: Buffer, prepared: Buffer, columns: u32, vectors: u32) !void {
+        return self.prepareQuantSink({}, raw, prepared, columns, vectors);
+    }
+    fn prepareQuantSink(self: *const Model, sink: anytype, raw: Buffer, prepared: Buffer, columns: u32, vectors: u32) !void {
         if (columns == 0 or columns % 64 != 0) return error.InvalidPreparedGeometry;
         const raw_words = try std.math.mul(usize, columns, vectors);
         const words = try std.math.add(usize, raw_words, raw_words / 16);
         if (raw_words > raw.len / 4 or words > prepared.len / 4) return error.PreparedScratchTooSmall;
-        try self.ctx.dispatch("prepare_quant_input", &.{ raw, prepared }, .{ .n = columns, .m = vectors }, raw_words / 16, 128);
+        try self.emitOp(sink, "prepare_quant_input", &.{ raw, prepared }, .{ .n = columns, .m = vectors }, raw_words / 16, 128);
     }
     fn matvec(self: *const Model, w: Weight, x: Buffer, out: Buffer) !void {
         return self.matvecTiled(w, x, out, self.staged_row_tile);
     }
     fn matvecTiled(self: *const Model, w: Weight, x: Buffer, out: Buffer, row_tile: u32) !void {
+        return self.matvecTiledSink({}, w, x, out, row_tile);
+    }
+    fn matvecTiledSink(self: *const Model, sink: anytype, w: Weight, x: Buffer, out: Buffer, row_tile: u32) !void {
         var p = w.params();
         p.m = @intCast(w.tensor.shape[0]);
         p.n = @intCast(w.tensor.shape[1]);
@@ -340,7 +369,7 @@ pub const Model = struct {
             if (fast and self.prepared_inputs) {
                 input = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
                 if (!self.prepared_fused_norm or x.handle != self.scratch.norm.handle)
-                    try self.prepareQuant(x, input, p.n, 1);
+                    try self.prepareQuantSink(sink, x, input, p.n, 1);
             }
             const kernel: [:0]const u8 = if (!fast) "qmatvec" else if (self.prepared_inputs) switch (tile) {
                 2 => "staged_qmatvec_prepared_t2",
@@ -363,7 +392,7 @@ pub const Model = struct {
                 8 => "staged_qmatvec_t8",
                 else => "qmatvec4_g64",
             };
-            try self.ctx.dispatch(kernel, &.{ w.buffer, q.scales, q.biases, input, out }, p, ((@as(usize, p.m) + tile - 1) / tile) * 32, 128);
+            try self.emitOp(sink, kernel, &.{ w.buffer, q.scales, q.biases, input, out }, p, ((@as(usize, p.m) + tile - 1) / tile) * 32, 128);
         } else {
             const packed_router = self.packed_router and self.mlx_attention and (p.dtype == 0 or p.dtype == 2) and p.m == 256 and p.n == 2048;
             const split = p.m <= 256 and p.n >= 512 and p.n <= resident.certified.dense_max_cols and p.dtype <= 2;
@@ -380,18 +409,21 @@ pub const Model = struct {
             };
             const group: usize = if (packed_router) 128 else if (split) resident.certified.threadgroup_size else 128;
             const row_threads: usize = if (split and !packed_router) resident.certified.threadgroup_size else 32;
-            try self.ctx.dispatch(kernel, &.{ w.buffer, x, out }, p, @as(usize, p.m) * row_threads, group);
+            try self.emitOp(sink, kernel, &.{ w.buffer, x, out }, p, @as(usize, p.m) * row_threads, group);
         }
     }
     fn qkv(self: *const Model, layer: Layer) !void {
+        return self.qkvSink({}, layer);
+    }
+    fn qkvSink(self: *const Model, sink: anytype, layer: Layer) !void {
         const s = self.scratch;
         const matrices = layer.qkv_descriptors.structs(metal.Matrix);
         // Only combine the established INT4/g64 fast path. Other checkpoint
         // formats retain their existing dtype-specialized projections.
         if (matrices[0].reserved != 1 or matrices[1].reserved != 1 or matrices[2].reserved != 1) {
-            try self.matvec(layer.q, s.norm, s.q);
-            try self.matvec(layer.k, s.norm, s.k);
-            try self.matvec(layer.v, s.norm, s.v);
+            try self.matvecTiledSink(sink, layer.q, s.norm, s.q, self.staged_row_tile);
+            try self.matvecTiledSink(sink, layer.k, s.norm, s.k, self.staged_row_tile);
+            try self.matvecTiledSink(sink, layer.v, s.norm, s.v, self.staged_row_tile);
             return;
         }
         const tile = if (self.qkv_row_tile == 0) self.staged_row_tile else self.qkv_row_tile;
@@ -400,7 +432,7 @@ pub const Model = struct {
         var input = s.norm;
         if (self.prepared_inputs) {
             input = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
-            if (!self.prepared_fused_norm) try self.prepareQuant(s.norm, input, self.cfg.hidden_size, 1);
+            if (!self.prepared_fused_norm) try self.prepareQuantSink(sink, s.norm, input, self.cfg.hidden_size, 1);
         }
         const kernel: [:0]const u8 = if (self.prepared_inputs) switch (tile) {
             2 => "staged_qkv_prepared_t2",
@@ -423,9 +455,12 @@ pub const Model = struct {
             8 => "staged_qkv_t8",
             else => "staged_qkv_t1",
         };
-        try self.ctx.dispatch(kernel, &.{ layer.qkv_descriptors, input, s.q, s.k, s.v }, .{}, tiles * 32, 128);
+        try self.emitOp(sink, kernel, &.{ layer.qkv_descriptors, input, s.q, s.k, s.v }, .{}, tiles * 32, 128);
     }
     fn norm(self: *const Model, w: Weight, x: Buffer, out: Buffer, heads: u32, dim: u32) !void {
+        return self.normSink({}, w, x, out, heads, dim);
+    }
+    fn normSink(self: *const Model, sink: anytype, w: Weight, x: Buffer, out: Buffer, heads: u32, dim: u32) !void {
         var p = w.params();
         p.m = heads;
         p.n = dim;
@@ -433,16 +468,19 @@ pub const Model = struct {
         if (self.mlx_attention and heads == 1 and dim == resident.certified.aligned_norm_dim) {
             if (self.prepared_inputs and self.prepared_fused_norm) {
                 const prepared = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
-                try self.ctx.dispatch("rmsnorm_aligned_prepared", &.{ w.buffer, x, out, prepared }, p, resident.certified.aligned_norm_threads, resident.certified.aligned_norm_threads);
-            } else try self.ctx.dispatch("rmsnorm_aligned", &.{ w.buffer, x, out }, p, resident.certified.aligned_norm_threads, resident.certified.aligned_norm_threads);
+                try self.emitOp(sink, "rmsnorm_aligned_prepared", &.{ w.buffer, x, out, prepared }, p, resident.certified.aligned_norm_threads, resident.certified.aligned_norm_threads);
+            } else try self.emitOp(sink, "rmsnorm_aligned", &.{ w.buffer, x, out }, p, resident.certified.aligned_norm_threads, resident.certified.aligned_norm_threads);
         } else if (heads == 1 and dim >= 512 and dim <= 8192) {
-            try self.ctx.dispatch("rmsnorm_parallel", &.{ w.buffer, x, out }, p, 256, 256);
+            try self.emitOp(sink, "rmsnorm_parallel", &.{ w.buffer, x, out }, p, 256, 256);
         } else {
-            try self.ctx.dispatch("rmsnorm", &.{ w.buffer, x, out }, p, @as(usize, heads) * 32, 32);
+            try self.emitOp(sink, "rmsnorm", &.{ w.buffer, x, out }, p, @as(usize, heads) * 32, 32);
         }
     }
     fn add(self: *const Model, x: Buffer, y: Buffer, scale: f32) !void {
-        try self.ctx.dispatch("add_scaled", &.{ x, y }, .{ .n = self.cfg.hidden_size, .scale = scale }, self.cfg.hidden_size, 128);
+        return self.addSink({}, x, y, scale);
+    }
+    fn addSink(self: *const Model, sink: anytype, x: Buffer, y: Buffer, scale: f32) !void {
+        try self.emitOp(sink, "add_scaled", &.{ x, y }, .{ .n = self.cfg.hidden_size, .scale = scale }, self.cfg.hidden_size, 128);
     }
     fn describe(mlp: MLP) metal.MLP {
         return .{ .gate = mlp.gate.matrix(), .up = mlp.up.matrix(), .down = mlp.down.matrix() };
@@ -450,10 +488,14 @@ pub const Model = struct {
     /// Allocate candidate-only scratch outside inference timing. Default serving
     /// retains its original fused-down path and does not allocate this buffer.
     pub fn prepareParallelDown(self: *Model) !void {
+        self.fire_plan = null;
         if (self.scratch.down_outputs == null)
             self.scratch.down_outputs = try self.alloc(try std.math.mul(usize, @as(usize, self.cfg.num_experts_per_tok) + 1, self.cfg.hidden_size));
     }
     fn fusedMLP(self: *const Model, layer: Layer, routed: u32, shared_index: u32, stride: u32) !void {
+        return self.fusedMLPSink({}, layer, routed, shared_index, stride);
+    }
+    fn fusedMLPSink(self: *const Model, sink: anytype, layer: Layer, routed: u32, shared_index: u32, stride: u32) !void {
         const s = self.scratch;
         const p: metal.Params = .{ .n = routed, .m = shared_index, .k = stride, .dim = self.cfg.hidden_size };
         const tile = if (self.gate_row_tile == 0) self.staged_row_tile else self.gate_row_tile;
@@ -508,17 +550,17 @@ pub const Model = struct {
         var input = s.norm;
         if (self.prepared_inputs) {
             input = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
-            if (!self.prepared_fused_norm) try self.prepareQuant(s.norm, input, self.cfg.hidden_size, 1);
+            if (!self.prepared_fused_norm) try self.prepareQuantSink(sink, s.norm, input, self.cfg.hidden_size, 1);
         }
         const threads = (@as(usize, routed) + 1) * ((@as(usize, stride) + tile - 1) / tile) * 32;
         if (self.prepared_inputs and self.prepared_fused_gate) {
             const prepared = self.activation_prepared orelse return error.PreparedInputsNotPrepared;
-            try self.ctx.dispatch(gate, &.{ layer.descriptors, input, s.route_ids, s.activation, prepared }, p, threads, 512 / tile);
-        } else try self.ctx.dispatch(gate, &.{ layer.descriptors, input, s.route_ids, s.activation }, p, threads, 128);
+            try self.emitOp(sink, gate, &.{ layer.descriptors, input, s.route_ids, s.activation, prepared }, p, threads, 512 / tile);
+        } else try self.emitOp(sink, gate, &.{ layer.descriptors, input, s.route_ids, s.activation }, p, threads, 128);
         var activation = s.activation;
         if (self.prepared_inputs) {
             activation = self.activation_prepared orelse return error.PreparedInputsNotPrepared;
-            if (!self.prepared_fused_gate) try self.prepareQuant(s.activation, activation, stride, routed + 1);
+            if (!self.prepared_fused_gate) try self.prepareQuantSink(sink, s.activation, activation, stride, routed + 1);
         }
         if (self.parallel_down and self.mlx_attention and routed != 0) {
             const parallel: [:0]const u8 = switch (down_tile) {
@@ -528,10 +570,10 @@ pub const Model = struct {
                 else => "staged_down_parallel_t1",
             };
             const temporary = s.down_outputs orelse return error.ParallelDownNotPrepared;
-            try self.ctx.dispatch(parallel, &.{ layer.descriptors, s.activation, s.route_ids, s.route_weights, temporary }, p, (@as(usize, routed) + 1) * ((@as(usize, self.cfg.hidden_size) + down_tile - 1) / down_tile) * 32, 128);
-            try self.ctx.dispatch("staged_down_merge", &.{ temporary, s.route_weights, s.x }, p, self.cfg.hidden_size, 128);
+            try self.emitOp(sink, parallel, &.{ layer.descriptors, s.activation, s.route_ids, s.route_weights, temporary }, p, (@as(usize, routed) + 1) * ((@as(usize, self.cfg.hidden_size) + down_tile - 1) / down_tile) * 32, 128);
+            try self.emitOp(sink, "staged_down_merge", &.{ temporary, s.route_weights, s.x }, p, self.cfg.hidden_size, 128);
         } else {
-            try self.ctx.dispatch(down, &.{ layer.descriptors, activation, s.route_ids, s.route_weights, s.x }, p, ((@as(usize, self.cfg.hidden_size) + down_tile - 1) / down_tile) * 32, 128);
+            try self.emitOp(sink, down, &.{ layer.descriptors, activation, s.route_ids, s.route_weights, s.x }, p, ((@as(usize, self.cfg.hidden_size) + down_tile - 1) / down_tile) * 32, 128);
         }
     }
     /// Opt-in resident execution. The Lean-certified program is consumed directly
@@ -618,6 +660,7 @@ pub const Model = struct {
     /// Tuning may exceed the automatic schedule's scratch allocation. Validate
     /// and grow it before any prefix inference, never after encoding a producer.
     pub fn setBf16Blocks(self: *Model, blocks: u32) !void {
+        self.fire_plan = null;
         if (blocks == 0) {
             self.bf16_blocks = 0;
             return;
@@ -635,18 +678,21 @@ pub const Model = struct {
         if (self.cfg.head_dim != resident.certified.mlx_attention_dim or !self.splitAttentionSupported() or self.cfg.num_attention_heads / self.cfg.num_key_value_heads > resident.certified.mlx_attention_max_gqa) return error.UnsupportedAttentionShape;
         if (self.context >= 16384 and (!self.ctx.isM3Ultra() or self.cfg.num_attention_heads / self.cfg.num_key_value_heads != 8)) return error.UnsupportedLongContextAttentionDevice;
         if (self.position != 0 or self.failed or self.resident_execution != null or self.attention_chunk != 0) return error.ConflictingAttentionMode;
+        self.fire_plan = null;
         self.mlx_attention = true;
     }
     pub fn setAttentionChunk(self: *Model, chunk: u32) !void {
         if (chunk != 0 and !resident.certified.validAttentionChunk(chunk)) return error.InvalidAttentionChunk;
         if (self.position != 0 or self.failed) return error.AttentionTuningNeedsFreshSequence;
         if (self.resident_execution != null) return error.AttentionTuningRequiresStaged;
+        self.fire_plan = null;
         self.attention_chunk = chunk;
     }
     pub fn setStagedRowTile(self: *Model, tile: u32) !void {
         if (!resident.certified.validRowTile(tile)) return error.InvalidStagedRowTile;
         if (self.position != 0 or self.failed) return error.ResidentModeNeedsFreshSequence;
         if (self.resident_execution != null) return error.StagedTuningRequiresStaged;
+        self.fire_plan = null;
         self.staged_row_tile = tile;
     }
     pub fn setResidentRowTile(self: *Model, tile: u32) !void {
@@ -1004,6 +1050,11 @@ pub const Model = struct {
         try self.trace(i, "attention", s.attention, c.num_attention_heads * c.head_dim);
     }
     fn encodePostNorm(self: *Model, layer: Layer, i: usize) !void {
+        try self.encodePostNormSink({}, layer);
+        try self.trace(i, "residual", self.scratch.x, self.cfg.hidden_size);
+        try self.trace(i, "post_norm", self.scratch.norm, self.cfg.hidden_size);
+    }
+    fn encodePostNormSink(self: *const Model, sink: anytype, layer: Layer) !void {
         const c = self.cfg;
         const s = self.scratch;
         if (c.hidden_size <= 8192) {
@@ -1014,14 +1065,12 @@ pub const Model = struct {
             const norm_threads: usize = if (aligned) resident.certified.aligned_norm_threads else 256;
             if (aligned and self.prepared_inputs and self.prepared_fused_norm) {
                 const prepared = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
-                try self.ctx.dispatch("residual_norm_aligned_prepared", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm, prepared }, np, norm_threads, norm_threads);
-            } else try self.ctx.dispatch(if (aligned) "residual_norm_aligned" else "residual_norm", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm }, np, norm_threads, norm_threads);
+                try self.emitOp(sink, "residual_norm_aligned_prepared", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm, prepared }, np, norm_threads, norm_threads);
+            } else try self.emitOp(sink, if (aligned) "residual_norm_aligned" else "residual_norm", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm }, np, norm_threads, norm_threads);
         } else {
-            try self.add(s.x, s.projection, 1);
-            try self.norm(layer.post_norm, s.x, s.norm, 1, c.hidden_size);
+            try self.addSink(sink, s.x, s.projection, 1);
+            try self.normSink(sink, layer.post_norm, s.x, s.norm, 1, c.hidden_size);
         }
-        try self.trace(i, "residual", s.x, c.hidden_size);
-        try self.trace(i, "post_norm", s.norm, c.hidden_size);
     }
     fn encodeMlp(self: *Model, layer: Layer, i: usize) !void {
         const c = self.cfg;
@@ -1039,7 +1088,163 @@ pub const Model = struct {
         }
         try self.trace(i, "output", s.x, c.hidden_size);
     }
+    fn encodeMlpSink(self: *const Model, sink: anytype, layer: Layer) !void {
+        const c = self.cfg;
+        const s = self.scratch;
+        if (layer.dense != null) {
+            try self.fusedMLPSink(sink, layer, 0, 0, c.intermediate_size);
+        } else {
+            try self.matvecTiledSink(sink, layer.router.?, s.norm, s.router, self.staged_row_tile);
+            const route_kernel: [:0]const u8 = if (c.num_experts <= resident.certified.cached_router_experts) "route_topk_cached" else "route_topk";
+            try self.emitOp(sink, route_kernel, &.{ s.router, layer.bias.?, s.route_ids, s.route_weights, s.route_error }, .{ .n = c.num_experts_per_tok, .m = c.num_experts }, 32, 32);
+            try self.fusedMLPSink(sink, layer, c.num_experts_per_tok, c.num_experts, @max(c.moe_intermediate_size, c.shared_expert_intermediate_size));
+        }
+    }
+    pub fn prepareFirePlan(self: *Model) !void {
+        if (!fire_backend.has_fire) return error.FireDisabled;
+        if (self.fire_plan != null) return;
+        const a = self.arena.allocator();
+        const c = self.cfg;
+        const s = self.scratch;
+        const shards = try a.alloc(u64, self.store.shards.items.len);
+        for (self.store.shards.items, shards) |shard, *out| out.* = @intFromPtr(shard.buffer.handle);
+
+        var ep = self.embedding.params();
+        ep.n = c.hidden_size;
+        ep.pos = 0;
+        const embed_op = if (self.embedding.quant) |q|
+            try fire_backend.makeDispatch("qembedding", &.{ self.embedding.buffer, q.scales, q.biases, s.x }, ep, c.hidden_size, 128)
+        else
+            try fire_backend.makeDispatch("embedding", &.{ self.embedding.buffer, s.x }, ep, c.hidden_size, 128);
+
+        const layers = try a.alloc(fire_backend.FireLayer, self.layers.len);
+        const use_mlx = self.mlx_attention and c.head_dim == 128 and c.num_attention_heads / c.num_key_value_heads <= 32;
+        const use_chunk = !use_mlx and self.attention_chunk != 0 and self.splitAttentionSupported();
+        const gqa = c.num_attention_heads / c.num_key_value_heads;
+        for (self.layers, layers, 0..) |layer, *fl, i| {
+            fl.* = .{};
+            const pre_sink: FireOpSink = .{ .ops = &fl.pre_ops, .count = &fl.pre_count };
+            try self.normSink(pre_sink, layer.input_norm, s.x, s.norm, 1, c.hidden_size);
+            try self.qkvSink(pre_sink, layer);
+
+            var qp = layer.q_norm.params();
+            qp.scale_offset = layer.k_norm.tensor.offset;
+            qp.scale_dtype = @backingInt(layer.k_norm.tensor.dtype);
+            qp.heads = c.num_attention_heads;
+            qp.kv_heads = c.num_key_value_heads;
+            qp.dim = c.head_dim;
+            qp.pos = 0;
+            qp.capacity = layer.capacity;
+            qp.eps = @floatCast(c.rms_norm_eps);
+            qp.theta = if (self.mlx_attention) @log2(@as(f32, @floatCast(c.rope_theta))) else @floatCast(c.rope_theta);
+            qp.bits = @intFromBool(c.rope(i));
+            const qk_kernel: [:0]const u8 = if (layer.kv_bf16) "qk_rope_cache_aligned_bf16" else if (self.mlx_attention and c.head_dim == resident.certified.aligned_head_dim) "qk_rope_cache_aligned" else "qk_rope_cache_fused";
+            fl.qk_op = try fire_backend.makeDispatch(qk_kernel, &.{ s.q, s.k, s.v, layer.q_norm.buffer, layer.k_norm.buffer, layer.keys, layer.values }, qp, @as(usize, c.num_attention_heads + c.num_key_value_heads) * 32, 32);
+
+            var ap = layer.sink.params();
+            ap.n = c.num_key_value_heads * c.head_dim;
+            ap.pos = 0;
+            ap.capacity = layer.capacity;
+            ap.heads = c.num_attention_heads;
+            ap.kv_heads = c.num_key_value_heads;
+            ap.dim = c.head_dim;
+            ap.window = if (c.sliding(i)) c.sliding_window else 0;
+            ap.scale = 1 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
+            const sink_aligned = ap.dtype <= 2 and ap.offset % @as(u64, if (ap.dtype == 0) 4 else 2) == 0;
+            const linear_shape = (ap.window == 0) and (gqa == 8) and sink_aligned;
+            fl.attn_mode = if (use_mlx) 2 else if (use_chunk) 1 else 0;
+            fl.window = ap.window;
+            fl.capacity = ap.capacity;
+            fl.heads = c.num_attention_heads;
+            fl.kv_heads = c.num_key_value_heads;
+            fl.chunk_size = self.attention_chunk;
+            fl.mlx_flags = (@as(u64, @intFromBool(layer.kv_bf16)) << 0) |
+                (@as(u64, @intFromBool(linear_shape)) << 1) |
+                (@as(u64, @intFromBool(self.ring_attention)) << 2) |
+                (@as(u64, @intFromBool(self.wide_attention)) << 3) |
+                (@as(u64, @intFromBool(self.bf16_vector_loads)) << 4) |
+                (@as(u64, @intFromBool(self.fixed_attention)) << 5);
+            fl.mlx_gqa_reuse = self.gqa_reuse;
+            fl.mlx_gqa_blocks = self.gqa_blocks;
+            fl.mlx_bf16_blocks = self.bf16_blocks;
+            fl.split_threads_gqa1 = resident.certified.mlx_attention_lanes * gqa;
+            fl.split_threads_gqa2 = resident.certified.mlx_attention_lanes * gqa / 2;
+            fl.split_threads_gqa4 = resident.certified.mlx_attention_lanes * gqa / 4;
+            fl.k_attn_serial = @intFromPtr("attention".ptr);
+            fl.k_attn_parallel = @intFromPtr("attention_parallel".ptr);
+            fl.k_chunk_scores = @intFromPtr("attention_scores".ptr);
+            fl.k_chunk_values = @intFromPtr("attention_ordered_values".ptr);
+            const mlx_single_name: [:0]const u8 = if (layer.kv_bf16) "attention_mlx_single_bf16" else if (self.wide_attention) "attention_mlx_single_wide" else "attention_mlx_single";
+            fl.k_mlx_single = @intFromPtr(mlx_single_name.ptr);
+            fl.k_mlx_single_ring = @intFromPtr("attention_mlx_single_ring513".ptr);
+            fl.k_mlx_split = @intFromPtr("attention_mlx_split".ptr);
+            fl.k_mlx_split_fixed = @intFromPtr("attention_mlx_split_fixed".ptr);
+            const gqa2_name: [:0]const u8 = if (layer.kv_bf16 and self.bf16_vector_loads) "attention_mlx_split_gqa2_bf16_vector" else if (layer.kv_bf16) "attention_mlx_split_gqa2_bf16" else if (self.gqa_blocks == 2) "attention_mlx_split_gqa2_b2" else if (self.gqa_blocks == 4) "attention_mlx_split_gqa2_b4" else if (self.gqa_prefetch == 1) "attention_mlx_split_gqa2_tk1" else if (self.gqa_prefetch == 2) "attention_mlx_split_gqa2_tk2" else "attention_mlx_split_gqa2";
+            const gqa4_name: [:0]const u8 = if (self.gqa_blocks == 4) "attention_mlx_split_gqa4_b4" else if (self.gqa_prefetch == 1) "attention_mlx_split_gqa4_tk1" else if (self.gqa_prefetch == 2) "attention_mlx_split_gqa4_tk2" else "attention_mlx_split_gqa4";
+            fl.k_mlx_split_gqa2 = @intFromPtr(gqa2_name.ptr);
+            fl.k_mlx_split_gqa4 = @intFromPtr(gqa4_name.ptr);
+            const merge_name: [:0]const u8 = if (self.wide_attention and !layer.kv_bf16) "attention_mlx_merge_wide" else "attention_mlx_merge";
+            fl.k_mlx_merge = @intFromPtr(merge_name.ptr);
+            fl.mlx_single_group = resident.certified.mlx_attention_lanes * resident.certified.mlx_attention_single_simds;
+            fl.chunk_threads = resident.certified.attention_simds * resident.certified.attention_lanes;
+            fl.q_buf = @intFromPtr(s.q.handle);
+            fl.keys_buf = @intFromPtr(layer.keys.handle);
+            fl.values_buf = @intFromPtr(layer.values.handle);
+            fl.sink_buf = @intFromPtr(layer.sink.buffer.handle);
+            fl.attn_scores_buf = @intFromPtr(s.attention_scores.handle);
+            fl.attn_out_buf = @intFromPtr(s.attention.handle);
+            fl.attn0 = try fire_backend.makeDispatch("attention", &.{ s.q, layer.keys, layer.values, layer.sink.buffer, s.attention }, ap, 32, 32);
+            fl.attn1 = try fire_backend.makeDispatch(merge_name, &.{ s.attention_scores, s.attention }, ap, 32, 32);
+
+            const post_sink: FireOpSink = .{ .ops = &fl.post_ops, .count = &fl.post_count };
+            try self.matvecTiledSink(post_sink, layer.o, s.attention, s.projection, if (self.projection_row_tile == 0) self.staged_row_tile else self.projection_row_tile);
+            try self.encodePostNormSink(post_sink, layer);
+            try self.encodeMlpSink(post_sink, layer);
+        }
+
+        var plan: fire_backend.ForwardPlan = .{
+            .ctx = @intFromPtr(self.ctx.handle),
+            .shards_ptr = @intFromPtr(shards.ptr),
+            .shard_count = shards.len,
+            .route_error_ptr = @intFromPtr(s.route_error.structs(u32).ptr),
+            .layers_ptr = @intFromPtr(layers.ptr),
+            .layer_count = layers.len,
+            .embed_op = embed_op,
+        };
+        const tail_sink: FireOpSink = .{ .ops = &plan.tail_ops, .count = &plan.tail_count };
+        try self.normSink(tail_sink, self.final_norm, s.x, s.norm, 1, c.hidden_size);
+        try self.matvecTiledSink(tail_sink, self.head, s.norm, s.logits, if (self.head_row_tile == 0) self.staged_row_tile else self.head_row_tile);
+        self.fire_plan = plan;
+    }
+    pub fn forwardFire(self: *Model, token: u32, emit_logits: bool) ![]const f32 {
+        if (!fire_backend.has_fire) return error.FireDisabled;
+        if (self.batch) |b| if (b.count != 0) return error.BatchPendingCommit;
+        if (self.kv_bf16 and !self.mlx_attention) return error.Bf16KvRequiresMatchedStaged;
+        if (self.bf16_blocks != 0 and (!self.kv_bf16 or (self.bf16_blocks != 128 and self.bf16_blocks != 512 and self.bf16_blocks != 1024))) return error.InvalidBf16Blocks;
+        if (self.bf16_blocks != 0) {
+            const words = try std.math.mul(usize, self.cfg.num_attention_heads, @as(usize, self.bf16_blocks) * resident.certified.mlx_attention_state_stride);
+            if (words > self.scratch.attention_scores.len / @sizeOf(f32)) return error.Bf16ScratchTooSmall;
+        }
+        for ([_]u32{ self.head_row_tile, self.qkv_row_tile, self.gate_row_tile, self.projection_row_tile, self.down_row_tile }) |tile|
+            if (tile != 0 and !resident.certified.validRowTile(tile)) return error.InvalidStagedRowTile;
+        if (self.prepared_fused_norm and (!self.prepared_inputs or self.cfg.hidden_size != 2048)) return error.InvalidPreparedNorm;
+        if (self.prepared_fused_gate and !self.prepared_inputs) return error.InvalidPreparedGate;
+        if (self.prepared_inputs and (self.quant_prepared == null or self.activation_prepared == null or !self.mlx_attention or self.parallel_down or self.resident_execution != null or self.batch != null)) return error.InvalidPreparedExecution;
+        if (self.failed) return error.ModelNeedsReset;
+        if (token >= self.cfg.vocab_size) return error.InvalidToken;
+        if (self.position >= self.context) return error.ContextExhausted;
+        try self.prepareFirePlan();
+        errdefer self.failed = true;
+        const before = self.ctx.stats();
+        try fire_backend.forwardToken(&self.fire_plan.?, token, self.position, emit_logits);
+        const after = self.ctx.stats();
+        self.last_execution = .{ .submissions = after.submissions - before.submissions, .dispatches = after.dispatches - before.dispatches, .barriers = after.barriers - before.barriers, .gpu_seconds = after.gpu_seconds - before.gpu_seconds };
+        self.position += 1;
+        return if (emit_logits) self.scratch.logits.floats() else &.{};
+    }
     fn forwardImpl(self: *Model, token: u32, emit_logits: bool) ![]const f32 {
+        if (fire_backend.has_fire and self.use_fire and self.trace_position == null and self.resident_execution == null)
+            return self.forwardFire(token, emit_logits);
         if (self.batch) |b| if (b.count != 0) return error.BatchPendingCommit;
         if (self.kv_bf16 and !self.mlx_attention) return error.Bf16KvRequiresMatchedStaged;
         if (self.bf16_blocks != 0 and (!self.kv_bf16 or (self.bf16_blocks != 128 and self.bf16_blocks != 512 and self.bf16_blocks != 1024))) return error.InvalidBf16Blocks;

@@ -1,0 +1,19 @@
+-- Verified IEEE-754 total order key theorems for FP32 greedy argmax.
+-- Checked by Z3 and Lean 4 replay (`./fire verify`).
+
+def f32KeyNat(bits: nat) : nat
+  requires bits < 4286578688
+  ensures result > 0 && result < 4294967296
+:= if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits
+
+theorem signed_zero_equal() :
+  f32KeyNat(0) = f32KeyNat(2147483648) := by decide
+
+theorem pos_order(a: nat, b: nat) :
+  a < b → b <= 2139095039 → f32KeyNat(a) < f32KeyNat(b) := by decide
+
+theorem neg_order(a: nat, b: nat) :
+  2147483648 <= a → a < b → b <= 4286578687 → f32KeyNat(b) < f32KeyNat(a) := by decide
+
+theorem pos_gt_neg(a: nat, b: nat) :
+  a <= 2139095039 → 2147483648 < b → b <= 4286578687 → f32KeyNat(b) < f32KeyNat(a) := by decide

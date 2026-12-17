@@ -1,0 +1,26 @@
+-- Fire greedy speculative acceptance (exact parity with src/speculative.zig).
+-- out points to 4 u64 words: [accepted, has_next, next_val, eos_flag].
+partial def read32(p: u64) : u64 := rtHalf(p) + rtHalf(p + 2) * 65536
+
+partial def storeResult(out: u64, accepted: u64, hasNext: u64, nextVal: u64, eosFlag: u64) : u64 :=
+  let a := rtStore(out, accepted);
+  let b := rtStore(out + 8, hasNext);
+  let c := rtStore(out + 16, nextVal);
+  let d := rtStore(out + 24, eosFlag);
+  0
+
+partial def acceptLoop(proposed: u64, afterEach: u64, eosEnc: u64, limit: u64, budget: u64, idx: u64, expected: u64, out: u64) : u64 :=
+  if idx >= limit then (
+    if idx < budget then storeResult(out, idx, 1, expected, if expected = eosEnc then 1 else 0)
+    else storeResult(out, idx, 0, 0, 0)) else
+  let token := read32(proposed + idx * 4);
+  if token != expected then storeResult(out, idx, 1, expected, if expected = eosEnc then 1 else 0) else
+  let nextAccepted := idx + 1;
+  if token = eosEnc then storeResult(out, nextAccepted, 0, 0, 1) else
+  let nextExpected := read32(afterEach + (nextAccepted - 1) * 4);
+  acceptLoop(proposed, afterEach, eosEnc, limit, budget, nextAccepted, nextExpected, out)
+
+-- eosEnc = eos if hasEos != 0 else 18446744073709551615 (outside u32 token range).
+partial def main(proposed: u64, n: u64, first: u64, afterEach: u64, eosEnc: u64, budget: u64, out: u64) : u64 :=
+  let limit := if n < budget then n else budget;
+  acceptLoop(proposed, afterEach, eosEnc, limit, budget, 0, first, out)

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Model = @import("model.zig").Model;
 const sampling = @import("sampling.zig");
+const fire_backend = @import("fire_backend.zig");
 const draft = @import("speculative.zig");
 
 pub const Result = struct {
@@ -20,8 +21,9 @@ pub fn generate(model: *Model, a: std.mem.Allocator, history: *std.ArrayList(u32
     if (@as(u64, model.position) + output.len > model.context) return error.ContextExhausted;
     try history.ensureUnusedCapacity(a, output.len + 1);
     var result: Result = .{ .logits = initial };
+    const use_fire = fire_backend.has_fire and fire_backend.envEnabled();
     while (result.count < output.len) {
-        const first = try sampling.greedy(result.logits);
+        const first = if (use_fire) try fire_backend.greedy(result.logits) else try sampling.greedy(result.logits);
         if (model.speculative_tokens < 2 or isEos(model, first)) {
             result.logits = try model.forward(first);
             output[result.count] = first;
@@ -37,7 +39,7 @@ pub fn generate(model: *Model, a: std.mem.Allocator, history: *std.ArrayList(u32
         // history suffix INCLUDING it to draft only its following tokens.
         history.appendAssumeCapacity(first);
         const room = @min(@as(usize, model.speculative_tokens), output.len - result.count);
-        const n = 1 + draft.propose(history.items, proposed[1..room]);
+        const n = 1 + if (use_fire) fire_backend.propose(history.items, proposed[1..room]) else draft.propose(history.items, proposed[1..room]);
         history.items.len -= 1;
         if (n == 1) {
             result.logits = try model.forward(first);

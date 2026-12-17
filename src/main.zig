@@ -3,6 +3,7 @@ const metal = @import("metal.zig");
 const config = @import("config.zig");
 const Model = @import("model.zig").Model;
 const sampling = @import("sampling.zig");
+const fire_backend = @import("fire_backend.zig");
 extern "c" fn write(c_int, [*]const u8, usize) isize;
 
 fn output(bytes: []const u8) !void {
@@ -209,9 +210,10 @@ pub fn main(init: std.process.Init) !void {
         try output("\n");
         return;
     }
+    const use_fire = fire_backend.has_fire and fire_backend.envEnabled();
     try output("{\"tokens\":[");
     for (0..max_tokens) |i| {
-        const token = try sampling.greedy(logits);
+        const token = if (use_fire) try fire_backend.greedy(logits) else try sampling.greedy(logits);
         if (i > 0) try output(",");
         try print("{d}", .{token});
         if (std.mem.indexOfScalar(u32, model.cfg.eos_token_id, token) != null) break;
@@ -257,4 +259,5 @@ test {
     _ = @import("affine_load_tests.zig");
     _ = @import("router_bf16_tests.zig");
     _ = @import("replay_tests.zig");
+    _ = @import("fire_backend.zig");
 }

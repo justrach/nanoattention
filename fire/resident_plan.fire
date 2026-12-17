@@ -1,0 +1,67 @@
+-- Checked scheduling, geometry, and FP32 bit-order contracts from src/resident_plan.zig.
+-- Verified with both Z3 and Lean 4 replay (`./fire verify`).
+
+def validRowTile(tile: u64) : bool :=
+  tile = 1 || tile = 2 || tile = 4 || tile = 8
+
+def validAttentionChunk(chunk: u64) : bool :=
+  chunk = 128 || chunk = 256 || chunk = 512 || chunk = 1024
+
+def validMlxAttentionBlocks(blocks: u64) : bool :=
+  blocks = 64 || blocks = 128 || blocks = 512 || blocks = 1024
+
+def mlxLargeDeviceBlocks(length: u64) : u64
+  ensures validMlxAttentionBlocks(result)
+:= if length < 16384 then 128 else if length < 65536 then 512 else 1024
+
+def stagedQkvProjection(tile: u64, qtiles: u64, ktiles: u64) : u64
+  requires qtiles <= 4294967295 && ktiles <= 4294967295
+  ensures result <= 2
+:= if tile < qtiles then 0 else if tile < qtiles + ktiles then 1 else 2
+
+def stagedQkvLocalTile(tile: u64, qtiles: u64, ktiles: u64) : u64
+  requires qtiles <= 4294967295 && ktiles <= 4294967295
+  ensures result <= tile
+:= tile - (if tile < qtiles then 0 else if tile < qtiles + ktiles then qtiles else qtiles + ktiles)
+
+def ringSlot(pos: u64, capacity: u64) : u64
+  requires capacity > 0 && capacity <= 262144 && pos <= 262144
+  ensures result < capacity
+:= pos % capacity
+
+def tiledWorkgroups(rows: u64, tile: u64) : u64
+  requires validRowTile(tile) && rows <= 4294967295
+  ensures result <= rows
+:=
+  if tile = 1 then rows
+  else if tile = 2 then (rows + 1) / 2
+  else if tile = 4 then (rows + 3) / 4
+  else (rows + 7) / 8
+
+def tiledThreads(rows: u64, tile: u64) : u64
+  requires validRowTile(tile) && rows <= 4294967295
+  ensures result <= rows * 32
+:= tiledWorkgroups(rows, tile) * 32
+
+def f32IsFinite(bits: u64) : bool
+  requires bits < 4294967296
+:= bits < 2139095040 || (bits >= 2147483648 && bits < 4286578688)
+
+def f32PosKey(bits: u64) : u64
+  requires bits <= 2139095039
+  ensures result >= bits
+:= bits + 2147483648
+
+def f32NegKey(bits: u64) : u64
+  requires bits >= 2147483648
+  requires bits <= 4286578687
+:= 4294967296 - bits
+
+theorem signed_zero_equal() :
+  f32PosKey(0) = f32NegKey(2147483648) := by decide
+
+theorem ring_wraps(n: u64) :
+  n > 0 && n <= 262144 → ringSlot(n, n) = 0 := by decide
+
+theorem large_blocks_valid(len: u64) :
+  validMlxAttentionBlocks(mlxLargeDeviceBlocks(len)) := by decide
