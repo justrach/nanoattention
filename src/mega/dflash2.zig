@@ -619,14 +619,36 @@ pub const HistoryMatcher = struct {
         const toks = self.tokens.items;
         const len = toks.len;
         if (len + 1 < min_ngram) return 0;
-        const b4 = self.table4[hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor)];
+        const key = hash4(toks[len - 3], toks[len - 2], toks[len - 1], anchor);
+        const found = self.matchBucket(key, 0, anchor, min_ngram, draft, min_agree, min_copy, out);
+        if (found != 0 or min_agree < 3) return found;
+
+        // A common left context can evict an older copy from the eight slots.
+        // Probe the same index three tokens ahead, then recheck both sides.
+        const ahead = hash4(anchor, draft[0], draft[1], draft[2]);
+        return self.matchBucket(ahead, 3, anchor, min_ngram, draft, min_agree, min_copy, out);
+    }
+
+    fn matchBucket(
+        self: *const HistoryMatcher,
+        key: u32,
+        offset: usize,
+        anchor: u32,
+        min_ngram: u32,
+        draft: []const u32,
+        min_agree: u32,
+        min_copy: u32,
+        out: []u32,
+    ) u32 {
+        const toks = self.tokens.items;
+        const len = toks.len;
         var best_back: usize = 0;
         var best_agree: u32 = 0;
         var best_len: usize = 0;
         var best_idx: usize = 0;
-        for (b4) |pos1| {
-            if (pos1 == 0) continue;
-            const idx: usize = pos1 - 1;
+        for (self.table4[key]) |pos1| {
+            if (pos1 <= offset) continue;
+            const idx: usize = pos1 - 1 - offset;
             if (idx + 1 < min_ngram or idx + 1 >= len) continue;
             if (toks[idx] != anchor or toks[idx - 1] != toks[len - 1] or
                 toks[idx - 2] != toks[len - 2] or toks[idx - 3] != toks[len - 3]) continue;
@@ -5064,4 +5086,31 @@ test "dflash2 parseConfig keeps LFM3 defaults when optional fields are omitted" 
     try testing.expectEqual(@as(u32, 8), cfg.block_size);
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, cfg.layer_windows);
     try testing.expectEqualSlices(bool, &.{ false, false }, cfg.layer_is_causal);
+}
+
+test "dflash2 HistoryMatcher recovers an evicted anchor using draft tokens" {
+    const testing = std.testing;
+    const a = std.testing.allocator;
+    var hm = try HistoryMatcher.init(a);
+    defer hm.deinit(a);
+
+    try hm.appendSlice(a, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+    // The ninth occurrence evicts the only copy with the right continuation.
+    for (0..8) |_| try hm.appendSlice(a, &.{ 1, 2, 3, 4, 99 });
+    const checkpoint = hm.tokens.items.len;
+    // A newer matching continuation has the wrong left context.
+    try hm.appendSlice(a, &.{ 0, 2, 3, 4, 5, 6, 7, 88, 88, 88, 88, 1, 2, 3 });
+    var out: [10]u32 = undefined;
+    const draft = [_]u32{ 5, 6, 7, 8 };
+    try testing.expectEqual(10, hm.matchLongNgram(4, 4, &draft, 3, 10, &out));
+    try testing.expectEqualSlices(u32, &.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 1 }, &out);
+    try testing.expectEqual(0, hm.matchLongNgram(4, 6, &draft, 3, 10, &out));
+    try testing.expectEqual(0, hm.matchLongNgram(4, 4, &.{ 5, 6, 7, 99 }, 4, 10, &out));
+
+    hm.truncate(checkpoint);
+    try hm.appendSlice(a, &.{ 1, 2, 3 });
+    try testing.expectEqual(10, hm.matchLongNgram(4, 4, &draft, 3, 10, &out));
+    hm.truncate(0);
+    try hm.appendSlice(a, &.{ 4, 5, 6, 7, 1, 2, 3 });
+    try testing.expectEqual(0, hm.matchLongNgram(4, 4, &draft, 3, 2, &out));
 }
