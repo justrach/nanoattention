@@ -17679,3 +17679,182 @@ kernel void mk_qwen4_moe_reduce_shared_combine_norm_512(device const uchar *w [[
     }
     yp[lid] = v;
 }
+
+// Full-FP32 MMA dense causal prefill attention for head_dim == 256 (e.g. Qwen3.5 / Ornith-1.5-9B).
+// Packs R = 16 / gqa query rows x gqa heads = 16 queries per KV load (gqa in {1, 2, 4, 8}),
+// reading Q directly from arena + p.x and writing O directly to arena + p.y.
+// Grid: p.kv_heads * ceil(p.rows / (16 / gqa)) * 256, group 256. Buffers: 0=arena, 1=K, 2=V.
+kernel void mk_attn_d256_prefill_mma(device float *arena [[buffer(0)]], device const float *k_cache [[buffer(1)]],
+                                     device const float *v_cache [[buffer(2)]], constant MK &p [[buffer(8)]],
+                                     uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float Q_tg[8u * 16u * 32u];
+    alignas(16) threadgroup float S_tg[8u * 16u * 16u];
+    alignas(16) threadgroup float P_tg[16u * 16u];
+    threadgroup float m_tg[16u], l_tg[16u], alpha_tg[16u];
+
+    const uint gqa = p.heads / p.kv_heads;
+    const uint R = 16u / gqa;
+    const uint r_tiles = (p.rows + R - 1u) / R;
+    const uint kvh = tgid / r_tiles;
+    const uint rt_raw = tgid % r_tiles;
+    if (kvh >= p.kv_heads) return;
+    const uint rt = r_tiles - 1u - rt_raw;
+    const uint r_base = rt * R;
+    const uint h0 = kvh * gqa;
+    const uint d0 = simd * 32u;
+
+    const uint pos_min = p.pos + p.row0 + r_base;
+    const uint pos_max = p.pos + p.row0 + min(r_base + R - 1u, p.rows - 1u);
+    const uint qid = lane / 4u;
+    const uint my_row = (qid & 4u) + (lane / 2u) % 4u;
+    const float scale_log2 = p.scale * M_LOG2E_F;
+
+    threadgroup float *my_q = Q_tg + simd * (16u * 32u);
+    threadgroup float *my_s = S_tg + simd * 256u;
+
+    MK_UNROLL for (uint qi = 0u; qi < 16u; ++qi) {
+        const uint dr = qi / gqa;
+        const uint dh = qi % gqa;
+        const uint gr = p.row0 + min(r_base + dr, p.rows - 1u);
+        my_q[qi * 32u + lane] = arena[p.x + ulong(gr) * p.xs + ulong(h0 + dh) * 256u + d0 + lane] * scale_log2;
+    }
+
+    simdgroup_float8x8 Or_0[4], Or_1[4];
+    MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+        Or_0[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        Or_1[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    if (lid < 16u) {
+        m_tg[lid] = -INFINITY;
+        l_tg[lid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kb = 0u; kb <= pos_max; kb += 16u) {
+        simdgroup_float8x8 S00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 S11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+            simdgroup_float8x8 Q0, Q1, K0, K1;
+            simdgroup_load(K0, k_cache + (ulong(kb) * p.kv_heads + kvh) * 256u + d0 + d * 8u, p.kv_heads * 256u, ulong2(0, 0), true);
+            simdgroup_load(K1, k_cache + (ulong(kb + 8u) * p.kv_heads + kvh) * 256u + d0 + d * 8u, p.kv_heads * 256u, ulong2(0, 0), true);
+            simdgroup_load(Q0, my_q + d * 8u, 32u);
+            simdgroup_multiply_accumulate(S00, Q0, K0, S00);
+            simdgroup_multiply_accumulate(S01, Q0, K1, S01);
+            simdgroup_load(Q1, my_q + 8u * 32u + d * 8u, 32u);
+            simdgroup_multiply_accumulate(S10, Q1, K0, S10);
+            simdgroup_multiply_accumulate(S11, Q1, K1, S11);
+        }
+
+        simdgroup_store(S00, my_s + 0u, 16u);
+        simdgroup_store(S01, my_s + 8u, 16u);
+        simdgroup_store(S10, my_s + 128u + 0u, 16u);
+        simdgroup_store(S11, my_s + 128u + 8u, 16u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {
+            const uint r = lid >> 4u;
+            const uint c = lid & 15u;
+            const uint gq = p.pos + p.row0 + r_base + (r / gqa);
+            const bool full_causal = (kb + 15u <= pos_min);
+
+            float s0 = 0.0f;
+            MK_UNROLL for (uint si = 0u; si < 8u; ++si) {
+                s0 += S_tg[si * 256u + r * 16u + c];
+            }
+            s0 = (full_causal || ((kb + c) <= gq)) ? s0 : -INFINITY;
+
+            float rm = s0;
+            rm = fmax(rm, simd_shuffle_xor(rm, 8u));
+            rm = fmax(rm, simd_shuffle_xor(rm, 4u));
+            rm = fmax(rm, simd_shuffle_xor(rm, 2u));
+            rm = fmax(rm, simd_shuffle_xor(rm, 1u));
+
+            const float m_old = m_tg[r];
+            const float m_new = fmax(m_old, rm);
+            const float p0 = (s0 == -INFINITY) ? 0.0f : fast::exp2(s0 - m_new);
+            P_tg[r * 16u + c] = p0;
+
+            float ls = p0;
+            ls += simd_shuffle_xor(ls, 8u);
+            ls += simd_shuffle_xor(ls, 4u);
+            ls += simd_shuffle_xor(ls, 2u);
+            ls += simd_shuffle_xor(ls, 1u);
+
+            if (c == 0u) {
+                const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2(m_old - m_new);
+                m_tg[r] = m_new;
+                l_tg[r] = l_tg[r] * alpha + ls;
+                alpha_tg[r] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float a0 = alpha_tg[my_row];
+        const float a1 = alpha_tg[8u + my_row];
+        if (a0 != 1.0f) {
+            MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+                Or_0[d].thread_elements()[0] *= a0;
+                Or_0[d].thread_elements()[1] *= a0;
+            }
+        }
+        if (a1 != 1.0f) {
+            MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+                Or_1[d].thread_elements()[0] *= a1;
+                Or_1[d].thread_elements()[1] *= a1;
+            }
+        }
+
+        simdgroup_float8x8 P00, P01, P10, P11;
+        simdgroup_load(P00, P_tg + 0u, 16u);
+        simdgroup_load(P01, P_tg + 8u, 16u);
+        simdgroup_load(P10, P_tg + 128u + 0u, 16u);
+        simdgroup_load(P11, P_tg + 128u + 8u, 16u);
+
+        MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+            simdgroup_float8x8 V0, V1;
+            simdgroup_load(V0, v_cache + (ulong(kb) * p.kv_heads + kvh) * 256u + d0 + d * 8u, p.kv_heads * 256u);
+            simdgroup_load(V1, v_cache + (ulong(kb + 8u) * p.kv_heads + kvh) * 256u + d0 + d * 8u, p.kv_heads * 256u);
+            simdgroup_multiply_accumulate(Or_0[d], P00, V0, Or_0[d]);
+            simdgroup_multiply_accumulate(Or_0[d], P01, V1, Or_0[d]);
+            simdgroup_multiply_accumulate(Or_1[d], P10, V0, Or_1[d]);
+            simdgroup_multiply_accumulate(Or_1[d], P11, V1, Or_1[d]);
+        }
+    }
+
+    const float inv0 = (l_tg[my_row] > 0.0f) ? (1.0f / l_tg[my_row]) : 0.0f;
+    MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+        Or_0[d].thread_elements()[0] *= inv0;
+        Or_0[d].thread_elements()[1] *= inv0;
+        simdgroup_store(Or_0[d], my_s + d * 8u, 32u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    MK_UNROLL for (uint qi = 0u; qi < 8u; ++qi) {
+        const uint dr = qi / gqa;
+        if (r_base + dr < p.rows) {
+            const uint dh = qi % gqa;
+            arena[p.y + ulong(p.row0 + r_base + dr) * p.ys + ulong(h0 + dh) * 256u + d0 + lane] = my_s[qi * 32u + lane];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv1 = (l_tg[8u + my_row] > 0.0f) ? (1.0f / l_tg[8u + my_row]) : 0.0f;
+    MK_UNROLL for (uint d = 0u; d < 4u; ++d) {
+        Or_1[d].thread_elements()[0] *= inv1;
+        Or_1[d].thread_elements()[1] *= inv1;
+        simdgroup_store(Or_1[d], my_s + d * 8u, 32u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    MK_UNROLL for (uint qi = 0u; qi < 8u; ++qi) {
+        const uint qg = 8u + qi;
+        const uint dr = qg / gqa;
+        if (r_base + dr < p.rows) {
+            const uint dh = qg % gqa;
+            arena[p.y + ulong(p.row0 + r_base + dr) * p.ys + ulong(h0 + dh) * 256u + d0 + lane] = my_s[qi * 32u + lane];
+        }
+    }
+}
