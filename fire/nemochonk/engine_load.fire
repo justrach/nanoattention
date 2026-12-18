@@ -13,24 +13,22 @@ partial def reqJoinSlice(store: u64, pfxH: u64, pfxLen: u64, sfxH: u64) : u64 us
   let fr := sbFree(sb);
   r
 
-partial def reqExpertSlice(store: u64, pfxH: u64, pfxLen: u64, eid: u64, sfxH: u64) : u64 uses [Console.Write, Store] :=
-  let sb := sbNew(128);
-  let a := sbSlice(sb, pfxH, 0, pfxLen);
+partial def reqExpertSliceSb(store: u64, sb: u64, pfxLen: u64, eid: u64, sfxH: u64) : u64 uses [Console.Write, Store] :=
+  let s1 := st(sb, 1, pfxLen);
   let b := sbStr(sb, Store.lit("experts."));
   let c := sbU64(sb, eid);
   let d := sbByte(sb, 46);
   let e := sbStr(sb, sfxH);
   let r := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
   if r = 0 then (let er := errStr(Store.lit("missing expert tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
-  let fr := sbFree(sb);
   r
 
-partial def packExpertTableLoop(ctx: u64, store: u64, pfxH: u64, pfxLen: u64, tblBuf: u64, eid: u64, nExp: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def packExpertTableLoop(store: u64, sb: u64, pfxLen: u64, hostTbl: u64, eid: u64, nExp: u64) : u64 uses [Console.Write, Store] :=
   if eid >= nExp then 0 else
-  let w1r := reqExpertSlice(store, pfxH, pfxLen, eid, Store.lit("w1.weight"));
-  let w1s := reqExpertSlice(store, pfxH, pfxLen, eid, Store.lit("w1.weight_scale"));
-  let w2r := reqExpertSlice(store, pfxH, pfxLen, eid, Store.lit("w2.weight"));
-  let w2s := reqExpertSlice(store, pfxH, pfxLen, eid, Store.lit("w2.weight_scale"));
+  let w1r := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w1.weight"));
+  let w1s := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w1.weight_scale"));
+  let w2r := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w2.weight"));
+  let w2s := reqExpertSliceSb(store, sb, pfxLen, eid, Store.lit("w2.weight_scale"));
   let sh0 := ld(store, 6);
   let sh1 := ld(store, 7);
   let sh2 := ld(store, 8);
@@ -39,15 +37,15 @@ partial def packExpertTableLoop(ctx: u64, store: u64, pfxH: u64, pfxLen: u64, tb
   let b2 := trBuf(w2r);
   let i1 := if b1 = sh0 then 0 else if b1 = sh1 then 1 else if b1 = sh2 then 2 else if b1 = sh3 then 3 else die(Store.lit("invalid w1 shard"));
   let i2 := if b2 = sh0 then 0 else if b2 = sh1 then 1 else if b2 = sh2 then 2 else if b2 = sh3 then 3 else die(Store.lit("invalid w2 shard"));
-  let off := chkMul(eid, 40);
-  let u0 := Metal.writeU32(ctx, tblBuf, off, i1);
-  let u1 := Metal.writeU32(ctx, tblBuf, chkAdd(off, 4), i2);
-  let u2 := Metal.writeU64(ctx, tblBuf, chkAdd(off, 8), trOff(w1r));
-  let u3 := Metal.writeU64(ctx, tblBuf, chkAdd(off, 16), trOff(w1s));
-  let u4 := Metal.writeU64(ctx, tblBuf, chkAdd(off, 24), trOff(w2r));
-  let u5 := Metal.writeU64(ctx, tblBuf, chkAdd(off, 32), trOff(w2s));
-  if u0 = 0 || u1 = 0 || u2 = 0 || u3 = 0 || u4 = 0 || u5 = 0 then dieMetal(Store.lit("write expert table")) else
-  packExpertTableLoop(ctx, store, pfxH, pfxLen, tblBuf, chkAdd(eid, 1), nExp)
+  let w32 := chkMul(eid, 10);
+  let w64 := chkMul(eid, 5);
+  let u0 := st32(hostTbl, w32, i1);
+  let u1 := st32(hostTbl, chkAdd(w32, 1), i2);
+  let u2 := st(hostTbl, chkAdd(w64, 1), trOff(w1r));
+  let u3 := st(hostTbl, chkAdd(w64, 2), trOff(w1s));
+  let u4 := st(hostTbl, chkAdd(w64, 3), trOff(w2r));
+  let u5 := st(hostTbl, chkAdd(w64, 4), trOff(w2s));
+  packExpertTableLoop(store, sb, pfxLen, hostTbl, chkAdd(eid, 1), nExp)
 
 partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u64, kind: u64, hasMoe: u64, isMtp: bool) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -126,8 +124,15 @@ partial def loadOneLayer(eng: u64, lay: u64, pfxH: u64, pfxLen: u64, origIdx: u6
     let m7 := st(lay, 35, reqJoinSlice(store, pfxH, pfxLen, Store.lit("shared_experts.w1.weight")));
     let m8 := st(lay, 36, reqJoinSlice(store, pfxH, pfxLen, Store.lit("shared_experts.w2.weight")));
     let nExp := ld(cfg, 12);
-    let tbl := mAlloc(ctx, chkMul(nExp, 40));
-    let pk := packExpertTableLoop(ctx, store, pfxH, pfxLen, tbl, 0, nExp);
+    let tblBytes := chkMul(nExp, 40);
+    let tbl := mAlloc(ctx, tblBytes);
+    let hostTbl := zalloc(tblBytes);
+    let sb := sbNew(128);
+    let a := sbSlice(sb, pfxH, 0, pfxLen);
+    let pk := packExpertTableLoop(store, sb, pfxLen, hostTbl, 0, nExp);
+    let fs := sbFree(sb);
+    let up := mUpload(ctx, tbl, 0, hostTbl, 0, tblBytes);
+    let ft := Store.free(hostTbl);
     st(lay, 37, tbl)
   ) else 0;
   0
@@ -150,14 +155,7 @@ partial def loadLayersLoop(eng: u64, ai: u64, nAct: u64) : u64 uses [Console.Wri
   let fr := sbFree(sb);
   loadLayersLoop(eng, chkAdd(ai, 1), nAct)
 
-partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
-  let ctx := ld(eng, 0);
-  let p3 := joinPath(shadersDir, Store.lit("nc_kernels_m3.metal"));
-  let p4 := joinPath(shadersDir, Store.lit("nc_kernels_m4.metal"));
-  let l3 := mLoadLib(ctx, p3, 3);
-  let f0 := Store.free(p3);
-  let l4 := mLoadLib(ctx, p4, 4);
-  let f1 := Store.free(p4);
+partial def loadShadersCore(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s20 := st(eng, 20, loadPso(ctx, l3, Store.lit("nc_embed_wide_init")));
   let s21 := st(eng, 21, loadPso(ctx, l3, Store.lit("nc_wide_read_rmsnorm")));
   let s22 := st(eng, 22, loadPso(ctx, l3, Store.lit("nc_gemv_bf16")));
@@ -180,7 +178,10 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let s39 := st(eng, 39, loadPso(ctx, l4, Store.lit("nc_m4_dsa_scores_16x64")));
   let s40 := st(eng, 40, loadPso(ctx, l3, Store.lit("nc_moe_router_topk")));
   let s41 := st(eng, 41, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_relu2")));
-  let s42 := st(eng, 42, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_split")));
+  st(eng, 42, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_split")))
+
+partial def loadShadersOpt(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s43 := st(eng, 43, loadPso(ctx, l3, Store.lit("nc_argmax_f32")));
   let s96 := st(eng, 96, loadPso(ctx, l3, Store.lit("nc_copy_bf16_row")));
   let s97 := st(eng, 97, loadPso(ctx, l3, Store.lit("nc_store_token_from_argmax")));
   let s98 := st(eng, 98, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_r1")));
@@ -193,9 +194,35 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let s107 := st(eng, 107, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_grouped")));
   let s108 := st(eng, 108, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_grouped")));
   let s109 := st(eng, 109, loadPso(ctx, l3, Store.lit("nc_moe_w2_reduce_rmsnorm")));
-  st(eng, 43, loadPso(ctx, l3, Store.lit("nc_argmax_f32")))
+  let s121 := st(eng, 121, loadPso(ctx, l3, Store.lit("nc_dsa_mqa_attn_split")));
+  let s122 := st(eng, 122, loadPso(ctx, l3, Store.lit("nc_dsa_mqa_attn_merge")));
+  let s123 := st(eng, 123, loadPso(ctx, l3, Store.lit("nc_wide_write_read_rmsnorm")));
+  let s124 := st(eng, 124, loadPso(ctx, l3, Store.lit("nc_plain_add_rmsnorm")));
+  let s125 := st(eng, 125, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_multi3")));
+  let s126 := st(eng, 126, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_multi3_r1")));
+  let s127 := st(eng, 127, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_2r")));
+  let s128 := st(eng, 128, loadPso(ctx, l3, Store.lit("nc_gdp_conv1d_silu_norm")));
+  let s129 := st(eng, 129, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast")));
+  let s130 := st(eng, 130, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_relu2_r4")));
+  let s131 := st(eng, 131, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_8x64")));
+  let s132 := st(eng, 132, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_8x64")));
+  let s133 := st(eng, 133, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_16x64")));
+  let s134 := st(eng, 134, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_16x64")));
+  let s140 := st(eng, 140, loadPso(ctx, l3, Store.lit("nc_argmax_f32_p1")));
+  st(eng, 141, loadPso(ctx, l3, Store.lit("nc_argmax_f32_p2")))
 
-partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let p3 := joinPath(shadersDir, Store.lit("nc_kernels_m3.metal"));
+  let p4 := joinPath(shadersDir, Store.lit("nc_kernels_m4.metal"));
+  let l3 := mLoadLib(ctx, p3, 3);
+  let f0 := Store.free(p3);
+  let l4 := mLoadLib(ctx, p4, 4);
+  let f1 := Store.free(p4);
+  let c0 := loadShadersCore(ctx, eng, l3, l4);
+  loadShadersOpt(ctx, eng, l3, l4)
+
+partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let mb := ld(eng, 15);
@@ -241,7 +268,7 @@ partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let b55 := st(eng, 55, mAlloc(ctx, chkMul(mb2, u64Max2(gdpH, 64))));
   let b56 := st(eng, 56, mAlloc(ctx, chkMul(mb2, u64Max2(chkMul(gdpH, gdpHh), 64))));
   let b57 := st(eng, 57, mAlloc(ctx, chkMul(mb2, u64Max2(gO, 64))));
-  let b58 := st(eng, 58, mAlloc(ctx, chkMul(mb2, u64Max2(gC, 64))));
+  let b58 := st(eng, 58, mAlloc(ctx, chkMul(mb4, u64Max2(gC, 64))));
   let b59 := st(eng, 59, mAlloc(ctx, chkMul(mb2, u64Max2(gO, 64))));
   let b60 := st(eng, 60, mAlloc(ctx, chkMul(mb2, u64Max2(gO, 64))));
   let b61 := st(eng, 61, mAlloc(ctx, chkMul(mb2, chkMul(nH, hDim))));
@@ -261,44 +288,68 @@ partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let b75 := st(eng, 75, mAlloc(ctx, chkMul(mb2, u64Max2(moeLat, 64))));
   let b76 := st(eng, 76, mAlloc(ctx, chkMul(mb2, u64Max2(moeInter, 64))));
   let b77 := st(eng, 77, mAlloc(ctx, mbDim2));
-  let b78 := st(eng, 78, mAlloc(ctx, chkMul(mb4, vocab)));
-  let b79 := st(eng, 79, mAlloc(ctx, mb4));
+  let b78 := st(eng, 78, mAlloc(ctx, chkMul(32, vocab)));
+  st(eng, 79, mAlloc(ctx, mb4))
+
+partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let mb := ld(eng, 15);
+  let kvMax := ld(eng, 14);
+  let dim := ld(cfg, 0);
+  let hDim := ld(cfg, 2);
+  let nH := ld(cfg, 4);
+  let moeE := ld(cfg, 12);
+  let moeTopk := ld(cfg, 13);
+  let moeLat := ld(cfg, 16);
+  let mb4 := chkMul(mb, 4);
+  let mbDim2 := chkMul(chkMul(mb, 2), dim);
   let b83 := st(eng, 83, mAlloc(ctx, chkMul(2, mbDim2)));
   let b84 := st(eng, 84, mAlloc(ctx, mbDim2));
   let b85 := st(eng, 85, mAlloc(ctx, mbDim2));
   let b86 := st(eng, 86, mAlloc(ctx, chkMul(dim, 2)));
   let b87 := st(eng, 87, mAlloc(ctx, mbDim2));
   let b95 := st(eng, 95, mAlloc(ctx, mbDim2));
-  let b110 := st(eng, 110, mAlloc(ctx, chkMul(mb, 4096 * 4)));
-  let b111 := st(eng, 111, mAlloc(ctx, chkMul(mb, 16)));
-  let b112 := st(eng, 112, mAlloc(ctx, chkMul(mb, 65536 * 4)));
-  let b113 := st(eng, 113, mAlloc(ctx, chkMul(mb, 65536 * 4)));
+  let b110 := st(eng, 110, mAlloc(ctx, if kvMax > 16384 then chkMul(mb, 4096 * 4) else 16));
+  let b111 := st(eng, 111, mAlloc(ctx, if kvMax > 16384 then chkMul(mb, 16) else 16));
+  let b112 := st(eng, 112, mAlloc(ctx, if kvMax > 16384 then chkMul(mb, 65536 * 4) else 16));
+  let b113 := st(eng, 113, mAlloc(ctx, if kvMax > 16384 then chkMul(mb, 65536 * 4) else 16));
   let b114 := st(eng, 114, mAlloc(ctx, chkMul(u64Max2(moeE, 16), 4)));
   let b115 := st(eng, 115, mAlloc(ctx, chkMul(chkAdd(u64Max2(moeE, 16), 4), 4)));
   let b116 := st(eng, 116, mAlloc(ctx, chkMul(chkAdd(u64Max2(moeE, 16), 4), 4)));
   let b117 := st(eng, 117, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
   let b118 := st(eng, 118, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
   let b119 := st(eng, 119, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), chkMul(u64Max2(moeLat, 64), 4)))));
+  let b135 := st(eng, 135, mAlloc(ctx, chkMul(2048, chkMul(nH, 4))));
+  let b136 := st(eng, 136, mAlloc(ctx, chkMul(2048, chkMul(nH, 4))));
+  let b137 := st(eng, 137, mAlloc(ctx, chkMul(2048, chkMul(chkMul(nH, hDim), 4))));
+  let b142 := st(eng, 142, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
+  let b143 := st(eng, 143, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
   st(eng, 88, mAlloc(ctx, mb4))
 
-partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, wantMtp: bool, flags: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let a := allocScratchMain(eng);
+  allocScratchAux(eng)
+
+partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, wantMtp: bool, flags: u64, mb: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("open")) else
   let cfg := loadConfig(modelDir);
   let store := openTensorStore(ctx, modelDir);
-  let eng := zalloc(124 * 8);
+  let eng := zalloc(160 * 8);
   let s0 := st(eng, 0, ctx);
   let s1 := st(eng, 1, cfg);
   let s2 := st(eng, 2, store);
   let s3 := st(eng, 3, tek);
   let s14 := st(eng, 14, kvMax);
-  let s15 := st(eng, 15, 128);
+  let s15 := st(eng, 15, mb);
   let s80 := st(eng, 80, flags % 2);
   let s81 := st(eng, 81, (flags / 2) % 2);
   let s82 := st(eng, 82, zalloc(64));
   let s90 := st(eng, 90, zalloc(64));
   let s91 := st(eng, 91, (flags / 4) % 2);
   let s100 := st(eng, 100, zalloc(64));
+  let s120 := st(eng, 120, u64Min(ld(cfg, 19), 2));
 
   let sh := loadShadersAndPsos(eng, shadersDir);
   let tEmb := st(eng, 5, stReq(store, Store.lit("tok_embeddings.weight")));

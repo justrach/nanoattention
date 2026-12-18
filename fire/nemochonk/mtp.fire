@@ -68,7 +68,8 @@ partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 u
   let useMtp := ld(eng, 19);
   let T := u64Min(mb, chkSub(L, pos));
   let isLast := if chkAdd(pos, T) = L then 1 else 0;
-  let s := runTrunkStep(eng, promptH, chkMul(pos, 4), T, pos, 0, isLast);
+  let cLogits := if isLast != 0 then 2 else 0;
+  let s := runTrunkStep(eng, promptH, chkMul(pos, 4), T, pos, 0, cLogits);
   let mtpChunk := if useMtp != 0 then (
     let cpLast := if isLast != 0 then (
       let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
@@ -89,8 +90,7 @@ partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Con
   let pt := prefillTrunkChunks(eng, promptH, L, 0);
   let s17 := st(eng, 17, L);
   let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
-  let lastT := chkMod(chkSub(L, 1), ld(eng, 15));
-  sampleRow(eng, lastT)
+  sampleRow(eng, 0)
 
 partial def arDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64, dumpFile: u64, streamOut: bool) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   if genCnt >= maxTok then genCnt else
@@ -146,7 +146,7 @@ partial def mtpDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: 
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let dim := ld(cfg, 0);
-  let depth := ld(cfg, 19);
+  let depth := ld(eng, 120);
   let rem := chkSub(maxTok, genCnt);
   let lim := u64Min(255, if rem >= chkAdd(depth, 1) then depth else chkSub(rem, 1));
   let draftH := ld(eng, 90);
@@ -165,9 +165,9 @@ partial def mtpDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: 
     let dg := mtpDraftLoopGpu(eng, mp0, 0, depth);
     let tr := runTrunkStep(eng, 0, 0, Tver, p0, 1, 1);
     let sy := mSync(ctx);
-    let fd1 := st32(draftH, 1, Metal.readU32(ctx, ld(eng, 88), 4));
-    let fd2 := st32(draftH, 2, Metal.readU32(ctx, ld(eng, 88), 8));
-    let fd3 := st32(draftH, 3, Metal.readU32(ctx, ld(eng, 88), 12));
+    let fd1 := if depth >= 1 then st32(draftH, 1, Metal.readU32(ctx, ld(eng, 88), 4)) else 0;
+    let fd2 := if depth >= 2 then st32(draftH, 2, Metal.readU32(ctx, ld(eng, 88), 8)) else 0;
+    let fd3 := if depth >= 3 then st32(draftH, 3, Metal.readU32(ctx, ld(eng, 88), 12)) else 0;
     0
   ) else (
     let wd0 := st32(draftH, 0, curTok);
@@ -177,9 +177,9 @@ partial def mtpDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: 
   );
 
   let s0 := st32(verH, 0, sampleRow(eng, 0));
-  let s1 := st32(verH, 1, sampleRow(eng, 1));
-  let s2 := st32(verH, 2, sampleRow(eng, 2));
-  let s3 := st32(verH, 3, sampleRow(eng, 3));
+  let s1 := if depth >= 1 then st32(verH, 1, sampleRow(eng, 1)) else 0;
+  let s2 := if depth >= 2 then st32(verH, 2, sampleRow(eng, 2)) else 0;
+  let s3 := if depth >= 3 then st32(verH, 3, sampleRow(eng, 3)) else 0;
 
   let packed := ncMtpAcceptLoop(draftH, verH, eos, lim, 0, ld32(verH, 0) % 4294967296);
   let k := packed % 256;

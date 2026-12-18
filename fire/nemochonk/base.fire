@@ -259,10 +259,21 @@ partial def mGemm(eng: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64
   else if forceM3 = 0 && T >= 5 && N >= 32 then
     let tiles := chkMul(ceilDiv(T, 8), ceilDiv(N, 32));
     mDisp1(ctx, ld(eng, 35), tiles, 128)
-  else if N <= 1536 && K >= 1536 && K <= 3072 then
+  else if N >= 65536 then
+    mDisp2(ctx, ld(eng, 22), ceilDiv(N, 2), ceilDiv(T, 4), 64, 1)
+  else if K >= 1536 then
     mDisp2(ctx, ld(eng, 98), N, ceilDiv(T, 4), 128, 1)
   else
     mDisp2(ctx, ld(eng, 22), ceilDiv(N, 2), ceilDiv(T, 4), 64, 1)
+
+partial def mDispMulti3(eng: u64, T: u64, K: u64, n0: u64, n1: u64, n2: u64, f32Mask: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let totN := chkAdd(n0, chkAdd(n1, n2));
+  let ps := mSetP6(ctx, T, K, n0, n1, n2, f32Mask);
+  if K >= 1536 then
+    mDisp2(ctx, ld(eng, 126), totN, ceilDiv(T, 4), 128, 1)
+  else
+    mDisp2(ctx, ld(eng, 125), ceilDiv(totN, 2), ceilDiv(T, 4), 64, 1)
 
 partial def mZeroBuf(ctx: u64, bh: u64, off: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   if Metal.zero(ctx, bh, off, bytes) = 0 then dieMetal(Store.lit("zero")) else 0

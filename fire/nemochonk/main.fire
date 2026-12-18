@@ -34,7 +34,7 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
 --  0: modelDir, 1: prompt, 2: promptCsv, 3: maxTok(64), 4: maxCtx(4096), 5: reasoning("low"),
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
 --  11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
---  15: tokCheckText(0), 16: promptFile(0)
+--  15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -63,6 +63,12 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
     parseCliArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--no-mtp")) then
     let w := st(opts, 6, 0);
+    parseCliArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--mtp-depth")) && i1 < argc then
+    let w := st(opts, 17, parseU64Strict(Cli.argStore(i1)));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--warmup")) then
+    let w := st(opts, 18, 1);
     parseCliArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--raw")) then
     let w := st(opts, 7, 1);
@@ -97,6 +103,24 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
   else
     let a := errStr(Store.lit("unknown flag: "));
     die(arg)
+
+partial def fillWarmupIds(arr: u64, i: u64, n: u64) : u64 uses [Store] :=
+  if i >= n then 0 else
+  let w := st32(arr, i, chkAdd(100, chkMul(i, 7)));
+  fillWarmupIds(arr, chkAdd(i, 1), n)
+
+partial def runWarmupPass(eng: u64, nTok: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+  let warmN := u64Min(nTok, ld(eng, 15));
+  let warmH := zalloc(chkMul(warmN, 4));
+  let fi := fillWarmupIds(warmH, 0, warmN);
+  let t0 := prefillPrompt(eng, warmH, warmN);
+  let dummyOut := zalloc(32);
+  let g1 := arDecodeLoop(eng, t0, u64Max(), dummyOut, 0, 2, 0, false);
+  let fr0 := Store.free(dummyOut);
+  let fr1 := Store.free(warmH);
+  let sp := ld(eng, 81);
+  let zp := if sp != 0 then st(ld(eng, 82), 0, 0) else 0;
+  resetEngine(eng)
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
   if i >= n then 0 else
@@ -220,8 +244,12 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let needCtx := chkAdd(chkAdd(promptLen, maxTok), 16);
   if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
   let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
+  let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+  let mb := u64Max2(8, u64Min(promptLen, maxChunk));
   let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkMul(ld(opts, 12), 4)));
-  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags);
+  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb);
+  let cfgD := ld(ld(eng, 1), 19);
+  let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(cfgD, u64Max2(1, ld(opts, 17)))) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
 
   let eos := if ld(opts, 13) != 0 then u64Max() else 2;
@@ -231,17 +259,30 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let outArr := zalloc(chkMul(u64Max2(maxTok, 1), 4));
   let streamOut := needTek && ld(opts, 9) = 0;
 
+  let wm := if ld(opts, 18) != 0 then (
+    let rw := runWarmupPass(eng, u64Min(promptLen, 64));
+    let profArr := ld(eng, 82);
+    let zp0 := st(profArr, 0, 0);
+    let zp1 := st(profArr, 1, 0);
+    let zp2 := st(profArr, 2, 0);
+    let zp3 := st(profArr, 3, 0);
+    let zp4 := st(profArr, 4, 0);
+    let zp5 := st(profArr, 5, 0);
+    let zp6 := st(profArr, 6, 0);
+    let zp7 := st(profArr, 7, 0);
+    Metal.stat(ld(eng, 0), 3)
+  ) else 0;
+
   let tp0 := Clock.ns();
   let firstTok := prefillPrompt(eng, promptH, promptLen);
   let tPrefillNs := chkSub(Clock.ns(), tp0);
 
-  let lastChunkRow := chkMod(chkSub(promptLen, 1), ld(eng, 15));
   let genStart := if maxTok > 0 && firstTok != eos then (
-    let d0 := dumpOneLogitRow(eng, dumpFile, lastChunkRow);
+    let d0 := dumpOneLogitRow(eng, dumpFile, 0);
     let e0 := emitToken(eng, firstTok, outArr, 0, streamOut);
     1
   ) else (
-    let d0 := if maxTok > 0 then dumpOneLogitRow(eng, dumpFile, lastChunkRow) else 0;
+    let d0 := if maxTok > 0 then dumpOneLogitRow(eng, dumpFile, 0) else 0;
     0
   );
 
