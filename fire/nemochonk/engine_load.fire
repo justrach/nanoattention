@@ -226,6 +226,20 @@ partial def loadShadersBatch(ctx: u64, eng: u64, l3: u64) : u64 uses [Console.Wr
   let s169 := st(eng, 169, loadPso(ctx, l3, Store.lit("nc_gather_bf16_rows")));
   st(eng, 170, loadPso(ctx, l3, Store.lit("nc_store_tokens_from_argmax_strided")))
 
+partial def loadShadersBatchOpt(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s174 := st(eng, 174, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_t8")));
+  let s175 := st(eng, 175, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_r1_t8")));
+  let s176 := st(eng, 176, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_multi3_t8")));
+  let s177 := st(eng, 177, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_multi3_r1_t8")));
+  let s178 := st(eng, 178, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_16x32")));
+  let s179 := st(eng, 179, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_grouped_r4")));
+  let s180 := st(eng, 180, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_grouped_r2")));
+  let s181 := st(eng, 181, loadPso(ctx, l3, Store.lit("nc_gdp_conv1d_silu_norm_ragged")));
+  let s182 := st(eng, 182, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_ragged")));
+  let s188 := st(eng, 188, loadPso(ctx, l3, Store.lit("nc_moe_build_tile_recs")));
+  let s189 := st(eng, 189, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_2x16_flat")));
+  st(eng, 190, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_2x16_flat")))
+
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let p3 := joinPath(shadersDir, Store.lit("nc_kernels_m3.metal"));
@@ -236,7 +250,8 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let f1 := Store.free(p4);
   let c0 := loadShadersCore(ctx, eng, l3, l4);
   let c1 := loadShadersOpt(ctx, eng, l3, l4);
-  loadShadersBatch(ctx, eng, l3)
+  let c2 := loadShadersBatch(ctx, eng, l3);
+  loadShadersBatchOpt(ctx, eng, l3, l4)
 
 partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -344,6 +359,7 @@ partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :
   let b137 := st(eng, 137, mAlloc(ctx, chkMul(2048, chkMul(chkMul(nH, hDim), 4))));
   let b142 := st(eng, 142, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
   let b143 := st(eng, 143, mAlloc(ctx, chkMul(u64Max2(mb, 32), 256)));
+  let b191 := st(eng, 191, mAlloc(ctx, chkMul(chkAdd(chkAdd(u64Max2(moeE, 16), chkMul(mb, u64Max2(moeTopk, 1))), 16), 16)));
   st(eng, 88, mAlloc(ctx, mb4))
 
 partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -351,14 +367,17 @@ partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store]
   if maxB <= 1 then 0 else
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
+  let mb := ld(eng, 15);
+  let rowCap := u64Max2(mb, chkMul(maxB, 4));
   let dim := ld(cfg, 0);
   let hDim := ld(cfg, 2);
   let dsaDim := ld(cfg, 10);
-  let sliceBytes := chkMul(maxB, 16);
+  let sliceBytes := chkMul(rowCap, 4);
   let s173 := st(eng, 173, sliceBytes);
-  let s146 := st(eng, 146, mAlloc(ctx, chkMul(chkMul(maxB, 4), chkMul(hDim, 2))));
-  let s147 := st(eng, 147, mAlloc(ctx, chkMul(chkMul(maxB, 4), chkMul(hDim, 2))));
-  let s148 := st(eng, 148, mAlloc(ctx, chkMul(chkMul(maxB, 4), chkMul(dsaDim, 2))));
+  let s187 := st(eng, 187, rowCap);
+  let s146 := st(eng, 146, mAlloc(ctx, chkMul(rowCap, chkMul(hDim, 2))));
+  let s147 := st(eng, 147, mAlloc(ctx, chkMul(rowCap, chkMul(hDim, 2))));
+  let s148 := st(eng, 148, mAlloc(ctx, chkMul(rowCap, chkMul(dsaDim, 2))));
   let s149 := st(eng, 149, mAlloc(ctx, chkMul(6, sliceBytes)));
   let s150 := st(eng, 150, mAlloc(ctx, chkMul(6, sliceBytes)));
   let s151 := st(eng, 151, mAlloc(ctx, chkMul(maxB, 4)));
@@ -366,7 +385,10 @@ partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store]
   let s153 := st(eng, 153, mAlloc(ctx, chkMul(chkMul(maxB, 4), chkMul(dim, 2))));
   let s154 := st(eng, 154, mAlloc(ctx, sliceBytes));
   let s155 := st(eng, 155, mAlloc(ctx, chkMul(maxB, 4)));
-  st(eng, 156, mAlloc(ctx, sliceBytes))
+  let s156 := st(eng, 156, mAlloc(ctx, sliceBytes));
+  let s183 := st(eng, 183, mAlloc(ctx, chkMul(maxB, 8)));
+  let s184 := st(eng, 184, mAlloc(ctx, sliceBytes));
+  st(eng, 185, zalloc(chkMul(rowCap, 32)))
 
 partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let a := allocScratchMain(eng);
@@ -463,7 +485,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   if ctx = 0 then dieMetal(Store.lit("open")) else
   let cfg := loadConfig(modelDir);
   let store := openTensorStore(ctx, modelDir);
-  let eng := zalloc(192 * 8);
+  let eng := zalloc(208 * 8);
   let s0 := st(eng, 0, ctx);
   let s1 := st(eng, 1, cfg);
   let s2 := st(eng, 2, store);

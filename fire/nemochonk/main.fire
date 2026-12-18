@@ -316,30 +316,28 @@ partial def clearProfArr(eng: u64) : u64 uses [Store] :=
   let zp6 := st(profArr, 6, 0);
   st(profArr, 7, 0)
 
-partial def warmupPrefillBatchedSlots(eng: u64, bs: u64, warmH: u64, warmN: u64, b: u64, batchB: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def fillPtrsAndLensConst(ptrs: u64, lens: u64, warmH: u64, warmN: u64, b: u64, batchB: u64) : u64 uses [Store] :=
   if b >= batchB then 0 else
-  let tok0 := prefillPromptSlot(eng, b, warmH, warmN);
-  let w0 := st(ld(bs, 7), b, b);
-  let w1 := st(ld(bs, 8), b, warmN);
-  let w2 := st(ld(bs, 9), b, chkSub(warmN, 1));
-  let w3 := st(ld(bs, 10), b, 0);
-  let w4 := st(ld(bs, 11), b, tok0);
-  let w5 := st(ld(bs, 12), b, 1);
-  let w6 := st(ld(bs, 13), b, zalloc(32));
-  warmupPrefillBatchedSlots(eng, bs, warmH, warmN, chkAdd(b, 1), batchB)
+  let w0 := st(ptrs, b, warmH);
+  let w1 := st(lens, b, warmN);
+  fillPtrsAndLensConst(ptrs, lens, warmH, warmN, chkAdd(b, 1), batchB)
 
 partial def runWarmupBatched(eng: u64, batchB: u64, nTok: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let warmN := u64Max2(2, u64Min(nTok, 16));
   let warmH := zalloc(chkMul(warmN, 4));
   let fi := fillWarmupIds(warmH, 0, warmN);
+  let ptrs := zalloc(u64Max2(8, chkMul(batchB, 8)));
+  let lens := zalloc(u64Max2(8, chkMul(batchB, 8)));
+  let fl := fillPtrsAndLensConst(ptrs, lens, warmH, warmN, 0, batchB);
   let stTmp := zalloc(24);
   let bs := createBatchState(batchB, 4, u64Max(), stTmp);
-  let wp := warmupPrefillBatchedSlots(eng, bs, warmH, warmN, 0, batchB);
-  let sa := st(bs, 1, batchB);
+  let wp := prefillBatchRagged(eng, bs, ptrs, lens, u64Max(), 4, batchB);
   let dec := if ld(eng, 19) != 0 then mtpDecodeLoopBatched(eng, bs) else arDecodeLoopBatched(eng, bs);
   let sy := mSync(ld(eng, 0));
   let fr0 := Store.free(warmH);
   let fr1 := Store.free(stTmp);
+  let fr2 := Store.free(ptrs);
+  let fr3 := Store.free(lens);
   let zp := clearProfArr(eng);
   let mc := Metal.stat(ld(eng, 0), 3);
   resetEngine(eng)
@@ -449,7 +447,7 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
   let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
   let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
-  let mb := u64Max2(u64Max2(8, chkMul(batchB, 4)), u64Min(maxPLen, maxChunk));
+  let mb := u64Max2(u64Max2(8, chkMul(batchB, 4)), u64Min(sumPLen, maxChunk));
   let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, batchB);
   let cfgD := ld(ld(eng, 1), 19);
   let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
@@ -461,7 +459,7 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   let mtpStats := zalloc(24);
   let bs := createBatchState(batchB, maxTok, eos, mtpStats);
   let tp0 := Clock.ns();
-  let pf := prefillAllBatchSlots(eng, bs, ptrs, lens, eos, maxTok, 0, batchB);
+  let pf := prefillBatchRagged(eng, bs, ptrs, lens, eos, maxTok, batchB);
   let tPrefillNs := chkSub(Clock.ns(), tp0);
 
   let activeB := ld(bs, 1);
