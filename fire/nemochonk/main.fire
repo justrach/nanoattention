@@ -34,7 +34,7 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
 --  0: modelDir, 1: prompt, 2: promptCsv, 3: maxTok(64), 4: maxCtx(4096), 5: reasoning("low"),
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
 --  11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
---  15: tokCheckText(0)
+--  15: tokCheckText(0), 16: promptFile(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -90,6 +90,9 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
     parseCliArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--tokenize")) && i1 < argc then
     let w := st(opts, 15, Cli.argStore(i1));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompt-file")) && i1 < argc then
+    let w := st(opts, 16, Cli.argStore(i1));
     parseCliArgs(argc, i2, opts)
   else
     let a := errStr(Store.lit("unknown flag: "));
@@ -169,7 +172,8 @@ partial def printProfile(eng: u64) : u64 uses [Console.Write, Store] :=
 
 partial def runTokenizeOnly(modelDir: u64, text: u64, rawMode: u64, reasoning: u64) : u64 uses [Console.Write, Files.Read, Store] :=
   let tek := loadTekken(modelDir);
-  let ids := zalloc(16392 * 4);
+  let cap := chkAdd(Store.len(text), 64);
+  let ids := zalloc(chkMul(cap, 4));
   let n := if rawMode != 0 then tekkenEncodeRaw(tek, text, 0, Store.len(text), ids, 0)
            else tekkenEncodeChat(tek, text, reasoning, ids);
   let sb := sbNew(512);
@@ -194,15 +198,15 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
 
   if ld(opts, 15) != 0 then (let tokOnly := runTokenizeOnly(modelDir, ld(opts, 15), ld(opts, 7), ld(opts, 5)); Console.exit(0)) else
 
-  let needTek := ld(opts, 2) = 0;
   let t0 := Clock.ns();
-  let eng := createEngine(modelDir, ld(opts, 14), ld(opts, 4), ld(opts, 6) != 0, needTek, ld(opts, 11), ld(opts, 10), ld(opts, 12));
-  let tLoadNs := chkSub(Clock.ns(), t0);
-
+  let needTek := ld(opts, 2) = 0;
+  let tek := if needTek then loadTekken(modelDir) else 0;
+  let filePrompt := if ld(opts, 16) != 0 then Files.readStore(ld(opts, 16), 0, Store.len(ld(opts, 16))) else 0;
+  let chkFile := if ld(opts, 16) != 0 && filePrompt = 0 then die(Store.lit("failed to read --prompt-file")) else 0;
   let promptPair := if ld(opts, 2) != 0 then parsePromptCsv(ld(opts, 2)) else (
-    let tek := ld(eng, 3);
-    let ids := zalloc(16392 * 4);
-    let prompt := if ld(opts, 1) != 0 then ld(opts, 1) else Store.lit("Write a fast quicksort function in Python.");
+    let prompt := if filePrompt != 0 then filePrompt else if ld(opts, 1) != 0 then ld(opts, 1) else Store.lit("Write a fast quicksort function in Python.");
+    let maxIds := u64Min(1048576, chkAdd(Store.len(prompt), 128));
+    let ids := zalloc(chkMul(maxIds, 4));
     let n := if ld(opts, 7) != 0 then tekkenEncodeRaw(tek, prompt, 0, Store.len(prompt), ids, 0)
              else tekkenEncodeChat(tek, prompt, ld(opts, 5), ids);
     let pair := zalloc(16);
@@ -213,6 +217,13 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let promptH := ld(promptPair, 0);
   let promptLen := ld(promptPair, 1);
   let maxTok := ld(opts, 3);
+  let needCtx := chkAdd(chkAdd(promptLen, maxTok), 16);
+  if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
+  let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
+  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkMul(ld(opts, 12), 4)));
+  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags);
+  let tLoadNs := chkSub(Clock.ns(), t0);
+
   let eos := if ld(opts, 13) != 0 then u64Max() else 2;
   let dumpPath := ld(opts, 8);
   let dumpFile := if dumpPath != 0 then Disk.openWrite(dumpPath, 0, Store.len(dumpPath)) else 0;

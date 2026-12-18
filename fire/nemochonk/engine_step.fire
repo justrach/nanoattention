@@ -209,10 +209,37 @@ partial def runDsaBlock(eng: u64, lay: u64, T: u64, startPos: u64) : u64 uses [C
       mDisp2(ctx, ld(eng, 32), ceilDiv(kvEnd, 8), T, 256, 1)
     );
     let bar2 := mBarrier(ctx);
-    let t0k := mSetBuf(ctx, 0, ld(eng, 67), 0);
-    let t1k := mSetBuf(ctx, 1, ld(eng, 68), 0);
-    let tp := mSetP6(ctx, T, startPos, topk, kvMax, 0, 0);
-    mDisp1(ctx, ld(eng, 33), T, 256)
+    if kvEnd <= 16384 then (
+      let t0k := mSetBuf(ctx, 0, ld(eng, 67), 0);
+      let t1k := mSetBuf(ctx, 1, ld(eng, 68), 0);
+      let tp := mSetP6(ctx, T, startPos, topk, kvMax, 0, 0);
+      mDisp1(ctx, ld(eng, 33), T, 256)
+    ) else (
+      let ti0 := mSetBuf(ctx, 0, ld(eng, 110), 0);
+      let ti1 := mSetBuf(ctx, 1, ld(eng, 111), 0);
+      let tip := mSetP3(ctx, T, 0, 0);
+      let tid := mDisp1(ctx, ld(eng, 101), ceilDiv(chkMul(T, 4096), 256), 256);
+      let b0 := mBarrier(ctx);
+      let th0 := mSetBuf(ctx, 0, ld(eng, 67), 0);
+      let th1 := mSetBuf(ctx, 1, ld(eng, 110), 0);
+      let thp := mSetP3(ctx, T, startPos, kvMax);
+      let thd := mDisp2(ctx, ld(eng, 102), 64, T, 256, 1);
+      let b1 := mBarrier(ctx);
+      let tp0 := mSetBuf(ctx, 0, ld(eng, 110), 0);
+      let tp1 := mSetBuf(ctx, 1, ld(eng, 111), 0);
+      let tpp := mSetP3(ctx, T, topk, 0);
+      let tpd := mDisp1(ctx, ld(eng, 103), T, 256);
+      let b2 := mBarrier(ctx);
+      let ts0 := mSetBuf(ctx, 0, ld(eng, 67), 0);
+      let ts1 := mSetBuf(ctx, 1, ld(eng, 111), 0);
+      let ts2 := mSetBuf(ctx, 2, ld(eng, 68), 0);
+      let ts3 := mSetBuf(ctx, 3, ld(eng, 112), 0);
+      let ts4 := mSetBuf(ctx, 4, ld(eng, 113), 0);
+      let tsp := mSetP6(ctx, T, startPos, topk, kvMax, 65536, 0);
+      let tsd := mDisp2(ctx, ld(eng, 104), 64, T, 256, 1);
+      let b3 := mBarrier(ctx);
+      mDisp1(ctx, ld(eng, 105), T, 256)
+    )
   ) else 0;
   let bar3 := mBarrier(ctx);
 
@@ -307,37 +334,69 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
   let sh1 := if cnt > 1 then ld(store, 7) else sh0;
   let sh2 := if cnt > 2 then ld(store, 8) else sh0;
   let sh3 := if cnt > 3 then ld(store, 9) else sh0;
-  let e1 := (
-    let x0 := mSetBuf(ctx, 0, sh0, 0);
-    let x1 := mSetBuf(ctx, 1, sh1, 0);
-    let x2 := mSetBuf(ctx, 2, sh2, 0);
-    let x3 := mSetBuf(ctx, 3, sh3, 0);
-    let x4 := mSetBuf(ctx, 4, ld(eng, 70), 0);
-    let x5 := mSetBuf(ctx, 5, ld(eng, 72), 0);
-    let x6 := mSetBuf(ctx, 6, ld(lay, 37), 0);
-    let x7 := mSetBuf(ctx, 7, ld(eng, 74), 0);
-    let p := mSetP6(ctx, T, moeK, inter, lat, clamp, 0);
-    mDisp(ctx, ld(eng, 41), ceilDiv(inter, 32), moeK, T, 256, 1, 1)
-  );
-  let bar2 := mBarrier(ctx);
-
-  let e2 := (
+  let moeDone := if T <= 8 then (
+    let e1 := (
+      let x0 := mSetBuf(ctx, 0, sh0, 0);
+      let x1 := mSetBuf(ctx, 1, sh1, 0);
+      let x2 := mSetBuf(ctx, 2, sh2, 0);
+      let x3 := mSetBuf(ctx, 3, sh3, 0);
+      let x4 := mSetBuf(ctx, 4, ld(eng, 70), 0);
+      let x5 := mSetBuf(ctx, 5, ld(eng, 72), 0);
+      let x6 := mSetBuf(ctx, 6, ld(lay, 37), 0);
+      let x7 := mSetBuf(ctx, 7, ld(eng, 74), 0);
+      let p := mSetP6(ctx, T, moeK, inter, lat, clamp, 0);
+      mDisp(ctx, ld(eng, 41), ceilDiv(inter, 8), moeK, T, 128, 1, 1)
+    );
+    let bar2 := mBarrier(ctx);
     let x4 := mSetBuf(ctx, 4, ld(eng, 74), 0);
     let x5 := mSetBuf(ctx, 5, ld(eng, 72), 0);
-    let x6 := mSetBuf(ctx, 6, ld(eng, 73), 0);
-    let x7 := mSetBuf(ctx, 7, ld(lay, 37), 0);
-    let x8 := mSetBuf(ctx, 8, ld(eng, 75), 0);
+    let x6 := mSetBuf(ctx, 6, ld(lay, 37), 0);
+    let x7 := mSetBuf(ctx, 7, ld(eng, 119), 0);
     let p := mSetP6(ctx, T, moeK, lat, inter, 0, 0);
-    mDisp2(ctx, ld(eng, 42), ceilDiv(lat, 4), T, 128, 1)
+    mDisp(ctx, ld(eng, 42), ceilDiv(lat, 4), moeK, T, 128, 1, 1)
+  ) else (
+    let gy := u64Min(moeE, chkMul(T, moeK));
+    let gp := (
+      let g0 := mSetBuf(ctx, 0, ld(eng, 72), 0);
+      let g1 := mSetBuf(ctx, 1, ld(eng, 114), 0);
+      let g2 := mSetBuf(ctx, 2, ld(eng, 115), 0);
+      let g3 := mSetBuf(ctx, 3, ld(eng, 116), 0);
+      let g4 := mSetBuf(ctx, 4, ld(eng, 117), 0);
+      let g5 := mSetBuf(ctx, 5, ld(eng, 118), 0);
+      let p := mSetP3(ctx, T, moeK, moeE);
+      mDisp1(ctx, ld(eng, 106), 1, 256)
+    );
+    let barG := mBarrier(ctx);
+    let ew1 := (
+      let x0 := mSetBuf(ctx, 0, sh0, 0);
+      let x1 := mSetBuf(ctx, 1, sh1, 0);
+      let x2 := mSetBuf(ctx, 2, sh2, 0);
+      let x3 := mSetBuf(ctx, 3, sh3, 0);
+      let x4 := mSetBuf(ctx, 4, ld(eng, 70), 0);
+      let x5 := mSetBuf(ctx, 5, ld(eng, 115), 0);
+      let x6 := mSetBuf(ctx, 6, ld(eng, 116), 0);
+      let x7 := mSetBuf(ctx, 7, ld(eng, 117), 0);
+      let x8 := mSetBuf(ctx, 8, ld(eng, 118), 0);
+      let x9 := mSetBuf(ctx, 9, ld(lay, 37), 0);
+      let x10 := mSetBuf(ctx, 10, ld(eng, 74), 0);
+      let p := mSetP6(ctx, T, moeK, inter, lat, clamp, moeE);
+      mDisp2(ctx, ld(eng, 107), ceilDiv(inter, 8), gy, 128, 1)
+    );
+    let barW1 := mBarrier(ctx);
+    let x4 := mSetBuf(ctx, 4, ld(eng, 74), 0);
+    let x10 := mSetBuf(ctx, 10, ld(eng, 119), 0);
+    let p := mSetP6(ctx, T, moeK, lat, inter, moeE, 0);
+    mDisp2(ctx, ld(eng, 108), ceilDiv(lat, 4), gy, 128, 1)
   );
   let bar3 := mBarrier(ctx);
 
   let en := (
-    let a := mSetBuf(ctx, 0, ld(eng, 75), 0);
-    let b := mSetTR(ctx, 1, ld(lay, 33));
-    let c := mSetBuf(ctx, 2, ld(eng, 75), 0);
-    let p := mSetP3(ctx, T, lat, ld(cfg, 6));
-    mDisp1(ctx, ld(eng, 24), T, 256)
+    let r0 := mSetBuf(ctx, 0, ld(eng, 119), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 73), 0);
+    let r2 := mSetTR(ctx, 2, ld(lay, 33));
+    let r3 := mSetBuf(ctx, 3, ld(eng, 75), 0);
+    let rp := mSetP6(ctx, T, moeK, lat, ld(cfg, 6), 0, 0);
+    mDisp1(ctx, ld(eng, 109), T, 256)
   );
   let bar4 := mBarrier(ctx);
 

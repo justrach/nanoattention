@@ -214,7 +214,8 @@ partial def bpeMergeLoop(ht: u64, strH: u64, starts: u64, ends: u64, n: u64) : u
   bpeMergeLoop(ht, strH, starts, ends, chkSub(n, 1))
 
 partial def bpeEmitLoop(tek: u64, strH: u64, starts: u64, ends: u64, n: u64, i: u64, outIds: u64, outPos: u64) : u64 uses [Store] :=
-  if i >= n || outPos >= 16384 then outPos else
+  let maxOut := chkSub(Store.len(outIds) / 4, 2);
+  if i >= n || outPos >= maxOut then outPos else
   let off := ld(starts, i);
   let span := chkSub(ld(ends, i), off);
   let rPlus1 := htGet(ld(tek, 5), strH, off, span);
@@ -223,7 +224,8 @@ partial def bpeEmitLoop(tek: u64, strH: u64, starts: u64, ends: u64, n: u64, i: 
   bpeEmitLoop(tek, strH, starts, ends, n, chkAdd(i, 1), outIds, chkAdd(outPos, 1))
 
 partial def tekkenEncLoop(tek: u64, sH: u64, p: u64, end: u64, starts: u64, ends: u64, outIds: u64, outPos: u64) : u64 uses [Store] :=
-  if p >= end || outPos >= 16384 then outPos else
+  let maxOut := chkSub(Store.len(outIds) / 4, 2);
+  if p >= end || outPos >= maxOut then outPos else
   let rawQ := tekkenNextChunkEnd(sH, p, end);
   let q := if rawQ <= p then chkAdd(p, 1) else u64Min(rawQ, chkAdd(p, 512));
   let np := bpeInitPieces(starts, ends, p, q, 0);

@@ -180,10 +180,19 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let s39 := st(eng, 39, loadPso(ctx, l4, Store.lit("nc_m4_dsa_scores_16x64")));
   let s40 := st(eng, 40, loadPso(ctx, l3, Store.lit("nc_moe_router_topk")));
   let s41 := st(eng, 41, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_relu2")));
-  let s42 := st(eng, 42, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_accum")));
+  let s42 := st(eng, 42, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_split")));
   let s96 := st(eng, 96, loadPso(ctx, l3, Store.lit("nc_copy_bf16_row")));
   let s97 := st(eng, 97, loadPso(ctx, l3, Store.lit("nc_store_token_from_argmax")));
   let s98 := st(eng, 98, loadPso(ctx, l3, Store.lit("nc_gemv_bf16_r1")));
+  let s101 := st(eng, 101, loadPso(ctx, l3, Store.lit("nc_dsa_topk_init")));
+  let s102 := st(eng, 102, loadPso(ctx, l3, Store.lit("nc_dsa_topk_hist12")));
+  let s103 := st(eng, 103, loadPso(ctx, l3, Store.lit("nc_dsa_topk_pivot12")));
+  let s104 := st(eng, 104, loadPso(ctx, l3, Store.lit("nc_dsa_topk_scatter12")));
+  let s105 := st(eng, 105, loadPso(ctx, l3, Store.lit("nc_dsa_topk_finish12")));
+  let s106 := st(eng, 106, loadPso(ctx, l3, Store.lit("nc_moe_group_tokens")));
+  let s107 := st(eng, 107, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_grouped")));
+  let s108 := st(eng, 108, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w2_grouped")));
+  let s109 := st(eng, 109, loadPso(ctx, l3, Store.lit("nc_moe_w2_reduce_rmsnorm")));
   st(eng, 43, loadPso(ctx, l3, Store.lit("nc_argmax_f32")))
 
 partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -260,26 +269,35 @@ partial def allocScratch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let b86 := st(eng, 86, mAlloc(ctx, chkMul(dim, 2)));
   let b87 := st(eng, 87, mAlloc(ctx, mbDim2));
   let b95 := st(eng, 95, mAlloc(ctx, mbDim2));
+  let b110 := st(eng, 110, mAlloc(ctx, chkMul(mb, 4096 * 4)));
+  let b111 := st(eng, 111, mAlloc(ctx, chkMul(mb, 16)));
+  let b112 := st(eng, 112, mAlloc(ctx, chkMul(mb, 65536 * 4)));
+  let b113 := st(eng, 113, mAlloc(ctx, chkMul(mb, 65536 * 4)));
+  let b114 := st(eng, 114, mAlloc(ctx, chkMul(u64Max2(moeE, 16), 4)));
+  let b115 := st(eng, 115, mAlloc(ctx, chkMul(chkAdd(u64Max2(moeE, 16), 4), 4)));
+  let b116 := st(eng, 116, mAlloc(ctx, chkMul(chkAdd(u64Max2(moeE, 16), 4), 4)));
+  let b117 := st(eng, 117, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
+  let b118 := st(eng, 118, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
+  let b119 := st(eng, 119, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), chkMul(u64Max2(moeLat, 64), 4)))));
   st(eng, 88, mAlloc(ctx, mb4))
 
-partial def createEngine(modelDir: u64, shadersDir: u64, kvMax: u64, wantMtp: bool, needTekken: bool, forceM3: u64, profile: u64, cpuGreedy: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, wantMtp: bool, flags: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("open")) else
   let cfg := loadConfig(modelDir);
   let store := openTensorStore(ctx, modelDir);
-  let tek := if needTekken then loadTekken(modelDir) else 0;
-  let eng := zalloc(104 * 8);
+  let eng := zalloc(124 * 8);
   let s0 := st(eng, 0, ctx);
   let s1 := st(eng, 1, cfg);
   let s2 := st(eng, 2, store);
   let s3 := st(eng, 3, tek);
   let s14 := st(eng, 14, kvMax);
-  let s15 := st(eng, 15, 64);
-  let s80 := st(eng, 80, forceM3);
-  let s81 := st(eng, 81, profile);
+  let s15 := st(eng, 15, 128);
+  let s80 := st(eng, 80, flags % 2);
+  let s81 := st(eng, 81, (flags / 2) % 2);
   let s82 := st(eng, 82, zalloc(64));
   let s90 := st(eng, 90, zalloc(64));
-  let s91 := st(eng, 91, cpuGreedy);
+  let s91 := st(eng, 91, (flags / 4) % 2);
   let s100 := st(eng, 100, zalloc(64));
 
   let sh := loadShadersAndPsos(eng, shadersDir);

@@ -60,45 +60,35 @@ partial def emitToken(eng: u64, tokId: u64, outArr: u64, genCnt: u64, streamOut:
     sbFree(sb)
   else 0
 
-partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64, hHistH: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if pos >= L then 0 else
+  let ctx := ld(eng, 0);
   let mb := ld(eng, 15);
   let dim := ld(ld(eng, 1), 0);
+  let useMtp := ld(eng, 19);
   let T := u64Min(mb, chkSub(L, pos));
   let isLast := if chkAdd(pos, T) = L then 1 else 0;
   let s := runTrunkStep(eng, promptH, chkMul(pos, 4), T, pos, 0, isLast);
-  let syn := mSync(ld(eng, 0));
-  let sv := if hHistH != 0 then mDownload(ld(eng, 0), hHistH, chkMul(pos, chkMul(dim, 2)), ld(eng, 87), 0, chkMul(T, chkMul(dim, 2))) else 0;
-  prefillTrunkChunks(eng, promptH, L, chkAdd(pos, T), hHistH)
-
-partial def prefillMtpChunks(eng: u64, promptH: u64, hHistH: u64, nMtp: u64, pos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if pos >= nMtp then 0 else
-  let mb := ld(eng, 15);
-  let dim := ld(ld(eng, 1), 0);
-  let T := u64Min(mb, chkSub(nMtp, pos));
-  let ctx := ld(eng, 0);
-  let dim2 := chkMul(dim, 2);
-  let upH := mUpload(ctx, ld(eng, 87), 0, hHistH, chkMul(pos, dim2), chkMul(T, dim2));
-  let m := runMtpStep(eng, promptH, chkMul(chkAdd(pos, 1), 4), ld(eng, 87), T, pos, 0);
+  let mtpChunk := if useMtp != 0 then (
+    let cpLast := if isLast != 0 then (
+      let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
+      let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
+      let cp := mSetP3(ctx, chkSub(T, 1), 0, dim);
+      let d0 := mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256);
+      mBarrier(ctx)
+    ) else mBarrier(ctx);
+    let nMtpChunk := if isLast != 0 then chkSub(T, 1) else T;
+    if nMtpChunk > 0 then runMtpStep(eng, promptH, chkMul(chkAdd(pos, 1), 4), ld(eng, 87), nMtpChunk, pos, 0) else 0
+  ) else 0;
   let syn := mSync(ctx);
-  prefillMtpChunks(eng, promptH, hHistH, nMtp, chkAdd(pos, T))
+  prefillTrunkChunks(eng, promptH, L, chkAdd(pos, T))
 
 partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if L = 0 then die(Store.lit("prompt length must be >= 1")) else
   let r := resetEngine(eng);
-  let useMtp := ld(eng, 19);
-  let dim := ld(ld(eng, 1), 0);
-  let hHistH := if useMtp != 0 then zalloc(chkMul(L, chkMul(dim, 2))) else 0;
-  let pt := prefillTrunkChunks(eng, promptH, L, 0, hHistH);
-  let ctx := ld(eng, 0);
+  let pt := prefillTrunkChunks(eng, promptH, L, 0);
   let s17 := st(eng, 17, L);
-  let cpH := if useMtp != 0 then (
-    let dim2 := chkMul(dim, 2);
-    let up := mUpload(ctx, ld(eng, 86), 0, hHistH, chkMul(chkSub(L, 1), dim2), dim2);
-    let pm := if L > 1 then prefillMtpChunks(eng, promptH, hHistH, chkSub(L, 1), 0) else 0;
-    let s18 := st(eng, 18, chkSub(L, 1));
-    Store.free(hHistH)
-  ) else 0;
+  let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
   let lastT := chkMod(chkSub(L, 1), ld(eng, 15));
   sampleRow(eng, lastT)
 
