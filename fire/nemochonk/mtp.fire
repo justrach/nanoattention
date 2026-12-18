@@ -74,7 +74,7 @@ partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 u
     let cpLast := if isLast != 0 then (
       let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
       let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
-      let cp := mSetP3(ctx, chkSub(T, 1), 0, dim);
+      let cp := mSetP3(ctx, chkSub(T, 1), ld(eng, 144), dim);
       let d0 := mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256);
       mBarrier(ctx)
     ) else mBarrier(ctx);
@@ -86,10 +86,19 @@ partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 u
 
 partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if L = 0 then die(Store.lit("prompt length must be >= 1")) else
+  let s144 := st(eng, 144, 0);
   let r := resetEngine(eng);
   let pt := prefillTrunkChunks(eng, promptH, L, 0);
   let s17 := st(eng, 17, L);
   let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
+  sampleRow(eng, 0)
+
+partial def prefillPromptSlot(eng: u64, slot: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if L = 0 then die(Store.lit("prompt length must be >= 1")) else
+  let s144 := st(eng, 144, slot);
+  let r := resetEngineSlot(eng, slot);
+  let pt := prefillTrunkChunks(eng, promptH, L, 0);
+  let rs144 := st(eng, 144, 0);
   sampleRow(eng, 0)
 
 partial def arDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64, dumpFile: u64, streamOut: bool) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=

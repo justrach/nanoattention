@@ -253,15 +253,18 @@ partial def mGemm(eng: u64, T: u64, N: u64, K: u64, actMode: u64, clampBits: u64
   if forceM3 = 0 && T >= 24 && N >= 32 then
     let tiles := chkMul(ceilDiv(T, 32), ceilDiv(N, 64));
     mDisp1(ctx, ld(eng, 37), tiles, 128)
-  else if forceM3 = 0 && T >= 12 && N >= 32 then
+  else if forceM3 = 0 && T >= 9 && N >= 8192 then
     let tiles := chkMul(ceilDiv(T, 16), ceilDiv(N, 64));
     mDisp1(ctx, ld(eng, 36), tiles, 128)
-  else if forceM3 = 0 && T >= 5 && N >= 32 then
+  else if forceM3 = 0 && T >= 5 && N >= 8192 then
     let tiles := chkMul(ceilDiv(T, 8), ceilDiv(N, 32));
     mDisp1(ctx, ld(eng, 35), tiles, 128)
+  else if forceM3 = 0 && T >= 16 && N >= 32 then
+    let tiles := chkMul(ceilDiv(T, 16), ceilDiv(N, 64));
+    mDisp1(ctx, ld(eng, 36), tiles, 128)
   else if N >= 65536 then
     mDisp2(ctx, ld(eng, 22), ceilDiv(N, 2), ceilDiv(T, 4), 64, 1)
-  else if K >= 1536 then
+  else if K >= 1536 && (T <= 8 || N < 2048 || K > 3072) then
     mDisp2(ctx, ld(eng, 98), N, ceilDiv(T, 4), 128, 1)
   else
     mDisp2(ctx, ld(eng, 22), ceilDiv(N, 2), ceilDiv(T, 4), 64, 1)

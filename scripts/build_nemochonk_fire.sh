@@ -25,6 +25,7 @@ LC_ALL=C sed '/^[[:blank:]]*--/d' \
     "$ROOT/fire/nemochonk/engine_load.fire" \
     "$ROOT/fire/nemochonk/engine_step.fire" \
     "$ROOT/fire/nemochonk/mtp.fire" \
+    "$ROOT/fire/nemochonk/batch.fire" \
     "$ROOT/fire/nemochonk/main.fire" > "$OUT_DIR/nemochonk_runtime.fire"
 
 SRC_BYTES=$(wc -c < "$OUT_DIR/nemochonk_runtime.fire" | tr -d '[:space:]')

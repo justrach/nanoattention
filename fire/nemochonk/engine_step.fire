@@ -1,6 +1,6 @@
 -- Trunk and MTP forward pass using hybrid Metal 3 (T<=4, GDP, sparse topk, MXFP4) and Metal 4 (MPP GEMM & DSA scores).
 
-partial def resetEngineStatesLoop(eng: u64, ai: u64, nAct: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def resetEngineSlotLoop(eng: u64, slot: u64, ai: u64, nAct: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ai >= nAct then 0 else
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -12,16 +12,26 @@ partial def resetEngineStatesLoop(eng: u64, ai: u64, nAct: u64) : u64 uses [Cons
     let dv := ld(cfg, 24);
     let hh := ld(cfg, 25);
     let C := chkAdd(chkMul(H, dk), chkAdd(chkMul(chkMul(H, hh), dk), chkMul(chkMul(H, hh), dv)));
-    let z0 := mZeroBuf(ctx, ld(lay, 24), 0, chkMul(chkMul(20, H), chkMul(dv, dk)));
-    mZeroBuf(ctx, ld(lay, 25), 0, chkMul(30, C))
+    let sBytes := chkMul(chkMul(20, H), chkMul(dv, dk));
+    let cBytes := chkMul(30, C);
+    let z0 := mZeroBuf(ctx, ld(lay, 24), chkMul(slot, sBytes), sBytes);
+    mZeroBuf(ctx, ld(lay, 25), chkMul(slot, cBytes), cBytes)
   else 0;
-  resetEngineStatesLoop(eng, chkAdd(ai, 1), nAct)
+  resetEngineSlotLoop(eng, slot, chkAdd(ai, 1), nAct)
 
-partial def resetEngine(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def resetEngineSlot(eng: u64, slot: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s16 := st(eng, 16, 0);
   let s17 := st(eng, 17, 0);
   let s18 := st(eng, 18, 0);
-  resetEngineStatesLoop(eng, 0, ld(ld(eng, 1), 29))
+  resetEngineSlotLoop(eng, slot, 0, ld(ld(eng, 1), 29))
+
+partial def resetEngineSlotsRec(eng: u64, slot: u64, maxB: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if slot >= maxB then 0 else
+  let r := resetEngineSlot(eng, slot);
+  resetEngineSlotsRec(eng, chkAdd(slot, 1), maxB)
+
+partial def resetEngine(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  resetEngineSlotsRec(eng, 0, ld(eng, 145))
 
 partial def runWideReadNorm(eng: u64, T: u64, trRead: u64, trNorm: u64, outBuf: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -191,13 +201,17 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   let kD := chkMul(chkMul(H, hh), dk);
   let vD := chkMul(chkMul(H, hh), dv);
   let readSlot := ld(eng, 16);
+  let phys := ld(eng, 144);
+  let gC := chkAdd(qD, chkAdd(kD, vD));
+  let csOff := chkMul(phys, chkMul(30, gC));
+  let stOff := chkMul(phys, chkMul(chkMul(20, H), chkMul(dv, dk)));
   let c0 := mSetTR(ctx, 0, ld(lay, 18));
   let c1 := mSetTR(ctx, 1, ld(lay, 19));
   let c2 := mSetTR(ctx, 2, ld(lay, 20));
   let c3 := mSetBuf(ctx, 3, ld(eng, 52), 0);
   let c4 := mSetBuf(ctx, 4, ld(eng, 53), 0);
   let c5 := mSetBuf(ctx, 5, ld(eng, 54), 0);
-  let c6 := mSetBuf(ctx, 6, ld(lay, 25), 0);
+  let c6 := mSetBuf(ctx, 6, ld(lay, 25), csOff);
   let c7 := mSetBuf(ctx, 7, ld(eng, 58), 0);
   let conv := if dk <= 128 then (
     let cp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
@@ -216,7 +230,7 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
   let r3 := mSetTR(ctx, 3, ld(lay, 21));
   let r4 := mSetTR(ctx, 4, ld(lay, 22));
-  let r5 := mSetBuf(ctx, 5, ld(lay, 24), 0);
+  let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
   let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
   let rec := if dk <= 128 then (
     let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
@@ -331,6 +345,16 @@ partial def runDsaTopkLarge(eng: u64, T: u64, startPos: u64, topk: u64, kvMax: u
   let b3 := mBarrier(ctx);
   mDisp1(ctx, ld(eng, 105), T, 256)
 
+partial def dsaKvSlotOff(eng: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let phys := ld(eng, 144);
+  if phys = 0 then 0 else chkMul(phys, chkMul(chkMul(ld(eng, 14), ld(cfg, 5)), chkMul(ld(cfg, 2), 2)))
+
+partial def dsaIkSlotOff(eng: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let phys := ld(eng, 144);
+  if phys = 0 then 0 else chkMul(phys, chkMul(ld(eng, 14), chkMul(ld(cfg, 10), 2)))
+
 partial def runDsaIndexerTopk(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -339,6 +363,7 @@ partial def runDsaIndexerTopk(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: 
   let dsaH := ld(cfg, 9);
   let dsaDim := ld(cfg, 10);
   let kvMax := ld(eng, 14);
+  let ikSlotOff := dsaIkSlotOff(eng);
   if kvEnd <= topk then 0 else
   let qi := (
     let a := mSetBuf(ctx, 0, ld(eng, 63), 0);
@@ -356,7 +381,7 @@ partial def runDsaIndexerTopk(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: 
     let bq := mBarrier(ctx);
     let m0 := mSetBuf(ctx, 0, ld(eng, 65), 0);
     let m1 := mSetBuf(ctx, 1, ld(eng, 66), 0);
-    let m2 := mSetBuf(ctx, 2, ld(lay, 24), 0);
+    let m2 := mSetBuf(ctx, 2, ld(lay, 24), ikSlotOff);
     let m3 := mSetBuf(ctx, 3, ld(eng, 67), 0);
     let mp := mSetP6(ctx, T, kvEnd, dsaH, dsaDim, kvMax, wScale);
     let m6 := mSetP(ctx, 6, startPos);
@@ -367,7 +392,7 @@ partial def runDsaIndexerTopk(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: 
   ) else (
     let m0 := mSetBuf(ctx, 0, ld(eng, 64), 0);
     let m1 := mSetBuf(ctx, 1, ld(eng, 66), 0);
-    let m2 := mSetBuf(ctx, 2, ld(lay, 24), 0);
+    let m2 := mSetBuf(ctx, 2, ld(lay, 24), ikSlotOff);
     let m3 := mSetBuf(ctx, 3, ld(eng, 67), 0);
     let mp := mSetP6(ctx, T, startPos, dsaH, dsaDim, kvMax, wScale);
     mDisp2(ctx, ld(eng, 32), ceilDiv(kvEnd, 8), T, 256, 1)
@@ -393,9 +418,10 @@ partial def runDsaMqaAndOut(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: u6
                  else if T <= 64 && nKeys >= 64 then 8
                  else if T <= 512 && nKeys >= 128 then 4
                  else 1;
+  let kvSlotOff := dsaKvSlotOff(eng);
   let a0 := mSetBuf(ctx, 0, ld(eng, 61), 0);
-  let a1 := mSetBuf(ctx, 1, ld(lay, 22), 0);
-  let a2 := mSetBuf(ctx, 2, ld(lay, 23), 0);
+  let a1 := mSetBuf(ctx, 1, ld(lay, 22), kvSlotOff);
+  let a2 := mSetBuf(ctx, 2, ld(lay, 23), kvSlotOff);
   let a3 := mSetBuf(ctx, 3, ld(eng, 68), 0);
   let a4 := mSetBuf(ctx, 4, ld(eng, 62), 0);
   let a5 := mSetBuf(ctx, 5, ld(eng, 135), 0);
@@ -425,8 +451,8 @@ partial def runDsaBlock(eng: u64, lay: u64, T: u64, startPos: u64) : u64 uses [C
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 2);
   let dsaDim := ld(cfg, 10);
-  let kvOff := chkMul(startPos, chkMul(hDim, 2));
-  let ikOff := chkMul(startPos, chkMul(dsaDim, 2));
+  let kvOff := chkAdd(dsaKvSlotOff(eng), chkMul(startPos, chkMul(hDim, 2)));
+  let ikOff := chkAdd(dsaIkSlotOff(eng), chkMul(startPos, chkMul(dsaDim, 2)));
   let kvEnd := chkAdd(startPos, T);
   let pr := runDsaProj(eng, lay, T, kvOff, ikOff);
   let tk := runDsaIndexerTopk(eng, lay, T, startPos, kvEnd);
@@ -470,7 +496,7 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Wr
   let sh1 := if cnt > 1 then ld(store, 7) else sh0;
   let sh2 := if cnt > 2 then ld(store, 8) else sh0;
   let sh3 := if cnt > 3 then ld(store, 9) else sh0;
-  if T <= 8 then (
+  if T <= 8 || (T <= 20 && moeE >= 256) then (
     let e1 := (
       let x0 := mSetBuf(ctx, 0, sh0, 0);
       let x1 := mSetBuf(ctx, 1, sh1, 0);

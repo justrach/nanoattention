@@ -30,11 +30,12 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let s1 := st(pair, 1, got);
   pair
 
--- opts layout (20 * 8 = 160 bytes):
+-- opts layout (25 * 8 = 200 bytes):
 --  0: modelDir, 1: prompt, 2: promptCsv, 3: maxTok(64), 4: maxCtx(4096), 5: reasoning("low"),
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
---  11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
---  15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0)
+-- 11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
+-- 15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0),
+-- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -100,6 +101,20 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
   else if strEq(arg, Store.lit("--prompt-file")) && i1 < argc then
     let w := st(opts, 16, Cli.argStore(i1));
     parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--batch")) && i1 < argc then
+    let b := parseU64Strict(Cli.argStore(i1));
+    if b < 1 || b > 8 then die(Store.lit("--batch must be in 1..8")) else
+    let w := st(opts, 19, b);
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompts-file")) && i1 < argc then
+    let w := st(opts, 20, Cli.argStore(i1));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--vram-budget-gib")) && i1 < argc then
+    let w := st(opts, 21, parseU64Strict(Cli.argStore(i1)));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--provision-check")) then
+    let w := st(opts, 22, 1);
+    parseCliArgs(argc, i1, opts)
   else
     let a := errStr(Store.lit("unknown flag: "));
     die(arg)
@@ -209,22 +224,295 @@ partial def runTokenizeOnly(modelDir: u64, text: u64, rawMode: u64, reasoning: u
   let fr1 := Store.free(ids);
   0
 
+partial def sbDecodeU32Text(tek: u64, arr: u64, i: u64, n: u64, sb: u64) : u64 uses [Store] :=
+  if i >= n then 0 else
+  let d := tekkenDecodeTok(tek, ld32(arr, i), sb);
+  sbDecodeU32Text(tek, arr, chkAdd(i, 1), n, sb)
+
+partial def countLinesOrSemi(s: u64, slen: u64, sepCh: u64, i: u64, start: u64, n: u64) : u64 uses [Store] :=
+  if i >= slen then (if start < slen then chkAdd(n, 1) else n) else
+  if ld8(s, i) = sepCh then
+    let nn := if i > start then chkAdd(n, 1) else n;
+    countLinesOrSemi(s, slen, sepCh, chkAdd(i, 1), chkAdd(i, 1), nn)
+  else countLinesOrSemi(s, slen, sepCh, chkAdd(i, 1), start, n)
+
+partial def splitTrimSegments(s: u64, slen: u64, sepCh: u64, i: u64, start: u64, arr: u64, idx: u64) : u64 uses [Store] :=
+  if i >= slen then (
+    let e0 := if slen > start && ld8(s, chkSub(slen, 1)) = 13 then chkSub(slen, 1) else slen;
+    if e0 > start then (let w := st(arr, idx, sliceDup(s, start, chkSub(e0, start))); chkAdd(idx, 1)) else idx
+  ) else
+  if ld8(s, i) = sepCh then
+    let e0 := if i > start && ld8(s, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    let nidx := if e0 > start then (let w := st(arr, idx, sliceDup(s, start, chkSub(e0, start))); chkAdd(idx, 1)) else idx;
+    splitTrimSegments(s, slen, sepCh, chkAdd(i, 1), chkAdd(i, 1), arr, nidx)
+  else splitTrimSegments(s, slen, sepCh, chkAdd(i, 1), start, arr, idx)
+
+-- Batch prompts desc: [0]=ptrsArr[B], [1]=lensArr[B], [2]=maxLen, [3]=sumLen
+partial def encodeSegLoop(segs: u64, nSeg: u64, tek: u64, opts: u64, outPtrs: u64, outLens: u64, b: u64, batchB: u64) : u64 uses [Console.Write, Store] :=
+  if b >= batchB then 0 else
+  let seg := ld(segs, chkMod(b, nSeg));
+  let slen := Store.len(seg);
+  let maxIds := u64Min(1048576, chkAdd(slen, 128));
+  let ids := zalloc(chkMul(maxIds, 4));
+  let n := if ld(opts, 7) != 0 then tekkenEncodeRaw(tek, seg, 0, slen, ids, 0)
+           else tekkenEncodeChat(tek, seg, ld(opts, 5), ids);
+  let w0 := st(outPtrs, b, ids);
+  let w1 := st(outLens, b, n);
+  encodeSegLoop(segs, nSeg, tek, opts, outPtrs, outLens, chkAdd(b, 1), batchB)
+
+partial def parseCsvSegLoop(segs: u64, nSeg: u64, outPtrs: u64, outLens: u64, b: u64, batchB: u64) : u64 uses [Console.Write, Store] :=
+  if b >= batchB then 0 else
+  let pr := parsePromptCsv(ld(segs, chkMod(b, nSeg)));
+  let w0 := st(outPtrs, b, ld(pr, 0));
+  let w1 := st(outLens, b, ld(pr, 1));
+  let fr := Store.free(pr);
+  parseCsvSegLoop(segs, nSeg, outPtrs, outLens, chkAdd(b, 1), batchB)
+
+partial def sumMaxLens(outLens: u64, b: u64, batchB: u64, maxL: u64, sumL: u64) : u64 uses [Store] :=
+  if b >= batchB then chkAdd(chkMul(maxL, 1099511627776), sumL) else
+  let l := ld(outLens, b);
+  sumMaxLens(outLens, chkAdd(b, 1), batchB, u64Max2(maxL, l), chkAdd(sumL, l))
+
+partial def buildBatchPrompts(opts: u64, tek: u64, batchB: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let outPtrs := zalloc(u64Max2(8, chkMul(batchB, 8)));
+  let outLens := zalloc(u64Max2(8, chkMul(batchB, 8)));
+  let csv := ld(opts, 2);
+  let prep := if csv != 0 then (
+    let clen := Store.len(csv);
+    let nSeg := countLinesOrSemi(csv, clen, 59, 0, 0, 0);
+    if nSeg = 0 then die(Store.lit("empty --prompt-tokens")) else
+    let segs := zalloc(chkMul(nSeg, 8));
+    let got := splitTrimSegments(csv, clen, 59, 0, 0, segs, 0);
+    if got = 0 then die(Store.lit("empty --prompt-tokens segments")) else
+    parseCsvSegLoop(segs, got, outPtrs, outLens, 0, batchB)
+  ) else (
+    let pfPath := if ld(opts, 20) != 0 then ld(opts, 20) else ld(opts, 16);
+    let raw := if pfPath != 0 then Files.readStore(pfPath, 0, Store.len(pfPath)) else 0;
+    let chkR := if pfPath != 0 && raw = 0 then die(Store.lit("failed to read prompts file")) else 0;
+    let src := if raw != 0 then raw else if ld(opts, 1) != 0 then ld(opts, 1) else Store.lit("Write a fast quicksort function in Python.");
+    let slen := Store.len(src);
+    let nSeg := if ld(opts, 20) != 0 then countLinesOrSemi(src, slen, 10, 0, 0, 0) else 1;
+    let segs := zalloc(chkMul(u64Max2(1, nSeg), 8));
+    let got := if ld(opts, 20) != 0 then splitTrimSegments(src, slen, 10, 0, 0, segs, 0) else (let w := st(segs, 0, src); 1);
+    if got = 0 then die(Store.lit("empty prompts file")) else
+    encodeSegLoop(segs, got, tek, opts, outPtrs, outLens, 0, batchB)
+  );
+  let ms := sumMaxLens(outLens, 0, batchB, 0, 0);
+  let desc := zalloc(32);
+  let d0 := st(desc, 0, outPtrs);
+  let d1 := st(desc, 1, outLens);
+  let d2 := st(desc, 2, ms / pow40());
+  let d3 := st(desc, 3, ms % pow40());
+  desc
+
+partial def clearProfArr(eng: u64) : u64 uses [Store] :=
+  let profArr := ld(eng, 82);
+  let zp0 := st(profArr, 0, 0);
+  let zp1 := st(profArr, 1, 0);
+  let zp2 := st(profArr, 2, 0);
+  let zp3 := st(profArr, 3, 0);
+  let zp4 := st(profArr, 4, 0);
+  let zp5 := st(profArr, 5, 0);
+  let zp6 := st(profArr, 6, 0);
+  st(profArr, 7, 0)
+
+partial def warmupPrefillBatchedSlots(eng: u64, bs: u64, warmH: u64, warmN: u64, b: u64, batchB: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if b >= batchB then 0 else
+  let tok0 := prefillPromptSlot(eng, b, warmH, warmN);
+  let w0 := st(ld(bs, 7), b, b);
+  let w1 := st(ld(bs, 8), b, warmN);
+  let w2 := st(ld(bs, 9), b, chkSub(warmN, 1));
+  let w3 := st(ld(bs, 10), b, 0);
+  let w4 := st(ld(bs, 11), b, tok0);
+  let w5 := st(ld(bs, 12), b, 1);
+  let w6 := st(ld(bs, 13), b, zalloc(32));
+  warmupPrefillBatchedSlots(eng, bs, warmH, warmN, chkAdd(b, 1), batchB)
+
+partial def runWarmupBatched(eng: u64, batchB: u64, nTok: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let warmN := u64Max2(2, u64Min(nTok, 16));
+  let warmH := zalloc(chkMul(warmN, 4));
+  let fi := fillWarmupIds(warmH, 0, warmN);
+  let stTmp := zalloc(24);
+  let bs := createBatchState(batchB, 4, u64Max(), stTmp);
+  let wp := warmupPrefillBatchedSlots(eng, bs, warmH, warmN, 0, batchB);
+  let sa := st(bs, 1, batchB);
+  let dec := if ld(eng, 19) != 0 then mtpDecodeLoopBatched(eng, bs) else arDecodeLoopBatched(eng, bs);
+  let sy := mSync(ld(eng, 0));
+  let fr0 := Store.free(warmH);
+  let fr1 := Store.free(stTmp);
+  let zp := clearProfArr(eng);
+  let mc := Metal.stat(ld(eng, 0), 3);
+  resetEngine(eng)
+
+partial def prefillAllBatchSlots(eng: u64, bs: u64, ptrs: u64, lens: u64, eos: u64, maxTok: u64, b: u64, batchB: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if b >= batchB then 0 else
+  let L := ld(lens, b);
+  let firstTok := prefillPromptSlot(eng, b, ld(ptrs, b), L);
+  let wPl := st(ld(bs, 14), b, L);
+  let wTr := st(ld(bs, 8), b, L);
+  let wMp := st(ld(bs, 9), b, if L > 1 then chkSub(L, 1) else 0);
+  let wSl := st(ld(bs, 10), b, 0);
+  let wCur := st(ld(bs, 11), b, firstTok);
+  let wOut := st(ld(bs, 13), b, zalloc(chkMul(u64Max2(maxTok, 1), 4)));
+  let keep := if maxTok > 0 && firstTok != eos then (
+    let em := st32(ld(ld(bs, 13), b), 0, firstTok);
+    let sg := st(ld(bs, 12), b, 1);
+    if maxTok > 1 then (
+      let curAct := ld(bs, 1);
+      let wa := st(ld(bs, 7), curAct, b);
+      st(bs, 1, chkAdd(curAct, 1))
+    ) else 0
+  ) else st(ld(bs, 12), b, 0);
+  prefillAllBatchSlots(eng, bs, ptrs, lens, eos, maxTok, chkAdd(b, 1), batchB)
+
+partial def sumBatchGenToks(bs: u64, b: u64, batchB: u64, acc: u64) : u64 uses [Store] :=
+  if b >= batchB then acc else
+  sumBatchGenToks(bs, chkAdd(b, 1), batchB, chkAdd(acc, ld(ld(bs, 12), b)))
+
+partial def printBatchAgentOutputs(eng: u64, bs: u64, b: u64, batchB: u64, rawMode: bool) : u64 uses [Console.Write, Store] :=
+  if b >= batchB then 0 else
+  let arr := ld(ld(bs, 13), b);
+  let n := ld(ld(bs, 12), b);
+  let sb := sbNew(512);
+  let pr := if rawMode then (
+    let a0 := sbStr(sb, Store.lit("GEN_TOKENS_"));
+    let a1 := sbU64(sb, b);
+    let a2 := sbByte(sb, 32);
+    sbCsvU32(sb, arr, n, 0)
+  ) else (
+    let a0 := sbStr(sb, Store.lit("[agent "));
+    let a1 := sbU64(sb, b);
+    let a2 := sbStr(sb, Store.lit("] "));
+    sbDecodeU32Text(ld(eng, 3), arr, 0, n, sb)
+  );
+  let nl := sbNl(sb);
+  let fl := sbFlush(sb, 1);
+  let fr := sbFree(sb);
+  printBatchAgentOutputs(eng, bs, chkAdd(b, 1), batchB, rawMode)
+
+partial def printBatchSummary(eng: u64, batchB: u64, nPrompt: u64, nGen: u64, tLoadNs: u64, tPrefillNs: u64, tDecodeNs: u64, mtpStats: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let sb := sbNew(512);
+  let pTps10 := chkDiv(chkMul(nPrompt, 10000000000), u64Max2(tPrefillNs, 1));
+  let dTps10 := chkDiv(chkMul(nGen, 10000000000), u64Max2(tDecodeNs, 1));
+  let paTps10 := chkDiv(dTps10, batchB);
+  let a0 := sbStr(sb, Store.lit("STATS batch="));
+  let a0b := sbU64(sb, batchB);
+  let a0c := sbStr(sb, Store.lit(" load_ms="));
+  let a1 := sbU64(sb, tLoadNs / 1000000);
+  let a2 := sbStr(sb, Store.lit(" prompt_tok="));
+  let a3 := sbU64(sb, nPrompt);
+  let a4 := sbStr(sb, Store.lit(" gen_tok="));
+  let a5 := sbU64(sb, nGen);
+  let a6 := sbStr(sb, Store.lit(" prefill_ms="));
+  let a7 := sbU64(sb, tPrefillNs / 1000000);
+  let a8 := sbStr(sb, Store.lit(" prefill_tok_s="));
+  let a9 := sbFixed1(sb, pTps10);
+  let a10 := sbStr(sb, Store.lit(" decode_ms="));
+  let a11 := sbU64(sb, tDecodeNs / 1000000);
+  let a12 := sbStr(sb, Store.lit(" decode_tok_s="));
+  let a13 := sbFixed1(sb, dTps10);
+  let b12 := sbStr(sb, Store.lit(" per_agent_tok_s="));
+  let b13 := sbFixed1(sb, paTps10);
+  let a14 := sbStr(sb, Store.lit(" m3_dispatches="));
+  let a15 := sbU64(sb, Metal.stat(ctx, 0));
+  let a16 := sbStr(sb, Store.lit(" m4_dispatches="));
+  let a17 := sbU64(sb, Metal.stat(ctx, 1));
+  let a18 := sbStr(sb, Store.lit(" barriers="));
+  let a19 := sbU64(sb, Metal.stat(ctx, 2));
+  let a20 := sbStr(sb, Store.lit(" vram_mib="));
+  let a21 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let stSteps := ld(mtpStats, 0);
+  let am := if stSteps > 0 then (
+    let m0 := sbStr(sb, Store.lit(" mtp_steps="));
+    let m1 := sbU64(sb, stSteps);
+    let m2 := sbStr(sb, Store.lit(" mtp_acc="));
+    let m3 := sbU64(sb, ld(mtpStats, 1));
+    let m4 := sbStr(sb, Store.lit(" mtp_draft="));
+    let m5 := sbU64(sb, ld(mtpStats, 2));
+    let m6 := sbStr(sb, Store.lit(" mean_acc="));
+    sbFixed2(sb, chkDiv(chkMul(ld(mtpStats, 1), 100), stSteps))
+  ) else 0;
+  let nl := sbNl(sb);
+  let fl := sbFlush(sb, 2);
+  sbFree(sb)
+
+partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: u64) : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let modelDir := ld(opts, 0);
+  let maxTok := ld(opts, 3);
+  let desc := buildBatchPrompts(opts, tek, batchB);
+  let ptrs := ld(desc, 0);
+  let lens := ld(desc, 1);
+  let maxPLen := ld(desc, 2);
+  let sumPLen := ld(desc, 3);
+  let needCtx := chkAdd(chkAdd(maxPLen, maxTok), 16);
+  if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
+  let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
+  let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+  let mb := u64Max2(u64Max2(8, chkMul(batchB, 4)), u64Min(maxPLen, maxChunk));
+  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, batchB);
+  let cfgD := ld(ld(eng, 1), 19);
+  let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
+  let tLoadNs := chkSub(Clock.ns(), t0);
+
+  let wm := if ld(opts, 18) != 0 then runWarmupBatched(eng, batchB, maxPLen) else 0;
+
+  let eos := if ld(opts, 13) != 0 then u64Max() else 2;
+  let mtpStats := zalloc(24);
+  let bs := createBatchState(batchB, maxTok, eos, mtpStats);
+  let tp0 := Clock.ns();
+  let pf := prefillAllBatchSlots(eng, bs, ptrs, lens, eos, maxTok, 0, batchB);
+  let tPrefillNs := chkSub(Clock.ns(), tp0);
+
+  let activeB := ld(bs, 1);
+  let useMtp := ld(eng, 19) != 0;
+  let ch := if useMtp then compactInitialHLast(eng, bs, activeB, activeB < batchB) else 0;
+
+  let td0 := Clock.ns();
+  let dec := if activeB = 0 then 0 else if useMtp then mtpDecodeLoopBatched(eng, bs) else arDecodeLoopBatched(eng, bs);
+  let sy := mSync(ld(eng, 0));
+  let tDecodeNs := chkSub(Clock.ns(), td0);
+
+  let totalGen := sumBatchGenToks(bs, 0, batchB, 0);
+  let rawPrint := ld(opts, 2) != 0 || ld(opts, 9) != 0;
+  let po := printBatchAgentOutputs(eng, bs, 0, batchB, rawPrint);
+  let pb := printBatchSummary(eng, batchB, sumPLen, totalGen, tLoadNs, tPrefillNs, tDecodeNs, mtpStats);
+  let pp := printProfile(eng);
+  let cs := Metal.close(ld(eng, 0));
+  Console.exit(0)
+
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(160);
+  let opts := zalloc(25 * 8);
   let d3 := st(opts, 3, 64);
   let d4 := st(opts, 4, 4096);
   let d5 := st(opts, 5, Store.lit("low"));
   let d6 := st(opts, 6, 1);
   let d14 := st(opts, 14, Store.lit("src/nemochonk"));
+  let d19 := st(opts, 19, 1);
   let pa := parseCliArgs(Cli.argc(), 1, opts);
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model DIR")) else
 
   if ld(opts, 15) != 0 then (let tokOnly := runTokenizeOnly(modelDir, ld(opts, 15), ld(opts, 7), ld(opts, 5)); Console.exit(0)) else
 
+  let batchB := ld(opts, 19);
+  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkAdd(chkMul(ld(opts, 12), 4), chkAdd(chkMul(ld(opts, 22), 8), chkMul(ld(opts, 21), 256)))));
+
+  let provOnly := if ld(opts, 22) != 0 then (
+    let maxTok := ld(opts, 3);
+    let needCtx := chkAdd(1, chkAdd(maxTok, 16));
+    let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
+    let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+    let mb := u64Max2(u64Max2(8, chkMul(batchB, 4)), u64Min(1, maxChunk));
+    let eng := createEngine(modelDir, ld(opts, 14), 0, kvMax, ld(opts, 6) != 0, flags, mb, batchB);
+    0
+  ) else 0;
+
   let t0 := Clock.ns();
   let needTek := ld(opts, 2) = 0;
   let tek := if needTek then loadTekken(modelDir) else 0;
+  if batchB > 1 then runBatchedSession(opts, batchB, tek, flags, t0) else
+
   let filePrompt := if ld(opts, 16) != 0 then Files.readStore(ld(opts, 16), 0, Store.len(ld(opts, 16))) else 0;
   let chkFile := if ld(opts, 16) != 0 && filePrompt = 0 then die(Store.lit("failed to read --prompt-file")) else 0;
   let promptPair := if ld(opts, 2) != 0 then parsePromptCsv(ld(opts, 2)) else (
@@ -246,10 +534,9 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
   let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
   let mb := u64Max2(8, u64Min(promptLen, maxChunk));
-  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkMul(ld(opts, 12), 4)));
-  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb);
+  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, 1);
   let cfgD := ld(ld(eng, 1), 19);
-  let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(cfgD, u64Max2(1, ld(opts, 17)))) else 0;
+  let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
 
   let eos := if ld(opts, 13) != 0 then u64Max() else 2;
@@ -261,15 +548,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
 
   let wm := if ld(opts, 18) != 0 then (
     let rw := runWarmupPass(eng, u64Min(promptLen, 64));
-    let profArr := ld(eng, 82);
-    let zp0 := st(profArr, 0, 0);
-    let zp1 := st(profArr, 1, 0);
-    let zp2 := st(profArr, 2, 0);
-    let zp3 := st(profArr, 3, 0);
-    let zp4 := st(profArr, 4, 0);
-    let zp5 := st(profArr, 5, 0);
-    let zp6 := st(profArr, 6, 0);
-    let zp7 := st(profArr, 7, 0);
+    let clp := clearProfArr(eng);
     Metal.stat(ld(eng, 0), 3)
   ) else 0;
 
