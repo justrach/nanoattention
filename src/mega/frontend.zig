@@ -6,6 +6,7 @@ const inkling2_loop = @import("inkling2_loop.zig");
 pub const lfm3 = @import("lfm3.zig");
 const lfm2 = @import("lfm2.zig");
 const nanbeige = @import("nanbeige.zig");
+const qwen3_5 = @import("qwen3_5.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const metal = @import("weights").metal;
@@ -76,6 +77,7 @@ pub fn chatTemplate(model_type: []const u8) ?chat.Template {
     if (std.mem.eql(u8, model_type, "lfm3")) return lfm3.chat_template;
     if (std.mem.eql(u8, model_type, "inkling2_loop")) return inkling2_loop.chat_template;
     if (std.mem.eql(u8, model_type, "nanbeige")) return nanbeige.chat_template;
+    if (std.mem.eql(u8, model_type, "qwen3_5") or std.mem.eql(u8, model_type, "qwen3_5_text")) return qwen3_5.chat_template;
     if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return qwen4_moe.chat_template;
     return null;
 }
