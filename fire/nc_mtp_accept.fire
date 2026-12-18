@@ -1,0 +1,27 @@
+-- Checked default-Fire speculative token acceptance over two borrowed Words slices.
+-- Returns accepted count `k` (0..limit) packed with next token: k + nextTok * 256 + hitEos * 1099511627776
+
+partial def acceptLoop(proposed: Words, verified: Words, eosEnc: u64, limit: u64, idx: u64, curTok: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(verified)
+  requires idx <= limit
+  requires limit <= 255
+  requires curTok <= 4294967295
+:=
+  if idx >= limit then
+    idx + curTok * 256 + (if curTok = eosEnc then 1099511627776 else 0)
+  else
+    let prop := wordGet(proposed, idx);
+    if prop != curTok then
+      idx + curTok * 256 + (if curTok = eosEnc then 1099511627776 else 0)
+    else if prop = eosEnc then
+      idx + prop * 256 + 1099511627776
+    else
+      acceptLoop(proposed, verified, eosEnc, limit, idx + 1, wordGet(verified, idx))
+
+partial def main(proposed: Words, verified: Words, eosEnc: u64, limit: u64, firstTok: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(verified)
+  requires limit <= 255
+  requires firstTok <= 4294967295
+:= acceptLoop(proposed, verified, eosEnc, limit, 0, firstTok)

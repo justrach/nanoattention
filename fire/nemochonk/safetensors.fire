@@ -1,0 +1,198 @@
+-- Sharded & single-file mmap safetensors loader backed by Store-keyed hash index.
+-- Vision & *.qscale_weight tensors are skipped cleanly.
+-- TensorRef encoding: tRef = metalBufHandle * 2^40 + absByteOff (nonzero on valid entry).
+
+partial def djb2(h: u64, off: u64, len: u64, i: u64, acc: u64) : u64 uses [Store] :=
+  if i >= len then acc else djb2(h, off, len, chkAdd(i, 1), chkAdd(chkMul(acc, 33), ld8(h, chkAdd(off, i))))
+
+-- ht: [0]=keyStores, [1]=keyOffs, [2]=keyLens, [3]=vals, [4]=mask
+partial def htNew(capPow2: u64) : u64 uses [Store] :=
+  let ht := zalloc(40);
+  let bytes := chkMul(capPow2, 8);
+  let k := st(ht, 0, zalloc(bytes));
+  let o := st(ht, 1, zalloc(bytes));
+  let l := st(ht, 2, zalloc(bytes));
+  let v := st(ht, 3, zalloc(bytes));
+  let m := st(ht, 4, chkSub(capPow2, 1));
+  ht
+
+partial def htPutLoop(ht: u64, slot: u64, keyH: u64, keyOff: u64, keyLen: u64, val: u64) : u64 uses [Store] :=
+  let keys := ld(ht, 0);
+  let cur := ld(keys, slot);
+  let offs := ld(ht, 1);
+  let lens := ld(ht, 2);
+  let mask := ld(ht, 4);
+  if cur = 0 || (ld(lens, slot) = keyLen && Store.cmp(cur, ld(offs, slot), keyH, keyOff, keyLen) = 0) then
+    let sk := st(keys, slot, keyH);
+    let so := st(offs, slot, keyOff);
+    let sl := st(lens, slot, keyLen);
+    st(ld(ht, 3), slot, val)
+  else
+    htPutLoop(ht, chkMod(chkAdd(slot, 1), chkAdd(mask, 1)), keyH, keyOff, keyLen, val)
+
+partial def htPut(ht: u64, keyH: u64, keyOff: u64, keyLen: u64, val: u64) : u64 uses [Store] :=
+  let cap := chkAdd(ld(ht, 4), 1);
+  htPutLoop(ht, chkMod(djb2(keyH, keyOff, keyLen, 0, 5381), cap), keyH, keyOff, keyLen, val)
+
+partial def htPutUnique(ht: u64, slot: u64, keyH: u64, keyOff: u64, keyLen: u64, val: u64) : u64 uses [Store] :=
+  let keys := ld(ht, 0);
+  let cur := ld(keys, slot);
+  let offs := ld(ht, 1);
+  let lens := ld(ht, 2);
+  let mask := ld(ht, 4);
+  if cur = 0 then
+    let sk := st(keys, slot, keyH);
+    let so := st(offs, slot, keyOff);
+    let sl := st(lens, slot, keyLen);
+    st(ld(ht, 3), slot, val)
+  else if ld(lens, slot) = keyLen && Store.cmp(cur, ld(offs, slot), keyH, keyOff, keyLen) = 0 then 0
+  else htPutUnique(ht, chkMod(chkAdd(slot, 1), chkAdd(mask, 1)), keyH, keyOff, keyLen, val)
+
+partial def htGetLoop(ht: u64, slot: u64, keyH: u64, keyOff: u64, keyLen: u64) : u64 uses [Store] :=
+  let cur := ld(ld(ht, 0), slot);
+  if cur = 0 then 0 else
+  let mask := ld(ht, 4);
+  if ld(ld(ht, 2), slot) = keyLen && Store.cmp(cur, ld(ld(ht, 1), slot), keyH, keyOff, keyLen) = 0 then ld(ld(ht, 3), slot)
+  else htGetLoop(ht, chkMod(chkAdd(slot, 1), chkAdd(mask, 1)), keyH, keyOff, keyLen)
+
+partial def htGet(ht: u64, keyH: u64, keyOff: u64, keyLen: u64) : u64 uses [Store] :=
+  let cap := chkAdd(ld(ht, 4), 1);
+  htGetLoop(ht, chkMod(djb2(keyH, keyOff, keyLen, 0, 5381), cap), keyH, keyOff, keyLen)
+
+partial def stShouldSkip(h: u64, off: u64, n: u64) : bool uses [Store] :=
+  let meta := Store.lit("__metadata__");
+  if n = 12 && Store.cmp(h, off, meta, 0, 12) = 0 then true else
+  if strStarts(h, off, n, Store.lit("vision_encoder.")) || strStarts(h, off, n, Store.lit("patch_merger.")) ||
+     strStarts(h, off, n, Store.lit("pre_mm_")) || strStarts(h, off, n, Store.lit("vision_language_")) then true else
+  let qsc := Store.lit(".qscale_weight");
+  n > 14 && Store.cmp(h, chkSub(chkAdd(off, n), 14), qsc, 0, 14) = 0
+
+partial def parseStDataOffset0(buf: u64, end: u64, objPos: u64) : u64 uses [Console.Write, Store] :=
+  let ofV := jsonFindKey(buf, end, objPos, Store.lit("data_offsets"));
+  if ofV >= end || ld8(buf, ofV) != 91 then die(Store.lit("missing safetensors data_offsets")) else
+  let s0 := jsonSkipWs(buf, end, chkAdd(ofV, 1));
+  jsonDigitsU64(buf, end, s0, 0)
+
+partial def scanShardLoop(buf: u64, end: u64, p: u64, ht: u64, mb: u64, dataBase: u64) : u64 uses [Console.Write, Store] :=
+  let k0 := jsonSkipWs(buf, end, p);
+  if k0 >= end || ld8(buf, k0) = 125 then 0 else
+  let kStart := chkAdd(k0, 1);
+  let afterK := jsonSkipStr(buf, end, k0);
+  let kLen := chkSub(chkSub(afterK, 1), kStart);
+  let colon := jsonSkipWs(buf, end, afterK);
+  if colon >= end || ld8(buf, colon) != 58 then die(Store.lit("invalid safetensors header")) else
+  let valPos := jsonSkipWs(buf, end, chkAdd(colon, 1));
+  let putRes := if stShouldSkip(buf, kStart, kLen) then 0 else
+    let off0 := parseStDataOffset0(buf, end, valPos);
+    htPut(ht, buf, kStart, kLen, trMake(mb, chkAdd(dataBase, off0)));
+  let nxt := jsonSkipWs(buf, end, jsonSkipVal(buf, end, valPos));
+  if nxt < end && ld8(buf, nxt) = 44 then scanShardLoop(buf, end, chkAdd(nxt, 1), ht, mb, dataBase) else 0
+
+-- Collect unique shard names from weight_map object and sort lexicographically (<= 8 shards).
+partial def hasName(names: u64, cnt: u64, h: u64, off: u64, n: u64, i: u64) : bool uses [Store] :=
+  if i >= cnt then false else
+  let cur := ld(names, i);
+  if strEqSlice(h, off, n, cur) then true else hasName(names, cnt, h, off, n, chkAdd(i, 1))
+
+partial def scanIndexShards(buf: u64, end: u64, p: u64, names: u64, cnt: u64) : u64 uses [Console.Write, Store] :=
+  let k0 := jsonSkipWs(buf, end, p);
+  if k0 >= end || ld8(buf, k0) = 125 then cnt else
+  let afterK := jsonSkipStr(buf, end, k0);
+  let colon := jsonSkipWs(buf, end, afterK);
+  if colon >= end || ld8(buf, colon) != 58 then die(Store.lit("invalid index json")) else
+  let valPos := jsonSkipWs(buf, end, chkAdd(colon, 1));
+  if ld8(buf, valPos) != 34 then die(Store.lit("expected shard filename")) else
+  let afterV := jsonSkipStr(buf, end, valPos);
+  let vStart := chkAdd(valPos, 1);
+  let vLen := chkSub(chkSub(afterV, 1), vStart);
+  let newCnt := if hasName(names, cnt, buf, vStart, vLen, 0) then cnt else (
+    if cnt >= 4 then die(Store.lit("too many shards")) else
+    let w := st(names, cnt, sliceDup(buf, vStart, vLen));
+    chkAdd(cnt, 1));
+  let nxt := jsonSkipWs(buf, end, afterV);
+  if nxt < end && ld8(buf, nxt) = 44 then scanIndexShards(buf, end, chkAdd(nxt, 1), names, newCnt) else newCnt
+
+partial def sortStringsPass(names: u64, cnt: u64, i: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= cnt then 0 else
+  let a := ld(names, i);
+  let b := ld(names, chkAdd(i, 1));
+  let sw := if storeStrGt(a, b) then (let x := st(names, i, b); st(names, chkAdd(i, 1), a)) else 0;
+  sortStringsPass(names, cnt, chkAdd(i, 1))
+
+partial def sortStrings(names: u64, cnt: u64, pass: u64) : u64 uses [Store] :=
+  if pass >= cnt then 0 else
+  let p := sortStringsPass(names, cnt, 0);
+  sortStrings(names, cnt, chkAdd(pass, 1))
+
+-- store layout (16 words = 128 bytes): [0]=ht, [1]=cnt, [2..5]=mh, [6..9]=mb, [10..13]=hdr
+partial def loadShardsLoop(store: u64, ctx: u64, modelDir: u64, names: u64, cnt: u64, i: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= cnt then 0 else
+  let path := joinPath(modelDir, ld(names, i));
+  let mh := Files.mmapOpen(path, 0, Store.len(path));
+  let f0 := Store.free(path);
+  if mh = 0 then dieMetal(Store.lit("mmap_open shard")) else
+  let mb := Metal.mmapBuf(ctx, mh);
+  if mb = 0 then dieMetal(Store.lit("metal_mmap_buf shard")) else
+  let hdrLen := Files.mmapU64(mh, 0);
+  let hdr := zalloc(hdrLen);
+  let cp := Files.mmapCopy(mh, 8, hdr, 0, hdrLen);
+  let s0 := st(store, chkAdd(2, i), mh);
+  let s1 := st(store, chkAdd(6, i), mb);
+  let s2 := st(store, chkAdd(10, i), hdr);
+  let root := jsonSkipWs(hdr, hdrLen, 0);
+  if ld8(hdr, root) != 123 then die(Store.lit("invalid safetensors json")) else
+  let sc := scanShardLoop(hdr, hdrLen, chkAdd(root, 1), ld(store, 0), mb, chkAdd(8, hdrLen));
+  loadShardsLoop(store, ctx, modelDir, names, cnt, chkAdd(i, 1))
+
+partial def openTensorStore(ctx: u64, modelDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let store := zalloc(128);
+  let ht := htNew(131072);
+  let s0 := st(store, 0, ht);
+  let names := zalloc(64);
+  let idxPath := joinPath(modelDir, Store.lit("consolidated.safetensors.index.json"));
+  let idxRaw := Files.readStore(idxPath, 0, Store.len(idxPath));
+  let f0 := Store.free(idxPath);
+  let cnt := if idxRaw != 0 then (
+    let ilen := Store.len(idxRaw);
+    let root := jsonSkipWs(idxRaw, ilen, 0);
+    let wm := jsonFindKey(idxRaw, ilen, root, Store.lit("weight_map"));
+    if wm >= ilen || ld8(idxRaw, wm) != 123 then die(Store.lit("missing weight_map in index.json")) else
+    let c := scanIndexShards(idxRaw, ilen, chkAdd(wm, 1), names, 0);
+    let ss := sortStrings(names, c, 0);
+    let fr := Store.free(idxRaw);
+    c
+  ) else (
+    let mname := Store.lit("model.safetensors");
+    let mp := joinPath(modelDir, mname);
+    let mh := Files.mmapOpen(mp, 0, Store.len(mp));
+    let fm := Store.free(mp);
+    let f1 := if mh != 0 then (
+      let cl := Files.mmapClose(mh);
+      st(names, 0, mname)
+    ) else (
+      st(names, 0, Store.lit("consolidated.safetensors"))
+    );
+    1
+  );
+  let s1 := st(store, 1, cnt);
+  let ldAll := loadShardsLoop(store, ctx, modelDir, names, cnt, 0);
+  store
+
+partial def stTry(store: u64, name: u64) : u64 uses [Store] :=
+  htGet(ld(store, 0), name, 0, Store.len(name))
+
+partial def stReq(store: u64, name: u64) : u64 uses [Console.Write, Store] :=
+  let v := stTry(store, name);
+  if v = 0 then (let a := errStr(Store.lit("missing tensor: ")); die(name)) else v
+
+partial def stReqExpert(store: u64, pfx: u64, eid: u64, sfx: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(128);
+  let a := sbStr(sb, pfx);
+  let b := sbStr(sb, Store.lit("experts."));
+  let c := sbU64(sb, eid);
+  let d := sbByte(sb, 46);
+  let e := sbStr(sb, sfx);
+  let r := htGet(ld(store, 0), ld(sb, 0), 0, ld(sb, 1));
+  if r = 0 then (let er := errStr(Store.lit("missing expert tensor: ")); let wr := writeSliceFd(2, ld(sb, 0), 0, ld(sb, 1)); die(Store.lit(""))) else
+  let fr := sbFree(sb);
+  r
