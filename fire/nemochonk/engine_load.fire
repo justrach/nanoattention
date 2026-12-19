@@ -238,7 +238,14 @@ partial def loadShadersBatchOpt(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses
   let s182 := st(eng, 182, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_ragged")));
   let s188 := st(eng, 188, loadPso(ctx, l3, Store.lit("nc_moe_build_tile_recs")));
   let s189 := st(eng, 189, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w1_2x16_flat")));
-  st(eng, 190, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_2x16_flat")))
+  let s190 := st(eng, 190, loadPso(ctx, l4, Store.lit("nc_m4_mxfp4_moe_w2_2x16_flat")));
+  let s192 := st(eng, 192, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_relu2_s2")));
+  let s193 := st(eng, 193, loadPso(ctx, l3, Store.lit("nc_mxfp4_moe_w1_grouped_s2")));
+  let s194 := st(eng, 194, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_8x32")));
+  let s195 := st(eng, 195, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_32x32")));
+  let s196 := st(eng, 196, loadPso(ctx, l3, Store.lit("nc_moe_router_topk_group")));
+  let s197 := st(eng, 197, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_16x32")));
+  st(eng, 198, loadPso(ctx, l4, Store.lit("nc_m4_gemm_bf16_multi4_32x32")))
 
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);

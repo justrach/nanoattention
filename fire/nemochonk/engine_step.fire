@@ -163,7 +163,7 @@ partial def runGdpProj(eng: u64, lay: u64, T: u64) : u64 uses [Console.Write, Me
   let vD := chkMul(chkMul(H, hh), dv);
   let gO := chkMul(H, dv);
   let inB := ld(eng, 46);
-  let pj := if T <= 7 || (T <= 15 && ld(eng, 80) != 0) then (
+  let pj := if T <= 7 || (T <= 15 && (ld(eng, 80) != 0 || dim < 512)) then (
     let m0 := mSetBuf(ctx, 0, inB, 0);
     let m1 := mSetTR(ctx, 1, ld(lay, 11));
     let m2 := mSetBuf(ctx, 2, ld(eng, 52), 0);
@@ -179,18 +179,25 @@ partial def runGdpProj(eng: u64, lay: u64, T: u64) : u64 uses [Console.Write, Me
     let n5 := mSetTR(ctx, 5, ld(lay, 17));
     let n6 := mSetBuf(ctx, 6, ld(eng, 56), 0);
     mDispMulti3(eng, T, dim, gO, H, chkMul(H, hh), 0)
-  ) else if T <= 15 then (
-    let jq := (let a := mSetBuf(ctx, 0, inB, 0); let b := mSetTR(ctx, 1, ld(lay, 11)); let c := mSetBuf(ctx, 2, ld(eng, 52), 0); mGemm(eng, T, qD, dim, 0, 0, 0));
-    let jk := (let b := mSetTR(ctx, 1, ld(lay, 12)); let c := mSetBuf(ctx, 2, ld(eng, 53), 0); mGemm(eng, T, kD, dim, 0, 0, 0));
-    let jv := (let b := mSetTR(ctx, 1, ld(lay, 13)); let c := mSetBuf(ctx, 2, ld(eng, 54), 0); mGemm(eng, T, vD, dim, 0, 0, 0));
+  ) else if T <= 32 && ld(eng, 80) = 0 then (
+    let m0 := mSetBuf(ctx, 0, inB, 0);
+    let m1 := mSetTR(ctx, 1, ld(lay, 11));
+    let m2 := mSetBuf(ctx, 2, ld(eng, 52), 0);
+    let m3 := mSetTR(ctx, 3, ld(lay, 12));
+    let m4 := mSetBuf(ctx, 4, ld(eng, 53), 0);
+    let m5 := mSetTR(ctx, 5, ld(lay, 13));
+    let m6 := mSetBuf(ctx, 6, ld(eng, 54), 0);
+    let m7 := mSetTR(ctx, 7, ld(lay, 15));
+    let m8 := mSetBuf(ctx, 8, ld(eng, 57), 0);
+    let fq := mDispM4Multi4(eng, T, dim, qD, kD, vD, gO, 0);
     let n0 := mSetBuf(ctx, 0, inB, 0);
-    let n1 := mSetTR(ctx, 1, ld(lay, 15));
-    let n2 := mSetBuf(ctx, 2, ld(eng, 57), 0);
-    let n3 := mSetTR(ctx, 3, ld(lay, 16));
-    let n4 := mSetBuf(ctx, 4, ld(eng, 55), 0);
+    let n1 := mSetTR(ctx, 1, ld(lay, 16));
+    let n2 := mSetBuf(ctx, 2, ld(eng, 55), 0);
+    let n3 := mSetTR(ctx, 3, ld(lay, 17));
+    let n4 := mSetBuf(ctx, 4, ld(eng, 56), 0);
     let n5 := mSetTR(ctx, 5, ld(lay, 17));
     let n6 := mSetBuf(ctx, 6, ld(eng, 56), 0);
-    mDispMulti3(eng, T, dim, gO, H, chkMul(H, hh), 0)
+    mDispMulti3(eng, T, dim, H, chkMul(H, hh), 0, 0)
   ) else (
     let jq := (let a := mSetBuf(ctx, 0, inB, 0); let b := mSetTR(ctx, 1, ld(lay, 11)); let c := mSetBuf(ctx, 2, ld(eng, 52), 0); mGemm(eng, T, qD, dim, 0, 0, 0));
     let jk := (let b := mSetTR(ctx, 1, ld(lay, 12)); let c := mSetBuf(ctx, 2, ld(eng, 53), 0); mGemm(eng, T, kD, dim, 0, 0, 0));
@@ -280,17 +287,20 @@ partial def runGdpBlock(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 uses [C
   let og := mGemm(eng, T, dim, gO, 0, 0, 0);
   profAdd(eng, 1, t0)
 
-partial def runDsaProj(eng: u64, lay: u64, T: u64, kvOff: u64, ikOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def runDsaProj(eng: u64, lay: u64, T: u64, kvOff: u64, ikOff: u64, kvEnd: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let dim := ld(cfg, 0);
   let hDim := ld(cfg, 2);
   let nQ := ld(cfg, 4);
+  let topk := ld(cfg, 8);
   let dsaH := ld(cfg, 9);
   let dsaDim := ld(cfg, 10);
   let dsaEps := ld(cfg, 11);
+  let needIdx := kvEnd > topk;
+  let needIk := ld(eng, 14) > topk;
   let inB := ld(eng, 46);
-  let pj := if T <= 7 || (T <= 15 && ld(eng, 80) != 0) then (
+  let pj := if T <= 7 || (T <= 15 && (ld(eng, 80) != 0 || dim < 512)) then (
     let m0 := mSetBuf(ctx, 0, inB, 0);
     let m1 := mSetTR(ctx, 1, ld(lay, 11));
     let m2 := mSetBuf(ctx, 2, ld(eng, 61), 0);
@@ -299,53 +309,61 @@ partial def runDsaProj(eng: u64, lay: u64, T: u64, kvOff: u64, ikOff: u64) : u64
     let m5 := mSetTR(ctx, 5, ld(lay, 13));
     let m6 := mSetBuf(ctx, 6, ld(lay, 23), kvOff);
     let fq := mDispMulti3(eng, T, dim, chkMul(nQ, hDim), hDim, hDim, 0);
-    let n1 := mSetTR(ctx, 1, ld(lay, 18));
-    let n2 := mSetBuf(ctx, 2, ld(lay, 24), ikOff);
-    let n3 := mSetTR(ctx, 3, ld(lay, 21));
-    let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
-    let n5 := mSetTR(ctx, 5, ld(lay, 21));
-    let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
-    mDispMulti3(eng, T, dim, dsaDim, dsaH, 0, 0)
-  ) else if T <= 15 then (
-    let jq := (let a := mSetBuf(ctx, 0, inB, 0); let b := mSetTR(ctx, 1, ld(lay, 11)); let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemm(eng, T, chkMul(nQ, hDim), dim, 0, 0, 0));
+    if needIk || needIdx then (
+      let n1 := mSetTR(ctx, 1, ld(lay, 18));
+      let n2 := mSetBuf(ctx, 2, ld(lay, 24), ikOff);
+      let n3 := mSetTR(ctx, 3, ld(lay, 21));
+      let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
+      let n5 := mSetTR(ctx, 5, ld(lay, 21));
+      let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
+      mDispMulti3(eng, T, dim, dsaDim, if needIdx then dsaH else 0, 0, 0)
+    ) else 0
+  ) else if T <= 32 && ld(eng, 80) = 0 then (
     let m0 := mSetBuf(ctx, 0, inB, 0);
-    let m1 := mSetTR(ctx, 1, ld(lay, 12));
-    let m2 := mSetBuf(ctx, 2, ld(lay, 22), kvOff);
-    let m3 := mSetTR(ctx, 3, ld(lay, 13));
-    let m4 := mSetBuf(ctx, 4, ld(lay, 23), kvOff);
+    let m1 := mSetTR(ctx, 1, ld(lay, 11));
+    let m2 := mSetBuf(ctx, 2, ld(eng, 61), 0);
+    let m3 := mSetTR(ctx, 3, ld(lay, 12));
+    let m4 := mSetBuf(ctx, 4, ld(lay, 22), kvOff);
     let m5 := mSetTR(ctx, 5, ld(lay, 13));
     let m6 := mSetBuf(ctx, 6, ld(lay, 23), kvOff);
-    let fkv := mDispMulti3(eng, T, dim, hDim, hDim, 0, 0);
-    let n1 := mSetTR(ctx, 1, ld(lay, 18));
-    let n2 := mSetBuf(ctx, 2, ld(lay, 24), ikOff);
-    let n3 := mSetTR(ctx, 3, ld(lay, 21));
-    let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
-    let n5 := mSetTR(ctx, 5, ld(lay, 21));
-    let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
-    mDispMulti3(eng, T, dim, dsaDim, dsaH, 0, 0)
+    let m7 := mSetTR(ctx, 7, ld(lay, 18));
+    let m8 := mSetBuf(ctx, 8, ld(lay, 24), ikOff);
+    let fq := mDispM4Multi4(eng, T, dim, chkMul(nQ, hDim), hDim, hDim, if needIk || needIdx then dsaDim else 0, 0);
+    if needIdx then (
+      let n0 := mSetBuf(ctx, 0, inB, 0);
+      let n1 := mSetTR(ctx, 1, ld(lay, 21));
+      let n2 := mSetBuf(ctx, 2, ld(eng, 66), 0);
+      let n3 := mSetTR(ctx, 3, ld(lay, 21));
+      let n4 := mSetBuf(ctx, 4, ld(eng, 66), 0);
+      let n5 := mSetTR(ctx, 5, ld(lay, 21));
+      let n6 := mSetBuf(ctx, 6, ld(eng, 66), 0);
+      mDispMulti3(eng, T, dim, dsaH, 0, 0, 0)
+    ) else 0
   ) else (
     let jq := (let a := mSetBuf(ctx, 0, inB, 0); let b := mSetTR(ctx, 1, ld(lay, 11)); let c := mSetBuf(ctx, 2, ld(eng, 61), 0); mGemm(eng, T, chkMul(nQ, hDim), dim, 0, 0, 0));
     let jk := (let b := mSetTR(ctx, 1, ld(lay, 12)); let c := mSetBuf(ctx, 2, ld(lay, 22), kvOff); mGemm(eng, T, hDim, dim, 0, 0, 0));
     let jv := (let b := mSetTR(ctx, 1, ld(lay, 13)); let c := mSetBuf(ctx, 2, ld(lay, 23), kvOff); mGemm(eng, T, hDim, dim, 0, 0, 0));
-    let jik := (let b := mSetTR(ctx, 1, ld(lay, 18)); let c := mSetBuf(ctx, 2, ld(lay, 24), ikOff); mGemm(eng, T, dsaDim, dim, 0, 0, 0));
-    let jiw := (let b := mSetTR(ctx, 1, ld(lay, 21)); let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemm(eng, T, dsaH, dim, 0, 0, 0));
+    let jik := if needIk || needIdx then (let b := mSetTR(ctx, 1, ld(lay, 18)); let c := mSetBuf(ctx, 2, ld(lay, 24), ikOff); mGemm(eng, T, dsaDim, dim, 0, 0, 0)) else 0;
+    let jiw := if needIdx then (let b := mSetTR(ctx, 1, ld(lay, 21)); let c := mSetBuf(ctx, 2, ld(eng, 66), 0); mGemm(eng, T, dsaH, dim, 0, 0, 0)) else 0;
     0
   );
-  let jln := (
+  let jln := if needIdx then (
     let l0 := mSetBuf(ctx, 0, inB, 0);
     let l1 := mSetTR(ctx, 1, ld(lay, 15));
     let l2 := mSetTR(ctx, 2, ld(lay, 16));
     let l3 := mSetBuf(ctx, 3, ld(eng, 63), 0);
     let lp := mSetP3(ctx, T, dim, dsaEps);
     mDisp1(ctx, ld(eng, 30), T, 256)
-  );
-  let bar0 := mBarrier(ctx);
-  let l0 := mSetBuf(ctx, 0, ld(lay, 24), ikOff);
-  let l1 := mSetTR(ctx, 1, ld(lay, 19));
-  let l2 := mSetTR(ctx, 2, ld(lay, 20));
-  let l3 := mSetBuf(ctx, 3, ld(lay, 24), ikOff);
-  let lp := mSetP3(ctx, T, dsaDim, dsaEps);
-  mDisp1(ctx, ld(eng, 30), T, 256)
+  ) else 0;
+  if needIk || needIdx then (
+    let bar0 := mBarrier(ctx);
+    let l0 := mSetBuf(ctx, 0, ld(lay, 24), ikOff);
+    let l1 := mSetTR(ctx, 1, ld(lay, 19));
+    let l2 := mSetTR(ctx, 2, ld(lay, 20));
+    let l3 := mSetBuf(ctx, 3, ld(lay, 24), ikOff);
+    let lp := mSetP3(ctx, T, dsaDim, dsaEps);
+    mDisp1(ctx, ld(eng, 30), T, 256)
+  ) else 0
 
 partial def runDsaTopkLarge(eng: u64, T: u64, startPos: u64, topk: u64, kvMax: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -483,7 +501,7 @@ partial def runDsaBlock(eng: u64, lay: u64, T: u64, startPos: u64) : u64 uses [C
   let kvOff := chkAdd(dsaKvSlotOff(eng), chkMul(startPos, chkMul(hDim, 2)));
   let ikOff := chkAdd(dsaIkSlotOff(eng), chkMul(startPos, chkMul(dsaDim, 2)));
   let kvEnd := chkAdd(startPos, T);
-  let pr := runDsaProj(eng, lay, T, kvOff, ikOff);
+  let pr := runDsaProj(eng, lay, T, kvOff, ikOff, kvEnd);
   let tk := runDsaIndexerTopk(eng, lay, T, startPos, kvEnd);
   let bar3 := mBarrier(ctx);
   let out := runDsaMqaAndOut(eng, lay, T, startPos, kvEnd);
@@ -511,7 +529,7 @@ partial def runDenseFfn(eng: u64, lay: u64, T: u64) : u64 uses [Clock, Console.W
   );
   profAdd(eng, 3, t0)
 
-partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64, groupedReady: bool) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let store := ld(eng, 2);
@@ -537,7 +555,7 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Wr
       let x7 := mSetBuf(ctx, 7, ld(eng, 74), 0);
       let p := mSetP6(ctx, T, moeK, inter, lat, clamp, 0);
       if lat <= 1024 && chkMod(lat, 32) = 0 then
-        mDisp(ctx, ld(eng, 130), ceilDiv(inter, 16), moeK, T, 128, 1, 1)
+        mDisp(ctx, ld(eng, 192), ceilDiv(inter, 64), moeK, T, 128, 1, 1)
       else
         mDisp(ctx, ld(eng, 41), ceilDiv(inter, 8), moeK, T, 128, 1, 1)
     );
@@ -550,7 +568,7 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Wr
     mDisp(ctx, ld(eng, 42), ceilDiv(lat, 8), moeK, T, 128, 1, 1)
   ) else (
     let gy := u64Min(moeE, chkMul(T, moeK));
-    let gp := (
+    let gp := if !groupedReady then (
       let g0 := mSetBuf(ctx, 0, ld(eng, 72), 0);
       let g1 := mSetBuf(ctx, 1, ld(eng, 114), 0);
       let g2 := mSetBuf(ctx, 2, ld(eng, 115), 0);
@@ -558,9 +576,9 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Wr
       let g4 := mSetBuf(ctx, 4, ld(eng, 117), 0);
       let g5 := mSetBuf(ctx, 5, ld(eng, 118), 0);
       let p := mSetP3(ctx, T, moeK, moeE);
-      mDisp1(ctx, ld(eng, 106), 1, 256)
-    );
-    let barG := mBarrier(ctx);
+      let gd := mDisp1(ctx, ld(eng, 106), 1, 256);
+      mBarrier(ctx)
+    ) else 0;
     let useM4Moe := ld(eng, 80) = 0 && T >= 128 && chkMod(lat, 32) = 0 && chkMod(inter, 32) = 0;
     let useM4Flat := useM4Moe && T >= 256;
     let bld := if useM4Flat then (
@@ -573,14 +591,16 @@ partial def runMoeRoutedMxfp4(eng: u64, lay: u64, T: u64) : u64 uses [Console.Wr
     ) else 0;
     let gyRun := if useM4Flat then chkAdd(gy, chkDiv(chkMul(T, moeK), 32)) else gy;
     let groupBuf := if useM4Flat then ld(eng, 191) else ld(eng, 116);
-    let useW1R4 := !useM4Moe && lat <= 1024 && chkMod(lat, 32) = 0;
+    let useW1GrpS2 := !useM4Moe && lat <= 768 && chkMod(lat, 32) = 0;
+    let useW1R4 := !useM4Moe && !useW1GrpS2 && lat <= 1024 && chkMod(lat, 32) = 0;
     let w1Pso := if useM4Flat then ld(eng, 189)
                  else if useM4Moe then ld(eng, 131)
+                 else if useW1GrpS2 then ld(eng, 193)
                  else if useW1R4 then ld(eng, 179) else ld(eng, 107);
     let w2Pso := if useM4Flat then ld(eng, 190)
                  else if useM4Moe then ld(eng, 132)
                  else ld(eng, 180);
-    let gx1 := if useM4Moe then ceilDiv(inter, 64) else if useW1R4 then ceilDiv(inter, 32) else ceilDiv(inter, 8);
+    let gx1 := if useM4Moe then ceilDiv(inter, 64) else if useW1GrpS2 then ceilDiv(inter, 64) else if useW1R4 then ceilDiv(inter, 32) else ceilDiv(inter, 8);
     let gx2 := if useM4Moe then ceilDiv(lat, 64) else ceilDiv(lat, 8);
     let ew1 := (
       let x0 := mSetBuf(ctx, 0, sh0, 0);
@@ -617,7 +637,7 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
   let biasLogit := ld(cfg, 17);
   let clamp := ld(cfg, 28);
 
-  let pj := if T <= 15 || ld(eng, 80) != 0 then (
+  let pj := if T <= 7 || ld(eng, 80) != 0 || (T <= 15 && dim < 512) then (
     let m0 := mSetBuf(ctx, 0, routedInBuf, 0);
     let m1 := mSetTR(ctx, 1, ld(lay, 30));
     let m2 := mSetBuf(ctx, 2, ld(eng, 71), 0);
@@ -626,6 +646,17 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
     let m5 := mSetTR(ctx, 5, ld(lay, 30));
     let m6 := mSetBuf(ctx, 6, ld(eng, 70), 0);
     mDispMulti3(eng, T, dim, moeE, lat, 0, 1)
+  ) else if T <= 32 then (
+    let m0 := mSetBuf(ctx, 0, routedInBuf, 0);
+    let m1 := mSetTR(ctx, 1, ld(lay, 30));
+    let m2 := mSetBuf(ctx, 2, ld(eng, 71), 0);
+    let m3 := mSetTR(ctx, 3, ld(lay, 32));
+    let m4 := mSetBuf(ctx, 4, ld(eng, 70), 0);
+    let m5 := mSetTR(ctx, 5, ld(lay, 30));
+    let m6 := mSetBuf(ctx, 6, ld(eng, 71), 0);
+    let m7 := mSetTR(ctx, 7, ld(lay, 30));
+    let m8 := mSetBuf(ctx, 8, ld(eng, 71), 0);
+    mDispM4Multi4(eng, T, dim, moeE, lat, 0, 0, 1)
   ) else (
     let rg := (
       let a := mSetBuf(ctx, 0, routedInBuf, 0);
@@ -648,7 +679,19 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
   );
   let bar0 := mBarrier(ctx);
 
-  let rt := (
+  let fusedRt := T >= 4 && T <= 16 && moeE <= 512 && moeK <= 16;
+  let rt := if fusedRt then (
+    let a := mSetBuf(ctx, 0, ld(eng, 71), 0);
+    let b := mSetTR(ctx, 1, ld(lay, 31));
+    let c := mSetBuf(ctx, 2, ld(eng, 72), 0);
+    let d := mSetBuf(ctx, 3, ld(eng, 73), 0);
+    let e := mSetBuf(ctx, 4, ld(eng, 115), 0);
+    let f := mSetBuf(ctx, 5, ld(eng, 116), 0);
+    let g := mSetBuf(ctx, 6, ld(eng, 117), 0);
+    let h := mSetBuf(ctx, 7, ld(eng, 118), 0);
+    let p := mSetP6(ctx, T, moeE, moeK, scaleBits, biasLogit, 0);
+    mDisp1(ctx, ld(eng, 196), 1, 256)
+  ) else (
     let a := mSetBuf(ctx, 0, ld(eng, 71), 0);
     let b := mSetTR(ctx, 1, ld(lay, 31));
     let c := mSetBuf(ctx, 2, ld(eng, 72), 0);
@@ -663,7 +706,7 @@ partial def runMoeBlock(eng: u64, lay: u64, T: u64, sharedInBuf: u64, routedInBu
     mGemm(eng, T, dim, inter, 0, 0, 0)
   );
   let bar1 := mBarrier(ctx);
-  let rm := runMoeRoutedMxfp4(eng, lay, T);
+  let rm := runMoeRoutedMxfp4(eng, lay, T, fusedRt);
   let bar3 := mBarrier(ctx);
 
   let en := (
