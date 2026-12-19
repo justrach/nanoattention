@@ -1,0 +1,265 @@
+-- Native checked Firelang Tekken v15 tokenizer (tekken.json).
+-- Supports base64 vocab decode, special_tokens [0..999], BPE encoding, and chat template.
+
+partial def b64Val(c: u64) : u64 :=
+  if c >= 65 && c <= 90 then c - 65 else
+  if c >= 97 && c <= 122 then chkAdd(c - 97, 26) else
+  if c >= 48 && c <= 57 then chkAdd(c - 48, 52) else
+  if c = 43 then 62 else if c = 47 then 63 else 99
+
+partial def b64DecodeLoop(src: u64, end: u64, p: u64, dst: u64, out: u64) : u64 uses [Store] :=
+  if chkAdd(p, 4) > end then out else
+  let c0 := b64Val(ld8(src, p));
+  let c1 := b64Val(ld8(src, chkAdd(p, 1)));
+  if c0 > 63 || c1 > 63 then out else
+  let w0 := st8(dst, out, (chkAdd(chkMul(c0, 4), c1 / 16)) % 256);
+  let b2 := ld8(src, chkAdd(p, 2));
+  let b3 := ld8(src, chkAdd(p, 3));
+  if b2 = 61 then chkAdd(out, 1) else
+  let c2 := b64Val(b2);
+  if c2 > 63 then chkAdd(out, 1) else
+  let w1 := st8(dst, chkAdd(out, 1), (chkAdd(chkMul(c1 % 16, 16), c2 / 4)) % 256);
+  if b3 = 61 then chkAdd(out, 2) else
+  let c3 := b64Val(b3);
+  if c3 > 63 then chkAdd(out, 2) else
+  let w2 := st8(dst, chkAdd(out, 2), (chkAdd(chkMul(c2 % 4, 64), c3)) % 256);
+  b64DecodeLoop(src, end, chkAdd(p, 4), dst, chkAdd(out, 3))
+
+-- tek struct: [0]=nSpecial(1000), [1]=nVocab(261144), [2]=arenaH, [3]=arenaPos,
+--             [4]=tokMetaH (u64: len*pow40 + off), [5]=encHt, [6]=spStrsH, [7]=spCtrlH
+partial def parseTekkenVocab(raw: u64, end: u64, p: u64, tek: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then 0 else
+  if ld8(raw, s) != 123 then die(Store.lit("expected object in tekken vocab")) else
+  let rV := jsonFindKey(raw, end, s, Store.lit("rank"));
+  let bV := jsonFindKey(raw, end, s, Store.lit("token_bytes"));
+  if rV >= end || bV >= end || ld8(raw, bV) != 34 then die(Store.lit("missing vocab rank/token_bytes")) else
+  let rank := jsonDigitsU64(raw, end, rV, 0);
+  let bEnd := chkSub(jsonSkipStr(raw, end, bV), 1);
+  let arena := ld(tek, 2);
+  let aPos := ld(tek, 3);
+  let decLen := chkSub(b64DecodeLoop(raw, bEnd, chkAdd(bV, 1), arena, aPos), aPos);
+  let wm := if rank < ld(tek, 1) then st(ld(tek, 4), rank, trMake(decLen, aPos)) else 0;
+  let wa := st(tek, 3, chkAdd(aPos, decLen));
+  let wh := if rank < ld(tek, 1) then
+    let ht := ld(tek, 5);
+    let cap := chkAdd(ld(ht, 4), 1);
+    htPutUnique(ht, chkMod(djb2(arena, aPos, decLen, 0, 5381), cap), arena, aPos, decLen, chkAdd(rank, 1))
+  else 0;
+  let objEnd := jsonSkipVal(raw, end, s);
+  let nxt := jsonSkipWs(raw, end, objEnd);
+  if nxt < end && ld8(raw, nxt) = 44 then parseTekkenVocab(raw, end, chkAdd(nxt, 1), tek) else 0
+
+partial def parseSpecialLoop(raw: u64, end: u64, p: u64, tek: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then 0 else
+  let rV := jsonFindKey(raw, end, s, Store.lit("rank"));
+  let sV := jsonFindKey(raw, end, s, Store.lit("token_str"));
+  let rank := jsonDigitsU64(raw, end, rV, 0);
+  let ctrl := jsonBool(raw, end, s, Store.lit("is_control"), 1);
+  let w := if rank < ld(tek, 0) && sV < end && ld8(raw, sV) = 34 then (
+    let sEnd := chkSub(jsonSkipStr(raw, end, sV), 1);
+    let sStart := chkAdd(sV, 1);
+    let w0 := st(ld(tek, 6), rank, sliceDup(raw, sStart, chkSub(sEnd, sStart)));
+    st(ld(tek, 7), rank, ctrl)
+  ) else 0;
+  let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, s));
+  if nxt < end && ld8(raw, nxt) = 44 then parseSpecialLoop(raw, end, chkAdd(nxt, 1), tek) else 0
+
+partial def loadTekken(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let path := joinPath(modelDir, Store.lit("tekken.json"));
+  let raw := Files.readStore(path, 0, Store.len(path));
+  let f0 := Store.free(path);
+  if raw = 0 then die(Store.lit("failed to read tekken.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let cfg := jsonFindKey(raw, rlen, root, Store.lit("config"));
+  let nTot := jsonU64(raw, rlen, cfg, Store.lit("num_vocab_tokens"), 262144);
+  let nSp := jsonU64(raw, rlen, cfg, Store.lit("default_num_special_tokens"), 1000);
+  let nVoc := chkSub(nTot, nSp);
+  let tek := zalloc(64);
+  let s0 := st(tek, 0, nSp);
+  let s1 := st(tek, 1, nVoc);
+  let s2 := st(tek, 2, zalloc(8388608));
+  let s3 := st(tek, 3, 0);
+  let s4 := st(tek, 4, zalloc(chkMul(nVoc, 8)));
+  let s5 := st(tek, 5, htNew(524288));
+  let s6 := st(tek, 6, zalloc(chkMul(nSp, 8)));
+  let s7 := st(tek, 7, zalloc(chkMul(nSp, 8)));
+  let vac := jsonFindKey(raw, rlen, root, Store.lit("vocab"));
+  if vac >= rlen || ld8(raw, vac) != 91 then die(Store.lit("missing vocab in tekken.json")) else
+  let pv := parseTekkenVocab(raw, rlen, chkAdd(vac, 1), tek);
+  let sp := jsonFindKey(raw, rlen, root, Store.lit("special_tokens"));
+  let ps := if sp < rlen && ld8(raw, sp) = 91 then parseSpecialLoop(raw, rlen, chkAdd(sp, 1), tek) else 0;
+  let fr := Store.free(raw);
+  tek
+
+partial def tekkenDecodeTok(tek: u64, tokId: u64, sb: u64) : u64 uses [Store] :=
+  let nSp := ld(tek, 0);
+  if tokId < nSp then
+    if ld(ld(tek, 7), tokId) = 0 then sbStr(sb, ld(ld(tek, 6), tokId)) else 0
+  else
+    let rank := chkSub(tokId, nSp);
+    if rank >= ld(tek, 1) then 0 else
+    let meta := ld(ld(tek, 4), rank);
+    let bLen := trBuf(meta);
+    let bOff := trOff(meta);
+    sbSlice(sb, ld(tek, 2), bOff, bLen)
+
+-- UTF-8 character helpers for Tekken pre-tokenizer.
+partial def utf8CharLen(b: u64) : u64 :=
+  if b < 128 then 1 else if b < 224 then 2 else if b < 240 then 3 else 4
+
+partial def isWsByte(b: u64) : bool :=
+  b = 32 || b = 9 || b = 10 || b = 11 || b = 12 || b = 13
+
+partial def isNlByte(b: u64) : bool := b = 10 || b = 13
+partial def isDigitByte(b: u64) : bool := b >= 48 && b <= 57
+partial def isUpperByte(b: u64) : bool := b >= 65 && b <= 90
+partial def isLowerByte(b: u64) : bool := (b >= 97 && b <= 122) || b >= 192
+partial def isLetterAt(s: u64, p: u64) : bool uses [Store] :=
+  let b := ld8(s, p);
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 192
+
+partial def stepChar(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  u64Min(end, chkAdd(p, utf8CharLen(ld8(s, p))))
+
+partial def scanUppers(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && isUpperByte(ld8(s, p)) then scanUppers(s, chkAdd(p, 1), end) else p
+
+partial def scanLowers(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && isLowerByte(ld8(s, p)) then scanLowers(s, stepChar(s, p, end), end) else p
+
+partial def matchWordRun(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  let uEnd := scanUppers(s, p, end);
+  if uEnd < end && isLowerByte(ld8(s, uEnd)) then scanLowers(s, uEnd, end)
+  else uEnd
+
+partial def countDigits(s: u64, p: u64, end: u64, acc: u64) : u64 uses [Store] :=
+  if p < end && isDigitByte(ld8(s, p)) then countDigits(s, chkAdd(p, 1), end, chkAdd(acc, 1)) else acc
+
+partial def scanPunct(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p >= end then p else
+  let b := ld8(s, p);
+  if isWsByte(b) || isDigitByte(b) || isLetterAt(s, p) then p else
+  scanPunct(s, stepChar(s, p, end), end)
+
+partial def scanNewlines(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && (ld8(s, p) = 10 || ld8(s, p) = 13) then scanNewlines(s, chkAdd(p, 1), end) else p
+
+partial def scanTrailingSlashes(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && (ld8(s, p) = 10 || ld8(s, p) = 13 || ld8(s, p) = 47) then scanTrailingSlashes(s, chkAdd(p, 1), end) else p
+
+partial def scanWsNoNl(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && isWsByte(ld8(s, p)) && !isNlByte(ld8(s, p)) then scanWsNoNl(s, chkAdd(p, 1), end) else p
+
+partial def tekkenNextChunkEnd(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  let b0 := ld8(s, p);
+  if isLetterAt(s, p) then matchWordRun(s, p, end)
+  else if isDigitByte(b0) then
+    let cnt := countDigits(s, p, end, 0);
+    let take := if cnt > 3 then (let m := cnt % 3; if m = 0 then 3 else m) else cnt;
+    chkAdd(p, take)
+  else
+    let after0 := stepChar(s, p, end);
+    if !isNlByte(b0) && after0 < end && isLetterAt(s, after0) then matchWordRun(s, after0, end)
+    else if isWsByte(b0) then
+      let wsNoNl := scanWsNoNl(s, p, end);
+      if wsNoNl < end && isNlByte(ld8(s, wsNoNl)) then scanNewlines(s, wsNoNl, end)
+      else if wsNoNl < end then
+        let p1 := chkAdd(p, 1);
+        if b0 = 32 && !isDigitByte(ld8(s, p1)) && !isLetterAt(s, p1) && !isWsByte(ld8(s, p1)) then
+          scanTrailingSlashes(s, scanPunct(s, p1, end), end)
+        else if wsNoNl > p1 then chkSub(wsNoNl, 1) else wsNoNl
+      else wsNoNl
+    else
+      scanTrailingSlashes(s, scanPunct(s, p, end), end)
+
+-- Greedy min-rank BPE on slice [p, q). Piece nodes in caller Store handles: starts[512], ends[512].
+partial def bpeInitPieces(starts: u64, ends: u64, p: u64, q: u64, idx: u64) : u64 uses [Store] :=
+  let pos := chkAdd(p, idx);
+  if pos >= q then idx else
+  let s := st(starts, idx, pos);
+  let e := st(ends, idx, chkAdd(pos, 1));
+  bpeInitPieces(starts, ends, p, q, chkAdd(idx, 1))
+
+partial def bpeFindBestLoop(ht: u64, strH: u64, starts: u64, ends: u64, n: u64, i: u64, bestRank: u64, bestIdx: u64) : u64 uses [Store] :=
+  let i1 := chkAdd(i, 1);
+  if i1 >= n then trMake(bestIdx, bestRank) else
+  let off := ld(starts, i);
+  let span := chkSub(ld(ends, i1), off);
+  let rPlus1 := htGet(ht, strH, off, span);
+  if rPlus1 != 0 && chkSub(rPlus1, 1) < bestRank then
+    bpeFindBestLoop(ht, strH, starts, ends, n, i1, chkSub(rPlus1, 1), i)
+  else
+    bpeFindBestLoop(ht, strH, starts, ends, n, i1, bestRank, bestIdx)
+
+partial def bpeShiftLeft(starts: u64, ends: u64, n: u64, i: u64) : u64 uses [Store] :=
+  let i1 := chkAdd(i, 1);
+  if i1 >= n then 0 else
+  let a := st(starts, i, ld(starts, i1));
+  let b := st(ends, i, ld(ends, i1));
+  bpeShiftLeft(starts, ends, n, i1)
+
+partial def bpeMergeLoop(ht: u64, strH: u64, starts: u64, ends: u64, n: u64) : u64 uses [Store] :=
+  if n <= 1 then n else
+  let sentinel := pow40() - 1;
+  let found := bpeFindBestLoop(ht, strH, starts, ends, n, 0, sentinel, 0);
+  let bestRank := trOff(found);
+  if bestRank >= sentinel then n else
+  let bestIdx := trBuf(found);
+  let b1 := chkAdd(bestIdx, 1);
+  let m0 := st(ends, bestIdx, ld(ends, b1));
+  let sh := bpeShiftLeft(starts, ends, n, b1);
+  bpeMergeLoop(ht, strH, starts, ends, chkSub(n, 1))
+
+partial def bpeEmitLoop(tek: u64, strH: u64, starts: u64, ends: u64, n: u64, i: u64, outIds: u64, outPos: u64) : u64 uses [Store] :=
+  let maxOut := chkSub(Store.len(outIds) / 4, 2);
+  if i >= n || outPos >= maxOut then outPos else
+  let off := ld(starts, i);
+  let span := chkSub(ld(ends, i), off);
+  let rPlus1 := htGet(ld(tek, 5), strH, off, span);
+  let tokId := if rPlus1 != 0 then chkAdd(ld(tek, 0), chkSub(rPlus1, 1)) else chkAdd(ld(tek, 0), ld8(strH, off));
+  let w := st32(outIds, outPos, tokId);
+  bpeEmitLoop(tek, strH, starts, ends, n, chkAdd(i, 1), outIds, chkAdd(outPos, 1))
+
+partial def tekkenEncLoop(tek: u64, sH: u64, p: u64, end: u64, starts: u64, ends: u64, outIds: u64, outPos: u64) : u64 uses [Store] :=
+  let maxOut := chkSub(Store.len(outIds) / 4, 2);
+  if p >= end || outPos >= maxOut then outPos else
+  let rawQ := tekkenNextChunkEnd(sH, p, end);
+  let q := if rawQ <= p then chkAdd(p, 1) else u64Min(rawQ, chkAdd(p, 512));
+  let np := bpeInitPieces(starts, ends, p, q, 0);
+  let mp := bpeMergeLoop(ld(tek, 5), sH, starts, ends, np);
+  let nextPos := bpeEmitLoop(tek, sH, starts, ends, mp, 0, outIds, outPos);
+  tekkenEncLoop(tek, sH, q, end, starts, ends, outIds, nextPos)
+
+partial def tekkenEncodeRaw(tek: u64, sH: u64, sOff: u64, slen: u64, outIds: u64, outPos: u64) : u64 uses [Store] :=
+  let starts := zalloc(512 * 8);
+  let ends := zalloc(512 * 8);
+  let res := tekkenEncLoop(tek, sH, sOff, chkAdd(sOff, slen), starts, ends, outIds, outPos);
+  let f0 := Store.free(starts);
+  let f1 := Store.free(ends);
+  res
+
+-- Encode NemoChonk chat prompt:
+-- <s> [MODEL_SETTINGS] {"reasoning_effort": "<lvl>"} [/MODEL_SETTINGS] [INST] <prompt> [/INST]
+partial def tekkenEncodeChat(tek: u64, promptH: u64, reasoningH: u64, outIds: u64) : u64 uses [Store] :=
+  let p0 := st32(outIds, 0, 1);
+  let p1 := st32(outIds, 1, 36);
+  let sb := sbNew(128);
+  let x0 := sbByte(sb, 123);
+  let x1 := sbByte(sb, 34);
+  let x2 := sbStr(sb, Store.lit("reasoning_effort"));
+  let x3 := sbByte(sb, 34);
+  let x4 := sbStr(sb, Store.lit(": "));
+  let x5 := sbByte(sb, 34);
+  let x6 := sbStr(sb, reasoningH);
+  let x7 := sbByte(sb, 34);
+  let x8 := sbByte(sb, 125);
+  let p2 := tekkenEncodeRaw(tek, ld(sb, 0), 0, ld(sb, 1), outIds, 2);
+  let fr := sbFree(sb);
+  let p3 := st32(outIds, p2, 37);
+  let p4 := st32(outIds, chkAdd(p2, 1), 3);
+  let p5 := tekkenEncodeRaw(tek, promptH, 0, Store.len(promptH), outIds, chkAdd(p2, 2));
+  let p6 := st32(outIds, p5, 4);
+  chkAdd(p5, 1)

@@ -1,0 +1,234 @@
+-- Prefill, autoregressive decode, checked Firelang greedy/MTP accept, and logits reporting.
+
+partial def ncGreedyScan(logitsH: u64, vocab: u64, i: u64, bestKey: u64, bestIdx: u64) : u64 uses [Store] :=
+  if i >= vocab then bestIdx else
+  let bits := ld32(logitsH, i) % 4294967296;
+  if (bits / 8388608) % 256 = 255 then u64Max() else
+  let key := if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
+  let win := key > bestKey;
+  ncGreedyScan(logitsH, vocab, chkAdd(i, 1), if win then key else bestKey, if win then i else bestIdx)
+
+partial def ncGreedyF32(logitsH: u64, vocab: u64) : u64 uses [Store] :=
+  if vocab = 0 then chkSub(u64Max(), 1) else ncGreedyScan(logitsH, vocab, 0, 0, 0)
+
+partial def ncMtpAcceptLoop(draftH: u64, verH: u64, eos: u64, limit: u64, idx: u64, curTok: u64) : u64
+  uses [Store]
+  requires idx <= limit
+  requires limit <= 255
+  requires curTok <= 4294967295 :=
+  if idx >= limit then
+    idx + curTok * 256 + (if curTok = eos then 1099511627776 else 0)
+  else
+    let p1 := idx + 1;
+    let prop := ld32(draftH, p1) % 4294967296;
+    if prop != curTok then
+      idx + curTok * 256 + (if curTok = eos then 1099511627776 else 0)
+    else if prop = eos then
+      idx + prop * 256 + 1099511627776
+    else
+      ncMtpAcceptLoop(draftH, verH, eos, limit, p1, ld32(verH, p1) % 4294967296)
+
+partial def dumpOneLogitRow(eng: u64, dumpFile: u64, rowIdx: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if dumpFile = 0 then 0 else
+  let ctx := ld(eng, 0);
+  let vocab := ld(ld(eng, 1), 7);
+  let bytes := chkMul(vocab, 4);
+  let tmp := if ld(eng, 89) = 0 then st(eng, 89, zalloc(bytes)) else ld(eng, 89);
+  let d := mDownload(ctx, tmp, 0, ld(eng, 78), chkMul(rowIdx, bytes), bytes);
+  let w := Disk.writeStore(dumpFile, tmp, 0, bytes);
+  if w != bytes then die(Store.lit("short write to --dump-logits")) else 0
+
+partial def sampleRow(eng: u64, rowIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  if ld(eng, 91) != 0 then
+    let vocab := ld(ld(eng, 1), 7);
+    let bytes := chkMul(vocab, 4);
+    let tmp := if ld(eng, 89) = 0 then st(eng, 89, zalloc(bytes)) else ld(eng, 89);
+    let d := mDownload(ctx, tmp, 0, ld(eng, 78), chkMul(rowIdx, bytes), bytes);
+    let idx := ncGreedyF32(tmp, vocab);
+    if idx >= vocab then die(Store.lit("CPU Fire greedy failed / NaN logits")) else idx
+  else
+    Metal.readU32(ctx, ld(eng, 79), chkMul(rowIdx, 4))
+
+partial def emitToken(eng: u64, tokId: u64, outArr: u64, genCnt: u64, streamOut: bool) : u64 uses [Console.Write, Store] :=
+  let w := st32(outArr, genCnt, tokId);
+  let tek := ld(eng, 3);
+  if streamOut && tek != 0 then
+    let sb := sbNew(64);
+    let d := tekkenDecodeTok(tek, tokId, sb);
+    let f := sbFlush(sb, 1);
+    sbFree(sb)
+  else 0
+
+partial def prefillTrunkChunks(eng: u64, promptH: u64, L: u64, pos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if pos >= L then 0 else
+  let ctx := ld(eng, 0);
+  let mb := ld(eng, 15);
+  let dim := ld(ld(eng, 1), 0);
+  let useMtp := ld(eng, 19);
+  let T := u64Min(mb, chkSub(L, pos));
+  let isLast := if chkAdd(pos, T) = L then 1 else 0;
+  let cLogits := if isLast != 0 then 2 else 0;
+  let s := runTrunkStep(eng, promptH, chkMul(pos, 4), T, pos, 0, cLogits);
+  let mtpChunk := if useMtp != 0 then (
+    let cpLast := if isLast != 0 then (
+      let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
+      let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
+      let cp := mSetP3(ctx, chkSub(T, 1), ld(eng, 144), dim);
+      let d0 := mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256);
+      mBarrier(ctx)
+    ) else mBarrier(ctx);
+    let nMtpChunk := if isLast != 0 then chkSub(T, 1) else T;
+    if nMtpChunk > 0 then runMtpStep(eng, promptH, chkMul(chkAdd(pos, 1), 4), ld(eng, 87), nMtpChunk, pos, 0) else 0
+  ) else 0;
+  let syn := mSync(ctx);
+  prefillTrunkChunks(eng, promptH, L, chkAdd(pos, T))
+
+partial def prefillPrompt(eng: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if L = 0 then die(Store.lit("prompt length must be >= 1")) else
+  let s144 := st(eng, 144, 0);
+  let r := resetEngine(eng);
+  let pt := prefillTrunkChunks(eng, promptH, L, 0);
+  let s17 := st(eng, 17, L);
+  let s18 := st(eng, 18, if ld(eng, 19) != 0 then chkSub(L, 1) else 0);
+  sampleRow(eng, 0)
+
+partial def prefillPromptSlot(eng: u64, slot: u64, promptH: u64, L: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if L = 0 then die(Store.lit("prompt length must be >= 1")) else
+  let s144 := st(eng, 144, slot);
+  let r := resetEngineSlot(eng, slot);
+  let pt := prefillTrunkChunks(eng, promptH, L, 0);
+  let rs144 := st(eng, 144, 0);
+  sampleRow(eng, 0)
+
+partial def arDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64, dumpFile: u64, streamOut: bool) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+  if genCnt >= maxTok then genCnt else
+  let ctx := ld(eng, 0);
+  let tokH := ld(eng, 90);
+  let w0 := st32(tokH, 0, curTok);
+  let pos := ld(eng, 17);
+  let s := runTrunkStep(eng, tokH, 0, 1, pos, 0, 1);
+  let syn := mSync(ctx);
+  let dm := dumpOneLogitRow(eng, dumpFile, 0);
+  let nxt := sampleRow(eng, 0);
+  let s17 := st(eng, 17, chkAdd(pos, 1));
+  if nxt = eos then genCnt else
+  let em := emitToken(eng, nxt, outArr, genCnt, streamOut);
+  arDecodeLoop(eng, nxt, eos, outArr, chkAdd(genCnt, 1), maxTok, dumpFile, streamOut)
+
+partial def mtpDraftLoopGpu(eng: u64, mtpPos: u64, d: u64, depth: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if d >= depth then 0 else
+  let ctx := ld(eng, 0);
+  let hIn := if d = 0 then ld(eng, 86) else ld(eng, 95);
+  let m := runMtpStepGpu(eng, ld(eng, 88), chkMul(d, 4), hIn, 1, chkAdd(mtpPos, d), 1);
+  let b0 := mBarrier(ctx);
+  let s0 := mSetBuf(ctx, 0, ld(eng, 79), 0);
+  let s1 := mSetBuf(ctx, 1, ld(eng, 88), 0);
+  let s2 := mSetBuf(ctx, 2, ld(eng, 44), 0);
+  let p0 := mSetP3(ctx, chkAdd(d, 1), 0, 0);
+  let d0 := mDisp1(ctx, ld(eng, 97), 1, 1);
+  let b1 := mBarrier(ctx);
+  mtpDraftLoopGpu(eng, mtpPos, chkAdd(d, 1), depth)
+
+partial def mtpDraftLoop(eng: u64, draftH: u64, mtpPos: u64, d: u64, depth: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if d >= depth then 0 else
+  let ctx := ld(eng, 0);
+  let hIn := if d = 0 then ld(eng, 86) else ld(eng, 95);
+  let m := runMtpStep(eng, draftH, chkMul(d, 4), hIn, 1, chkAdd(mtpPos, d), 1);
+  let syn := mSync(ctx);
+  let dt := sampleRow(eng, 0);
+  let wd := st32(draftH, chkAdd(d, 1), dt);
+  mtpDraftLoop(eng, draftH, mtpPos, chkAdd(d, 1), depth)
+
+partial def mtpEmitAccepted(eng: u64, draftH: u64, outArr: u64, genCnt: u64, dumpFile: u64, i: u64, k: u64, streamOut: bool) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= k then genCnt else
+  let dm := dumpOneLogitRow(eng, dumpFile, i);
+  let tok := ld32(draftH, chkAdd(i, 1));
+  let em := emitToken(eng, tok, outArr, genCnt, streamOut);
+  mtpEmitAccepted(eng, draftH, outArr, chkAdd(genCnt, 1), dumpFile, chkAdd(i, 1), k, streamOut)
+
+partial def mtpDecodeLoop(eng: u64, curTok: u64, eos: u64, outArr: u64, genCnt: u64, maxTok: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+  if genCnt >= maxTok then genCnt else
+  let dumpFile := ld(eng, 92);
+  let streamOut := ld(eng, 93) != 0;
+  let stats := ld(eng, 94);
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let dim := ld(cfg, 0);
+  let depth := ld(eng, 120);
+  let rem := chkSub(maxTok, genCnt);
+  let lim := u64Min(255, if rem >= chkAdd(depth, 1) then depth else chkSub(rem, 1));
+  let draftH := ld(eng, 90);
+  let verH := ld(eng, 100);
+  let p0 := ld(eng, 17);
+  let mp0 := ld(eng, 18);
+  let Tver := chkAdd(1, depth);
+
+  let seed0 := if genCnt = 1 then (
+    let w0 := Metal.writeU32(ctx, ld(eng, 88), 0, curTok);
+    let w1 := Metal.writeU32(ctx, ld(eng, 44), 0, curTok);
+    0
+  ) else 0;
+
+  let syncVer := if ld(eng, 91) = 0 then (
+    let dg := mtpDraftLoopGpu(eng, mp0, 0, depth);
+    let tr := runTrunkStep(eng, 0, 0, Tver, p0, 1, 1);
+    let sy := mSync(ctx);
+    let fd1 := if depth >= 1 then st32(draftH, 1, Metal.readU32(ctx, ld(eng, 88), 4)) else 0;
+    let fd2 := if depth >= 2 then st32(draftH, 2, Metal.readU32(ctx, ld(eng, 88), 8)) else 0;
+    let fd3 := if depth >= 3 then st32(draftH, 3, Metal.readU32(ctx, ld(eng, 88), 12)) else 0;
+    0
+  ) else (
+    let wd0 := st32(draftH, 0, curTok);
+    let dc := mtpDraftLoop(eng, draftH, mp0, 0, depth);
+    let tr := runTrunkStep(eng, draftH, 0, Tver, p0, 1, 1);
+    mSync(ctx)
+  );
+
+  let s0 := st32(verH, 0, sampleRow(eng, 0));
+  let s1 := if depth >= 1 then st32(verH, 1, sampleRow(eng, 1)) else 0;
+  let s2 := if depth >= 2 then st32(verH, 2, sampleRow(eng, 2)) else 0;
+  let s3 := if depth >= 3 then st32(verH, 3, sampleRow(eng, 3)) else 0;
+
+  let packed := ncMtpAcceptLoop(draftH, verH, eos, lim, 0, ld32(verH, 0) % 4294967296);
+  let k := packed % 256;
+  let curNext := (packed / 256) % 4294967296;
+  let hitEos := packed / pow40();
+
+  let st0 := st(stats, 0, chkAdd(ld(stats, 0), 1));
+  let st1 := st(stats, 1, chkAdd(ld(stats, 1), k));
+  let st2 := st(stats, 2, chkAdd(ld(stats, 2), lim));
+
+  let g1 := mtpEmitAccepted(eng, draftH, outArr, genCnt, dumpFile, 0, k, streamOut);
+  let dmLast := dumpOneLogitRow(eng, dumpFile, k);
+  if hitEos != 0 then g1 else
+  let emN := emitToken(eng, curNext, outArr, g1, streamOut);
+  let g2 := chkAdd(g1, 1);
+  if g2 >= maxTok then g2 else
+
+  let curSlot := ld(eng, 16);
+  let s16 := st(eng, 16, chkMod(chkAdd(chkAdd(curSlot, 1), k), 5));
+  let s17 := st(eng, 17, chkAdd(chkAdd(p0, 1), k));
+  let fx := if k > 0 then (
+    let m := runMtpStepGpu(eng, ld(eng, 88), 4, ld(eng, 87), k, p0, 0);
+    mBarrier(ctx)
+  ) else 0;
+  let cpH := (
+    let c0 := mSetBuf(ctx, 0, ld(eng, 87), 0);
+    let c1 := mSetBuf(ctx, 1, ld(eng, 86), 0);
+    let cp := mSetP3(ctx, k, 0, dim);
+    mDisp1(ctx, ld(eng, 96), ceilDiv(dim, 256), 256)
+  );
+  let stNext := if ld(eng, 91) = 0 then (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 79), chkMul(k, 4));
+    let t1 := mSetBuf(ctx, 1, ld(eng, 88), 0);
+    let t2 := mSetBuf(ctx, 2, ld(eng, 44), 0);
+    let tp := mSetP3(ctx, 0, 0, 0);
+    mDisp1(ctx, ld(eng, 97), 1, 1)
+  ) else (
+    let x0 := Metal.writeU32(ctx, ld(eng, 88), 0, curNext);
+    Metal.writeU32(ctx, ld(eng, 44), 0, curNext)
+  );
+  let bNext := mBarrier(ctx);
+  let s18 := st(eng, 18, chkAdd(p0, k));
+  mtpDecodeLoop(eng, curNext, eos, outArr, g2, maxTok)
