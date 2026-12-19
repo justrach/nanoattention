@@ -101,9 +101,110 @@ template [[host_name("nc_m4_gemm_bf16_16x64")]]
 kernel void nc_m4_gemm_bf16_impl<16, 64, 4>(
     const device bfloat *, const device bfloat *, device uchar *, constant NCParams &, uint);
 
+template [[host_name("nc_m4_gemm_bf16_32x32")]]
+kernel void nc_m4_gemm_bf16_impl<32, 32, 4>(
+    const device bfloat *, const device bfloat *, device uchar *, constant NCParams &, uint);
+
 template [[host_name("nc_m4_gemm_bf16_32x64")]]
 kernel void nc_m4_gemm_bf16_impl<32, 64, 4>(
     const device bfloat *, const device bfloat *, device uchar *, constant NCParams &, uint);
+
+// Fused up-to-4-way Metal 4 cooperative-tensor BF16 GEMM sharing X across W0..W3.
+// buf0: X, buf1: W0, buf2: Y0, buf3: W1, buf4: Y1, buf5: W2, buf6: Y2, buf7: W3, buf8: Y3
+// u0=M(T), u1=K, u2=N0, u3=N1, u4=N2, u5=N3, u6=f32_mask (bits 0..3)
+template <int TM, int TN, int NSG>
+kernel void nc_m4_gemm_bf16_multi4_impl(
+    const device bfloat *X [[buffer(0)]],
+    const device bfloat *W0 [[buffer(1)]],
+    device uchar *Y0 [[buffer(2)]],
+    const device bfloat *W1 [[buffer(3)]],
+    device uchar *Y1 [[buffer(4)]],
+    const device bfloat *W2 [[buffer(5)]],
+    device uchar *Y2 [[buffer(6)]],
+    const device bfloat *W3 [[buffer(7)]],
+    device uchar *Y3 [[buffer(8)]],
+    constant NCParams &p [[buffer(11)]],
+    uint tg_lin [[threadgroup_position_in_grid]])
+{
+    const int M = int(p.u[0]);
+    const int K = int(p.u[1]);
+    const uint N0 = p.u[2];
+    const uint N1 = p.u[3];
+    const uint N2 = p.u[4];
+    const uint N3 = p.u[5];
+    const uint f32_mask = p.u[6];
+
+    const uint t0 = (N0 + uint(TN) - 1u) / uint(TN);
+    const uint t1 = (N1 + uint(TN) - 1u) / uint(TN);
+    const uint t2 = (N2 + uint(TN) - 1u) / uint(TN);
+    const uint t3 = (N3 + uint(TN) - 1u) / uint(TN);
+    const uint t01 = t0 + t1;
+    const uint t012 = t01 + t2;
+    const uint tot_nt = t012 + t3;
+    if (tot_nt == 0u) return;
+
+    const int m0 = int((tg_lin / tot_nt) * uint(TM));
+    const uint nt_loc = tg_lin % tot_nt;
+    if (m0 >= M) return;
+
+    const device bfloat *W_ptr;
+    device uchar *Y_ptr;
+    int N_loc;
+    int n0;
+    bool out_f32;
+    if (nt_loc < t0) {
+        W_ptr = W0; Y_ptr = Y0; N_loc = int(N0); n0 = int(nt_loc * uint(TN)); out_f32 = (f32_mask & 1u) != 0u;
+    } else if (nt_loc < t01) {
+        W_ptr = W1; Y_ptr = Y1; N_loc = int(N1); n0 = int((nt_loc - t0) * uint(TN)); out_f32 = (f32_mask & 2u) != 0u;
+    } else if (nt_loc < t012) {
+        W_ptr = W2; Y_ptr = Y2; N_loc = int(N2); n0 = int((nt_loc - t01) * uint(TN)); out_f32 = (f32_mask & 4u) != 0u;
+    } else {
+        W_ptr = W3; Y_ptr = Y3; N_loc = int(N3); n0 = int((nt_loc - t012) * uint(TN)); out_f32 = (f32_mask & 8u) != 0u;
+    }
+    if (n0 >= N_loc) return;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto tW = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)W_ptr, dextents<int32_t, 2>(K, N_loc));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto mX = tX.slice(0, m0);
+    auto mW = tW.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX), decltype(mW), float>();
+    op.run(mX, mW, acc);
+
+    const bool inside = (m0 + TM <= M) && (n0 + TN <= N_loc);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int n = n0 + idx[0];
+        const int m = m0 + idx[1];
+        if (!inside && (m >= M || n >= N_loc)) continue;
+        ulong out_idx = ulong(m) * ulong(N_loc) + ulong(n);
+        if (out_f32) {
+            reinterpret_cast<device float *>(Y_ptr)[out_idx] = acc[i];
+        } else {
+            reinterpret_cast<device bfloat *>(Y_ptr)[out_idx] = bfloat(acc[i]);
+        }
+    }
+}
+
+template [[host_name("nc_m4_gemm_bf16_multi4_8x32")]]
+kernel void nc_m4_gemm_bf16_multi4_impl<8, 32, 4>(
+    const device bfloat *, const device bfloat *, device uchar *, const device bfloat *, device uchar *,
+    const device bfloat *, device uchar *, const device bfloat *, device uchar *, constant NCParams &, uint);
+
+template [[host_name("nc_m4_gemm_bf16_multi4_16x32")]]
+kernel void nc_m4_gemm_bf16_multi4_impl<16, 32, 4>(
+    const device bfloat *, const device bfloat *, device uchar *, const device bfloat *, device uchar *,
+    const device bfloat *, device uchar *, const device bfloat *, device uchar *, constant NCParams &, uint);
+
+template [[host_name("nc_m4_gemm_bf16_multi4_32x32")]]
+kernel void nc_m4_gemm_bf16_multi4_impl<32, 32, 4>(
+    const device bfloat *, const device bfloat *, device uchar *, const device bfloat *, device uchar *,
+    const device bfloat *, device uchar *, const device bfloat *, device uchar *, constant NCParams &, uint);
 
 // Metal 4 batched DSA indexer scorer: runs matmul2d across idx_q_hm [H_idx, M, dim] x idx_k_cache [kv_end, dim]^T.
 // buf0: idx_q_hm (bfloat[H_idx, M, dim]), buf1: idx_w (bfloat[M, H_idx]),
