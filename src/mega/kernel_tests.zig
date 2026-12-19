@@ -19013,3 +19013,68 @@ test "climb 4: FP32 GQA-6 verify attention, cross-buffer BF16 GLU, and Q8/Q4 g=3
 
 
 
+
+test "mk_attn_d256_prefill_mma matches mk_attention across GQA ratios and odd row counts" {
+    if (metal.is_cuda) return error.SkipZigTest;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng = std.Random.DefaultPrng.init(0x256a7701);
+    const rand = prng.random();
+    const dim: u32 = 256;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, dim));
+
+    for ([_][5]u32{
+        // .{ hq, hkv, rows, pos, cap }
+        .{ 16, 4, 19, 17, 64 }, // Ornith-1.5-9B / Qwen3.5 GQA-4, non-multiple of 4 rows
+        .{ 16, 4, 33, 64, 128 }, // GQA-4, deeper KV cache
+        .{ 16, 2, 11, 21, 64 }, // GQA-8, non-multiple of 2 rows
+        .{ 8, 4, 13, 9, 48 }, // GQA-2
+        .{ 4, 4, 17, 5, 48 }, // MHA (GQA-1)
+    }) |cfg| {
+        const hq = cfg[0];
+        const hkv = cfg[1];
+        const rows = cfg[2];
+        const pos = cfg[3];
+        const cap = cfg[4];
+        const stride: u32 = hq * dim;
+
+        const kc = try ctx.alloc(@as(usize, cap) * hkv * dim);
+        const vc = try ctx.alloc(@as(usize, cap) * hkv * dim);
+        const ab = try ctx.alloc(@as(usize, rows) * 3 * stride);
+        defer {
+            kc.deinit();
+            vc.deinit();
+            ab.deinit();
+        }
+        for (kc.floats()) |*v| v.* = rand.floatNorm(f32) * 0.4;
+        for (vc.floats()) |*v| v.* = rand.floatNorm(f32) * 0.4;
+        for (ab.floats()[0 .. @as(usize, rows) * stride]) |*v| v.* = rand.floatNorm(f32) * 0.4;
+
+        const off_ref: u32 = rows * stride;
+        const off_mma: u32 = off_ref + rows * stride;
+        var p: gpu.Params = .{
+            .rows = rows,
+            .pos = pos,
+            .x = 0,
+            .xs = stride,
+            .y = off_ref,
+            .ys = stride,
+            .heads = hq,
+            .kv_heads = hkv,
+            .dim = dim,
+            .capacity = cap,
+            .scale = scale,
+        };
+        try gpu.dispatch(ctx, "mk_attention", &.{ ab, kc, vc }, &p, @as(usize, rows) * hq * 256, 256);
+        p.y = off_mma;
+        const gqa = hq / hkv;
+        const r_per_tg = 16 / gqa;
+        const r_tiles = (@as(usize, rows) + r_per_tg - 1) / r_per_tg;
+        try gpu.dispatch(ctx, "mk_attn_d256_prefill_mma", &.{ ab, kc, vc }, &p, @as(usize, hkv) * r_tiles * 256, 256);
+        try ctx.finish();
+
+        for (0..@as(usize, rows) * stride) |i| {
+            try close(ab.floats()[off_ref + i], ab.floats()[off_mma + i], 1e-3);
+        }
+    }
+}

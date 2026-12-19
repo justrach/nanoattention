@@ -1,10 +1,20 @@
 {
- "fuse_projections": true,
- "fuse_glu": true,
- "decode_argmax": 1,
  "batch": 256,
  "scratch_reuse": true,
+ "concurrent_scratch": true,
  "head_trim": true,
+ "decode_rows": 1,
+ "decode_q4_static": true,
+ "q4_verify_mma": true,
+ "dflash_quant": 2,
+ "dflash_dcut": true,
+ "dflash_history_copy": true,
+ "fuse_projections": true,
+ "fuse_glu": true,
+ "fuse_conv": true,
+ "fuse_gate": true,
+ "rmsnorm_fast": true,
+ "decode_argmax": 1,
  "prefill_mm": true,
  "mm_rows": 2,
  "mm_tokens": 8,
@@ -12,5 +22,7 @@
  "mlx_linear": true,
  "mlx_multi": true,
  "mlx_qmm2": true,
- "mlx_glu2": true
+ "mlx_glu2": true,
+ "d2_gate": true,
+ "d2_spin": true
 }

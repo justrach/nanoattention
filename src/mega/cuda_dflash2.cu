@@ -685,6 +685,42 @@ __global__ void k_df_select_path(
     }
 }
 
+template <bool Dyn>
+__global__ void k_df_select_greedy(
+    const float* top_vals, const uint32_t* top_ids, uint32_t* out_tokens,
+    const uint32_t* __restrict__ pipe_state, MK p) {
+    if (threadIdx.x != 0u) return;
+    uint32_t top_k = p.m;
+    out_tokens[0] = Dyn ? pipe_state[1] : p.pos;
+    for (uint32_t pos = 0u; pos < p.rows; ++pos) {
+        float best_s = -INFINITY;
+        uint32_t best_c = 0u;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            float raw = top_vals[(uint64_t)pos * top_k + k];
+            float s = (p.eps > 0.0f) ? (p.eps * tanhf(raw / p.eps)) : raw;
+            uint32_t c = top_ids[(uint64_t)pos * top_k + k];
+            if (s > best_s || (s == best_s && c < best_c)) {
+                best_s = s;
+                best_c = c;
+            }
+        }
+        if (p.kind != 0u) {
+            float tail_lse = top_vals[(uint64_t)p.rows * top_k + pos];
+            float m = best_s;
+            if (tail_lse > -1e29f && tail_lse > m) m = tail_lse;
+            float z = (tail_lse > -1e29f) ? expf(tail_lse - m) : 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                float raw = top_vals[(uint64_t)pos * top_k + k];
+                float s = (p.eps > 0.0f) ? (p.eps * tanhf(raw / p.eps)) : raw;
+                z += expf(s - m);
+            }
+            float conf = (z > 0.0f) ? fminf(fmaxf(expf(best_s - m) / z, 0.0f), 1.0f) : 0.0f;
+            out_tokens[p.rows + 1u + pos] = __float_as_uint(conf);
+        }
+        out_tokens[1u + pos] = best_c;
+    }
+}
+
 
 // ---- Wave C2 DFlash 2 Quantization (Q4 / Q8) & Fused Multi/GLU Kernels ----
 
@@ -1761,6 +1797,18 @@ int dispatch_dflash2_kernel(
         k_df_select_path<true><<<1, 512, 0, ctx->stream>>>(
             (const float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
             (const float*)bufs[3]->dev, (const uint32_t*)bufs[4]->dev, (uint32_t*)bufs[5]->dev, (const uint32_t*)bufs[6]->dev, p);
+        CUDA_OK(cudaGetLastError());
+        return 1;
+    }
+    if (strcmp(name, "df_select_greedy") == 0 && nbufs >= 3) {
+        k_df_select_greedy<false><<<1, 32, 0, ctx->stream>>>(
+            (const float*)bufs[0]->dev, (const uint32_t*)bufs[1]->dev, (uint32_t*)bufs[2]->dev, nullptr, p);
+        CUDA_OK(cudaGetLastError());
+        return 1;
+    }
+    if (strcmp(name, "df_select_greedy_dyn") == 0 && nbufs >= 4) {
+        k_df_select_greedy<true><<<1, 32, 0, ctx->stream>>>(
+            (const float*)bufs[0]->dev, (const uint32_t*)bufs[1]->dev, (uint32_t*)bufs[2]->dev, (const uint32_t*)bufs[3]->dev, p);
         CUDA_OK(cudaGetLastError());
         return 1;
     }

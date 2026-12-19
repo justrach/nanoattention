@@ -3814,6 +3814,69 @@ kernel void df_select_path_fast_dyn(
     df_select_path_fast_impl(arena, top_vals, top_ids, out_tokens, p, pipe_state[1], simd, lane, tid, tg_scores, tg_cands, &tg_prev_slot);
 }
 
+// Greedy selection for DFlash v1 (`DFlashDraftModel`) without candidate_selector codebooks.
+inline void df_select_greedy_impl(
+    device const float *top_vals,
+    device const uint *top_ids,
+    device uint *out_tokens,
+    constant MK &p,
+    uint anchor_in,
+    uint tid) {
+    if (tid != 0u) return;
+    const uint top_k = p.m;
+    out_tokens[0] = anchor_in;
+    for (uint pos = 0u; pos < p.rows; ++pos) {
+        float best_s = -INFINITY;
+        uint best_c = 0u;
+        for (uint k = 0u; k < top_k; ++k) {
+            const float raw = top_vals[ulong(pos) * top_k + k];
+            const float s = (p.eps > 0.0f) ? (p.eps * tanh(raw / p.eps)) : raw;
+            const uint c = top_ids[ulong(pos) * top_k + k];
+            if (s > best_s || (s == best_s && c < best_c)) {
+                best_s = s;
+                best_c = c;
+            }
+        }
+        if (p.kind != 0u) {
+            const float tail_lse = top_vals[ulong(p.rows) * top_k + pos];
+            float m = best_s;
+            if (tail_lse > -1e29f && tail_lse > m) m = tail_lse;
+            float z = (tail_lse > -1e29f) ? metal::precise::exp(tail_lse - m) : 0.0f;
+            for (uint k = 0u; k < top_k; ++k) {
+                const float raw = top_vals[ulong(pos) * top_k + k];
+                const float s = (p.eps > 0.0f) ? (p.eps * tanh(raw / p.eps)) : raw;
+                z += metal::precise::exp(s - m);
+            }
+            const float conf = (z > 0.0f) ? clamp(metal::precise::exp(best_s - m) / z, 0.0f, 1.0f) : 0.0f;
+            out_tokens[p.rows + 1u + pos] = as_type<uint>(conf);
+        }
+        out_tokens[1u + pos] = best_c;
+    }
+    if (p.pad_k != 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        atomic_store_explicit(reinterpret_cast<device atomic_uint *>(&out_tokens[p.pad_k]), p.pad_r, memory_order_relaxed);
+    }
+}
+
+kernel void df_select_greedy(
+    device const float *top_vals [[buffer(0)]],
+    device const uint *top_ids [[buffer(1)]],
+    device uint *out_tokens [[buffer(2)]],
+    constant MK &p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    df_select_greedy_impl(top_vals, top_ids, out_tokens, p, p.pos, tid);
+}
+
+kernel void df_select_greedy_dyn(
+    device const float *top_vals [[buffer(0)]],
+    device const uint *top_ids [[buffer(1)]],
+    device uint *out_tokens [[buffer(2)]],
+    device const uint *pipe_state [[buffer(3)]],
+    constant MK &p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    df_select_greedy_impl(top_vals, top_ids, out_tokens, p, pipe_state[1], tid);
+}
+
 // ---- Draft-only on-load Q4_0 / Q8_0 quantization & K=128 hardware half->float MMA kernels ----
 
 template <bool IsQ8>
