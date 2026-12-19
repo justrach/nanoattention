@@ -21,7 +21,7 @@ partial def runGdpConvRecurBatched(eng: u64, lay: u64, activeB: u64, Kseq: u64, 
   let c9 := mSetBuf(ctx, 9, ld(eng, 152), 0);
   let cp0 := mSetP6(ctx, Kseq, H, dk, dv, hh, activeB);
   let cp1 := mSetP(ctx, 6, isVerify);
-  let cp2 := mSetP(ctx, 7, Float.rsqrtU32Bits(dk));
+  let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
   let cp3 := mSetP(ctx, 8, 897988541);
   let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
   let dc := mDisp2(ctx, ld(eng, 160), nBlk, activeB, 128, 1);
@@ -213,7 +213,7 @@ partial def runDsaIndexerTopkBatched(eng: u64, lay: u64, T: u64, metaOff: u64, m
     mGemm(eng, T, chkMul(dsaH, dsaDim), dim, 0, 0, 0)
   );
   let bar1 := mBarrier(ctx);
-  let wScale := Float.rsqrtProdBits(dsaH, dsaDim);
+  let wScale := F32.rsqrtProdBits(dsaH, dsaDim);
   let pf := ld(eng, 186);
   let sc := if ld(eng, 80) = 0 && T > 16 && pf != 0 then (
     runDsaScoresRaggedSegLoop(eng, lay, ld(pf, 8), 0, ld(pf, 10), dsaH, dsaDim, wScale)
@@ -261,7 +261,7 @@ partial def runDsaMqaAndOutBatched(eng: u64, lay: u64, T: u64, metaOff: u64, max
   let a7 := mSetBuf(ctx, 7, ld(eng, 137), 0);
   let a8 := mSetBuf(ctx, 8, ld(eng, 149), metaOff);
   let a9 := mSetBuf(ctx, 9, ld(eng, 150), metaOff);
-  let ap := mSetP6(ctx, T, kvMax, nQ, hDim, topk, Float.rsqrtU32Bits(hDim));
+  let ap := mSetP6(ctx, T, kvMax, nQ, hDim, topk, F32.rsqrtU32Bits(hDim));
   let ap6 := mSetP(ctx, 6, nSplits);
   let ad := mDisp2(ctx, ld(eng, 168), nSplits, T, 256, 1);
   let am := if nSplits > 1 then (
@@ -828,7 +828,7 @@ partial def runGdpConvRecurRagged(eng: u64, lay: u64, nSeg: u64) : u64 uses [Con
   let c10 := mSetBuf(ctx, 10, ld(eng, 183), 0);
   let cp0 := mSetP6(ctx, 0, H, dk, dv, hh, nSeg);
   let cp1 := mSetP(ctx, 6, 0);
-  let cp2 := mSetP(ctx, 7, Float.rsqrtU32Bits(dk));
+  let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
   let cp3 := mSetP(ctx, 8, 897988541);
   let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
   let dc := mDisp2(ctx, ld(eng, 181), nBlk, nSeg, 128, 1);

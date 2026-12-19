@@ -82,7 +82,7 @@ partial def jsonF32Bits(buf: u64, end: u64, objPos: u64, keyH: u64, defF32Bits: 
   if pe <= vp then defF32Bits else
   let c := ld8(buf, vp);
   if c = 110 then defF32Bits else
-  Float.parseStoreBits(buf, vp, chkSub(pe, vp))
+  F32.parseStoreBits(buf, vp, chkSub(pe, vp))
 
 partial def jsonStrEq(buf: u64, end: u64, objPos: u64, keyH: u64, targetH: u64) : bool uses [Console.Write, Store] :=
   let vp := jsonFindKey(buf, end, objPos, keyH);

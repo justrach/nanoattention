@@ -228,7 +228,7 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   let conv := if dk <= 128 then (
     let cp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
     let cp1 := mSetP(ctx, 6, isVerify);
-    let cp2 := mSetP(ctx, 7, Float.rsqrtU32Bits(dk));
+    let cp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
     let cp3 := mSetP(ctx, 8, 897988541);
     let nBlk := chkAdd(H, chkAdd(chkMul(H, hh), ceilDiv(vD, 128)));
     mDisp1(ctx, ld(eng, 128), nBlk, 128)
@@ -251,7 +251,7 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
   ) else (
     let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
     let rp1 := mSetP(ctx, 6, isVerify);
-    let rp2 := mSetP(ctx, 7, Float.rsqrtU32Bits(dk));
+    let rp2 := mSetP(ctx, 7, F32.rsqrtU32Bits(dk));
     let rp3 := mSetP(ctx, 8, 897988541);
     mDisp2(ctx, ld(eng, 28), H, ceilDiv(dv, 8), 256, 1)
   );
@@ -401,7 +401,7 @@ partial def runDsaIndexerTopk(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: 
     mGemm(eng, T, chkMul(dsaH, dsaDim), dim, 0, 0, 0)
   );
   let bar1 := mBarrier(ctx);
-  let wScale := Float.rsqrtProdBits(dsaH, dsaDim);
+  let wScale := F32.rsqrtProdBits(dsaH, dsaDim);
   let sc := if ld(eng, 80) = 0 && T >= 5 then (
     let d0 := mSetBuf(ctx, 0, ld(eng, 64), 0);
     let d1 := mSetBuf(ctx, 1, ld(eng, 65), 0);
@@ -456,7 +456,7 @@ partial def runDsaMqaAndOut(eng: u64, lay: u64, T: u64, startPos: u64, kvEnd: u6
   let a5 := mSetBuf(ctx, 5, ld(eng, 135), 0);
   let a6 := mSetBuf(ctx, 6, ld(eng, 136), 0);
   let a7 := mSetBuf(ctx, 7, ld(eng, 137), 0);
-  let ap := mSetP6(ctx, T, startPos, nQ, hDim, topk, Float.rsqrtU32Bits(hDim));
+  let ap := mSetP6(ctx, T, startPos, nQ, hDim, topk, F32.rsqrtU32Bits(hDim));
   let ap6 := mSetP(ctx, 6, nSplits);
   let ad := mDisp2(ctx, ld(eng, 121), nSplits, T, 256, 1);
   let am := if nSplits > 1 then (
