@@ -1,0 +1,60 @@
+-- Muse-Glimmer & DFlash2 model config parser (defaults verified against config.json).
+-- cfg struct (20 u64 words):
+--  0=H(6656), 1=FFN(19968), 2=L(52), 3=nQ(32), 4=nKV(2), 5=headDim(128),
+--  6=V(202048), 7=slidingWin(2048), 8=bosId(200000), 9=eos1Id(200001), 10=eos2Id(200008),
+--  11=maskId(201818), 12=epsBits(1e-5), 13=postEpsBits(1e-8), 14=qkScaleBits(3.87),
+--  15=thetaBits(500000.0), 16=outMultBits(0.19611613513818404), 17=softcapBits(20.0)
+
+partial def cfgReadU64(buf: u64, n: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Store] :=
+  let vp := jsonFindKey(buf, n, objPos, keyH);
+  if vp = 0 then defVal else jsonReadU64At(buf, n, vp)
+
+partial def cfgReadF32(buf: u64, n: u64, objPos: u64, keyH: u64, defBits: u64) : u64 uses [Store] :=
+  let vp := jsonFindKey(buf, n, objPos, keyH);
+  if vp = 0 then defBits else jsonReadF32At(buf, n, vp)
+
+partial def cfgLoadTarget(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cfg := zalloc(160);
+  let s0 := st(cfg, 0, 6656);
+  let s1 := st(cfg, 1, 19968);
+  let s2 := st(cfg, 2, 52);
+  let s3 := st(cfg, 3, 32);
+  let s4 := st(cfg, 4, 2);
+  let s5 := st(cfg, 5, 128);
+  let s6 := st(cfg, 6, 202048);
+  let s7 := st(cfg, 7, 2048);
+  let s8 := st(cfg, 8, 200000);
+  let s9 := st(cfg, 9, 200001);
+  let s10 := st(cfg, 10, 200008);
+  let s11 := st(cfg, 11, 201818);
+  let s12 := st(cfg, 12, eps1e5Bits());
+  let s13 := st(cfg, 13, eps1e8Bits());
+  let s14 := st(cfg, 14, qkScale387Bits());
+  let s15 := st(cfg, 15, theta500kBits());
+  let s16 := st(cfg, 16, outMultBits());
+  let s17 := st(cfg, 17, softcap20Bits());
+
+  let pH := joinPath(modelDir, Store.lit("config.json"));
+  let buf := Files.readStore(pH, 0, Store.len(pH));
+  let fp := Store.free(pH);
+  if buf = 0 then cfg
+  else
+    let n := Store.len(buf);
+    let tcPos := jsonFindKey(buf, n, 0, Store.lit("text_config"));
+    let obj := if tcPos != 0 then tcPos else 0;
+    let w0 := st(cfg, 0, cfgReadU64(buf, n, obj, Store.lit("hidden_size"), 6656));
+    let w1 := st(cfg, 1, cfgReadU64(buf, n, obj, Store.lit("intermediate_size"), 19968));
+    let w2 := st(cfg, 2, cfgReadU64(buf, n, obj, Store.lit("num_hidden_layers"), 52));
+    let w3 := st(cfg, 3, cfgReadU64(buf, n, obj, Store.lit("num_attention_heads"), 32));
+    let w4 := st(cfg, 4, cfgReadU64(buf, n, obj, Store.lit("num_key_value_heads"), 2));
+    let w5 := st(cfg, 5, cfgReadU64(buf, n, obj, Store.lit("head_dim"), 128));
+    let w6 := st(cfg, 6, cfgReadU64(buf, n, obj, Store.lit("vocab_size"), 202048));
+    let w7 := st(cfg, 7, cfgReadU64(buf, n, obj, Store.lit("sliding_window"), 2048));
+    let w8 := st(cfg, 8, cfgReadU64(buf, n, obj, Store.lit("bos_token_id"), 200000));
+    let w12 := st(cfg, 12, cfgReadF32(buf, n, obj, Store.lit("rms_norm_eps"), eps1e5Bits()));
+    let w13 := st(cfg, 13, cfgReadF32(buf, n, obj, Store.lit("post_norm_eps"), eps1e8Bits()));
+    let w14 := st(cfg, 14, cfgReadF32(buf, n, obj, Store.lit("qk_scale_factor"), qkScale387Bits()));
+    let w16 := st(cfg, 16, cfgReadF32(buf, n, obj, Store.lit("output_multiplier"), outMultBits()));
+    let w17 := st(cfg, 17, cfgReadF32(buf, n, obj, Store.lit("final_logit_softcapping"), softcap20Bits()));
+    let fb := Store.free(buf);
+    cfg

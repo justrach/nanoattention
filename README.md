@@ -7,6 +7,7 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 | `./nano run`, `./nano chat` | Chat with Nanbeige4.3-3B (`--draft` with DFlash2), Qwen4-35B-A3B (`--draft` with DFlash2), Liquid AI LFM3, or Thinking Machines Inkling 2 Mini. Qwen4 and Inkling also accept image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
 | `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
 | `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
+| `./build/glimmer/nano-glimmer` | Run Muse-Glimmer-1.5-30B-INT4 (with optional DFlash2 speculative decoding) using a pure checked Firelang (`0.0.3.8`) + Metal 3.2/4.0 runtime. |
 
 ## Transcribe a WAV file
 
@@ -51,6 +52,15 @@ For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [In
 ./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32
 ```
 
+For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure-Firelang + Metal 3.2/4.0 binary (`nano-glimmer`, requiring `firelang` `0.0.3.8` with runtime support from [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98)):
+
+```sh
+FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
+./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --prompt "Write an LRU cache in Python" --max-tokens 128
+```
+
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 
 ## NVIDIA CUDA (Linux)
@@ -69,7 +79,7 @@ See the [Qwen4-35B-A3B RTX PRO 6000 benchmark report](https://standardharness.co
 - To build the Mac CLI from source, run `zig build nano -Doptimize=ReleaseFast` with Zig 0.17.0, the macOS SDK, Lean/Lake 4.35.0 and Python 3.9+. The executable is `zig-out/bin/nano`.
 - [LFM3 command-line guide](docs/CLI.md) and [CodeGraff local provider setup](docs/CODEGRAFF.md)
 - [Engine design](docs/MEGAKERNEL.md) and [C API for embedding the engine](include/nano.h)
-- [Nanbeige4.3-3B benchmarks](benchmarks/nanbeige-hillclimb.md), [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
+- [Nanbeige4.3-3B benchmarks](benchmarks/nanbeige-hillclimb.md), [Muse-Glimmer-1.5-30B hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) ([raw JSON vs Splash & MLX](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json)), [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
 - [Lean proofs](proofs/README.md) for scheduling, indexing, and kernel launch geometry
 
 To link the engines into a Zig app, the package exports four modules: `parakeet` ([guide](docs/PARAKEET.md)), `cohere` ([guide](docs/COHERE_TRANSCRIBE.md)), `nano` ([guide](docs/API.md)) and `voice`, which tells speakers apart ([guide](docs/VOICE.md)).

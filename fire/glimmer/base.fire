@@ -1,0 +1,326 @@
+-- Nano-Glimmer pure checked Firelang runtime: base utilities, Store/Console/Metal wrappers.
+
+def u64Max() : u64 := 18446744073709551615
+def pow40() : u64 := 1099511627776
+
+def chkAdd(a: u64, b: u64) : u64 :=
+  if a <= 18446744073709551615 - b then a + b else 0
+
+def chkSub(a: u64, b: u64) : u64 :=
+  if a >= b then a - b else 0
+
+def chkMul(a: u64, b: u64) : u64 :=
+  let ah := a / 4294967296;
+  let al := a % 4294967296;
+  let bh := b / 4294967296;
+  let bl := b % 4294967296;
+  if ah = 0 && bh = 0 then al * bl
+  else if ah != 0 && bh != 0 then 0
+  else if ah = 0 then
+    let hi1 := al * bh;
+    if hi1 >= 4294967296 then 0 else chkAdd(hi1 * 4294967296, al * bl)
+  else
+    let hi2 := ah * bl;
+    if hi2 >= 4294967296 then 0 else chkAdd(hi2 * 4294967296, al * bl)
+
+def chkDiv(a: u64, b: u64) : u64 :=
+  if b = 0 then 0 else a / b
+
+def chkMod(a: u64, b: u64) : u64 :=
+  if b = 0 then 0 else a % b
+
+def ceilDiv(a: u64, b: u64) : u64 :=
+  if a = 0 || b = 0 then 0 else chkAdd((a - 1) / b, 1)
+
+def u64Min(a: u64, b: u64) : u64 := if a < b then a else b
+def u64Max2(a: u64, b: u64) : u64 := if a > b then a else b
+
+def trBuf(tr: u64) : u64 := tr / 1099511627776
+def trOff(tr: u64) : u64 := tr % 1099511627776
+def trMake(bh: u64, off: u64) : u64 := chkAdd(chkMul(bh, 1099511627776), off)
+
+-- Verified Muse-Glimmer IEEE-754 FP32 bit constants
+def eps1e5Bits() : u64 := 925353388
+def eps1e8Bits() : u64 := 841731191
+def qkScale387Bits() : u64 := 1081585172
+def theta500kBits() : u64 := 1223959552
+def outMultBits() : u64 := 1044959915
+def softcap20Bits() : u64 := 1101004800
+
+partial def ld(h: u64, idx: u64) : u64 uses [Store] := Store.word(h, idx)
+partial def st(h: u64, idx: u64, v: u64) : u64 uses [Store] := Store.setWord(h, idx, v)
+partial def ld32(h: u64, idx: u64) : u64 uses [Store] := Store.word32(h, idx)
+partial def st32(h: u64, idx: u64, v: u64) : u64 uses [Store] := Store.setWord32(h, idx, v)
+partial def ld8(h: u64, idx: u64) : u64 uses [Store] := Store.u8(h, idx)
+partial def st8(h: u64, idx: u64, v: u64) : u64 uses [Store] := Store.setU8(h, idx, v)
+
+partial def zalloc(bytes: u64) : u64 uses [Store] :=
+  Store.alloc(if bytes = 0 then 8 else bytes)
+
+partial def copySlice(dstH: u64, dstOff: u64, srcH: u64, srcOff: u64, n: u64) : u64 uses [Store] :=
+  if n = 0 then 0 else Store.copy(dstH, dstOff, srcH, srcOff, n)
+
+partial def sliceDup(srcH: u64, srcOff: u64, n: u64) : u64 uses [Store] :=
+  let out := Store.alloc(if n = 0 then 1 else n);
+  let cp := copySlice(out, 0, srcH, srcOff, n);
+  out
+
+partial def strEq(aH: u64, bH: u64) : u64 uses [Store] :=
+  let la := Store.len(aH);
+  let lb := Store.len(bH);
+  if la != lb then 0
+  else if la = 0 then 1
+  else if Store.cmp(aH, 0, bH, 0, la) = 0 then 1 else 0
+
+partial def sliceEq(aH: u64, aOff: u64, aLen: u64, bH: u64, bOff: u64, bLen: u64) : u64 uses [Store] :=
+  if aLen != bLen then 0
+  else if aLen = 0 then 1
+  else if Store.cmp(aH, aOff, bH, bOff, aLen) = 0 then 1 else 0
+
+partial def sliceEqLit(aH: u64, aOff: u64, aLen: u64, litH: u64) : u64 uses [Store] :=
+  sliceEq(aH, aOff, aLen, litH, 0, Store.len(litH))
+
+partial def sliceHasPrefix(aH: u64, aOff: u64, aLen: u64, prefH: u64) : u64 uses [Store] :=
+  let pLen := Store.len(prefH);
+  if aLen < pLen then 0
+  else if pLen = 0 then 1
+  else if Store.cmp(aH, aOff, prefH, 0, pLen) = 0 then 1 else 0
+
+partial def strCat2(aH: u64, bH: u64) : u64 uses [Store] :=
+  let la := Store.len(aH);
+  let lb := Store.len(bH);
+  let tot := chkAdd(la, lb);
+  let out := Store.alloc(if tot = 0 then 1 else tot);
+  let c1 := copySlice(out, 0, aH, 0, la);
+  let c2 := copySlice(out, la, bH, 0, lb);
+  out
+
+partial def joinPath(dirH: u64, fileH: u64) : u64 uses [Store] :=
+  let ld0 := Store.len(dirH);
+  let lf := Store.len(fileH);
+  if ld0 = 0 then sliceDup(fileH, 0, lf)
+  else
+    let hasSlash := if ld8(dirH, chkSub(ld0, 1)) = 47 then 1 else 0;
+    let sep := if hasSlash = 1 then 0 else 1;
+    let tot := chkAdd(chkAdd(ld0, sep), lf);
+    let out := Store.alloc(tot);
+    let c1 := copySlice(out, 0, dirH, 0, ld0);
+    let c2 := if sep = 1 then st8(out, ld0, 47) else 0;
+    let c3 := copySlice(out, chkAdd(ld0, sep), fileH, 0, lf);
+    out
+
+partial def joinPathSlice(dirH: u64, fH: u64, fOff: u64, fLen: u64) : u64 uses [Store] :=
+  let ld0 := Store.len(dirH);
+  if ld0 = 0 then sliceDup(fH, fOff, fLen)
+  else
+    let hasSlash := if ld8(dirH, chkSub(ld0, 1)) = 47 then 1 else 0;
+    let sep := if hasSlash = 1 then 0 else 1;
+    let tot := chkAdd(chkAdd(ld0, sep), fLen);
+    let out := Store.alloc(tot);
+    let c1 := copySlice(out, 0, dirH, 0, ld0);
+    let c2 := if sep = 1 then st8(out, ld0, 47) else 0;
+    let c3 := copySlice(out, chkAdd(ld0, sep), fH, fOff, fLen);
+    out
+
+-- StringBuilder: [0]=buf, [1]=len, [2]=cap
+partial def sbNew(cap: u64) : u64 uses [Store] :=
+  let c := if cap < 64 then 64 else cap;
+  let sb := zalloc(24);
+  let buf := Store.alloc(c);
+  let s0 := st(sb, 0, buf);
+  let s1 := st(sb, 1, 0);
+  let s2 := st(sb, 2, c);
+  sb
+
+partial def sbEnsure(sb: u64, extra: u64) : u64 uses [Store] :=
+  let curLen := ld(sb, 1);
+  let curCap := ld(sb, 2);
+  let need := chkAdd(curLen, extra);
+  if need <= curCap then 0
+  else
+    let newCap0 := chkMul(curCap, 2);
+    let newCap := if newCap0 < need then chkAdd(need, 64) else newCap0;
+    let oldBuf := ld(sb, 0);
+    let newBuf := Store.alloc(newCap);
+    let cp := copySlice(newBuf, 0, oldBuf, 0, curLen);
+    let fr := Store.free(oldBuf);
+    let s0 := st(sb, 0, newBuf);
+    let s2 := st(sb, 2, newCap);
+    0
+
+partial def sbPushByte(sb: u64, b: u64) : u64 uses [Store] :=
+  let e := sbEnsure(sb, 1);
+  let curLen := ld(sb, 1);
+  let buf := ld(sb, 0);
+  let w := st8(buf, curLen, b);
+  st(sb, 1, chkAdd(curLen, 1))
+
+partial def sbPushBytes(sb: u64, srcH: u64, srcOff: u64, n: u64) : u64 uses [Store] :=
+  if n = 0 then 0
+  else
+    let e := sbEnsure(sb, n);
+    let curLen := ld(sb, 1);
+    let buf := ld(sb, 0);
+    let cp := copySlice(buf, curLen, srcH, srcOff, n);
+    st(sb, 1, chkAdd(curLen, n))
+
+partial def sbPushStr(sb: u64, sH: u64) : u64 uses [Store] :=
+  sbPushBytes(sb, sH, 0, Store.len(sH))
+
+partial def sbPushU64Rec(sb: u64, v: u64) : u64 uses [Store] :=
+  let q := v / 10;
+  let r := v % 10;
+  let u1 := if q > 0 then sbPushU64Rec(sb, q) else 0;
+  sbPushByte(sb, chkAdd(48, r))
+
+partial def sbPushU64(sb: u64, v: u64) : u64 uses [Store] :=
+  if v = 0 then sbPushByte(sb, 48) else sbPushU64Rec(sb, v)
+
+partial def sbPushFixed2(sb: u64, valX100: u64) : u64 uses [Store] :=
+  let whole := valX100 / 100;
+  let frac := valX100 % 100;
+  let u1 := sbPushU64(sb, whole);
+  let u2 := sbPushByte(sb, 46);
+  let u3 := sbPushByte(sb, chkAdd(48, frac / 10));
+  sbPushByte(sb, chkAdd(48, frac % 10))
+
+partial def sbToStore(sb: u64) : u64 uses [Store] :=
+  sliceDup(ld(sb, 0), 0, ld(sb, 1))
+
+partial def sbFree(sb: u64) : u64 uses [Store] :=
+  let f1 := Store.free(ld(sb, 0));
+  Store.free(sb)
+
+-- Console I/O
+partial def writeFd(fd: u64, h: u64, off: u64, n: u64) : u64 uses [Console.Write, Store]
+  requires fd = 1 || fd = 2
+:= if n = 0 then 0 else Console.writeStore(fd, h, off, n)
+
+partial def writeStrFd(fd: u64, sH: u64) : u64 uses [Console.Write, Store]
+  requires fd = 1 || fd = 2
+:= writeFd(fd, sH, 0, Store.len(sH))
+
+partial def sbFlushFd(fd: u64, sb: u64) : u64 uses [Console.Write, Store]
+  requires fd = 1 || fd = 2
+:= writeFd(fd, ld(sb, 0), 0, ld(sb, 1))
+
+partial def die(msgH: u64) : u64 uses [Console.Write, Store] :=
+  let u1 := writeStrFd(2, Store.lit("FATAL: "));
+  let u2 := writeStrFd(2, msgH);
+  let u3 := writeStrFd(2, Store.lit("\n"));
+  Console.exit(1)
+
+partial def die2(aH: u64, bH: u64) : u64 uses [Console.Write, Store] :=
+  let u1 := writeStrFd(2, Store.lit("FATAL: "));
+  let u2 := writeStrFd(2, aH);
+  let u3 := writeStrFd(2, bH);
+  let u4 := writeStrFd(2, Store.lit("\n"));
+  Console.exit(1)
+
+partial def dieMetal(ctx: u64, whatH: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let errS := Metal.errorStore();
+  let u1 := writeStrFd(2, Store.lit("FATAL Metal ["));
+  let u2 := writeStrFd(2, whatH);
+  let u3 := writeStrFd(2, Store.lit("]: "));
+  let u4 := writeStrFd(2, errS);
+  let u5 := writeStrFd(2, Store.lit("\n"));
+  Console.exit(1)
+
+-- Parsing helpers
+def isDigit(c: u64) : u64 := if c >= 48 && c <= 57 then 1 else 0
+
+partial def parseU64SliceRec(buf: u64, pos: u64, endPos: u64, acc: u64) : u64 uses [Store] :=
+  if pos >= endPos then acc
+  else
+    let c := ld8(buf, pos);
+    if isDigit(c) = 0 then acc
+    else parseU64SliceRec(buf, chkAdd(pos, 1), endPos, chkAdd(chkMul(acc, 10), chkSub(c, 48)))
+
+partial def parseU64Slice(buf: u64, off: u64, n: u64) : u64 uses [Store] :=
+  parseU64SliceRec(buf, off, chkAdd(off, n), 0)
+
+partial def parseU64(sH: u64) : u64 uses [Store] :=
+  parseU64Slice(sH, 0, Store.len(sH))
+
+-- Checked Metal wrappers
+partial def mLoadLib(ctx: u64, pathH: u64, ver: u64) : u64 uses [Files.Read, Metal, Store]
+  requires ver = 3 || ver = 4
+:= Metal.loadLib(ctx, pathH, 0, Store.len(pathH), ver)
+
+partial def mPipe(ctx: u64, lib: u64, nameH: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let pso := Metal.pipeline(ctx, lib, nameH, 0, Store.len(nameH));
+  if pso = 0 then dieMetal(ctx, nameH) else pso
+
+partial def mAlloc(ctx: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sz := if bytes < 64 then 64 else bytes;
+  let bh := Metal.alloc(ctx, sz);
+  if bh = 0 then dieMetal(ctx, Store.lit("Metal.alloc")) else bh
+
+partial def mSetBuf(ctx: u64, slot: u64, bh: u64, off: u64) : u64 uses [Metal]
+  requires slot < 11
+:= Metal.setBuf(ctx, slot, bh, off)
+
+partial def mSetTR(ctx: u64, slot: u64, tr: u64) : u64 uses [Metal]
+  requires slot < 11
+:= Metal.setBuf(ctx, slot, trBuf(tr), trOff(tr))
+
+partial def mSetParam(ctx: u64, idx: u64, val: u64) : u64 uses [Metal]
+  requires idx < 16
+:= Metal.setParam(ctx, idx, val)
+
+partial def mDispatch(ctx: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ok := Metal.dispatch(ctx, pso, gx, gy, gz, tx, ty, tz);
+  if ok = 0 then dieMetal(ctx, Store.lit("Metal.dispatch")) else ok
+
+partial def mBarrier(ctx: u64) : u64 uses [Metal] := Metal.barrier(ctx)
+partial def mSync(ctx: u64) : u64 uses [Metal] := Metal.sync(ctx)
+
+partial def mTrGpuAddr(ctx: u64, tr: u64) : u64 uses [Metal] :=
+  if tr = 0 then 0 else chkAdd(Metal.bufGpuAddr(ctx, trBuf(tr)), trOff(tr))
+
+-- Write 32-byte MGLinearDesc { wp, ws, wo, N, K } at slotIdx * 32 in descBuf
+partial def mWriteDesc(ctx: u64, descBuf: u64, slotIdx: u64, arr: u64, arrOff: u64, n: u64, k: u64) : u64 uses [Metal, Store] :=
+  let off := chkMul(slotIdx, 32);
+  let wp := mTrGpuAddr(ctx, ld(arr, chkAdd(arrOff, 1)));
+  let ws := mTrGpuAddr(ctx, ld(arr, chkAdd(arrOff, 2)));
+  let wo := mTrGpuAddr(ctx, ld(arr, chkAdd(arrOff, 3)));
+  let u0 := Metal.writeU64(ctx, descBuf, off, wp);
+  let u1 := Metal.writeU64(ctx, descBuf, chkAdd(off, 8), ws);
+  let u2 := Metal.writeU64(ctx, descBuf, chkAdd(off, 16), wo);
+  let u3 := Metal.writeU32(ctx, descBuf, chkAdd(off, 24), n);
+  Metal.writeU32(ctx, descBuf, chkAdd(off, 28), k)
+
+-- Zero-overhead per-stage profiler helpers (only syncs when --profile / eng[17]=1)
+partial def profBegin(eng: u64) : u64 uses [Clock, Metal, Store] :=
+  if ld(eng, 17) = 0 then 0
+  else
+    let sy := mSync(ld(eng, 0));
+    Clock.ns()
+
+partial def profEnd(eng: u64, slot: u64, t0: u64) : u64 uses [Clock, Metal, Store] :=
+  if ld(eng, 17) = 0 then 0
+  else
+    let sy := mSync(ld(eng, 0));
+    let dt := chkSub(Clock.ns(), t0);
+    let pb := ld(eng, 104);
+    st(pb, slot, chkAdd(ld(pb, slot), dt))
+
+partial def profResetLoop(pb: u64, i: u64) : u64 uses [Store] :=
+  if i >= 16 then 0
+  else
+    let w := st(pb, i, 0);
+    profResetLoop(pb, chkAdd(i, 1))
+
+partial def profReset(eng: u64) : u64 uses [Store] :=
+  if ld(eng, 17) = 0 then 0
+  else profResetLoop(ld(eng, 104), 0)
+
+-- Build name string like prefix + u64 + suffix
+partial def buildLayerKey(prefH: u64, idx: u64, sufH: u64) : u64 uses [Store] :=
+  let sb := sbNew(128);
+  let u1 := sbPushStr(sb, prefH);
+  let u2 := sbPushU64(sb, idx);
+  let u3 := sbPushStr(sb, sufH);
+  let out := sbToStore(sb);
+  let f := sbFree(sb);
+  out

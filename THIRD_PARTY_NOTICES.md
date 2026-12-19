@@ -136,3 +136,25 @@ Metal kernels (`co_linear_q8*`, `co_flash_attn`, `co_dec_attn_split`, `co_dec_qk
 `co_rmsnorm_1d`, `co_qknorm_rope`, `co_dwconv_silu`, `co_argmax`) are original native
 implementations written for `nanoattention`, preserving upstream Apache-2.0 licensing and
 attribution.
+
+## Muse-Glimmer-1.5-30B (`nano-glimmer`)
+
+The pure-Firelang + Metal 3.2/4.0 inference engine in `fire/glimmer/`, `src/glimmer/`,
+`fire/mg_greedy.fire`, `fire/mg_tree_accept.fire`, and `scripts/build_glimmer_fire.sh`
+is an original native implementation written for `nanoattention` that loads external
+checkpoints and builds with external toolchains:
+
+- **Meta Superintelligence Labs** (`meta-models/Muse-Glimmer-1.5-30B`,
+  `meta-models/Muse-Glimmer-1.5-30B-INT4`, and the `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`
+  DFlash2 draft model): external model weights are not bundled in this repository and
+  remain separately licensed under the Apache License, Version 2.0 (as verified in the
+  checkpoint `README.md` / `LICENSE`, subject to the upstream `USAGE_POLICY.md`).
+- **Firelang** ([`justrach/firelang`](https://github.com/justrach/firelang), `v0.0.3.8`
+  with checked Metal/LLM runtime support from
+  [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98)): external
+  checked compiler and runtime toolchain used to build `nano-glimmer`.
+- **Benchmarking and verification references**: [`incoai/splash`](https://github.com/incoai/splash)
+  (Apache License, Version 2.0 — see `licenses/incoai-APACHE-2.0.txt`) and MLX / `mlx-vlm`
+  (MIT License — see `licenses/mlx-MIT.txt`) are invoked strictly as external comparison
+  engines in `tools/bench_glimmer_vs_splash_mlx.py` and optional CPU reference checks;
+  `nano-glimmer` does not link to or execute Splash, MLX, Python, PyTorch, or Zig.

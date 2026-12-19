@@ -1,0 +1,13 @@
+-- Checked default-Fire FP32 greedy argmax over borrowed Words logits.
+-- Returns u64::MAX - 1 on empty, u64::MAX on NaN / +-Inf, else earliest max index.
+
+partial def greedyScan(logits: Words, i: u64, bestKey: u64, bestIdx: u64) : u64 :=
+  if i >= wordLen(logits) then bestIdx else
+  let bits := wordGet(logits, i);
+  if (bits / 8388608) % 256 = 255 then 18446744073709551615 else
+  let key := if bits < 2147483648 then bits + 2147483648 else 4294967296 - bits;
+  let win := key > bestKey;
+  greedyScan(logits, i + 1, if win then key else bestKey, if win then i else bestIdx)
+
+partial def main(logits: Words) : u64 :=
+  if wordLen(logits) = 0 then 18446744073709551614 else greedyScan(logits, 0, 0, 0)

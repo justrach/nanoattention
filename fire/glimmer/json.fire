@@ -1,0 +1,186 @@
+-- Minimal checked Firelang JSON scanner and UTF-8 string unescaper.
+
+partial def jsonSkipWs(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let c := ld8(buf, pos);
+    if c = 32 || c = 9 || c = 10 || c = 13 then jsonSkipWs(buf, n, chkAdd(pos, 1))
+    else pos
+
+partial def jsonSkipStrBody(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then n
+  else
+    let c := ld8(buf, pos);
+    if c = 34 then chkAdd(pos, 1)
+    else if c = 92 then jsonSkipStrBody(buf, n, chkAdd(pos, 2))
+    else jsonSkipStrBody(buf, n, chkAdd(pos, 1))
+
+partial def jsonSkipString(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then n
+  else if ld8(buf, pos) != 34 then pos
+  else jsonSkipStrBody(buf, n, chkAdd(pos, 1))
+
+partial def jsonSkipPrim(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then n
+  else
+    let c := ld8(buf, pos);
+    if c = 44 || c = 125 || c = 93 || c = 32 || c = 9 || c = 10 || c = 13 then pos
+    else jsonSkipPrim(buf, n, chkAdd(pos, 1))
+
+partial def jsonSkipNested(buf: u64, n: u64, pos: u64, depth: u64) : u64 uses [Store] :=
+  if pos >= n then n
+  else
+    let c := ld8(buf, pos);
+    if c = 34 then jsonSkipNested(buf, n, jsonSkipStrBody(buf, n, chkAdd(pos, 1)), depth)
+    else if c = 123 || c = 91 then jsonSkipNested(buf, n, chkAdd(pos, 1), chkAdd(depth, 1))
+    else if c = 125 || c = 93 then
+      if depth <= 1 then chkAdd(pos, 1)
+      else jsonSkipNested(buf, n, chkAdd(pos, 1), chkSub(depth, 1))
+    else jsonSkipNested(buf, n, chkAdd(pos, 1), depth)
+
+partial def jsonSkipValue(buf: u64, n: u64, pos0: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then n
+  else
+    let c := ld8(buf, pos);
+    if c = 34 then jsonSkipString(buf, n, pos)
+    else if c = 123 || c = 91 then jsonSkipNested(buf, n, chkAdd(pos, 1), 1)
+    else jsonSkipPrim(buf, n, pos)
+
+-- Reads string token at pos (must point at '"'). Writes [0]=rawStart, [1]=rawLen, [2]=afterQuote into span3.
+partial def jsonReadStr(buf: u64, n: u64, pos0: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n || ld8(buf, pos) != 34 then 0
+  else
+    let st0 := chkAdd(pos, 1);
+    let endQ := jsonSkipStrBody(buf, n, st0);
+    let sLen := if endQ > st0 then chkSub(endQ, chkAdd(st0, 1)) else 0;
+    let w0 := st(span3, 0, st0);
+    let w1 := st(span3, 1, sLen);
+    let w2 := st(span3, 2, endQ);
+    1
+
+-- Find key inside JSON object starting at objPos (pointing at '{'). Returns pos of value or 0.
+partial def jsonFindKeyLoop(buf: u64, n: u64, pos0: u64, keyH: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then 0
+  else
+    let c := ld8(buf, pos);
+    if c = 125 then 0
+    else if c = 44 then jsonFindKeyLoop(buf, n, chkAdd(pos, 1), keyH, span3)
+    else if c != 34 then 0
+    else
+      let ok := jsonReadStr(buf, n, pos, span3);
+      if ok = 0 then 0
+      else
+        let kOff := ld(span3, 0);
+        let kLen := ld(span3, 1);
+        let pAfterKey := jsonSkipWs(buf, n, ld(span3, 2));
+        if pAfterKey >= n || ld8(buf, pAfterKey) != 58 then 0
+        else
+          let valPos := jsonSkipWs(buf, n, chkAdd(pAfterKey, 1));
+          if sliceEqLit(buf, kOff, kLen, keyH) = 1 then valPos
+          else
+            let nextPos := jsonSkipValue(buf, n, valPos);
+            jsonFindKeyLoop(buf, n, nextPos, keyH, span3)
+
+partial def jsonFindKey(buf: u64, n: u64, objPos0: u64, keyH: u64) : u64 uses [Store] :=
+  let objPos := jsonSkipWs(buf, n, objPos0);
+  if objPos >= n || ld8(buf, objPos) != 123 then 0
+  else
+    let span3 := zalloc(24);
+    let found := jsonFindKeyLoop(buf, n, chkAdd(objPos, 1), keyH, span3);
+    let fr := Store.free(span3);
+    found
+
+partial def jsonReadU64At(buf: u64, n: u64, pos0: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  let endP := jsonSkipPrim(buf, n, pos);
+  parseU64Slice(buf, pos, chkSub(endP, pos))
+
+partial def jsonReadF32At(buf: u64, n: u64, pos0: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  let endP := jsonSkipPrim(buf, n, pos);
+  F32.parseStoreBits(buf, pos, chkSub(endP, pos))
+
+-- Hex digit value (0..15)
+def hexVal(c: u64) : u64 :=
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 65 && c <= 70 then c - 55
+  else if c >= 97 && c <= 102 then c - 87
+  else 0
+
+partial def parseHex4(buf: u64, pos: u64) : u64 uses [Store] :=
+  let d0 := hexVal(ld8(buf, pos));
+  let d1 := hexVal(ld8(buf, chkAdd(pos, 1)));
+  let d2 := hexVal(ld8(buf, chkAdd(pos, 2)));
+  let d3 := hexVal(ld8(buf, chkAdd(pos, 3)));
+  chkAdd(chkMul(d0, 4096), chkAdd(chkMul(d1, 256), chkAdd(chkMul(d2, 16), d3)))
+
+-- Emit UTF-8 bytes for Unicode codepoint cp into outBuf at outPos; returns new outPos.
+partial def emitUtf8(outBuf: u64, outPos: u64, cp: u64) : u64 uses [Store] :=
+  if cp < 128 then
+    let w := st8(outBuf, outPos, cp);
+    chkAdd(outPos, 1)
+  else if cp < 2048 then
+    let w0 := st8(outBuf, outPos, chkAdd(192, cp / 64));
+    let w1 := st8(outBuf, chkAdd(outPos, 1), chkAdd(128, cp % 64));
+    chkAdd(outPos, 2)
+  else if cp < 65536 then
+    let w0 := st8(outBuf, outPos, chkAdd(224, cp / 4096));
+    let w1 := st8(outBuf, chkAdd(outPos, 1), chkAdd(128, (cp / 64) % 64));
+    let w2 := st8(outBuf, chkAdd(outPos, 2), chkAdd(128, cp % 64));
+    chkAdd(outPos, 3)
+  else
+    let w0 := st8(outBuf, outPos, chkAdd(240, cp / 262144));
+    let w1 := st8(outBuf, chkAdd(outPos, 1), chkAdd(128, (cp / 4096) % 64));
+    let w2 := st8(outBuf, chkAdd(outPos, 2), chkAdd(128, (cp / 64) % 64));
+    let w3 := st8(outBuf, chkAdd(outPos, 3), chkAdd(128, cp % 64));
+    chkAdd(outPos, 4)
+
+-- JSON unescape raw string slice [off..off+slen) into outBuf; returns decoded length.
+partial def jsonUnescapeLoop(buf: u64, pos: u64, endPos: u64, outBuf: u64, outPos: u64) : u64 uses [Store] :=
+  if pos >= endPos then outPos
+  else
+    let c := ld8(buf, pos);
+    if c != 92 then
+      let w := st8(outBuf, outPos, c);
+      jsonUnescapeLoop(buf, chkAdd(pos, 1), endPos, outBuf, chkAdd(outPos, 1))
+    else if chkAdd(pos, 1) >= endPos then outPos
+    else
+      let esc := ld8(buf, chkAdd(pos, 1));
+      if esc = 34 || esc = 92 || esc = 47 then
+        let w := st8(outBuf, outPos, esc);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 110 then
+        let w := st8(outBuf, outPos, 10);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 114 then
+        let w := st8(outBuf, outPos, 13);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 116 then
+        let w := st8(outBuf, outPos, 9);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 98 then
+        let w := st8(outBuf, outPos, 8);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 102 then
+        let w := st8(outBuf, outPos, 12);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+      else if esc = 117 && chkAdd(pos, 6) <= endPos then
+        let u1 := parseHex4(buf, chkAdd(pos, 2));
+        if u1 >= 55296 && u1 <= 56319 && chkAdd(pos, 12) <= endPos &&
+           ld8(buf, chkAdd(pos, 6)) = 92 && ld8(buf, chkAdd(pos, 7)) = 117 then
+          let u2 := parseHex4(buf, chkAdd(pos, 8));
+          let cp := chkAdd(65536, chkAdd(chkMul(chkSub(u1, 55296), 1024), chkSub(u2, 56320)));
+          let np := emitUtf8(outBuf, outPos, cp);
+          jsonUnescapeLoop(buf, chkAdd(pos, 12), endPos, outBuf, np)
+        else
+          let np := emitUtf8(outBuf, outPos, u1);
+          jsonUnescapeLoop(buf, chkAdd(pos, 6), endPos, outBuf, np)
+      else
+        let w := st8(outBuf, outPos, esc);
+        jsonUnescapeLoop(buf, chkAdd(pos, 2), endPos, outBuf, chkAdd(outPos, 1))
+
+partial def jsonUnescape(buf: u64, off: u64, slen: u64, outBuf: u64) : u64 uses [Store] :=
+  jsonUnescapeLoop(buf, off, chkAdd(off, slen), outBuf, 0)

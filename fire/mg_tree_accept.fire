@@ -1,0 +1,44 @@
+-- Checked default-Fire speculative chain/tree acceptance over borrowed Words slices.
+-- Supports Muse-Glimmer dual EOS tokens (eos1=200001, eos2=200008) and tree parent links.
+-- Each node i in 0..limit-1 has token `proposed[i]` and parent index `parents[i]` (0..i-1; root 0 has parent 0).
+-- `verified[i]` holds the target argmax token predicted from node i.
+-- Starting from curNode=0 with target prediction `verified[0]`, repeatedly follow the earliest
+-- child `c > curNode` with `parents[c] = curNode` and `proposed[c] = nextTok`, stopping on miss or EOS.
+-- Returns packed u64: acceptedDepth + nextTok * 256 + hitEos * 1099511627776 + lastNode * 2199023255552.
+
+partial def findChild(proposed: Words, parents: Words, limit: u64, curNode: u64, wantTok: u64, scan: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(parents)
+  requires limit <= 255
+:=
+  if scan >= limit then limit
+  else if wordGet(parents, scan) = curNode && wordGet(proposed, scan) = wantTok then scan
+  else findChild(proposed, parents, limit, curNode, wantTok, scan + 1)
+
+partial def treeWalk(proposed: Words, parents: Words, verified: Words, limit: u64, curNode: u64, depth: u64, eos1: u64, eos2: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(parents)
+  requires limit <= wordLen(verified)
+  requires limit <= 255
+  requires curNode < limit
+  requires depth <= limit
+:=
+  let pred := wordGet(verified, curNode);
+  if pred = eos1 || pred = eos2 then
+    depth + pred * 256 + 1099511627776 + curNode * 2199023255552
+  else if depth + 1 >= limit then
+    depth + pred * 256 + curNode * 2199023255552
+  else
+    let child := findChild(proposed, parents, limit, curNode, pred, curNode + 1);
+    if child >= limit then
+      depth + pred * 256 + curNode * 2199023255552
+    else
+      treeWalk(proposed, parents, verified, limit, child, depth + 1, eos1, eos2)
+
+partial def main(proposed: Words, parents: Words, verified: Words, limit: u64, eos1: u64, eos2: u64) : u64
+  requires limit <= wordLen(proposed)
+  requires limit <= wordLen(parents)
+  requires limit <= wordLen(verified)
+  requires limit >= 1
+  requires limit <= 255
+:= treeWalk(proposed, parents, verified, limit, 0, 0, eos1, eos2)
