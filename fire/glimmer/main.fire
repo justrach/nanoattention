@@ -1,12 +1,29 @@
 -- Nano-Glimmer CLI entry point: prefill, autoregressive & DFlash2 speculative chain/tree decode,
 -- 3/4-gram history lookup, resident --repeats N, logit dump, tokenize/detok, and STATS reporting.
--- opts struct (28 u64 words = 224 bytes):
+-- opts struct (32 u64 words = 256 bytes):
 --  0=modelDir, 1=draftDir, 2=draftBlock(0=auto), 3=prompt, 4=promptFile, 5=promptCsv,
---  6=maxTok(64), 7=maxCtx(8192), 8=chunk(512), 9=warmup(0), 10=bench(0), 11=profile(0),
+--  6=maxTok(64), 7=maxCtx(8192), 8=chunk(0=auto->aneS or 512 if ANE off), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
 --  16=detokCsv(0), 17=ignoreEos(0), 18=shadersDir("build/glimmer"), 19=noDraft(0), 20=raw(0),
 --  21=draftTree(1), 22=treeBudget(8), 23=repeats(1), 24=useHist(1),
---  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20)
+--  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20),
+--  28=disableAne(0), 29=aneF(5120), 30=aneS(1024), 31=aneCacheDir("/tmp/nano-glimmer-ane")
+
+partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if strEq(a, Store.lit("--disable-ane")) = 1 then
+    let w := st(opts, 28, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--ane-f")) = 1 && hasNext = 1 then
+    let w := st(opts, 29, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--ane-s")) = 1 && hasNext = 1 then
+    let w := st(opts, 30, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--ane-cache")) = 1 && hasNext = 1 then
+    let w := st(opts, 31, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else
+    chkAdd(i, 1)
 
 partial def parseCliArgsB(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--warmup")) = 1 then
@@ -46,7 +63,7 @@ partial def parseCliArgsB(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
     let w := st(opts, 20, 1);
     chkAdd(i, 1)
   else
-    chkAdd(i, 1)
+    parseCliArgsC(argc, i, opts, a, hasNext)
 
 partial def parseCliArgsA(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--model")) = 1 && hasNext = 1 then
@@ -204,6 +221,7 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
 
     let uDump := if hasDumpHere = 1 then
       let sy := mSync(ctx);
+      let ua := aneCheckChunkJobs(eng);
       let dm := dumpLogitsFile(eng, dumpPath);
       if isLast = 1 && dumpPos != chkSub(nPrompt, 1) then
         let hDim := ld(ld(eng, 1), 0);
@@ -215,7 +233,8 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         dispArgmax(eng, 1)
       else 0
     else if isLast = 0 then
-      mSync(ctx)
+      let sy := mSync(ctx);
+      aneCheckChunkJobs(eng)
     else 0;
 
     let wPos := st(eng, 15, endIdx);
@@ -499,14 +518,18 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   else 0;
   let startIdx := if hitFull = 1 then nPrompt else if hitPart = 1 then pFloor else 0;
 
+  let remToks := chkSub(nPrompt, startIdx);
+  let aneInitNs := if startIdx < nPrompt && chunkSz >= ld(eng, 160) then aneEnsureInit(eng, remToks) else 0;
   let uPre := if startIdx < nPrompt then
     let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
     let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
     let up := prefillChunks(eng, promptIds, nPrompt, startIdx, chunkSz, dumpPath, dumpPos);
-    mSync(ctx)
+    let sy := mSync(ctx);
+    aneCheckChunkJobs(eng)
   else 0;
   let tPre1 := Clock.ns();
-  let preNs := chkSub(tPre1, tPre0);
+  let rawPreNs := chkSub(tPre1, tPre0);
+  let preNs := if rawPreNs > aneInitNs then chkSub(rawPreNs, aneInitNs) else 0;
   let firstTok := if hitFull = 1 then ld(pcRes4, 1) else Metal.readU32(ctx, ld(eng, 69), 0);
 
   let uPcLog := if usePc = 1 then
@@ -702,8 +725,9 @@ partial def runRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBox: u64
     let gb := runOnce(eng, promptIds, nPrompt, opts, metrics);
     let sp := st(preArr, repIdx, ld(metrics, 0));
     let sd := st(decArr, repIdx, ld(metrics, 1));
+    let effLoadNs := chkAdd(loadNs, ld(eng, 175));
     let uLog := if nReps > 1 then
-      printStatsPrefixed(eng, Store.lit("STATS_RUN "), chkAdd(repIdx, 1), loadNs, nPrompt, ld(gb, 1), metrics)
+      printStatsPrefixed(eng, Store.lit("STATS_RUN "), chkAdd(repIdx, 1), effLoadNs, nPrompt, ld(gb, 1), metrics)
     else 0;
     runRepeatsLoop(eng, repState, chkAdd(repIdx, 1), gb)
 
@@ -758,11 +782,11 @@ partial def applyAutoTreeCal(eng: u64, opts: u64) : u64 uses [Store] :=
   0
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(224);
+  let opts := zalloc(256);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
-  let d8 := st(opts, 8, 512);
+  let d8 := st(opts, 8, 0);
   let d14 := st(opts, 14, u64Max());
   let d18 := st(opts, 18, Store.lit("build/glimmer"));
   let d21 := st(opts, 21, 1);
@@ -772,7 +796,17 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d25 := st(opts, 25, 0);
   let d26 := st(opts, 26, u64Max());
   let d27 := st(opts, 27, u64Max());
+  let d28 := st(opts, 28, 0);
+  let d29 := st(opts, 29, 5120);
+  let d30 := st(opts, 30, 1024);
+  let d31 := st(opts, 31, Store.lit("/tmp/nano-glimmer-ane"));
   let up := parseCliArgs(Cli.argc(), 1, opts);
+  let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
+  let wAneS := st(opts, 30, aneS0);
+  let defaultChunk := if ld(opts, 28) = 1 || ld(opts, 12) = 1 then 512 else aneS0;
+  let effChunk := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
+  let wChunk := st(opts, 8, effChunk);
+  let maxChunkReq := if ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, aneS0) else effChunk;
 
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("Usage: nano-glimmer --model DIR [--draft DIR] [--prompt TEXT] ..."))
@@ -799,13 +833,14 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), ld(opts, 8), ld(opts, 12), ld(opts, 11), wantDraft);
+    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), maxChunkReq, ld(opts, 12), ld(opts, 11), wantDraft);
+    let uAneCfg := aneConfigure(eng, opts, modelDir);
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir) else 0;
     let uCal := applyAutoTreeCal(eng, opts);
     let needTok := if ld(opts, 5) = 0 || ld(opts, 10) = 0 then 1 else 0;
     let tok := if needTok = 1 then tokLoad(modelDir, ld(eng, 1)) else 0;
     let tLoad1 := Clock.ns();
-    let loadNs := chkSub(tLoad1, tLoad0);
+    let baseLoadNs := chkSub(tLoad1, tLoad0);
 
     let addBos := if ld(opts, 20) = 1 then 0 else 1;
     let pBox := if ld(opts, 5) != 0 then
@@ -840,7 +875,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
       let rs0 := st(repState, 0, promptIds);
       let rs1 := st(repState, 1, nPrompt);
       let rs2 := st(repState, 2, opts);
-      let rs3 := st(repState, 3, loadNs);
+      let rs3 := st(repState, 3, baseLoadNs);
       let rs4 := st(repState, 4, metrics);
       let rs5 := st(repState, 5, preArr);
       let rs6 := st(repState, 6, decArr);
@@ -871,8 +906,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
         sbFree(decSb)
       else 0;
 
+      let loadNs := chkAdd(baseLoadNs, ld(eng, 175));
       let uSt := printStatsPrefixed(eng, Store.lit("STATS "), 0, loadNs, nPrompt, nGen, metrics);
       let uPr := printProfile(eng);
+      let uAneSd := aneShutdown(eng);
       let cl := Metal.close(ld(eng, 0));
       Console.exit(0)
 

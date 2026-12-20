@@ -445,6 +445,7 @@ kernel void mg_m4_q4_gemm_pf_impl(
 
     const MGLinearDesc d = descs[desc_idx];
     const uint G = uint(K) >> 8;
+    const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
     const int M_ext = ((M + BM - 1) / BM) * BM;
 
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
@@ -462,7 +463,7 @@ kernel void mg_m4_q4_gemm_pf_impl(
     const uint16_t cap = acc_g.get_capacity();
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
 
-    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G_w);
     const bool inside_m = (m0 + BM <= M);
 
     if (inside_m) {

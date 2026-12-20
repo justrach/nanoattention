@@ -291,6 +291,24 @@ partial def mExecBatch(ctx: u64, stH: u64, byteOff: u64, cnt: u64) : u64 uses [C
 partial def mFreeBuf(ctx: u64, bh: u64) : u64 uses [Metal] :=
   if bh = 0 then 0 else Metal.freeBuf(ctx, bh)
 
+partial def mAneLoad(ctx: u64, specH: u64, specOff: u64, specLen: u64) : u64 uses [Metal, Store] :=
+  Metal.aneLoad(ctx, specH, specOff, specLen)
+
+partial def mAneAllocBuf(ctx: u64, width: u64, height: u64, dtype: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let bh := Metal.aneAllocBuf(ctx, width, height, dtype);
+  if bh = 0 then dieMetal(ctx, Store.lit("Metal.aneAllocBuf")) else bh
+
+partial def mAneSubmit(ctx: u64, aneH: u64, bindStore: u64, bindOff: u64, bindCount: u64, waitGpu: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let job := Metal.aneSubmit(ctx, aneH, bindStore, bindOff, bindCount, waitGpu);
+  if job = 0 then dieMetal(ctx, Store.lit("Metal.aneSubmit")) else job
+
+partial def mAneWait(ctx: u64, jobH: u64, mode: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ok := Metal.aneWait(ctx, jobH, mode);
+  if ok = 0 then dieMetal(ctx, Store.lit("Metal.aneWait")) else ok
+
+partial def mAneFree(ctx: u64, aneH: u64) : u64 uses [Metal] :=
+  if aneH = 0 then 0 else Metal.aneFree(ctx, aneH)
+
 partial def mSetBuf(ctx: u64, slot: u64, bh: u64, off: u64) : u64 uses [Metal]
   requires slot < 11
 := Metal.setBuf(ctx, slot, bh, off)

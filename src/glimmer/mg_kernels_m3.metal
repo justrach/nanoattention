@@ -3922,3 +3922,322 @@ kernel void cand_attn_m8_16q_4sg_2p(
         if (d_grp == 0u) { PartML[idx1 * 2ull] = m1; PartML[idx1 * 2ull + 1ull] = l1; }
     }
 }
+
+// ============================================================================
+// Climb 7: Hybrid GPU + Public CoreML ANE Prefill Kernels
+// ============================================================================
+// 1. Dedicated Post-Norm + Residual Add (+ optional ANE join / ANE X/8 write) + Next Pre-Norm.
+//    Keeps hot decode mg_post_res_prenorm_f32 lean with 0 extra bindings/registers!
+//    p.u[10] = ane_flags: bit 0 = join ane_y into v before sum_sq1 (isfinite guard);
+//                         bit 1 = write half(float(ov) * 0.125f) to ane_x [1, H, 1, S]
+//    p.u[11] = ane_y_stride_h (S), p.u[12] = ane_x_stride_h (S), p.u[13] = as_type<uint>(ane_out_scale)
+kernel void mg_ane_post_res_prenorm_f32(
+    device float        *h         [[buffer(0)]],
+    device const float  *x_in      [[buffer(1)]],
+    device const bfloat *w_post    [[buffer(2)]],
+    device const bfloat *w_next    [[buffer(3)]],
+    device bfloat       *out_bf16  [[buffer(4)]],
+    device bfloat       *trace_buf [[buffer(5)]],
+    device float        *x_sum     [[buffer(6)]],
+    device bfloat       *x_t16     [[buffer(7)]],
+    device const half   *ane_y     [[buffer(8)]],
+    device half         *ane_x     [[buffer(9)]],
+    constant MGParams   &p         [[buffer(11)]],
+    uint gid                       [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    const uint M = p.u[0];
+    const uint H = p.u[1];
+    const float eps1 = as_type<float>(p.u[2]);
+    const float eps2 = as_type<float>(p.u[3]);
+    const uint centered1 = p.u[4];
+    const uint centered2 = p.u[5];
+    const uint do_next = p.u[6];
+    const uint trace_slot = p.u[7];
+    const uint trace_row_off = p.u[8];
+    const uint ane_flags = p.u[10];
+    const uint ane_y_stride_h = p.u[11];
+    const uint ane_x_stride_h = p.u[12];
+    const float ane_out_scale = as_type<float>(p.u[13]);
+    const bool join_ane_y = (ane_flags & 1u) != 0u;
+    const bool write_ane_x = (ane_flags & 2u) != 0u;
+    threadgroup float sg_buf1[16];
+    threadgroup float sg_buf2[16];
+    threadgroup float sg_gsum[13][16];
+    if (gid >= M) return;
+
+    if (H == 6656u) {
+        const uint64_t r0 = uint64_t(gid) * 6656u;
+        device float        *hr = h + r0;
+        device const float  *xr = x_in + r0;
+        device bfloat       *ob = out_bf16 + r0;
+        device bfloat       *tr = trace_buf +
+            (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 6656u;
+
+        float reg[13];
+        float sum_sq1 = 0.0f;
+        if (join_ane_y) {
+            for (uint i = 0u; i < 13u; ++i) {
+                const uint idx = i * 512u + tid;
+                float v = xr[idx];
+                const float av = float(ane_y[uint64_t(idx) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                if (isfinite(av)) v = fma(av, ane_out_scale, v);
+                reg[i] = v;
+                sum_sq1 = fma(v, v, sum_sq1);
+            }
+        } else {
+            for (uint i = 0u; i < 13u; ++i) {
+                const float v = xr[i * 512u + tid];
+                reg[i] = v;
+                sum_sq1 = fma(v, v, sum_sq1);
+            }
+        }
+
+        const float s1 = simd_sum(sum_sq1);
+        if (simd_lane == 0u) sg_buf1[simd_id] = s1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot1 = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 16u; ++k) tot1 += sg_buf1[k];
+        const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+
+        float sum_sq2 = 0.0f;
+        for (uint i = 0u; i < 13u; ++i) {
+            const uint idx = i * 512u + tid;
+            float w1 = float(w_post[idx]);
+            if (centered1 != 0u) w1 += 1.0f;
+            const float hn = hr[idx] + reg[i] * inv1 * w1;
+            hr[idx] = hn;
+            if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            reg[i] = hn;
+            sum_sq2 = fma(hn, hn, sum_sq2);
+        }
+
+        if (do_next != 0u) {
+            const float s2 = simd_sum(sum_sq2);
+            if (simd_lane == 0u) sg_buf2[simd_id] = s2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot2 = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) tot2 += sg_buf2[k];
+            const float inv2 = rsqrt(tot2 * (1.0f / 6656.0f) + eps2);
+
+            const bool emit_t16 = (M <= 8u);
+            for (uint i = 0u; i < 13u; ++i) {
+                const uint idx = i * 512u + tid;
+                float w2 = float(w_next[idx]);
+                if (centered2 != 0u) w2 += 1.0f;
+                const bfloat ov = bfloat(reg[i] * inv2 * w2);
+                ob[idx] = ov;
+                if (write_ane_x) {
+                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(float(ov) * 0.125f);
+                }
+                if (emit_t16) {
+                    x_t16[t16_k64_flat_idx(gid, idx)] = ov;
+                    if (gid == 0u && M < 8u) {
+                        for (uint zr = M; zr < 8u; ++zr) {
+                            x_t16[t16_k64_flat_idx(zr, idx)] = bfloat(0.0f);
+                        }
+                    }
+                }
+                const float gs = simd_sum(float(ov));
+                if (simd_lane == 0u) sg_gsum[i][simd_id] = gs;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 26u) {
+                const uint ii = tid >> 1;
+                const uint sg0 = (tid & 1u) << 3;
+                x_sum[uint64_t(gid) * 26u + uint64_t(tid)] =
+                    ((sg_gsum[ii][sg0 + 0u] + sg_gsum[ii][sg0 + 1u]) +
+                     (sg_gsum[ii][sg0 + 2u] + sg_gsum[ii][sg0 + 3u])) +
+                    ((sg_gsum[ii][sg0 + 4u] + sg_gsum[ii][sg0 + 5u]) +
+                     (sg_gsum[ii][sg0 + 6u] + sg_gsum[ii][sg0 + 7u]));
+                if (emit_t16 && gid == 0u && M < 8u) {
+                    for (uint zr = M; zr < 8u; ++zr) x_sum[uint64_t(zr) * 26u + uint64_t(tid)] = 0.0f;
+                }
+            }
+        }
+    } else {
+        const uint64_t row_off = uint64_t(gid) * uint64_t(H);
+        const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(trace_slot) * uint64_t(H);
+        float sum_sq1 = 0.0f;
+        for (uint d = tid; d < H; d += 512u) {
+            float v = x_in[row_off + d];
+            if (join_ane_y) {
+                const float av = float(ane_y[uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                if (isfinite(av)) v = fma(av, ane_out_scale, v);
+            }
+            sum_sq1 = fma(v, v, sum_sq1);
+        }
+        const float s1 = simd_sum(sum_sq1);
+        if (simd_lane == 0u) sg_buf1[simd_id] = s1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot1 = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 16u; ++k) tot1 += sg_buf1[k];
+        const float inv1 = rsqrt(tot1 / float(H) + eps1);
+
+        float sum_sq2 = 0.0f;
+        for (uint d = tid; d < H; d += 512u) {
+            float v = x_in[row_off + d];
+            if (join_ane_y) {
+                const float av = float(ane_y[uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                if (isfinite(av)) v = fma(av, ane_out_scale, v);
+            }
+            const float wt1 = (centered1 != 0u) ? (1.0f + float(w_post[d])) : float(w_post[d]);
+            const float hn = h[row_off + d] + v * inv1 * wt1;
+            h[row_off + d] = hn;
+            if (trace_slot < 5u) trace_buf[t_base + d] = bfloat(hn);
+            sum_sq2 = fma(hn, hn, sum_sq2);
+        }
+        if (do_next != 0u) {
+            const float s2 = simd_sum(sum_sq2);
+            if (simd_lane == 0u) sg_buf2[simd_id] = s2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot2 = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 16u; ++k) tot2 += sg_buf2[k];
+            const float inv2 = rsqrt(tot2 / float(H) + eps2);
+            for (uint d = tid; d < H; d += 512u) {
+                const float wt2 = (centered2 != 0u) ? (1.0f + float(w_next[d])) : float(w_next[d]);
+                const bfloat ov = bfloat(h[row_off + d] * inv2 * wt2);
+                out_bf16[row_off + d] = ov;
+                if (write_ane_x) {
+                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(float(ov) * 0.125f);
+                }
+            }
+        }
+    }
+}
+
+// 2. Repack trailing output rows [row_start .. row_start + F_ane) of wp_tiled Q4 (gate_proj / up_proj)
+//    directly from Private MGLinearDesc { wp, wso } into Shared W_i8 [F_ane, H] + S_f16 [F_ane].
+//    Exact dequant: w = fma(so.x, float(q4), so.y). grid = (F_ane, 1, 1), tpg = (256, 1, 1)
+kernel void mg_ane_repack_q4_w8_rows(
+    device const MGLinearDesc *descs [[buffer(0)]],
+    device char               *W_i8  [[buffer(1)]],
+    device half               *S_f16 [[buffer(2)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint gid                         [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint desc_idx = p.u[0];
+    const uint row_start = p.u[1];
+    const uint F_ane = p.u[2];
+    const uint H = p.u[3];
+    if (gid >= F_ane) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    device const uint *wp32 = (device const uint *)d.wp;
+    const uint G = H >> 8;
+    const uint row = row_start + gid;
+    const uint nt = row >> 5;
+    const uint r = row & 31u;
+    const uint w_idx = tid >> 3;
+    const uint shift = (tid & 7u) << 2;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+
+    float mx = 0.0f;
+    for (uint g = 0u; g < G; ++g) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+        const uint q4 = (packed >> shift) & 15u;
+        const float2 so = float2(d.wso[tidx * 32ull + uint64_t(r)]);
+        const float w = fma(so.x, float(q4), so.y);
+        mx = max(mx, fabs(w));
+    }
+
+    threadgroup float sg_max[8];
+    const float sm = simd_max(mx);
+    if (simd_lane == 0u) sg_max[simd_id] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_abs = sg_max[0];
+    #pragma unroll
+    for (uint k = 1u; k < 8u; ++k) max_abs = max(max_abs, sg_max[k]);
+
+    const half s_h = half(max_abs / 127.0f);
+    const float s_f = float(s_h);
+    const float inv_s = (s_f > 0.0f) ? (1.0f / s_f) : 0.0f;
+    if (tid == 0u) S_f16[gid] = s_h;
+
+    device char *dst_row = W_i8 + uint64_t(gid) * uint64_t(H);
+    for (uint g = 0u; g < G; ++g) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+        const uint q4 = (packed >> shift) & 15u;
+        const float2 so = float2(d.wso[tidx * 32ull + uint64_t(r)]);
+        const float w = fma(so.x, float(q4), so.y);
+        const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
+        dst_row[(uint64_t(g) << 8) + uint64_t(tid)] = char(q);
+    }
+}
+
+// 3. Repack trailing input cols [col_start .. col_start + F_ane) of wp_tiled Q4 (down_proj)
+//    directly from Private MGLinearDesc { wp, wso } into Shared W_i8 [H, F_ane] + S_f16 [H].
+//    Exact dequant: w = fma(so.x, float(q4), so.y). grid = (H, 1, 1), tpg = (256, 1, 1)
+kernel void mg_ane_repack_q4_w8_cols(
+    device const MGLinearDesc *descs [[buffer(0)]],
+    device char               *W_i8  [[buffer(1)]],
+    device half               *S_f16 [[buffer(2)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint gid                         [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint desc_idx = p.u[0];
+    const uint col_start = p.u[1];
+    const uint F_ane = p.u[2];
+    const uint K_full = p.u[3];
+    const uint H = p.u[4];
+    if (gid >= H) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    device const uint *wp32 = (device const uint *)d.wp;
+    const uint G_full = K_full >> 8;
+    const uint g_start = col_start >> 8;
+    const uint G_ane = F_ane >> 8;
+    const uint nt = gid >> 5;
+    const uint r = gid & 31u;
+    const uint w_idx = tid >> 3;
+    const uint shift = (tid & 7u) << 2;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G_full);
+
+    float mx = 0.0f;
+    for (uint ga = 0u; ga < G_ane; ++ga) {
+        const uint64_t tidx = nt_g + uint64_t(g_start + ga);
+        const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+        const uint q4 = (packed >> shift) & 15u;
+        const float2 so = float2(d.wso[tidx * 32ull + uint64_t(r)]);
+        const float w = fma(so.x, float(q4), so.y);
+        mx = max(mx, fabs(w));
+    }
+
+    threadgroup float sg_max[8];
+    const float sm = simd_max(mx);
+    if (simd_lane == 0u) sg_max[simd_id] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float max_abs = sg_max[0];
+    #pragma unroll
+    for (uint k = 1u; k < 8u; ++k) max_abs = max(max_abs, sg_max[k]);
+
+    const half s_h = half(max_abs / 127.0f);
+    const float s_f = float(s_h);
+    const float inv_s = (s_f > 0.0f) ? (1.0f / s_f) : 0.0f;
+    if (tid == 0u) S_f16[gid] = s_h;
+
+    device char *dst_row = W_i8 + uint64_t(gid) * uint64_t(F_ane);
+    for (uint ga = 0u; ga < G_ane; ++ga) {
+        const uint64_t tidx = nt_g + uint64_t(g_start + ga);
+        const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+        const uint q4 = (packed >> shift) & 15u;
+        const float2 so = float2(d.wso[tidx * 32ull + uint64_t(r)]);
+        const float w = fma(so.x, float(q4), so.y);
+        const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
+        dst_row[(uint64_t(ga) << 8) + uint64_t(tid)] = char(q);
+    }
+}

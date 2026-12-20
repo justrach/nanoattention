@@ -52,17 +52,18 @@ For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [In
 ./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32
 ```
 
-For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure checked Firelang (`v0.0.3.10`, NO `--system`) + public Metal 3.2/4.0 binary (`nano-glimmer`, requiring [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) [merged] and [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) [`MERGEABLE` on `v0.0.3.10`]). On Apple M3 Ultra (Climb 6), it runs at `36.3–39.5 tok/s` AR (beating `mlx_ar` on `7/7` workloads), reaches `125.1 tok/s` on 256t `math_reasoning` and `141.5 tok/s` on `math 128t`, beats Official Splash `1.9.0` on `7/7` median decode (`gs=64`) / `6/7` (`INT4`) and `7/7` `ms/step` (`40.79–48.87 ms`), hits `348.9 tok/s` `M512` pure-GPU prefill (`93.4%` of Apple9's roof-line), restores a `3,919t` prompt in `45.39 / 59.69 ms` (AR / INT4 draft, `2.0× / 1.5×` faster than Splash `1.9.0`) via `--prefix-cache`, and uses `13.87–15.55 GiB` Metal alloc with `0.025–0.073 GiB` post-load steady-state RSS (`allocPrivate`).
+For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure checked Firelang (`v0.0.3.10+`, NO `--system`) + 100% public Metal 3.2/4.0 + CoreML/IOSurface binary (`nano-glimmer`, zero private `_ANEClient` SPIs). On Apple M3 Ultra (Climb 7), hybrid public-CoreML ANE prefill (`F_ane=5120, S=1024` default, lazily skipped for `<1024t` prompts and warm `--prefix-cache` hits) reaches **`440.6 tok/s`** at `1K` (beating Official Splash `1.9.0`'s private `_ANEClient` `427.7 tok/s`), **`422.0 tok/s`** at `4K`, and **`407.5 tok/s`** at `8K` (`cos=0.999943–0.999948`, `top1` exact), while DFlash2 decode hits **`142.3 tok/s`** on `math_128t`, **`119.3 tok/s`** on `bst_coding_512t`, **`126.6 tok/s`** on `math_reasoning`, and **`101.5 / 77.4 / 86.8 tok/s`** at `1K / 4K / 8K` (`36.3–39.5 tok/s` AR; `43.9–56.0 ms` warm `3,919t` `--prefix-cache` restore) using **`~3.1–4.4 GiB` less footprint than Splash `1.9.0`** (`13.97–15.68 GiB` Metal alloc, **`25–35 MiB`** post-load steady-state RSS via `allocPrivate`).
 
 ```sh
 FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
 ./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
   --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --ane-cache /tmp/nano-glimmer-ane \
   --prefix-cache /tmp/glimmer-kv-cache \
   --prompt "Write an LRU cache in Python" --max-tokens 128
 ```
 
-Pass `--prefix-cache <dir>` for opt-in on-disk KV/draft prefix reuse; DFlash2 tree scoring auto-calibrates by draft group size (`gs=256` -> `92/20`, `BF16→gs=64` -> `100/0`) and can be overridden with `--tree-cal`, `--no-tree-cal`, `--tree-gamma <x100>`, and `--tree-tail <x10>`. See the [hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) and [benchmark JSON](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json).
+Configure hybrid ANE prefill with `--ane-f <N>` (default `5120`), `--ane-s <N>` (default `1024`), `--ane-cache <dir>`, or disable it with `--disable-ane` (restoring pure-GPU `chunk=512`); pass `--prefix-cache <dir>` for opt-in on-disk KV/draft prefix reuse; DFlash2 tree scoring auto-calibrates by draft group size (`gs=256` -> `92/20`, `BF16→gs=64` -> `100/0`) and can be overridden with `--tree-cal`, `--no-tree-cal`, `--tree-gamma <x100>`, and `--tree-tail <x10>`. See the [hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) and [benchmark JSON](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json).
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 

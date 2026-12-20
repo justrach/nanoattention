@@ -57,6 +57,11 @@ partial def pcCfgHash(eng: u64, opts: u64) : u64 uses [Store] :=
     let d3 := pcPushU64Le(sb, ld(stD, 22));
     pcPushU64Le(sb, ld(eng, 103))
   else 0;
+  let u9 := if ld(eng, 169) = 0 && ld(eng, 16) = 0 && ld(opts, 8) >= ld(eng, 160) then
+    let a1 := pcPushU64Le(sb, 1095648561); -- "ANE1"
+    let a2 := pcPushU64Le(sb, ld(eng, 158));
+    pcPushU64Le(sb, ld(eng, 160))
+  else 0;
   let h := Store.fnv1a64(ld(sb, 0), 0, ld(sb, 1));
   let f := sbFree(sb);
   h
