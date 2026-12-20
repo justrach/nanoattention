@@ -744,21 +744,33 @@ class StreamingNativeSession(NativeSession):
 
 
 class CartridgeCache:
-    """LRU disk/RAM KV+GDN+DFlash2 cartridge cache for multi-session prefix reuse."""
+    """LRU disk/RAM KV+GDN+draft sidecar cartridge cache for multi-session prefix reuse."""
 
-    def __init__(self, cache_dir, max_bytes, checkpoint_id, context, has_draft, min_tokens=256, dtype="f32"):
+    def __init__(self, cache_dir, max_bytes, checkpoint_id, context, has_draft, min_tokens=256, dtype="f32", sidecar_ext=".df2"):
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.max_bytes = max(0, int(max_bytes))
         self.checkpoint_id = str(checkpoint_id)
         self.context = int(context)
         self.has_draft = bool(has_draft)
+        self.sidecar_ext = str(sidecar_ext)
+        if self.has_draft and not self.sidecar_ext:
+            raise ValueError("sidecar_ext must be non-empty when has_draft=True")
         self.min_tokens = int(min_tokens)
         self.dtype = dtype
-        self.entries = {}  # key (sha256 hex) -> dict(tokens, path, size, last_used)
+        self.entries = {}  # key (sha256 hex) -> dict(tokens, path, size, last_used, has_draft, sidecar_ext)
         self.enabled = self.cache_dir is not None and self.max_bytes > 0
         if self.enabled:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             self._load_index()
+
+    def _active_sidecar_ext(self):
+        return self.sidecar_ext if self.has_draft else ""
+
+    @staticmethod
+    def _entry_sidecar_ext(entry):
+        if "sidecar_ext" in entry:
+            return entry["sidecar_ext"]
+        return ".df2" if entry.get("has_draft") else ""
 
     @staticmethod
     def key_for(tokens):
@@ -773,7 +785,7 @@ class CartridgeCache:
 
     def _files_valid(self, path, entry=None):
         p = Path(path)
-        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + self.sidecar_ext).is_file())
         if on_disk:
             if entry is not None and entry.get("pending"):
                 entry["pending"] = False
@@ -788,7 +800,8 @@ class CartridgeCache:
     def _entry_bytes(self, path):
         total = 0
         p = Path(path)
-        for cand in (p, Path(str(p) + ".df2")):
+        cands = (p, Path(str(p) + self.sidecar_ext)) if self.has_draft else (p,)
+        for cand in cands:
             try:
                 total += cand.stat().st_size
             except OSError:
@@ -797,7 +810,10 @@ class CartridgeCache:
 
     def _remove_files(self, path):
         p = Path(path)
-        for cand in (p, Path(str(p) + ".df2"), Path(str(p) + ".tmp"), Path(str(p) + ".df2.tmp")):
+        cands = [p, Path(str(p) + ".tmp")]
+        if self.sidecar_ext:
+            cands.extend((Path(str(p) + self.sidecar_ext), Path(str(p) + self.sidecar_ext + ".tmp")))
+        for cand in cands:
             try:
                 cand.unlink()
             except OSError:
@@ -812,19 +828,24 @@ class CartridgeCache:
                 pass
         idx_path = self._index_path()
         valid_paths = set()
+        expected_sidecar = self._active_sidecar_ext()
         if idx_path.is_file():
             try:
                 raw = json.loads(idx_path.read_text())
+                raw_sidecar = self._entry_sidecar_ext(raw)
                 if (
                     raw.get("checkpoint") == self.checkpoint_id
                     and raw.get("has_draft") == self.has_draft
+                    and raw_sidecar == expected_sidecar
                     and raw.get("dtype") == self.dtype
                 ):
                     for key, item in raw.get("entries", {}).items():
+                        item_sidecar = item.get("sidecar_ext", raw_sidecar)
                         toks = item.get("tokens")
                         path = self.cache_dir / f"{key}.nkv"
                         if (
-                            isinstance(toks, list)
+                            item_sidecar == expected_sidecar
+                            and isinstance(toks, list)
                             and len(toks) >= self.min_tokens
                             and len(toks) < self.context
                             and self._files_valid(path)
@@ -837,16 +858,24 @@ class CartridgeCache:
                                 size=sz,
                                 last_used=float(item.get("last_used", 0.0)),
                                 pinned=bool(item.get("pinned", False)),
+                                has_draft=self.has_draft,
+                                sidecar_ext=expected_sidecar,
                             )
                             valid_paths.add(path.name)
-                            valid_paths.add(path.name + ".df2")
+                            if self.has_draft:
+                                valid_paths.add(path.name + self.sidecar_ext)
             except Exception:
                 self.entries.clear()
-        # Remove orphaned .nkv / .df2 files not in valid index.
+        # Remove orphaned .nkv / sidecar files for this cache mode not in valid index.
+        sidecar_suffix = f".nkv{self.sidecar_ext}" if self.sidecar_ext else None
+        sidecar_tmp_suffix = f".nkv{self.sidecar_ext}.tmp" if self.sidecar_ext else None
         for f in self.cache_dir.iterdir():
             if f.name == "index.json":
                 continue
-            if f.name not in valid_paths and (f.name.endswith(".nkv") or f.name.endswith(".nkv.df2")):
+            is_orphan_sidecar = sidecar_suffix is not None and (
+                f.name.endswith(sidecar_suffix) or f.name.endswith(sidecar_tmp_suffix)
+            )
+            if f.name not in valid_paths and (f.name.endswith(".nkv") or f.name.endswith(".nkv.tmp") or is_orphan_sidecar):
                 try:
                     f.unlink()
                 except OSError:
@@ -857,12 +886,20 @@ class CartridgeCache:
     def _save_index(self):
         if not self.enabled:
             return
+        expected_sidecar = self._active_sidecar_ext()
         payload = dict(
             checkpoint=self.checkpoint_id,
             has_draft=self.has_draft,
+            sidecar_ext=expected_sidecar,
             dtype=self.dtype,
             entries={
-                k: dict(tokens=v["tokens"], last_used=v["last_used"], size=v["size"], pinned=bool(v.get("pinned", False)))
+                k: dict(
+                    tokens=v["tokens"],
+                    last_used=v["last_used"],
+                    size=v["size"],
+                    pinned=bool(v.get("pinned", False)),
+                    sidecar_ext=self._entry_sidecar_ext(v),
+                )
                 for k, v in self.entries.items()
             },
         )
@@ -875,7 +912,12 @@ class CartridgeCache:
             return False
         k = self.key_for(tokens)
         e = self.entries.get(k)
-        return e is not None and e["tokens"] == tokens and self._files_valid(e["path"], e)
+        return (
+            e is not None
+            and self._entry_sidecar_ext(e) == self._active_sidecar_ext()
+            and e["tokens"] == tokens
+            and self._files_valid(e["path"], e)
+        )
 
     def path_for(self, tokens):
         k = self.key_for(tokens)
@@ -885,7 +927,7 @@ class CartridgeCache:
         if not self.enabled:
             return
         p = Path(path)
-        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + ".df2").is_file())
+        on_disk = p.is_file() and (not self.has_draft or Path(str(p) + self.sidecar_ext).is_file())
         if not on_disk and not pending:
             return
         k = self.key_for(tokens)
@@ -899,6 +941,8 @@ class CartridgeCache:
             last_used=time.time(),
             pinned=bool(pinned or prev_pinned),
             pending=(not on_disk and bool(pending)),
+            has_draft=self.has_draft,
+            sidecar_ext=self._active_sidecar_ext(),
         )
         keep_keys = {k}
         if keep:
@@ -916,9 +960,12 @@ class CartridgeCache:
         """Return longest cached cartridge entry strictly shorter than `ids` that is an exact prefix."""
         if not self.enabled or len(ids) <= self.min_tokens:
             return None
+        expected_sidecar = self._active_sidecar_ext()
         best = None
         best_len = 0
         for e in list(self.entries.values()):
+            if self._entry_sidecar_ext(e) != expected_sidecar:
+                continue
             n = len(e["tokens"])
             if n <= best_len or n >= len(ids):
                 continue
