@@ -1,0 +1,93 @@
+-- One unit is a BF16 [128,512] tensor. Inputs in the fixture are h, z,
+-- pred, a three-unit dconcat and eight reference velocities in time order.
+partial def loadPso(e: u64, slot: u64, name: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let pipeline := Metal.pipeline(ld(e, 0), ld(e, 1), name, 0, Store.len(name));
+  if pipeline = 0 then dieMetal(name) else st(e, slot, pipeline)
+
+partial def emitTensor(e: u64, slot: u64, units: u64) : u64 uses [Console.Write, Metal, Store]
+  requires 1 <= units && units <= 3 :=
+  let ctx := ld(e, 0);
+  let host := ld(e, 13);
+  let sync := mSync(ctx);
+  let read := mDownload(ctx, host, 0, ld(e, slot), 0, units * 131072);
+  writeSliceFd(1, host, 0, units * 131072)
+
+partial def trainProbe(e: u64, step: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let h := mSetBuf(ctx, 0, ld(e, 7), 0);
+  let z := mSetBuf(ctx, 1, ld(e, 7), 131072);
+  let concat := mSetBuf(ctx, 2, ld(e, 8), 0);
+  let target := mSetBuf(ctx, 3, ld(e, 9), 0);
+  let p := mSetP(ctx, 0, step);
+  let run := mDisp1(ctx, ld(e, 2), 256, 256);
+  let x := emitTensor(e, 8, 3);
+  emitTensor(e, 9, 1)
+
+partial def lossProbe(e: u64, count: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let pred := mSetBuf(ctx, 0, ld(e, 7), 2 * 131072);
+  let target := mSetBuf(ctx, 1, ld(e, 9), 0);
+  let dpred := mSetBuf(ctx, 2, ld(e, 10), 0);
+  let loss := mSetBuf(ctx, 3, ld(e, 11), 0);
+  let p := mSetP(ctx, 0, count);
+  let run := mDisp1(ctx, ld(e, 3), 256, 256);
+  let grad := emitTensor(e, 10, 1);
+  emitTensor(e, 11, 2)
+
+partial def sampleProbe(e: u64, t: u64, seed: u64, zero: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let h := mSetBuf(ctx, 0, ld(e, 7), 0);
+  let x := mSetBuf(ctx, 1, ld(e, 12), 0);
+  let concat := mSetBuf(ctx, 2, ld(e, 8), 0);
+  let p := mSetP3(ctx, t, seed, zero);
+  let run := mDisp1(ctx, ld(e, 5), 256, 256);
+  emitTensor(e, 8, 3)
+
+partial def trajectory(e: u64, t: u64) : u64 uses [Console.Write, Metal, Store]
+  requires t <= 8 :=
+  if t = 0 then 0 else
+  let input := sampleProbe(e, t, 31, 0);
+  let ctx := ld(e, 0);
+  let x := mSetBuf(ctx, 0, ld(e, 12), 0);
+  let pred := mSetBuf(ctx, 1, ld(e, 7), (5 + t) * 131072);
+  let p := mSetP(ctx, 0, t);
+  let run := mDisp1(ctx, ld(e, 6), 256, 256);
+  let readState := emitTensor(e, 12, 1);
+  trajectory(e, t - 1)
+
+partial def main() : u64 uses [Console.Write, Metal, Store, Files.Read] :=
+  let ctx := Metal.open();
+  let e := zalloc(112);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Store.lit("diffusion.metal"), 4));
+  let a := loadPso(e, 2, Store.lit("jd_train"));
+  let b := loadPso(e, 3, Store.lit("jd_loss"));
+  let d := loadPso(e, 4, Store.lit("jd_dh"));
+  let f := loadPso(e, 5, Store.lit("jd_sample"));
+  let g := loadPso(e, 6, Store.lit("jd_step"));
+  let path := Store.lit("data.bin");
+  let fixture := Files.readStore(path, 0, Store.len(path));
+  if Store.len(fixture) != 14 * 131072 then die(Store.lit("bad fixture")) else
+  let buf := st(e, 7, mAlloc(ctx, Store.len(fixture)));
+  let upload := mUpload(ctx, ld(e, 7), 0, fixture, 0, Store.len(fixture));
+  let cat := st(e, 8, mAlloc(ctx, 3 * 131072));
+  let v := st(e, 9, mAlloc(ctx, 131072));
+  let grad := st(e, 10, mAlloc(ctx, 131072));
+  let loss := st(e, 11, mAlloc(ctx, 2 * 131072));
+  let sampled := st(e, 12, mAlloc(ctx, 131072));
+  let scratch := st(e, 13, fixture);
+  let t1 := trainProbe(e, 7);
+  let t2 := trainProbe(e, 8);
+  let allRows := lossProbe(e, 128);
+  let masked := lossProbe(e, 97);
+  let single := lossProbe(e, 1);
+  let dc := mSetBuf(ctx, 0, ld(e, 7), 3 * 131072);
+  let dh := mSetBuf(ctx, 1, ld(e, 10), 0);
+  let run := mDisp1(ctx, ld(e, 4), 256, 256);
+  let pulled := emitTensor(e, 10, 1);
+  let nul := sampleProbe(e, 8, 31, 1);
+  let other := sampleProbe(e, 8, 32, 0);
+  let reverse := trajectory(e, 8);
+  let release := Store.free(fixture);
+  let close := Metal.close(ctx);
+  0

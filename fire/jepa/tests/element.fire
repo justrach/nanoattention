@@ -1,0 +1,60 @@
+-- A checked Fire harness for a full 128x512 batch of each element kernel.
+def testGroups(elementsPerThread: u64) : u64
+  requires elementsPerThread = 1 || elementsPerThread = 2 || elementsPerThread = 4
+  ensures result * 256 * elementsPerThread = 128 * 512
+:= if elementsPerThread = 1 then 256 else if elementsPerThread = 2 then 128 else 64
+
+partial def getOutput(ctx: u64, dst: u64, buf: u64, bytes: u64) : u64 uses [Console.Write, Store, Metal] :=
+  let copied := mDownload(ctx, dst, 0, buf, 0, bytes);
+  writeSliceFd(1, dst, 0, bytes)
+
+partial def checkElement(ctx: u64, lib: u64, name: u64, x: u64, dy: u64, out: u64, tmp: u64, lanes: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires lanes = 1 || lanes = 2 :=
+  let p := Metal.pipeline(ctx, lib, name, 0, Store.len(name));
+  let a := mSetBuf(ctx, 0, x, 0);
+  let b := mSetBuf(ctx, 1, if dy = 0 then out else dy, 0);
+  let c := if dy = 0 then 0 else mSetBuf(ctx, 2, out, 0);
+  let run := mDisp1(ctx, p, testGroups(lanes), 256);
+  let done := mSync(ctx);
+  getOutput(ctx, tmp, out, 131072)
+
+partial def checkEma(ctx: u64, p: u64, tmp: u64, target: u64, shadow: u64, step: u64) : u64
+  uses [Console.Write, Metal, Store] :=
+  let a := mSetP(ctx, 0, step);
+  let b := mDisp1(ctx, p, testGroups(4), 256);
+  let c := mSync(ctx);
+  let d := getOutput(ctx, tmp, target, 262144);
+  getOutput(ctx, tmp, shadow, 131072)
+
+partial def main() : u64 uses [Console.Write, Metal, Store, Files.Read] :=
+  let ctx := Metal.open();
+  let lib := mLoadLib(ctx, Store.lit("element.metal"), 4);
+  let dataPath := Store.lit("fixture.bin");
+  let data := Files.readStore(dataPath, 0, Store.len(dataPath));
+  if data = 0 || Store.len(data) != 1048576 then die(Store.lit("bad element fixture")) else
+  let x := mAlloc(ctx, 131072);
+  let dy := mAlloc(ctx, 131072);
+  let out := mAlloc(ctx, 131072);
+  let tmp := Store.alloc(262144);
+  let ux := mUpload(ctx, x, 0, data, 0, 131072);
+  let ud := mUpload(ctx, dy, 0, data, 131072, 131072);
+  let a := checkElement(ctx, lib, Store.lit("je_silu"), x, 0, out, tmp, 1);
+  let b := checkElement(ctx, lib, Store.lit("je_silu_b"), x, dy, out, tmp, 1);
+  let c := checkElement(ctx, lib, Store.lit("je_norm"), x, 0, out, tmp, 2);
+  let d := checkElement(ctx, lib, Store.lit("je_norm_b"), x, dy, out, tmp, 2);
+  let online := mAlloc(ctx, 262144);
+  let target := mAlloc(ctx, 262144);
+  let name := Store.lit("je_ema");
+  let p := Metal.pipeline(ctx, lib, name, 0, Store.len(name));
+  let t := mUpload(ctx, target, 0, data, 262144, 262144);
+  let first := mUpload(ctx, online, 0, data, 524288, 262144);
+  let m0 := mSetBuf(ctx, 0, online, 0);
+  let m1 := mSetBuf(ctx, 1, target, 0);
+  let m2 := mSetBuf(ctx, 2, out, 0);
+  let init := checkEma(ctx, p, tmp, target, out, 0);
+  let next := mUpload(ctx, online, 0, data, 786432, 262144);
+  let e1 := checkEma(ctx, p, tmp, target, out, 1);
+  let e2 := checkEma(ctx, p, tmp, target, out, 2);
+  let close := Metal.close(ctx);
+  0

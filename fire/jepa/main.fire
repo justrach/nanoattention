@@ -1,0 +1,98 @@
+-- CLI indices 0..7 specify program, shader, mode, data, count, steps,
+-- learning rate and weight decay. Remaining paths split the run evenly.
+partial def jCycle(e: u64, i: u64, block: u64, stop: u64, every: u64, saved: u64) : u64
+  uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store]
+  requires i <= stop && stop <= 1000000 && every > 0 :=
+  if i = stop then saved else
+  let ctx := ld(e, 0);
+  let start := Clock.ns();
+  let blocks := ld(e, 102);
+  let peak := ld(e, 110);
+  if peak = 0 || peak > 10000000 || block >= blocks || blocks > 1000000 then die(Store.lit("invalid training configuration")) else
+  let n := if block + 1 = blocks then ld(e, 112) else 128;
+  let lr := stepRate(i, stop, peak);
+  let read := jRead(e, block);
+  let train := jLearn(e, i + 1, n);
+  let opt := optDecayStep(e, i + 1, lr, ld(e, 111));
+  let ema := jEMA(e, i + 1);
+  let ready := mSync(ctx);
+  let time := chkSub(Clock.ns(), start);
+  let loss := Metal.readU32(ctx, ld(e, 57), 0);
+  if loss = 4294967295 then die(Store.lit("invalid velocity loss")) else
+  let sb := sbNew(256);
+  let tag := sbStr(sb, Store.lit("step"));
+  let a := field(sb, i + 1);
+  let b := field(sb, lr);
+  let c := field(sb, loss);
+  let d := field(sb, optNormMicro(e));
+  let f := field(sb, time);
+  let g := field(sb, n);
+  let row := emitLine(sb);
+  let count := if (i + 1) % every = 0 then (
+    let file := jSave(e, Cli.argStore(chkAdd(saved, 8)));
+    chkAdd(saved, 1)) else saved;
+  jCycle(e, i + 1, if block + 1 = blocks then 0 else block + 1, stop, every, count)
+
+partial def jTrain(e: u64, files: u64) : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let n := parseU64Strict(Cli.argStore(4));
+  let steps := parseU64Strict(Cli.argStore(5));
+  let lr := parseU64Strict(Cli.argStore(6));
+  let wd := parseU64Strict(Cli.argStore(7));
+  if n = 0 || n > 128000000 || steps = 0 || steps > 1000000 || files = 0 || files > steps || steps % files != 0 || wd > 10000 then die(Store.lit("bad schedule")) else
+  let every := steps / files;
+  if every = 0 || ld(e, 102) != (n + 127) / 128 then die(Store.lit("row count inconsistent with data")) else
+  let a := st(e, 110, lr);
+  let b := st(e, 111, wd);
+  let c := st(e, 112, (n - 1) % 128 + 1);
+  let sync := mSync(ld(e, 0));
+  let count := jCycle(e, 0, 0, steps, every, 0);
+  if count != files then die(Store.lit("checkpoint count")) else 0
+
+partial def jGenerate(e: u64, i: u64, seed: u64, zero: u64) : u64
+  uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  if i >= ld(e, 102) then 0 else
+  let input := jRead(e, i);
+  let start := Clock.ns();
+  let cond := jEncode(e);
+  let loop := jSample(e, 8, chkAdd(seed, i) % 4294967296, zero);
+  let ready := mSync(ld(e, 0));
+  let elapsed := chkSub(Clock.ns(), start);
+  let keys := jCode(e);
+  let dump := jDump(e, Cli.argStore(chkAdd(i, 7)));
+  let sb := sbNew(128);
+  let a := sbStr(sb, Store.lit("sample"));
+  let b := field(sb, i);
+  let c := field(sb, elapsed);
+  let row := emitLine(sb);
+  jGenerate(e, chkAdd(i, 1), seed, zero)
+
+partial def main() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let argc := Cli.argc();
+  if argc < 8 then die(Store.lit("SHADER train DATA N STEPS LR_NANO WD_MILLI OUT... or SHADER sample DATA WEIGHTS SEED ZERO OUT...")) else
+  let anchor := strEq(Cli.argStore(2), Store.lit("train-anchor"));
+  let train := anchor || strEq(Cli.argStore(2), Store.lit("train"));
+  if (train && argc < 9) || (train = false && strEq(Cli.argStore(2), Store.lit("sample")) = false) then die(Store.lit("expected train or sample")) else
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let e := zalloc(2048);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let inf := st(e, 8, if train then 0 else 1);
+  let skip := st(e, 113, if anchor then 1 else 0);
+  let data := jData(e, Cli.argStore(3));
+  let init := jInit(e);
+  let buffers := jBuffers(e, 30);
+  let setup := sbNew(128);
+  let tag := sbStr(setup, Store.lit("jepa"));
+  let count := field(setup, ld(e, 5));
+  let memory := field(setup, Metal.stat(ctx, 4));
+  let info := emitLine(setup);
+  let run := if train then jTrain(e, argc - 8) else (
+    let seed := parseU64Strict(Cli.argStore(5));
+    let zero := parseU64Strict(Cli.argStore(6));
+    if zero > 1 || seed > 4294967295 || data != argc - 7 then die(Store.lit("invalid sampler arguments")) else
+    let weights := jLoad(e, Cli.argStore(4));
+    jGenerate(e, 0, seed, zero));
+  let close := jDataClose(e);
+  let finish := Metal.close(ctx);
+  0
