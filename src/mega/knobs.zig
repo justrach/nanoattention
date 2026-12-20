@@ -294,6 +294,18 @@ pub const Knobs = struct {
     /// Reuse donor loop pass LSA selected block lists across recurrent visits sharing physical weights.
     lsa_cross_loop_reuse: bool = false,
 
+    // ---- Mistral 5 / NemoChonk optimizations ----
+    /// Fuse wide-residual read + RMSNorm (and dual readout sharing one stream state).
+    wide_fuse: bool = false,
+    /// Use token-step WY-like GDP recurrence kernel for prefill and verify.
+    gdp_wy: bool = false,
+    /// Fuse MXFP4 expert up + tanh-clamped squared ReLU epilogue.
+    mxfp4_fused: bool = false,
+    /// Use Metal 4 NAX tensor-unit DSA indexer scoring and sparse MQA attention.
+    dsa_nax: bool = false,
+    /// Compile and dispatch NemoChonk Metal 4 (-std=metal4.0) kernels when supported.
+    nemo_metal4: bool = false,
+
     /// (rows, tokens, half) of every compiled mk_mm_q4 / mk_mm_glu_q4 variant.
     pub const mm_tiles = [_]struct { u32, u32, bool }{.{ 2, 8, true }};
 
@@ -315,6 +327,7 @@ pub const Knobs = struct {
             .relative_gate = self.fuse_relative_gate,
             .qkvr_prep = self.fuse_qkvr_prep,
             .merge_norm = self.fuse_merge_norm,
+            .wide_fuse = self.wide_fuse,
         };
     }
 
@@ -381,4 +394,18 @@ test "knob flags and JSON configuration select variants and fail closed" {
     try std.testing.expectEqual(@as(u32, 2), j.prefill_tokens);
     try std.testing.expectError(error.UnknownField, Knobs.parseJson(arena.allocator(), "{\"nope\":1}"));
     try std.testing.expectError(error.InvalidLinearRows, Knobs.parseJson(arena.allocator(), "{\"decode_rows\":3}"));
+
+    const defaults: Knobs = .{};
+    try std.testing.expect(!defaults.wide_fuse and !defaults.gdp_wy and !defaults.mxfp4_fused and !defaults.dsa_nax and !defaults.nemo_metal4);
+    try std.testing.expect(!defaults.fusion().wide_fuse);
+    var nk = defaults;
+    try nk.set("wide_fuse", "true");
+    try nk.set("gdp_wy", "1");
+    try nk.set("mxfp4_fused", "true");
+    try nk.set("dsa_nax", "1");
+    try nk.set("nemo_metal4", "true");
+    try std.testing.expect(nk.wide_fuse and nk.gdp_wy and nk.mxfp4_fused and nk.dsa_nax and nk.nemo_metal4);
+    try std.testing.expect(nk.fusion().wide_fuse);
+    const nj = try Knobs.parseJson(arena.allocator(), "{\"wide_fuse\":true,\"gdp_wy\":true,\"mxfp4_fused\":true,\"dsa_nax\":true,\"nemo_metal4\":true}");
+    try std.testing.expect(nj.wide_fuse and nj.gdp_wy and nj.mxfp4_fused and nj.dsa_nax and nj.nemo_metal4);
 }

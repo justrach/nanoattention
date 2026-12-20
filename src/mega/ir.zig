@@ -110,6 +110,16 @@ pub const Qsa = struct {
     eps: f32,
 };
 
+pub const NemoExpertProj = enum(u8) { w1 = 0, w2 = 1 };
+
+pub const NemoExpertSource = union(enum) {
+    /// Official Mistral release layout: `{prefix}.{0..experts-1}.{w1|w2}.{weight,weight_scale}`
+    /// Avoids WeightId (u16) overflow on 60k–77k tensor Nano/Flash checkpoints and enables zero-copy bindless GPUVA tables.
+    per_expert: struct { prefix: []const u8, proj: NemoExpertProj },
+    /// Stacked 3D MLX / oQ4e layout: `[experts, rows, cols/2]` u8/u32 + `[experts, rows, cols/32]` u8 scales.
+    stacked: struct { payload: WeightId, scales: WeightId },
+};
+
 pub const Op = union(enum) {
     /// out[r] = table[tokens[r]] (dense or affine-quantized table).
     embed: struct { table: WeightId, tokens: View, out: View, round: Round = .none },
@@ -272,6 +282,89 @@ pub const Op = union(enum) {
     route_softmax_topk: struct { logits: View, out: View, experts: u32, top_k: u32, eps: f32 },
     /// CUDA Qwen4 ModelOpt NVFP4 routed MoE (`gate_proj`, `up_proj`, `down_proj`).
     expert_moe_modelopt: struct { x: View, routes: View, out: View, layer_prefix: []const u8, experts: u32, top_k: u32, hidden: u32, intermediate: u32 },
+    /// LayerNorm over consecutive groups of `group` words with learned weight and bias.
+    layernorm: struct { x: View, weight: WeightId, bias: WeightId, out: View, group: u32, eps: f32 },
+    /// Weighted readout across `stream_count` wide-residual streams: `sum_s sigmoid(read_logit[s]) * streams[s]`.
+    wide_read: struct { streams: View, read_logit: WeightId, out: View, stream_count: u32 },
+    /// Retention-discounted in-place update across `stream_count` wide-residual streams.
+    wide_write: struct { streams: View, delta: View, delta2: ?View = null, write_logit: WeightId, retention_logit: WeightId, stream_count: u32, max_forget: f32 },
+    /// Tanh-clamped squared ReLU activation (optionally rounding to BF16 before squaring).
+    clamped_relu2: struct { x: View, out: View, clamp_scale: f32, round_before_square: Round = .bf16 },
+    /// Gated DeltaProduct (GDP) linear-attention recurrence with per-input causal conv rings and gated RMSNorm output.
+    gdp_recurrence: struct {
+        q: View,
+        k: View,
+        v: View,
+        beta: View,
+        decay: View,
+        gate: View,
+        a_log: WeightId,
+        dt_bias: WeightId,
+        norm_weight: WeightId,
+        q_conv_w: WeightId,
+        k_conv_w: WeightId,
+        v_conv_w: WeightId,
+        /// Optional fused `[q_dim + k_dim + v_dim, taps]` or `[..., taps, 1]` conv weight.
+        fused_conv_w: ?WeightId = null,
+        q_conv_ring: StateId,
+        k_conv_ring: StateId,
+        v_conv_ring: StateId,
+        state: StateId,
+        out: View,
+        k_heads: u32,
+        v_heads: u32,
+        k_head_dim: u32,
+        v_head_dim: u32,
+        num_householder: u32,
+        conv_taps: u32,
+        decay_lb: f32 = -1e9,
+        eps: f32 = 1e-6,
+        norm_eps: f32 = 1e-5,
+    },
+    /// Non-gated MXFP4 routed expert up projection with fused tanh-clamped squared ReLU epilogue.
+    mxfp4_expert_up: struct {
+        x: View,
+        routes: View,
+        source: NemoExpertSource,
+        out: View,
+        experts: u32,
+        top_k: u32,
+        hidden: u32,
+        intermediate: u32,
+        clamp_scale: f32,
+        round_before_square: Round = .bf16,
+    },
+    /// Non-gated MXFP4 routed expert down projection + weighted sum over top_k routes.
+    mxfp4_expert_down: struct {
+        x: View,
+        routes: View,
+        source: NemoExpertSource,
+        out: View,
+        experts: u32,
+        top_k: u32,
+        hidden: u32,
+        intermediate: u32,
+    },
+    /// DSA sparse MQA attention with lightning indexer cache and top-k key selection.
+    dsa_sparse_mqa: struct {
+        q: View,
+        k: View,
+        v: View,
+        idx_q: View,
+        idx_k: View,
+        idx_weights: View,
+        k_cache: StateId,
+        v_cache: StateId,
+        idx_k_cache: StateId,
+        out: View,
+        heads: u32,
+        kv_heads: u32,
+        dim: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        topk: u32,
+        scale: f32,
+    },
 
     pub fn name(self: Op) []const u8 {
         return @tagName(std.meta.activeTag(self));
@@ -557,7 +650,7 @@ pub const Program = struct {
                 try self.checkView(r.logits, .scratch);
                 try self.checkView(r.out, .scratch);
                 const correction = try self.weight(r.correction);
-                if (r.experts != 128 or r.top_k == 0 or r.top_k > 32 or r.top_k > r.experts or
+                if (r.experts == 0 or r.experts > 2048 or r.top_k == 0 or r.top_k > 32 or r.top_k > r.experts or
                     r.logits.width != r.experts or r.out.width != 2 * r.top_k or
                     correction.shape.len != 1 or correction.shape[0] != r.experts or
                     !(r.eps > 0) or !(r.scale > 0)) return error.ShapeMismatch;
@@ -777,6 +870,169 @@ pub const Program = struct {
                 if (e.hidden == 0 or e.intermediate == 0 or e.hidden % 16 != 0 or e.intermediate % 16 != 0 or
                     e.x.width != e.hidden or e.out.width != e.hidden) return error.ShapeMismatch;
             },
+            .layernorm => |n| {
+                try self.checkView(n.x, .scratch);
+                try self.checkView(n.out, .scratch);
+                if (n.x.width != n.out.width or n.group == 0 or n.x.width % n.group != 0) return error.ShapeMismatch;
+                if (n.x.state == n.out.state and n.x.col != n.out.col) return error.ActivationAliasing;
+                const w = try self.weight(n.weight);
+                const bias = try self.weight(n.bias);
+                if (w.shape.len != 1 or w.shape[0] != n.group or bias.shape.len != 1 or bias.shape[0] != n.group) return error.ShapeMismatch;
+                if (!std.math.isFinite(n.eps) or !(n.eps > 0)) return error.InvalidEpsilon;
+            },
+            .wide_read => |wr| {
+                try self.checkView(wr.streams, .scratch);
+                try self.checkView(wr.out, .scratch);
+                if (wr.stream_count == 0 or wr.streams.width != @as(u64, wr.out.width) * wr.stream_count) return error.ShapeMismatch;
+                if (wr.out.state == wr.streams.state) return error.ActivationAliasing;
+                const rl = try self.weight(wr.read_logit);
+                if (rl.shape.len != 1 or rl.shape[0] != wr.stream_count) return error.ShapeMismatch;
+            },
+            .wide_write => |ww| {
+                try self.checkView(ww.streams, .scratch);
+                try self.checkView(ww.delta, .scratch);
+                if (ww.stream_count == 0 or ww.streams.width != @as(u64, ww.delta.width) * ww.stream_count) return error.ShapeMismatch;
+                if (ww.streams.state == ww.delta.state) return error.ActivationAliasing;
+                if (ww.delta2) |d2| {
+                    try self.checkView(d2, .scratch);
+                    if (d2.width != ww.delta.width) return error.ShapeMismatch;
+                    if (ww.streams.state == d2.state) return error.ActivationAliasing;
+                }
+                const wl = try self.weight(ww.write_logit);
+                const rl = try self.weight(ww.retention_logit);
+                if (wl.shape.len != 1 or wl.shape[0] != ww.stream_count or rl.shape.len != 1 or rl.shape[0] != ww.stream_count) return error.ShapeMismatch;
+                if (!std.math.isFinite(ww.max_forget) or ww.max_forget < 0 or ww.max_forget > 1) return error.InvalidScale;
+            },
+            .clamped_relu2 => |c| {
+                try self.checkView(c.x, .scratch);
+                try self.checkView(c.out, .scratch);
+                if (c.x.width != c.out.width) return error.ShapeMismatch;
+                if (c.x.state == c.out.state and c.x.col != c.out.col) return error.ActivationAliasing;
+                if (!std.math.isFinite(c.clamp_scale) or !(c.clamp_scale > 0)) return error.InvalidScale;
+            },
+            .gdp_recurrence => |g| {
+                try self.checkView(g.q, .scratch);
+                try self.checkView(g.k, .scratch);
+                try self.checkView(g.v, .scratch);
+                try self.checkView(g.beta, .scratch);
+                try self.checkView(g.decay, .scratch);
+                try self.checkView(g.gate, .scratch);
+                try self.checkView(g.out, .scratch);
+                const st = try self.checkCache(g.state);
+                if (st.kind != .recurrent) return error.InvalidCacheKind;
+                if (g.k_heads == 0 or g.v_heads == 0 or g.k_head_dim == 0 or g.v_head_dim == 0 or
+                    g.num_householder == 0 or g.conv_taps == 0 or
+                    g.v_heads % g.k_heads != 0 or g.k_head_dim > 256) return error.ShapeMismatch;
+                if (!std.math.isFinite(g.decay_lb) or !std.math.isFinite(g.eps) or !(g.eps > 0) or
+                    !std.math.isFinite(g.norm_eps) or !(g.norm_eps > 0)) return error.ShapeMismatch;
+                const q_dim = @as(u64, g.k_heads) * g.k_head_dim;
+                const k_dim = std.math.mul(u64, q_dim, g.num_householder) catch return error.ShapeMismatch;
+                const out_dim = @as(u64, g.v_heads) * g.v_head_dim;
+                const v_dim = std.math.mul(u64, out_dim, g.num_householder) catch return error.ShapeMismatch;
+                const beta_dim = @as(u64, g.v_heads) * g.num_householder;
+                const state_words = std.math.mul(u64, out_dim, g.k_head_dim) catch return error.ShapeMismatch;
+                if (g.q.width != q_dim or g.k.width != k_dim or g.v.width != v_dim or
+                    g.beta.width != beta_dim or g.decay.width != g.v_heads or
+                    g.gate.width != out_dim or g.out.width != out_dim or st.width != state_words) return error.ShapeMismatch;
+                if (g.out.state == g.q.state or g.out.state == g.k.state or g.out.state == g.v.state or
+                    g.out.state == g.beta.state or g.out.state == g.decay.state or g.out.state == g.gate.state) return error.ActivationAliasing;
+                const qc = try self.checkCache(g.q_conv_ring);
+                const kc = try self.checkCache(g.k_conv_ring);
+                const vc = try self.checkCache(g.v_conv_ring);
+                if (qc.kind != .ring or kc.kind != .ring or vc.kind != .ring) return error.InvalidCacheKind;
+                if (qc.width != q_dim or kc.width != k_dim or vc.width != v_dim) return error.ShapeMismatch;
+                if (qc.horizon < g.conv_taps - 1 or kc.horizon < g.conv_taps - 1 or vc.horizon < g.conv_taps - 1) return error.RingTooShort;
+                if (g.fused_conv_w) |fw| {
+                    _ = try self.weight(g.q_conv_w);
+                    _ = try self.weight(g.k_conv_w);
+                    _ = try self.weight(g.v_conv_w);
+                    const total_dim = std.math.add(u64, std.math.add(u64, q_dim, k_dim) catch return error.ShapeMismatch, v_dim) catch return error.ShapeMismatch;
+                    try self.checkFusedConvWeight(fw, total_dim, g.conv_taps);
+                } else {
+                    try self.checkConvWeight(g.q_conv_w, q_dim, g.conv_taps);
+                    try self.checkConvWeight(g.k_conv_w, k_dim, g.conv_taps);
+                    try self.checkConvWeight(g.v_conv_w, v_dim, g.conv_taps);
+                }
+                const a_log = try self.weight(g.a_log);
+                const dt_bias = try self.weight(g.dt_bias);
+                const nw = try self.weight(g.norm_weight);
+                if (a_log.raw_dtype != null or dt_bias.raw_dtype != null or
+                    !std.mem.eql(usize, a_log.shape, &.{g.v_heads}) or
+                    !std.mem.eql(usize, dt_bias.shape, &.{g.v_heads}) or
+                    !std.mem.eql(usize, nw.shape, &.{out_dim})) return error.ShapeMismatch;
+            },
+            .mxfp4_expert_up => |e| {
+                try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
+                if (e.hidden == 0 or e.intermediate == 0 or e.hidden % 32 != 0) return error.ShapeMismatch;
+                if (e.x.width != e.hidden or e.out.width != @as(u64, e.top_k) * e.intermediate) return error.ShapeMismatch;
+                if (!std.math.isFinite(e.clamp_scale) or !(e.clamp_scale > 0)) return error.InvalidScale;
+                try self.checkNemoExpertSource(e.source, .w1, e.experts, e.intermediate, e.hidden);
+            },
+            .mxfp4_expert_down => |e| {
+                try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
+                if (e.hidden == 0 or e.intermediate == 0 or e.intermediate % 32 != 0) return error.ShapeMismatch;
+                if (e.x.width != @as(u64, e.top_k) * e.intermediate or e.out.width != e.hidden) return error.ShapeMismatch;
+                try self.checkNemoExpertSource(e.source, .w2, e.experts, e.hidden, e.intermediate);
+            },
+            .dsa_sparse_mqa => |a| {
+                try self.checkView(a.q, .scratch);
+                try self.checkView(a.k, .scratch);
+                try self.checkView(a.v, .scratch);
+                try self.checkView(a.idx_q, .scratch);
+                try self.checkView(a.idx_k, .scratch);
+                try self.checkView(a.idx_weights, .scratch);
+                try self.checkView(a.out, .scratch);
+                if (a.heads == 0 or a.kv_heads == 0 or a.heads % a.kv_heads != 0 or a.dim == 0 or a.dim > 256) return error.ShapeMismatch;
+                if (a.idx_heads == 0 or a.idx_dim == 0 or a.topk == 0) return error.ShapeMismatch;
+                if (!std.math.isFinite(a.scale) or !(a.scale > 0)) return error.InvalidScale;
+                const q_dim = @as(u64, a.heads) * a.dim;
+                const kv_dim = @as(u64, a.kv_heads) * a.dim;
+                const idx_q_dim = @as(u64, a.idx_heads) * a.idx_dim;
+                if (a.q.width != q_dim or a.out.width != q_dim or a.k.width != kv_dim or a.v.width != kv_dim) return error.ShapeMismatch;
+                if (a.idx_q.width != idx_q_dim or a.idx_k.width != a.idx_dim or a.idx_weights.width != a.idx_heads) return error.ShapeMismatch;
+                const kc = try self.checkCache(a.k_cache);
+                const vc = try self.checkCache(a.v_cache);
+                const ikc = try self.checkCache(a.idx_k_cache);
+                if (kc.kind != .sequence or vc.kind != .sequence or ikc.kind != .sequence) return error.InvalidCacheKind;
+                if (kc.width != kv_dim or vc.width != kv_dim or ikc.width != a.idx_dim) return error.ShapeMismatch;
+                if (a.out.state == a.q.state or a.out.state == a.k.state or a.out.state == a.v.state or
+                    a.out.state == a.idx_q.state or a.out.state == a.idx_k.state or a.out.state == a.idx_weights.state) return error.AttentionAliasing;
+            },
+        }
+    }
+    fn checkConvWeight(self: Program, id: WeightId, dim: u64, taps: u32) !void {
+        const w = try self.weight(id);
+        if ((w.shape.len != 2 and w.shape.len != 3) or w.shape[0] != dim) return error.ShapeMismatch;
+        if (w.shape.len == 2) {
+            if (w.shape[1] != taps) return error.ShapeMismatch;
+        } else if (!((w.shape[1] == taps and w.shape[2] == 1) or (w.shape[1] == 1 and w.shape[2] == taps))) {
+            return error.ShapeMismatch;
+        }
+    }
+    fn checkFusedConvWeight(self: Program, id: WeightId, total_dim: u64, taps: u32) !void {
+        const w = try self.weight(id);
+        if ((w.shape.len != 2 and w.shape.len != 3) or w.shape[0] != total_dim) return error.ShapeMismatch;
+        if (w.shape.len == 2) {
+            if (w.shape[1] != taps) return error.ShapeMismatch;
+        } else if (w.shape[1] != taps or w.shape[2] != 1) {
+            return error.ShapeMismatch;
+        }
+    }
+    fn checkNemoExpertSource(self: Program, source: NemoExpertSource, expected_proj: NemoExpertProj, experts: u32, rows: u32, cols: u32) !void {
+        switch (source) {
+            .per_expert => |pe| {
+                if (pe.prefix.len == 0 or pe.proj != expected_proj) return error.InvalidPackedProjection;
+            },
+            .stacked => |st| {
+                const pw = try self.weight(st.payload);
+                if (pw.raw_dtype == .u32) {
+                    if (cols % 8 != 0) return error.InvalidPackedProjection;
+                    try self.checkPackedTensor(st.payload, .u32, &.{ experts, rows, cols / 8 });
+                } else {
+                    try self.checkPackedTensor(st.payload, .u8, &.{ experts, rows, cols / 2 });
+                }
+                try self.checkPackedTensor(st.scales, .u8, &.{ experts, rows, cols / 32 });
+            },
         }
     }
     fn checkExpertViews(self: Program, x: View, routes: View, out: View, experts: u32, top_k: u32) !void {
@@ -985,7 +1241,6 @@ test "validation rejects shape mismatches, bad views and missing position" {
     try std.testing.expectError(error.ViewOutOfBounds, c.finish(.{ .model_type = "t", .vocab = 8, .eos = &.{}, .max_context = 4 }, 1, c.view(t2), c.view(x2), .{ .state = x2, .width = 1 }));
 }
 
-
 fn depthAttentionProgram(gpa: std.mem.Allocator, bank_width: u32, query_index: u32) !Program {
     var b = Builder.init(gpa);
     errdefer b.deinit();
@@ -1007,7 +1262,6 @@ test "depth attention validates packed bank geometry and query index" {
     try std.testing.expectError(error.ShapeMismatch, depthAttentionProgram(std.testing.allocator, 7, 1));
     try std.testing.expectError(error.ShapeMismatch, depthAttentionProgram(std.testing.allocator, 8, 2));
 }
-
 
 fn relativeAttentionProgram(gpa: std.mem.Allocator, bad_bias: bool) !Program {
     var b = Builder.init(gpa);
@@ -1032,7 +1286,6 @@ test "relative attention validates bias shape and ring horizon" {
     try std.testing.expectError(error.ShapeMismatch, relativeAttentionProgram(std.testing.allocator, true));
 }
 
-
 fn routeTopKProgram(gpa: std.mem.Allocator, bad_width: bool) !Program {
     var b = Builder.init(gpa);
     errdefer b.deinit();
@@ -1052,7 +1305,6 @@ test "route top-k validates packed output width" {
     defer p.deinit();
     try std.testing.expectError(error.ShapeMismatch, routeTopKProgram(std.testing.allocator, true));
 }
-
 
 fn l2ClipProgram(gpa: std.mem.Allocator, bad_group: bool, bad_scale: bool) !Program {
     var b = Builder.init(gpa);
@@ -1074,7 +1326,6 @@ test "L2 clipping validates per-group geometry" {
     try std.testing.expectError(error.ShapeMismatch, l2ClipProgram(std.testing.allocator, true, false));
     try std.testing.expectError(error.ShapeMismatch, l2ClipProgram(std.testing.allocator, false, true));
 }
-
 
 test "Inkling short convolution validates ring and tensor geometry" {
     var b = Builder.init(std.testing.allocator);
@@ -1105,7 +1356,6 @@ test "Inkling short convolution validates ring and tensor geometry" {
     try std.testing.expectError(error.RingTooShort, bad.finish(.{ .model_type = "tiny_inkling_conv", .vocab = 1, .eos = &.{}, .max_context = 8 }, bad.mark(), bad.view(bt), bad.view(bl), bad.view(bn)));
 }
 
-
 fn dynamicConvProgram(gpa: std.mem.Allocator, bad_dynamic: bool) !Program {
     var b = Builder.init(gpa);
     errdefer b.deinit();
@@ -1127,7 +1377,6 @@ test "Inkling dynamic convolution validates projected filter shape" {
     defer p.deinit();
     try std.testing.expectError(error.ShapeMismatch, dynamicConvProgram(std.testing.allocator, true));
 }
-
 
 fn messageMergeProgram(gpa: std.mem.Allocator, bad_gates: bool) !Program {
     var b = Builder.init(gpa);

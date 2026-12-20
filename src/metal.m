@@ -77,8 +77,11 @@ typedef struct {
     char device_name[256];
     FMProfile *profile;
     FMReplay *replay;
+    NSMutableArray *pending_resident_resources;
+    NSMutableDictionary *pending_resident_usage;
     int is_apple10;
     int mpp_mode;
+    int has_fp4_mpp;
 #if FM_HAS_METAL4
     void *m4;
 #endif
@@ -577,20 +580,22 @@ static id<MTLLibrary> build_metal_library(id<MTLDevice> device, const char *sour
 #pragma clang diagnostic pop
     }
     if (want_msl4) {
+        int set_ver = 0;
 #if defined(__MAC_27_0) || defined(__IPHONE_27_0)
         if (want_msl41) {
             if (@available(macOS 27.0, iOS 27.0, *)) {
                 options.languageVersion = MTLLanguageVersion4_1;
+                set_ver = 1;
             }
-        } else
+        }
+#else
+        (void)want_msl41;
 #endif
-        {
+        if (!set_ver) {
 #if defined(__MAC_26_0) || defined(__IPHONE_26_0)
             if (@available(macOS 26.0, iOS 26.0, *)) {
                 options.languageVersion = MTLLanguageVersion4_0;
             }
-#else
-            (void)want_msl41;
 #endif
         }
     } else {
@@ -633,7 +638,8 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
         const char *profile = getenv("FLINT_PROFILE");
         int profile_enabled = (profile && strcmp(profile, "1") == 0);
         const char *m4_env = getenv("NANO_METAL4");
-        const char *mpp_env = getenv("NANO_COHERE_MPP");
+        const char *mpp_env = getenv("NANO_NEMO_MPP");
+        if (!mpp_env) mpp_env = getenv("NANO_COHERE_MPP");
 
         int is_apple10 = 0;
         int is_apple9_plus = 0;
@@ -658,7 +664,9 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
         int m4_is_auto = (!m4_env || !m4_env[0] || strcmp(m4_env, "auto") == 0);
         int want_msl4_no_mpp = (m4_env && (strcmp(m4_env, "msl4") == 0 || strcmp(m4_env, "msl41") == 0 ||
                                            strcmp(m4_env, "1") == 0 || strcmp(m4_env, "spin") == 0));
-        int want_msl41 = (m4_env && strcmp(m4_env, "msl41") == 0);
+        int msl4_forced_40 = (m4_env && strcmp(m4_env, "msl4") == 0);
+        int msl41_explicit = (m4_env && strcmp(m4_env, "msl41") == 0);
+        int want_msl41 = msl41_explicit;
         int m4_explicit = (m4_env && (strcmp(m4_env, "1") == 0 || strcmp(m4_env, "spin") == 0));
         int m4_auto = (allow_auto && m4_is_auto && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_m4_mem);
         int want_m4_runtime = (m4_explicit || m4_auto) && FM_HAS_METAL4 && !profile_enabled;
@@ -674,13 +682,22 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
                 mpp_mode = 1;
                 mpp_forced = 1;
             } else if (mpp_env && strcmp(mpp_env, "auto") == 0) {
-                if (FM_HAS_METAL4 && supports_metal4 && is_apple9_plus && !profile_enabled) {
+                if (FM_HAS_METAL4 && supports_metal4 && is_apple9_plus) {
                     mpp_mode = is_apple10 ? 1 : 2;
                 }
-            } else if (allow_auto && !m4_forced_off && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_m4_mem && !profile_enabled) {
+            } else if (allow_auto && !m4_forced_off && FM_HAS_METAL4 && is_apple10 && supports_metal4 && has_m4_mem) {
                 mpp_mode = 1;
             }
         }
+#if defined(__MAC_27_0) || defined(__IPHONE_27_0)
+        if (mpp_mode > 0 && !msl4_forced_40) {
+            if (@available(macOS 27.0, iOS 27.0, *)) {
+                want_msl41 = 1;
+            }
+        }
+#else
+        (void)msl4_forced_40;
+#endif
         int want_msl4 = want_msl4_no_mpp || want_m4_runtime || (mpp_mode > 0);
 
         NSError *error = nil;
@@ -690,6 +707,7 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
             // Fall back gracefully to Metal 3 kernels if MPP fails to compile on this GPU/OS.
             error = nil;
             mpp_mode = 0;
+            want_msl41 = msl41_explicit;
             want_msl4 = want_msl4_no_mpp || want_m4_runtime;
             c->library = build_metal_library(c->device, source, NULL, fast_math, want_msl4, want_msl41, &error);
         }
@@ -698,6 +716,19 @@ static void *fm_open_impl(const char *source, int fast_math, const char *extra_s
             goto bad;
         }
         c->mpp_mode = mpp_mode;
+        c->has_fp4_mpp = 0;
+        if (mpp_mode == 1 && c->is_apple10 && c->library) {
+            id<MTLFunction> fp4_fn = [c->library newFunctionWithName:@"mk_nemo_mxfp4_down_grouped_fp4_bm16"];
+            if (fp4_fn) {
+                NSError *fp4_err = nil;
+                id<MTLComputePipelineState> fp4_pso = [c->device newComputePipelineStateWithFunction:fp4_fn error:&fp4_err];
+                if (fp4_pso) {
+                    c->has_fp4_mpp = 1;
+                    [fp4_pso release];
+                }
+                [fp4_fn release];
+            }
+        }
         if (profile_enabled && !profile_open(c)) goto bad;
         c->pipelines = [[NSMutableDictionary alloc] init];
 #if FM_HAS_METAL4
@@ -742,6 +773,14 @@ void *fm_open(const char *source) {
     return fm_open_impl(source, 0, NULL, 0);
 }
 
+void *fm_open_m4(const char *source) {
+    return fm_open_impl(source, 0, NULL, 1);
+}
+
+void *fm_open_m4_extra(const char *source, const char *extra_source) {
+    return fm_open_impl(source, 0, extra_source, 1);
+}
+
 void *fm_open_fast(const char *source) {
     return fm_open_impl(source, 1, NULL, 0);
 }
@@ -752,6 +791,20 @@ void *fm_open_fast_extra(const char *source, const char *extra_source) {
 
 void *fm_open_fast_hybrid(const char *source, const char *extra_source) {
     return fm_open_impl(source, 1, extra_source, 1);
+}
+
+static void apply_pending_resident(FMContext *c) {
+    if (!c->encoder || !c->pending_resident_resources || c->pending_resident_resources.count == 0) return;
+    for (id<MTLResource> resource in c->pending_resident_resources) {
+        NSValue *key = [NSValue valueWithPointer:resource];
+        MTLResourceUsage usage = [c->pending_resident_usage[key] unsignedIntegerValue];
+        [c->encoder useResource:resource usage:usage];
+    }
+}
+
+static void clear_pending_resident(FMContext *c) {
+    if (c->pending_resident_resources) [c->pending_resident_resources removeAllObjects];
+    if (c->pending_resident_usage) [c->pending_resident_usage removeAllObjects];
 }
 
 static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,
@@ -774,6 +827,7 @@ static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,
                     c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
                 else c->encoder = [[c->command computeCommandEncoder] retain];
                 reset_encoder_bindings(c);
+                apply_pending_resident(c);
                 // GPU-address resources are not implicitly tracked by direct bindings.
                 // Every split encoder needs the entire logical batch's declarations.
                 if (c->profile) {
@@ -790,6 +844,19 @@ static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,
     return c->encoder;
 }
 static int resident(FMContext *c, id<MTLBuffer> buffer, MTLResourceUsage usage) {
+#if FM_HAS_METAL4
+    if (c->m4 && !c->profile && !c->replay) {
+        if (!buffer) { fail(@"Cannot declare a nil resident resource"); return 0; }
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+            FMM4State *m = m4_state(c);
+            if (m->residency && ![m->residency containsAllocation:buffer]) {
+                [m->residency addAllocation:buffer];
+                m->residency_dirty = 1;
+            }
+        }
+        return 1;
+    }
+#endif
     if (c->replay) {
         NSValue *key = [NSValue valueWithPointer:buffer];
         if (usage & MTLResourceUsageWrite) [c->replay->read_only removeObject:key];
@@ -807,9 +874,19 @@ static int resident(FMContext *c, id<MTLBuffer> buffer, MTLResourceUsage usage) 
         if (c->encoder) [c->encoder useResource:buffer usage:usage];
         return 1;
     }
-    id<MTLComputeCommandEncoder> encoder = encoder_for(c, nil, 0);
-    if (!encoder) return 0;
-    [encoder useResource:buffer usage:usage];
+    if (!buffer) { fail(@"Cannot declare a nil resident resource"); return 0; }
+    if (c->encoder) {
+        [c->encoder useResource:buffer usage:usage];
+    }
+    if (!c->pending_resident_resources) {
+        c->pending_resident_resources = [[NSMutableArray alloc] init];
+        c->pending_resident_usage = [[NSMutableDictionary alloc] init];
+    }
+    NSValue *key = [NSValue valueWithPointer:buffer];
+    NSNumber *previous = c->pending_resident_usage[key];
+    if (!previous) [c->pending_resident_resources addObject:buffer];
+    usage |= previous.unsignedIntegerValue;
+    c->pending_resident_usage[key] = @(usage);
     return 1;
 }
 uint64_t fm_address(void *buffer) { return [(id<MTLBuffer>)buffer gpuAddress]; }
@@ -866,6 +943,7 @@ static int submit_command(FMContext *c) {
             profile_resolve(c, ok, ns_per_tick);
         }
         [c->command release]; c->command = nil;
+        clear_pending_resident(c);
         return ok;
     }
 }
@@ -876,6 +954,20 @@ int fm_profile_begin(void *opaque) {
             fail(@"Profiling requires an idle, unprofiled non-replay context");
             return 0;
         }
+#if FM_HAS_METAL4
+        if (c->m4) {
+            if (@available(macOS 26.0, iOS 26.0, *)) {
+                if (!m4_finish(c)) return 0;
+                if (!c->queue) {
+                    c->queue = [c->device newCommandQueue];
+                    if (!c->queue) {
+                        fail(@"Cannot create Metal command queue");
+                        return 0;
+                    }
+                }
+            }
+        }
+#endif
         return profile_open(c);
     }
 }
@@ -883,7 +975,7 @@ int fm_finish(void *opaque) {
     FMContext *c = opaque;
     @autoreleasepool {
 #if FM_HAS_METAL4
-        if (c->m4) {
+        if (c->m4 && !c->profile && !c->replay) {
             if (@available(macOS 26.0, iOS 26.0, *)) {
                 return m4_finish(c);
             }
@@ -915,6 +1007,7 @@ void fm_close(void *opaque) {
         fm_d2_cleanup_owner(opaque);
         for (size_t i = 0; i < FM_PIPELINE_CACHE_SIZE; ++i) free(c->pipeline_cache[i].name);
         [c->pipelines release]; [c->library release];
+        [c->pending_resident_resources release]; [c->pending_resident_usage release];
         [c->queue release]; [c->device release];
         free(c);
     }
@@ -1050,7 +1143,8 @@ static int m4_dispatch_common(FMContext *c, const char *name, void *const *buffe
         m->last_stage &= ~MTLStageBlit;
         ++c->barriers;
     }
-    if ((m->last_stage & MTLStageDispatch) && !(flags & FM_D2_NO_BARRIER)) {
+    const int skip_barrier = (flags & FM_D2_NO_BARRIER) || ((flags & FM_D2_CONCURRENT) && !(flags & FM_D2_BARRIER));
+    if ((m->last_stage & MTLStageDispatch) && !skip_barrier) {
         [m->encoder barrierAfterEncoderStages:MTLStageDispatch
                           beforeEncoderStages:MTLStageDispatch
                             visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1089,11 +1183,12 @@ static int m4_dispatch_common(FMContext *c, const char *name, void *const *buffe
 static int m4_blit_copy(FMContext *c, void *src, size_t src_off, void *dst, size_t dst_off, size_t size) API_AVAILABLE(macos(26.0), ios(26.0)) {
     if (!m4_ensure_encoder(c)) return 0;
     FMM4State *m = m4_state(c);
-    if (m->last_stage & MTLStageDispatch) {
-        [m->encoder barrierAfterEncoderStages:MTLStageDispatch
+    MTLStages prev_stages = m->last_stage & (MTLStageDispatch | MTLStageBlit);
+    if (prev_stages) {
+        [m->encoder barrierAfterEncoderStages:prev_stages
                           beforeEncoderStages:MTLStageBlit
                             visibilityOptions:MTL4VisibilityOptionDevice];
-        m->last_stage &= ~MTLStageDispatch;
+        m->last_stage &= ~prev_stages;
         ++c->barriers;
     }
     [m->encoder copyFromBuffer:(id<MTLBuffer>)src sourceOffset:src_off
@@ -1261,6 +1356,7 @@ int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t 
             c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
             if (!c->encoder) { fail(@"Cannot create compute encoder"); return 0; }
             reset_encoder_bindings(c);
+            apply_pending_resident(c);
         }
     }
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
@@ -1287,6 +1383,7 @@ int fm_d2_dispatch_indirect(void *opaque, const char *name, void *const *buffers
             c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
             if (!c->encoder) { fail(@"Cannot create compute encoder"); return 0; }
             reset_encoder_bindings(c);
+            apply_pending_resident(c);
         }
     }
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
@@ -1315,6 +1412,7 @@ int fm_d2_commit(void *opaque) {
         fm_d2_pending.owner = opaque;
         fm_d2_pending.commands[fm_d2_pending.count++] = c->command; // keeps the retain
         c->command = nil;
+        clear_pending_resident(c);
         return 1;
     }
 }
@@ -1374,7 +1472,7 @@ size_t fm_d2_pending_count(void *opaque) {
     FMContext *c = opaque;
 #if FM_HAS_METAL4
     if (@available(macOS 26.0, iOS 26.0, *)) {
-        if (c && c->m4) return m4_state(c)->pending_count;
+        if (c && c->m4 && !c->profile && !c->replay) return m4_state(c)->pending_count;
     }
 #else
     (void)c;
@@ -1385,6 +1483,12 @@ size_t fm_d2_pending_count(void *opaque) {
 // Spin until the word at `watch` leaves `sentinel` or pending buffer `index`
 // (0 = oldest) reaches a final status; 0 if that buffer failed.
 int fm_d2_spin(void *opaque, size_t index, const volatile uint32_t *watch, uint32_t sentinel) {
+    FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) { fail(@"fm_d2_spin: unsupported on Metal 4"); return 0; }
+#else
+    (void)c;
+#endif
     if (fm_d2_pending.owner != opaque || index >= fm_d2_pending.count) { fail(@"fm_d2_spin: no such pending buffer"); return 0; }
     id<MTLCommandBuffer> b = fm_d2_pending.commands[index];
     while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && b.status < MTLCommandBufferStatusCompleted) {}
@@ -1427,6 +1531,7 @@ int fm_d2_finish(void *opaque, int spin, double *times) {
         double t1 = fm_d2_host_seconds();
         if (times) { times[0] = t0; times[1] = b.GPUStartTime; times[2] = b.GPUEndTime; times[3] = t1; }
         c->command = nil;
+        clear_pending_resident(c);
         return fm_d2_retire(c, b, 1);
     }
 }
@@ -1509,7 +1614,11 @@ int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first
 }
 int fm_d2_can_spin_async(void *opaque) {
     FMContext *c = opaque;
+#if FM_HAS_METAL4
+    return (c && !c->m4 && !c->profile && !c->replay) ? 1 : 0;
+#else
     return (c && !c->profile && !c->replay) ? 1 : 0;
+#endif
 }
 int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t target_val,
                           size_t *out_count, double *out_wake_s) {
@@ -1517,6 +1626,9 @@ int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t
     FMContext *c = opaque;
     if (out_count) *out_count = 0;
     if (out_wake_s) *out_wake_s = 0.0;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) { fail(@"fm_d2_commit_and_spin: unsupported on Metal 4"); return 0; }
+#endif
     @autoreleasepool {
         if (c->profile || c->replay) { fail(@"fm_d2_commit_and_spin: not with profiling or replay"); return 0; }
         uint64_t sig = 0;
@@ -1564,6 +1676,9 @@ int fm_d2_retire_prefix(void *opaque, size_t count, size_t split_count, double w
 // fm_d2_signal sets it from the host.
 int fm_d2_gate(void *opaque, uint64_t value) {
     FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) { fail(@"fm_d2_gate: unsupported on Metal 4"); return 0; }
+#endif
     @autoreleasepool {
         if (c->profile || c->replay || c->encoder) { fail(@"fm_d2_gate: needs a context with no open encoder"); return 0; }
         if (fm_d2_event.owner != opaque) {
@@ -1587,6 +1702,9 @@ int fm_d2_signal(void *opaque, uint64_t value) {
 // commit time replaced by a later signal's.
 int fm_d2_wait_oldest(void *opaque, int spin, double *times) {
     FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) { fail(@"fm_d2_wait_oldest: unsupported on Metal 4"); return 0; }
+#endif
     @autoreleasepool {
         if (!fm_d2_pending.count || fm_d2_pending.owner != opaque) { fail(@"fm_d2_wait_oldest: nothing pending"); return 0; }
         id<MTLCommandBuffer> b = fm_d2_pending.commands[0];
@@ -1623,6 +1741,10 @@ int fm_is_metal4(void *opaque) {
 int fm_mpp_mode(void *opaque) {
     FMContext *c = opaque;
     return c ? c->mpp_mode : 0;
+}
+int fm_has_fp4_mpp(void *opaque) {
+    FMContext *c = opaque;
+    return c ? c->has_fp4_mpp : 0;
 }
 int fm_is_apple10(void *opaque) {
     FMContext *c = opaque;

@@ -9,6 +9,7 @@ const frontend = @import("frontend.zig");
 const session = @import("session.zig");
 const bench = @import("bench.zig");
 const dflash2 = @import("dflash2.zig");
+const nemo_spec = @import("nemo_spec.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
@@ -33,8 +34,9 @@ const usage =
     \\        (uses the model's tuned preset; pass --knobs reference for the unoptimized reference)
     \\  nano attnbench [REPEATS] [KEYS...] [rows=N]  (Inkling relative attention on synthetic K/V)
     \\Common: --context N (default 4096), --knobs PRESET|FILE.json (presets: reference, inkling, exact,
-    \\        mlx-prefill, qwen38, nanbeige, lfm-ios), --knob name=value (repeatable, applied after --knobs),
+    \\        mlx-prefill, qwen38, nanbeige, nemo, nemo-oq4e, lfm-ios), --knob name=value (repeatable, applied after --knobs),
     \\        --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
+    \\        --mtp, --mtp-depth N|auto, --mtp-draft-vocab N, --no-context-copy,
     \\        --sliding-visible N, --embed-round none|bf16,
     \\        --loop-passes 1..N, --loopcd off|hidden|logits|logits-adaptive,
     \\        --loopcd-omega W (default 1.0), --loopcd-weak-pass N (default 1),
@@ -154,11 +156,22 @@ fn runMain(init: std.process.Init) !void {
     var kv_dtype: kv_cartridge.DType = .f32;
     var max_tokens: u32 = 32;
     var draft_dir: ?[]const u8 = null;
+    var use_mtp: bool = false;
+    var mtp_depth: ?u32 = null;
+    var mtp_draft_vocab: ?u32 = null;
+    var mtp_context_copy: bool = true;
     var bench_input: bench.Input = .{};
     var knobs_arg: ?[]const u8 = null;
     // --knob flags apply after --knobs FILE whatever their order on the line.
     var knob_flags: std.ArrayList([]const u8) = .empty;
     while (args.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--mtp")) {
+            use_mtp = true;
+            continue;
+        } else if (std.mem.eql(u8, flag, "--no-context-copy")) {
+            mtp_context_copy = false;
+            continue;
+        }
         const value = args.next() orelse return error.MissingArgumentValue;
         if (std.mem.eql(u8, flag, "--context")) {
             common.context = try std.fmt.parseInt(u32, value, 10);
@@ -232,6 +245,16 @@ fn runMain(init: std.process.Init) !void {
             kv_dtype = kv_cartridge.parseDType(value) orelse return error.InvalidKvDType;
         } else if (std.mem.eql(u8, flag, "--draft")) {
             draft_dir = value;
+        } else if (std.mem.eql(u8, flag, "--mtp-depth")) {
+            mtp_depth = if (std.mem.eql(u8, value, "auto")) null else blk: {
+                const d = try std.fmt.parseInt(u32, value, 10);
+                if (d > 3) return error.InvalidFixedDepth;
+                break :blk d;
+            };
+        } else if (std.mem.eql(u8, flag, "--mtp-draft-vocab")) {
+            const dv = try std.fmt.parseInt(u32, value, 10);
+            if (dv != 0 and dv % 64 != 0) return error.InvalidVocabCap;
+            mtp_draft_vocab = dv;
         } else {
             std.debug.print("Unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -243,10 +266,8 @@ fn runMain(init: std.process.Init) !void {
         const json_bytes = presets.byName(arg) orelse try loader.readFile(a, arg);
         common.knobs = try Knobs.parseJson(a, json_bytes);
     } else if (std.mem.eql(u8, command, "bench")) {
-        const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
-        const cfg_bytes = try loader.readFile(a, cfg_path);
-        const model_type = try exec.modelType(a, cfg_bytes);
-        const name = presets.defaultNameForModel(model_type);
+        const cfg = try loader.readModelConfig(a, directory);
+        const name = presets.defaultNameForModel(cfg.model_type);
         preset_label = name;
         common.knobs = try Knobs.parseJson(a, presets.byName(name).?);
     }
@@ -254,7 +275,8 @@ fn runMain(init: std.process.Init) !void {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return error.InvalidKnob;
         try common.knobs.set(value[0..eq], value[eq + 1 ..]);
     }
-    if (draft_dir != null) common.knobs.d2_gate = false;
+    if (draft_dir != null and use_mtp) return error.ConflictingSpeculativeModes;
+    if (draft_dir != null or use_mtp) common.knobs.d2_gate = false;
     try common.knobs.validate();
     bench_input.preset = preset_label;
 
@@ -271,9 +293,26 @@ fn runMain(init: std.process.Init) !void {
         draft = try dflash2.Draft.init(gpa, &loaded.engine, dd);
     }
     defer if (draft) |d| d.deinit();
+    var mtp: ?*nemo_spec.SpecEngine = null;
+    if (use_mtp) {
+        const cfg = try loader.readModelConfig(a, directory);
+        mtp = try nemo_spec.SpecEngine.init(gpa, &loaded.engine, loaded.store, cfg.bytes, .{
+            .fixed_depth = mtp_depth,
+            .enable_context_copy = mtp_context_copy,
+            .draft_vocab = mtp_draft_vocab,
+        });
+    }
+    defer if (mtp) |m| m.deinit();
     std.debug.print("nano: {s}, preset={s}, {d} ops, {d} states, context={d}, batch={d}, {d} mapped bytes\n", .{ loaded.program.meta.model_type, preset_label, loaded.program.ops.len, loaded.program.states.len, loaded.engine.context, loaded.engine.batch, loaded.store.bytes });
     if (std.mem.eql(u8, command, "session")) {
-        if (kv_in) |path| _ = try kv_cartridge.load(&loaded.engine, a, path);
+        if (kv_in) |path| {
+            _ = try kv_cartridge.load(&loaded.engine, a, path);
+            if (mtp) |m| {
+                const digest = try kv_cartridge.fileHeaderDigest(a, path);
+                const mtp_path = try std.fmt.allocPrint(a, "{s}.mtp", .{path});
+                try m.loadCartridge(&loaded.engine, a, mtp_path, loaded.engine.position, digest);
+            }
+        }
         var vision: ?vision_mod.VisionEncoder = null;
         const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
         if (loader.readFile(a, cfg_path)) |cfg_bytes| {
@@ -282,13 +321,13 @@ fn runMain(init: std.process.Init) !void {
             }
         } else |_| {}
         defer if (vision) |*v| v.deinit();
-        return session.runWithVision(&loaded.engine, gpa, draft, if (vision) |*v| v else null);
+        return session.runWithSpec(&loaded.engine, gpa, draft, mtp, if (vision) |*v| v else null);
     }
-    if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
+    if (std.mem.eql(u8, command, "bench")) return bench.runWithSpec(&loaded.engine, a, bench_input, common.knobs, draft, mtp);
     const prompt = tokens orelse return error.MissingTokens;
     if (prompt.len == 0) return error.EmptyPrompt;
     if (std.mem.eql(u8, command, "encode")) return encodeCartridge(&loaded.engine, a, prompt, feed, kv_in, kv_out orelse return error.MissingKvOut, kv_dtype, hidden_out);
-    if (std.mem.eql(u8, command, "generate")) return generate(&loaded.engine, a, prompt, max_tokens, kv_in, kv_out, kv_dtype, draft);
+    if (std.mem.eql(u8, command, "generate")) return generate(&loaded.engine, a, prompt, max_tokens, kv_in, kv_out, kv_dtype, draft, mtp);
     if (std.mem.eql(u8, command, "eval")) {
         var positions: []u32 = undefined;
         if (positions_file) |f| {
@@ -310,8 +349,9 @@ fn runMain(init: std.process.Init) !void {
 fn inspect(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, common: Common) !void {
     const ctx = try @import("gpu.zig").open();
     defer ctx.deinit();
-    const config = try loader.readFile(a, try std.fs.path.join(a, &.{ directory, "config.json" }));
-    var store = try weights.Store.init(a, ctx, directory, try exec.quantGroup(a, config));
+    const cfg = try loader.readModelConfig(a, directory);
+    const quant_group: u32 = if (cfg.is_params) 0 else try exec.quantGroup(a, cfg.bytes);
+    var store = try weights.Store.init(a, ctx, directory, quant_group);
     defer store.deinit();
     var program = try loader.buildProgram(gpa, a, directory, &store, common.options);
     defer program.deinit();
@@ -339,8 +379,8 @@ fn inspect(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, 
         bound += 1;
     }
     try io.print(a, "  bound {d}/{d} weights from {d} mapped bytes\n", .{ bound, program.weights.len, store.bytes });
-    if (vision_mod.hasVisionConfig(a, config)) {
-        if (vision_mod.VisionEncoder.init(gpa, ctx, &store, config)) |vis_val| {
+    if (vision_mod.hasVisionConfig(a, cfg.bytes)) {
+        if (vision_mod.VisionEncoder.init(gpa, ctx, &store, cfg.bytes)) |vis_val| {
             var vis = vis_val;
             defer vis.deinit();
             try io.print(a, "  vision: {s} layers={d} hidden={d} heads={d} patch={d} merge={d} text_hidden={d}\n", .{
@@ -425,11 +465,55 @@ fn encodeCartridge(engine: *exec.Engine, a: std.mem.Allocator, prompt: []const u
     try io.out("\n");
 }
 
-fn generate(engine: *exec.Engine, a: std.mem.Allocator, prompt: []const u32, max_tokens: u32, kv_in: ?[]const u8, kv_out: ?[]const u8, kv_dtype: kv_cartridge.DType, draft: ?*dflash2.Draft) !void {
+fn generate(engine: *exec.Engine, a: std.mem.Allocator, prompt: []const u32, max_tokens: u32, kv_in: ?[]const u8, kv_out: ?[]const u8, kv_dtype: kv_cartridge.DType, draft: ?*dflash2.Draft, mtp: ?*nemo_spec.SpecEngine) !void {
     if (draft != null and kv_in != null) return error.DraftWithKvCartridgeUnsupported;
     if (kv_in) |path| _ = try kv_cartridge.load(engine, a, path);
-    const required: u64 = @as(u64, engine.position) + prompt.len + if (max_tokens == 0) 0 else max_tokens - 1;
+    const gen_slots: u64 = if (max_tokens == 0) 0 else if (kv_out != null) max_tokens else max_tokens - 1;
+    const required: u64 = @as(u64, engine.position) + prompt.len + gen_slots;
     if (required > engine.context) return error.ContextExhausted;
+    if (mtp) |m| {
+        if (kv_in) |path| {
+            const digest = try kv_cartridge.fileHeaderDigest(a, path);
+            const mtp_path = try std.fmt.allocPrint(a, "{s}.mtp", .{path});
+            try m.loadCartridge(engine, a, mtp_path, engine.position, digest);
+        } else {
+            m.reset();
+        }
+        const t0 = try io.now();
+        const pf = try m.prefill(engine, prompt);
+        const first_tok = try engine.next(pf.last_row);
+        const t1 = try io.now();
+        var out: std.ArrayList(u32) = .empty;
+        defer out.deinit(m.gpa);
+        const res = try m.decodeWithOptions(engine, null, first_tok, max_tokens, .{ .stop_on_eos = true, .commit_all = kv_out != null }, &out);
+        const t2 = try io.now();
+        const dt = t2 - t1;
+        const mean_acc = if (res.batches == 0) 0.0 else @as(f64, @floatFromInt(res.count)) / @as(f64, @floatFromInt(res.batches));
+        const tok_s = if (dt > 0) @as(f64, @floatFromInt(res.count)) / dt else 0.0;
+        std.debug.print("nemo-mtp: prefill={d:.2}ms decode={d:.2}ms ({d:.1} tok/s) tokens={d} batches={d} proposed={d} accepted={d} mean_step={d:.2} draft={d:.2}ms verify={d:.2}ms\n", .{
+            (t1 - t0) * 1000.0,
+            dt * 1000.0,
+            tok_s,
+            res.count,
+            res.batches,
+            res.proposed,
+            res.accepted,
+            mean_acc,
+            res.draft_seconds * 1000.0,
+            res.verify_seconds * 1000.0,
+        });
+        if (kv_out) |path| {
+            const ser = try kv_cartridge.serializeToBytes(engine, m.gpa, kv_dtype, "{}");
+            defer m.gpa.free(ser.bytes);
+            const digest = kv_cartridge.headerDigest(ser.bytes);
+            const mtp_path = try std.fmt.allocPrint(a, "{s}.mtp", .{path});
+            _ = try m.saveCartridge(engine, m.gpa, a, mtp_path, kv_dtype, digest);
+            try kv_cartridge.writeFileAtomic(a, path, ser.bytes);
+        }
+        try io.out(try std.json.Stringify.valueAlloc(a, .{ .tokens = out.items }, .{}));
+        try io.out("\n");
+        return;
+    }
     if (draft) |d| {
         const t0 = try io.now();
         const pf = try d.prefill(engine, prompt);
@@ -578,7 +662,12 @@ test {
     _ = @import("qwen3_5.zig");
     _ = @import("inkling2_loop.zig");
     _ = @import("nanbeige.zig");
+    _ = @import("mistral5.zig");
     _ = @import("packed.zig");
+    _ = @import("nemo_packed.zig");
+    _ = @import("nemo_exec.zig");
+    _ = @import("nemo_mtp.zig");
+    _ = @import("nemo_spec.zig");
     _ = @import("knobs.zig");
     _ = @import("presets.zig");
     _ = @import("session.zig");
@@ -589,7 +678,16 @@ test {
     _ = @import("vision.zig");
     _ = @import("kernel_tests.zig");
 }
-test { _ = @import("plan.zig"); }
-test { _ = @import("decode2_tests.zig"); } // decode climb 2
+test {
+    _ = @import("plan.zig");
+}
+test {
+    _ = @import("decode2_tests.zig");
+} // decode climb 2
 // ---- cli ----
-test { _ = @import("cli.zig"); _ = @import("tokenizer.zig"); _ = @import("sample.zig"); _ = @import("chat.zig"); }
+test {
+    _ = @import("cli.zig");
+    _ = @import("tokenizer.zig");
+    _ = @import("sample.zig");
+    _ = @import("chat.zig");
+}

@@ -5,6 +5,11 @@ const std = @import("std");
 const metal = @import("weights").metal;
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
+extern fn fm_open_m4([*:0]const u8) ?*anyopaque;
+extern fn fm_open_m4_extra([*:0]const u8, [*:0]const u8) ?*anyopaque;
+extern fn fm_mpp_mode(*anyopaque) c_int;
+extern fn fm_has_fp4_mpp(*anyopaque) c_int;
+extern fn fm_is_metal4(*anyopaque) c_int;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
 extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
@@ -164,11 +169,50 @@ pub const flag_moe_b28_dspark: u32 = 1024;
 pub const flag_add_one: u32 = 256;
 pub const flag_full_weight: u32 = 512;
 
+/// Mirror of MKNemo in src/mega/nemo_decode.metal (160 bytes).
+pub const NemoParams = extern struct {
+    addr0: u64 = 0,
+    addr1: u64 = 0,
+    addr2: u64 = 0,
+    addr3: u64 = 0,
+    addr4: u64 = 0,
+    addr5: u64 = 0,
+    rows: u32 = 0,
+    row0: u32 = 0,
+    pos: u32 = 0,
+    n: u32 = 0,
+    m: u32 = 0,
+    k: u32 = 0,
+    heads: u32 = 0,
+    kv_heads: u32 = 0,
+    dim: u32 = 0,
+    v_dim: u32 = 0,
+    idx_heads: u32 = 0,
+    topk: u32 = 0,
+    capacity: u32 = 0,
+    x_off: u32 = 0,
+    x_stride: u32 = 0,
+    y_off: u32 = 0,
+    y_stride: u32 = 0,
+    z_off: u32 = 0,
+    z_stride: u32 = 0,
+    w_off: u32 = 0,
+    w_stride: u32 = 0,
+    u_off: u32 = 0,
+    v_off: u32 = 0,
+    flags: u32 = 0,
+    eps: f32 = 0,
+    scale: f32 = 0,
+    aux0: f32 = 0,
+    aux1: f32 = 0,
+};
+
 comptime {
     if (@sizeOf(ExpertParams) != 96) @compileError("ExpertParams must match MKExpert in inkling_ops.metal");
     if (@sizeOf(Params) != 160) @compileError("Params must match MK in kernels.metal");
     if (@sizeOf(Mat) != 48 or @sizeOf(ParamsX) != 160 + 6 * 48 + 16) @compileError("ParamsX must match MKX in fused.metal");
     if (@sizeOf(LSAParams) != 240) @compileError("LSAParams must match MKLSA in inkling_lsa.metal");
+    if (@sizeOf(NemoParams) != 160) @compileError("NemoParams must match MKNemo in nemo_decode.metal");
 }
 
 pub const lfm_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
@@ -177,7 +221,9 @@ pub const lfm_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kern
 pub const source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     // second climb: prefill in MLX arithmetic, decode, then exact prefill on the matrix units
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
-    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal") ++ "\n" ++ @embedFile("nanbeige.metal");
+    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal") ++ "\n" ++ @embedFile("nanbeige.metal") ++ "\n" ++ @embedFile("nemo_decode.metal") ++ "\n" ++ @embedFile("nemo_a8.metal") ++ "\n" ++ @embedFile("nemo_dsa.metal") ++ "\n" ++ @embedFile("nemo_prefill_fb.metal") ++ "\n" ++ @embedFile("nemo_moe_prefill.metal") ++ "\n" ++ @embedFile("nemo_gdp_wy.metal") ++ "\n" ++ @embedFile("nemo_oq.metal");
+
+pub const nemo_mpp_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("nemo_mpp.metal") ++ "\n" ++ @embedFile("nemo_mpp_dsa.metal") ++ "\n" ++ @embedFile("nemo_mpp_linear.metal") ++ "\n" ++ @embedFile("nemo_mpp_moe.metal");
 
 pub fn openSource(src: [:0]const u8) !metal.Context {
     const handle = fm_open(src) orelse {
@@ -188,6 +234,13 @@ pub fn openSource(src: [:0]const u8) !metal.Context {
 }
 
 pub fn openForModel(model_type: []const u8) !metal.Context {
+    if (!metal.is_cuda and (std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk"))) {
+        const handle = fm_open_m4_extra(source, nemo_mpp_source) orelse {
+            std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
+            return error.MetalFailure;
+        };
+        return .{ .handle = handle };
+    }
     if (std.mem.eql(u8, model_type, "lfm2") or
         std.mem.eql(u8, model_type, "lfm3") or
         std.mem.eql(u8, model_type, "qwen3_5") or
@@ -204,7 +257,7 @@ pub fn open() !metal.Context {
 
 pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, threads: usize, group: usize) !void {
     const T = @typeInfo(@TypeOf(p)).pointer.child;
-    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != NemoParams) @compileError("unknown parameter block");
     if (buffers.len > 8 or threads == 0 or group == 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
@@ -220,7 +273,7 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
 
 pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
     const T = @typeInfo(@TypeOf(p)).pointer.child;
-    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != NemoParams) @compileError("unknown parameter block");
     if (buffers.len > 8 or group == 0 or indirect_off % 4 != 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
@@ -266,6 +319,19 @@ fn d2check(ok: c_int) !void {
         return error.MetalFailure;
     }
 }
+pub fn isMetal4(ctx: metal.Context) bool {
+    if (metal.is_cuda) return false;
+    return fm_is_metal4(ctx.handle) != 0;
+}
+
+pub fn hasMpp(ctx: metal.Context) bool {
+    return if (metal.is_cuda) false else fm_mpp_mode(ctx.handle) > 0;
+}
+
+pub fn hasFp4Mpp(ctx: metal.Context) bool {
+    return if (metal.is_cuda) false else fm_has_fp4_mpp(ctx.handle) != 0;
+}
+
 pub fn canSpinAsync(ctx: metal.Context) bool {
     return fm_d2_can_spin_async(ctx.handle) != 0;
 }

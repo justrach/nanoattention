@@ -5,6 +5,7 @@
 const std = @import("std");
 const exec = @import("exec.zig");
 const dflash2 = @import("dflash2.zig");
+const nemo_spec = @import("nemo_spec.zig");
 const io = @import("io.zig");
 const Knobs = @import("knobs.zig").Knobs;
 
@@ -74,10 +75,15 @@ pub fn run(engine: *exec.Engine, a: std.mem.Allocator, input: Input, knobs: Knob
 }
 
 pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, knobs: Knobs, draft: ?*dflash2.Draft) !void {
+    return runWithSpec(engine, a, input, knobs, draft, null);
+}
+
+pub fn runWithSpec(engine: *exec.Engine, a: std.mem.Allocator, input: Input, knobs: Knobs, draft: ?*dflash2.Draft, mtp: ?*nemo_spec.SpecEngine) !void {
     if (input.repeats == 0 or input.prompt_tokens == 0) return error.InvalidBenchmark;
+    if (draft != null and mtp != null) return error.ConflictingSpeculativeModes;
     const total = @as(u64, input.prompt_tokens) + input.decode_tokens;
     if (total > engine.context) return error.ContextExhausted;
-    if (draft != null and !input.greedy and input.decode_tokens > 0) return error.SpeculativeRequiresGreedy;
+    if ((draft != null or mtp != null) and !input.greedy and input.decode_tokens > 0) return error.SpeculativeRequiresGreedy;
     const w = try workload(a, input, engine.program.meta.vocab);
     const prompt = w.prompt;
     const decode = w.decode;
@@ -92,9 +98,13 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
     const predictions = try a.alloc(u32, decode.len + 1);
     const warmup_predictions = try a.alloc(u32, predictions.len);
     var checksum: u64 = 0;
+    const prev_det_cost = if (mtp) |m| m.controller.deterministic_cost else false;
+    if (mtp != null and input.repeats > 1) mtp.?.setDeterministicCost(true);
+    defer if (mtp) |m| m.setDeterministicCost(prev_det_cost);
     for (0..input.repeats + 1) |rep| {
         engine.reset();
         if (draft) |d| d.reset();
+        if (mtp) |m| m.reset();
         prefill_dispatches = 0;
         prefill_forwards = 0;
         decode_dispatches = 0;
@@ -102,6 +112,11 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         var last_row: u32 = 0;
         if (draft) |d| {
             const pf = try d.prefill(engine, prompt);
+            last_row = pf.last_row;
+            prefill_dispatches = pf.dispatches;
+            prefill_forwards = pf.forwards;
+        } else if (mtp) |m| {
+            const pf = try m.prefill(engine, prompt);
             last_row = pf.last_row;
             prefill_dispatches = pf.dispatches;
             prefill_forwards = pf.forwards;
@@ -141,6 +156,25 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
                 predictions[decode.len] = res.next_token;
                 sum +%= res.next_token;
             }
+        } else if (mtp) |m| {
+            var gen: std.ArrayList(u32) = .empty;
+            defer gen.deinit(m.gpa);
+            const res = try m.decodeWithOptions(engine, null, predictions[0], @intCast(decode.len), .{ .stop_on_eos = false, .commit_all = true }, &gen);
+            decode_dispatches = res.dispatches;
+            spec_batches = res.batches;
+            spec_proposed = res.proposed;
+            spec_accepted = res.accepted;
+            draft_verify_gpu_s = res.verify_gpu_seconds;
+            draft_gpu_s = res.draft_seconds;
+            if (decode.len > 0) {
+                for (1..decode.len) |idx| {
+                    predictions[idx] = gen.items[idx];
+                    sum +%= gen.items[idx];
+                }
+                const last_pred = try engine.next(res.last_row);
+                predictions[decode.len] = last_pred;
+                sum +%= last_pred;
+            }
         } else {
             for (decode, predictions[1..], 0..) |t, *prediction, step| {
                 try engine.forward(&.{if (input.greedy) predictions[step] else t}, 0);
@@ -155,7 +189,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         const t2 = try io.now();
         try engine.d2Settle(); // decode climb 2 (d2_gate): nothing left at the gate before the next run
         if (input.decode_detail and rep == input.repeats) {
-            if (draft != null and spec_batches > 0) {
+            if ((draft != null or mtp != null) and spec_batches > 0) {
                 const nb: f64 = @floatFromInt(spec_batches);
                 const ms = 1e3 / nb;
                 const wall_ms = (t2 - t1) * ms;
@@ -165,7 +199,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
                     "{{\"type\":\"nano_draft_decode_detail\",\"prompt_tokens\":{d},\"batches\":{d},\"wall_ms_per_cycle\":{d:.3},\"verify_gpu_ms_per_cycle\":{d:.3},\"draft_gpu_ms_per_cycle\":{d:.3},\"bubble_ms_per_cycle\":{d:.3},\"dispatches_per_cycle\":{d:.1}}}\n",
                     .{ input.prompt_tokens, spec_batches, wall_ms, v_ms, d_ms, wall_ms - v_ms - d_ms, @as(f64, @floatFromInt(decode_dispatches)) / nb },
                 );
-            } else if (draft == null and decode.len > 0) {
+            } else if (draft == null and mtp == null and decode.len > 0) {
                 const n: f64 = @floatFromInt(decode.len);
                 const us = 1e6 / n;
                 std.debug.print("{{\"type\":\"nano_decode_detail\",\"prompt_tokens\":{d},\"wall_us\":{d:.2},\"encode_us\":{d:.2},\"wait_us\":{d:.2},\"gpu_us\":{d:.2},\"other_us\":{d:.2},\"gate_redos\":{d},\"gate_spins_max\":{d},\"gate_disabled\":{},\"dispatches\":{d:.1}}}\n", .{ input.prompt_tokens, (t2 - t1) * us, detail[0] * us, detail[1] * us, detail[2] * us, (t2 - t1 - detail[0] - detail[1]) * us, engine.d2_redos, engine.d2_gate_spins_max, engine.d2_gate_disabled, @as(f64, @floatFromInt(decode_dispatches)) / n });
@@ -194,7 +228,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         .repeats = input.repeats,
         .warmup_runs = 1,
         .workload = if (input.tokens != null) "bos + code repeated (bench tokens file)" else "seeded LCG token stream",
-        .decode_mode = if (draft != null) "dflash2 speculative greedy" else if (input.greedy) "free-running greedy (fixed length)" else "teacher-forced",
+        .decode_mode = if (draft != null) "dflash2 speculative greedy" else if (mtp != null) "nemo-mtp speculative greedy" else if (input.greedy) "free-running greedy (fixed length)" else "teacher-forced",
         .batch = engine.batch,
         .knobs = knobs,
         .prefill_seconds = prefill_s,

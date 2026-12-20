@@ -6,6 +6,7 @@ const inkling2_loop = @import("inkling2_loop.zig");
 pub const lfm3 = @import("lfm3.zig");
 const lfm2 = @import("lfm2.zig");
 const nanbeige = @import("nanbeige.zig");
+const mistral5 = @import("mistral5.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const qwen4_cuda = @import("qwen4_cuda.zig");
 const metal = @import("weights").metal;
@@ -53,6 +54,10 @@ pub fn build(gpa: std.mem.Allocator, model_type: []const u8, config_bytes: []con
         if (options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedNanbeigeOptions;
         return nanbeige.build(gpa, config_bytes, checkpoint);
     }
+    if (std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk")) {
+        if (has_loop_opts or options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedMistral5Options;
+        return mistral5.build(gpa, config_bytes, checkpoint);
+    }
     if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         if (options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedInklingOptions;
         return inkling2_loop.buildWithOptions(gpa, config_bytes, .{
@@ -76,6 +81,7 @@ pub fn chatTemplate(model_type: []const u8) ?chat.Template {
     if (std.mem.eql(u8, model_type, "lfm3")) return lfm3.chat_template;
     if (std.mem.eql(u8, model_type, "inkling2_loop")) return inkling2_loop.chat_template;
     if (std.mem.eql(u8, model_type, "nanbeige")) return nanbeige.chat_template;
+    if (std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk")) return mistral5.chat_template;
     if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return qwen4_moe.chat_template;
     return null;
 }
