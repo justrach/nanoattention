@@ -1,0 +1,112 @@
+-- 16 independent rows of 64 masked slots. The MLP projections see
+-- 1024 positions. The local shift kernel never crosses a sequence edge.
+partial def dBuffers(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i > 77 then 0 else
+  if i = 56 then dBuffers(e, 71) else
+  let bytes := if i = 30 then 32768 else
+    if i = 31 || i = 32 then 2048 else
+    if i = 33 then 4456448 else
+    if i = 51 || i = 52 then 2097152 else
+    if i = 53 then 16384 else
+    if i = 54 || i = 55 then 16 else
+    if i = 36 || i = 37 || i = 41 || i = 42 || i = 46 || i = 47 || i = 73 || i = 74 then 2883584 else 1572864;
+  let a := st(e, i, mAlloc(ld(e, 0), bytes));
+  dBuffers(e, i + 1)
+
+partial def dBind(e: u64, i: u64, slot: u64) : u64 uses [Console.Write, Metal, Store]
+  requires i < 11 :=
+  mSetBuf(ld(e, 0), i, ld(e, slot), 0)
+
+partial def dPair(e: u64, k: u64, a: u64, b: u64, groups: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let x := dBind(e, 0, a);
+  let y := dBind(e, 1, b);
+  let d := mDisp1(ctx, ld(e, k), groups, 256);
+  mBarrier(ctx)
+
+partial def dTriple(e: u64, k: u64, a: u64, b: u64, c: u64, groups: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let z := dBind(e, 2, c);
+  dPair(e, k, a, b, groups)
+
+partial def dProject(e: u64, w: u64, x: u64, y: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let mm := linearF(e, ld(e, w), ld(e, x), ld(e, y));
+  mBarrier(ld(e, 0))
+
+partial def dReverse(e: u64, w: u64, x: u64, dy: u64, dx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let mm := linearB(e, ld(e, w), ld(e, x), ld(e, dy), ld(e, dx));
+  mBarrier(ld(e, 0))
+
+def dStride(i: u64) : u64
+  requires i < 3
+  ensures result = 1 || result = 2 || result = 4
+:= if i = 0 then 1 else if i = 1 then 2 else 4
+
+partial def dBlock(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store]
+  requires i < 3 :=
+  let x := 34 + 5 * i;
+  let w := 21 + 2 * i;
+  let p := mSetP(ld(e, 0), 0, dStride(i));
+  let shift := dPair(e, 63, x, x + 1, 1024);
+  let up := dProject(e, w, x + 1, x + 2);
+  let gate := dPair(e, 69, x + 2, x + 3, 5632);
+  let down := dProject(e, w + 1, x + 3, x + 4);
+  dTriple(e, 65, x, x + 4, x + 5, 3072)
+
+partial def dForward(e: u64, ablate: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let flag := mSetP(ld(e, 0), 0, ablate);
+  let feats := dTriple(e, 61, 32, 30, 33, 1024);
+  let input := dProject(e, 20, 33, 34);
+  let a := dBlock(e, 0);
+  let b := dBlock(e, 1);
+  let c := dBlock(e, 2);
+  let p := mSetP(ld(e, 0), 0, 0);
+  let norm := dPair(e, 63, 49, 50, 1024);
+  dProject(e, 27, 50, 51)
+
+partial def dLoss(e: u64, vocab: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let p := mSetP(ctx, 0, vocab);
+  let count := dTriple(e, 66, 31, 32, 54, 1);
+  let dx := dBind(e, 3, 52);
+  let stats := dBind(e, 4, 53);
+  let scale := dBind(e, 5, 54);
+  let conf := mSetP(ctx, 0, vocab);
+  let ce := dTriple(e, 67, 51, 31, 32, 1024);
+  dPair(e, 68, 53, 55, 1)
+
+partial def dBlockB(e: u64, i: u64, dy: u64, dx: u64) : u64 uses [Console.Write, Metal, Store]
+  requires i < 3 :=
+  let x := 34 + i * 5;
+  let w := 21 + i * 2;
+  let down := dReverse(e, w + 1, x + 3, dy, 73);
+  let gate := dTriple(e, 70, x + 2, 73, 74, 5632);
+  let up := dReverse(e, w, x + 1, 74, 75);
+  let p := mSetP(ld(e, 0), 0, dStride(i));
+  let norm := dTriple(e, 64, x, 75, 76, 1024);
+  dTriple(e, 65, dy, 76, dx, 3072)
+
+-- Features come from the frozen conditioner and token IDs. Only the
+-- parameter gradient is needed for the first matrix.
+partial def dBackward(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let head := dReverse(e, 27, 50, 52, 77);
+  let p := mSetP(ld(e, 0), 0, 0);
+  let norm := dTriple(e, 64, 49, 77, 71, 1024);
+  let last := dBlockB(e, 2, 71, 72);
+  let mid := dBlockB(e, 1, 72, 71);
+  let first := dBlockB(e, 0, 71, 72);
+  let w := ld(e, 20);
+  let grad := matmul(e, 2, w, ld(e, 72), ld(e, 33), ld(w, 1));
+  mBarrier(ld(e, 0))
+
+-- Each reverse step assigns the four most confident remaining slots per
+-- function. Once a discrete token is visible it stays fixed.
+partial def dDenoise(e: u64, t: u64, seed: u64, temp: u64, ablate: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires t <= 16 :=
+  if t = 0 then 0 else
+  let ctx := ld(e, 0);
+  let fwd := dForward(e, ablate);
+  let p := mSetP3(ctx, t, seed, temp);
+  let v := mSetP(ctx, 3, ld(e, 110));
+  let decode := dPair(e, 62, 51, 32, 16);
+  dDenoise(e, t - 1, seed, temp, ablate)
