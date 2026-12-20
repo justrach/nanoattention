@@ -677,6 +677,7 @@ test {
     _ = @import("qwen4_vision.zig");
     _ = @import("vision.zig");
     _ = @import("kernel_tests.zig");
+    _ = @import("nemo_kernel_tests.zig");
 }
 test {
     _ = @import("plan.zig");
