@@ -140,8 +140,12 @@ def pack(pairs, shuffle=False):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("directory", type=Path)
+    cli.add_argument(
+        "--seed", type=int, default=SEED,
+        help="Choose the split, operand orientation and row order (default 43).",
+    )
     args = cli.parse_args()
-    streams = splits()
+    streams = splits(args.seed)
     keys = {tuple(sorted(p)) for name in ("train", "dev") for p in streams[name]}
     assert len(keys) == 2278 and len(streams["train"]) == len(streams["dev"]) == 1139
     args.directory.mkdir(parents=True, exist_ok=False)

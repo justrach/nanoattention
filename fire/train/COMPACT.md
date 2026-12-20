@@ -26,6 +26,8 @@ bin=build/train-20m-study
 
 The control shuffles training labels once, preserving the prompts and label histogram. It evaluates the original held-out rule. The study cycles nine batches in order, warms up over 100 updates and holds the rate constant. This is a controlled supervised task. It does not measure free-form program generation.
 
+To check sensitivity to the data split, repeat the study from the same initial weights with different training pairs, operand orientations and row order. For example, use `python3 fire/train/tests/fit/modular.py replicate --seed 97` and rerun the two real-label commands using the files in `replicate/` and fresh output paths. The seed affects the dataset only. Report the full curve, since perfect held-out accuracy can be temporary. The original and reversed train and held-out files collectively cover all 4,489 ordered pairs, counting each diagonal once.
+
 ## Packed training
 
 ```text
