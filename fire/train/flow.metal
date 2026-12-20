@@ -1,6 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef FIRE_COMPACT
+constant constexpr uint flow_width = 512;
+#else
+constant constexpr uint flow_width = 3072;
+#endif
+
 // A row denotes the final prompt position in its own 256-token window.
 // Continuations and windows without targets use UINT_MAX.
 inline bool flow_active(uint row, uint s) {
@@ -19,7 +25,7 @@ inline float flow_uniform(uint x) {
     return (float(flow_mix(x) >> 9) + 0.5f) * 0x1p-23f;
 }
 
-// Launch 12 groups of 256. Each channel owns all four examples and all
+// Launch width / 256 groups. Each channel owns all four examples and all
 // four parameter gradients. The detached answer representation z never
 // enters the causal language model. h and dh are the final RMSNorm outputs
 // and their CE gradients immediately before RMSNorm backward.
@@ -32,7 +38,7 @@ kernel void flow_step(device const bfloat *h [[buffer(0)]],
                       device float *errors [[buffer(6)]],
                       constant uint *p [[buffer(11)]],
                       uint i [[thread_position_in_grid]]) {
-    constexpr uint width = 3072u;
+    constexpr uint width = flow_width;
     uint active = 0;
     for (uint s = 0; s < 4u; ++s) active += flow_active(rows[s], s);
     const float inv = 1.0f / float(max(active, 1u));
@@ -71,7 +77,7 @@ kernel void flow_mean(device const uint *rows [[buffer(3)]],
                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float partial[8];
     float sum = 0.0f;
-    for (uint i = tid; i < 3072u; i += 256u) sum += errors[i];
+    for (uint i = tid; i < flow_width; i += 256u) sum += errors[i];
     const float subtotal = simd_sum(sum);
     if ((tid & 31u) == 0u) partial[tid >> 5] = subtotal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -79,7 +85,7 @@ kernel void flow_mean(device const uint *rows [[buffer(3)]],
     if (tid == 0u) {
         uint active = 0;
         for (uint s = 0; s < 4u; ++s) active += flow_active(rows[s], s);
-        const float micro = total * (1.0e6f / 3072.0f) + 0.5f;
+        const float micro = total * (1.0e6f / float(flow_width)) + 0.5f;
         out[0] = isfinite(micro) && micro < 0x1p32f ? uint(micro) : 0xffffffffu;
         out[1] = active;
     }

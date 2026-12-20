@@ -1,5 +1,6 @@
 """Sparse NAFIRE01 end-to-end fixture. Requires an Apple Silicon Metal 4 host."""
 
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -7,16 +8,19 @@ import sys
 import tempfile
 
 
-def model(path):
-    d, kv, f = 3072, 512, 7680
+def model(path, compact=False):
+    d, kv, f, layers = (512, 128, 1280, 6) if compact else (3072, 512, 7680, 32)
+    kv_head, query_head = (0, 3) if compact else (1, 6)
     sizes = (
         [8192 * d]
-        + 32 * [d, d * d, kv * d, kv * d, d * d, d, f * d, f * d, d * f]
+        + layers * [d, d * d, kv * d, kv * d, d * d, d, f * d, f * d, d * f]
         + [d]
     )
     # Omitted ranges are sparse holes and read back as zero.
     size = 2 * (48 + 8 * len(sizes) + sum(sizes))
-    header = struct.pack("<8s295Q", b"NAFIRE01", 290, 1, 1, 0, size, *sizes)
+    header = struct.pack(
+        f"<8s{5 + len(sizes)}Q", b"NAFIRE01", len(sizes), 1, 1, 0, size, *sizes
+    )
     one = struct.pack("<H", 0x3F80)
     with path.open("xb") as stream:
         stream.write(header)
@@ -33,13 +37,13 @@ def model(path):
                     stream.seek(offset + 2 * (token * d + col))
                     stream.write(one)
             elif i == 4:
-                # First block, second KV head. Uniform attention (Q and K zero)
+                # First block. Uniform attention (Q and K zero)
                 # lets a 4 earlier in the prompt change the output at a later 3.
-                stream.seek(offset + 2 * (128 * d + 1))
+                stream.seek(offset + 2 * (kv_head * 128 * d + 1))
                 stream.write(one)
             elif i == 5:
-                # Query head six is the first sharing KV head one.
-                stream.seek(offset + 2 * (2 * d + 6 * 128))
+                # Read one of the query heads sharing the chosen KV head.
+                stream.seek(offset + 2 * (2 * d + query_head * 128))
                 stream.write(one)
             offset += 2 * n
 
@@ -49,7 +53,8 @@ def run(build):
         path = Path(tmp)
         weights = path / "sparse.naf"
         prompts = path / "prompts.bin"
-        model(weights)
+        compact = os.environ.get("FIRE_MODEL", "3b") == "20m"
+        model(weights, compact)
         ids = [0] * (32 + 32 * 512)
         for i, tokens in [(0, [3]), (1, [4, 3]), (2, [2]), (3, [6]), (31, [4, 3, 3])]:
             ids[i] = len(tokens)
@@ -80,6 +85,9 @@ def run(build):
         prompts.write_bytes(struct.pack("<16416I", *ids))
         with weights.open("r+b") as stream:
             stream.truncate(weights.stat().st_size - 1)
+        assert subprocess.run(cmd, capture_output=True).returncode != 0
+        weights.unlink()
+        model(weights, not compact)
         assert subprocess.run(cmd, capture_output=True).returncode != 0
 
 

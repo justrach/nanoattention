@@ -11,12 +11,21 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
+def build_dir(program, *, study=False):
+    model = os.environ.get("FIRE_MODEL") or "3b"
+    if model == "20m-study" and study:
+        return ROOT / "build/train-20m-study"
+    if model not in ("3b", "20m"):
+        raise ValueError("FIRE_MODEL must be 20m or 3b (20m-study for evaluation only)")
+    return ROOT / "build" / (program if model == "3b" else f"{program}-{model}")
+
+
 def build(out, program="compare"):
     fire = Path(os.environ["FIRELANG_ROOT"])
-    train = ROOT / "build/train"
+    train = build_dir("train", study=program == "evaluate")
     # The generated source contains the same forwardPass and parameter directory
     # as training. Drop just the four FP32 allocations for each parameter.
-    src = (train / "train.fire").read_text().split("partial def main()")[0]
+    src = (train / "common.fire").read_text()
     alloc = "mAlloc(ctx, count * 4)"
     if src.count(alloc) != 4:
         raise ValueError("Unexpected optimizer layout")
@@ -48,7 +57,7 @@ def greedy(logits, row):
 
 def compare(args, out):
     binary, shader = build(out)
-    decoder = ROOT / "build/decode"
+    decoder = build_dir("decode")
     if args.replay:
         rows = args.replay.read_text()
     else:

@@ -2,18 +2,21 @@
 -- It is appended after the decoder so it participates in clipping and AdamW.
 partial def flowInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  if ld(e, 3) != 290 || ld(e, 8) != 0 then die(Store.lit("invalid flow parent")) else
+  let width := if compactModel() then 512 else 3072;
+  let tensors := if compactModel() then 56 else 290;
+  if ld(e, 3) != tensors || ld(e, 8) != 0 then die(Store.lit("invalid flow parent")) else
   let a := trainPso(e, 315, Store.lit("flow_step"));
   let b := trainPso(e, 316, Store.lit("flow_mean"));
-  let c := st(e, 317, mAlloc(ctx, 12288));
+  let c := st(e, 317, mAlloc(ctx, width * 4));
   let d := st(e, 318, mAlloc(ctx, 8));
-  let head := st(e, 314, param(e, 3072, 4, 1));
+  let head := st(e, 314, param(e, width, 4, 1));
   mBarrier(ctx)
 
-def flowOffset(i: u64) : u64
+def flowOffset(i: u64, small: bool) : u64
   requires i < 65536
-  ensures result = i * 49152 && result + 49152 <= 3221225472
-:= i * 49152
+  ensures small -> result = i * 8192 && result + 8192 <= 536870912
+  ensures small = false -> result = i * 49152 && result + 49152 <= 3221225472
+:= if small then i * 8192 else i * 49152
 
 partial def flowBackward(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ld(e, 304) = 0 then 0 else
@@ -22,13 +25,13 @@ partial def flowBackward(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store
   let head := ld(e, 314);
   let a := mSetBuf(ctx, 0, ld(e, 62), 0);
   let b := mSetBuf(ctx, 1, ld(e, 65), 0);
-  let c := mSetBuf(ctx, 2, ld(e, 305), flowOffset(i));
+  let c := mSetBuf(ctx, 2, ld(e, 305), flowOffset(i, compactModel()));
   let d := mSetBuf(ctx, 3, ld(e, 306), i * 16);
   let f := mSetBuf(ctx, 4, ld(head, 0), 0);
   let g := mSetBuf(ctx, 5, ld(head, 1), 0);
   let h := mSetBuf(ctx, 6, ld(e, 317), 0);
   let p := mSetP(ctx, 0, i + 1);
-  let run := mDisp1(ctx, ld(e, 315), 12, 256);
+  let run := mDisp1(ctx, ld(e, 315), if compactModel() then 2 else 12, 256);
   let bar := mBarrier(ctx);
   let out := mSetBuf(ctx, 7, ld(e, 318), 0);
   let mean := mDisp1(ctx, ld(e, 316), 1, 256);

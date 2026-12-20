@@ -19,3 +19,6 @@ weights/
 /build/train/
 /build/decode/
 *.naf
+
+/build/train-20m*/
+/build/decode-20m*/

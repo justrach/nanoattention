@@ -1,6 +1,20 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Give the compact lookup a distinct pipeline name so a 3B shader cannot
+// accidentally index 20M buffers (or vice versa).
+#ifdef FIRE_COMPACT
+#define dec_lookup dec_lookup_20m
+constant uint dec_heads = 4;
+constant uint dec_kv_heads = 1;
+#else
+constant uint dec_heads = 24;
+constant uint dec_kv_heads = 4;
+#endif
+constant uint dec_head_total = dec_heads + dec_kv_heads;
+constant uint dec_width = 128 * dec_heads;
+constant uint dec_kv_width = 128 * dec_kv_heads;
+
 // Prompts are right-aligned logically, without ever appending padding to KV.
 // A lane waiting for its prompt only overwrites position zero.
 inline uint position(device const uint *tokens, uint row, constant uint *p) {
@@ -12,9 +26,10 @@ kernel void dec_lookup(device const uint *tokens [[buffer(0)]],
                        device bfloat4 *x [[buffer(2)]],
                        constant uint *p [[buffer(11)]],
                        uint i [[thread_position_in_grid]]) {
-    const uint row = i / 768, t = position(tokens, row, p);
+    const uint stride = dec_width / 4;
+    const uint row = i / stride, t = position(tokens, row, p);
     const uint id = tokens[32 + 512 * row + t];
-    x[i] = weights[(id & 8191) * 768 + i % 768];
+    x[i] = weights[(id & 8191) * stride + i % stride];
 }
 
 // M=32 can starve the GPU with one threadgroup per tile. Let eight SIMD
@@ -74,19 +89,20 @@ kernel void dec_append(device bfloat *q [[buffer(0)]],
                        device const uint *tokens [[buffer(4)]],
                        constant uint *p [[buffer(11)]],
                        uint index [[thread_position_in_grid]]) {
-    const uint row = index / (28*64), h = index / 64 % 28, i = index % 64;
+    const uint row = index / (dec_head_total*64), h = index / 64 % dec_head_total, i = index % 64;
     const uint t = position(tokens, row, p);
-    const uint j = h < 24 ? row*3072 + h*128 + i : row*512 + (h-24)*128 + i;
+    const uint j = h < dec_heads ? row*dec_width + h*128 + i
+                                 : row*dec_kv_width + (h-dec_heads)*128 + i;
     const float theta = float(t) * exp2(-13.287712379549449f * (float(i) / 64.f));
     float c, s = sincos(theta, c);
-    const float a = float(h < 24 ? q[j] : k[j]);
-    const float b = float(h < 24 ? q[j+64] : k[j+64]);
+    const float a = float(h < dec_heads ? q[j] : k[j]);
+    const float b = float(h < dec_heads ? q[j+64] : k[j+64]);
     const bfloat u = bfloat(a*c - b*s), z = bfloat(a*s + b*c);
-    if (h < 24) {
+    if (h < dec_heads) {
         q[j] = u;
         q[j+64] = z;
     } else {
-        const uint base = ((row*4 + h-24)*512 + t)*256 + i;
+        const uint base = ((row*dec_kv_heads + h-dec_heads)*512 + t)*256 + i;
         cache[base] = u;
         cache[base+64] = z;
         cache[base+128] = v[j];
@@ -105,8 +121,8 @@ kernel void dec_attend(device const bfloat4 *q [[buffer(0)]],
     threadgroup float scores[512], partial[4];
     threadgroup float4 values[128];
     const uint lane = tid % 32, sg = tid / 32;
-    const uint end = position(tokens, head / 24, p) + 1;
-    const uint base = (head / 6) * 512 * 64 + lane;
+    const uint end = position(tokens, head / dec_heads, p) + 1;
+    const uint base = (head / (dec_heads / dec_kv_heads)) * 512 * 64 + lane;
     const float4 x = float4(q[head*32 + lane]);
     float peak = -INFINITY;
     for (uint t = sg; t < end; t += 4) {

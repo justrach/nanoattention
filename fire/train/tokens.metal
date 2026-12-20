@@ -52,12 +52,18 @@ kernel void tok_gather(device const ushort* corpus [[buffer(0)]],
     if (row == 0) supervised[0] = 1024;
 }
 
+#ifdef FIRE_COMPACT
+constant uint tok_vectors = 512 / 4;
+#else
+constant uint tok_vectors = 3072 / 4;
+#endif
+
 kernel void tok_fetch(device const ushort2* xy [[buffer(0)]],
                       device const bfloat4* weights [[buffer(1)]],
                       device bfloat4* x [[buffer(2)]],
                       uint i [[thread_position_in_grid]]) {
-    uint id = xy[i / 768].x;
-    x[i] = weights[(id & 8191u) * 768 + i % 768];
+    uint id = xy[i / tok_vectors].x;
+    x[i] = weights[(id & 8191u) * tok_vectors + i % tok_vectors];
 }
 
 // Build ascending lists of rows sharing an ID. Only the first row owns writes.
@@ -85,12 +91,12 @@ kernel void tok_scatter(device const ushort2* xy [[buffer(0)]],
                         device const bfloat4* dx [[buffer(2)]],
                         device float4* dw [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
-    uint row = i / 768, col = i % 768;
+    uint row = i / tok_vectors, col = i % tok_vectors;
     if (links[row].x != row) return;
-    uint dest = (uint(xy[row].x) & 8191u) * 768 + col;
+    uint dest = (uint(xy[row].x) & 8191u) * tok_vectors + col;
     float4 acc = dw[dest];
     do {
-        acc += float4(dx[row * 768 + col]);
+        acc += float4(dx[row * tok_vectors + col]);
         row = links[row].y;
     } while (row < 1024);
     dw[dest] = acc;

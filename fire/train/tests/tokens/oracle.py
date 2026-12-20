@@ -29,7 +29,7 @@ def reject(ids, message, sft=False):
         raise AssertionError(f"expected failure {message!r}, got {fail.stderr!r}")
 
 
-def main():
+def main(width):
     reject(np.zeros(256, np.uint16), "Invalid uint16 corpus length")
     reject(np.full(257, 8192, np.uint16), "Token exceeds vocabulary")
 
@@ -39,9 +39,9 @@ def main():
     val = np.arange(1025, dtype=np.uint16)
     train.tofile("train.bin")
     val.tofile("val.bin")
-    w = as_bf16(rng.standard_normal((8192, 3072), dtype=np.float32))
-    dx = as_bf16(rng.standard_normal((1024, 3072), dtype=np.float32))
-    dw = rng.standard_normal((8192, 3072), dtype=np.float32)
+    w = as_bf16(rng.standard_normal((8192, width), dtype=np.float32))
+    dx = as_bf16(rng.standard_normal((1024, width), dtype=np.float32))
+    dw = rng.standard_normal((8192, width), dtype=np.float32)
     logits = rng.standard_normal((1024, 8192), dtype=np.float32)
     logits[0, 0] = 1000  # overflows a naive exp in float32
     logits[1] = -1000
@@ -121,4 +121,4 @@ def check_loss(xy, z, loss_micro, gradient_file):
 
 if __name__ == "__main__":
     os.chdir(sys.argv[1])
-    main()
+    main(int(sys.argv[2]))

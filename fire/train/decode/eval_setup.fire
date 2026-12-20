@@ -4,6 +4,7 @@ partial def evalSetup(e: u64, packed: bool) : u64 uses [Cli, Console.Write, File
   if ctx = 0 then dieMetal(Store.lit("open")) else
   let c := st(e, 0, ctx);
   let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
   let resume := st(e, 8, 1);
   let gemm := gemmInit(e);
   let elem := elemInit(e);

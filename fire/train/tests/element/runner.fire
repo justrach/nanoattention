@@ -1,5 +1,5 @@
--- x, up and dy have the full 7680-wide shape. RMS and residual operations
--- read the first 1024*3072 values of those same buffers.
+-- x, up and dy are FFN-width. RMS and residual operations read the first
+-- 1024 * elemWidth() values of those same buffers.
 partial def runElement(e: u64, op: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
   if n = 0 then 0 else
   let x := ld(e, 8);
@@ -44,7 +44,7 @@ partial def dump(e: u64, slot: u64, n: u64) : u64 uses [Console.Write, Metal, St
 
 partial def allocTest(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= 19 then 0 else
-  let p := st(e, i, mAlloc(ld(e, 0), 15728640));
+  let p := st(e, i, mAlloc(ld(e, 0), 2048 * elemFfnWidth()));
   allocTest(e, i + 1)
 
 partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store, Clock] :=
@@ -57,25 +57,28 @@ partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store, Clock] :
   let allocs := allocTest(e, 8);
   let path := Store.lit("data.bin");
   let data := Files.readStore(path, 0, Store.len(path));
-  if data = 0 || Store.len(data) != 47192064 then die(Store.lit("bad element fixture")) else
+  let ff := 2048 * elemFfnWidth();
+  let res := 2048 * elemWidth();
+  let wt := 2 * elemWidth();
+  if data = 0 || Store.len(data) != 3 * ff + wt then die(Store.lit("bad element fixture")) else
   let scratch := st(e, 5, data);
-  let xu := mUpload(ctx, ld(e, 8), 0, data, 0, 15728640);
-  let uu := mUpload(ctx, ld(e, 9), 0, data, 15728640, 15728640);
-  let du := mUpload(ctx, ld(e, 11), 0, data, 31457280, 15728640);
-  let wu := mUpload(ctx, ld(e, 10), 0, data, 47185920, 6144);
+  let xu := mUpload(ctx, ld(e, 8), 0, data, 0, ff);
+  let uu := mUpload(ctx, ld(e, 9), 0, data, ff, ff);
+  let du := mUpload(ctx, ld(e, 11), 0, data, 2 * ff, ff);
+  let wu := mUpload(ctx, ld(e, 10), 0, data, 3 * ff, wt);
   let times := timing(e, 6);
-  let y := dump(e, 12, 6291456);
-  let dx := dump(e, 13, 6291456);
-  let dw := dump(e, 14, 12288);
-  let gate := dump(e, 15, 15728640);
-  let dg := dump(e, 16, 15728640);
-  let dup := dump(e, 17, 15728640);
-  let add := dump(e, 18, 6291456);
+  let y := dump(e, 12, res);
+  let dx := dump(e, 13, res);
+  let dw := dump(e, 14, 2 * wt);
+  let gate := dump(e, 15, ff);
+  let dg := dump(e, 16, ff);
+  let dup := dump(e, 17, ff);
+  let add := dump(e, 18, res);
   let accR := runElement(e, 6, 1);
   let syncR := mSync(ctx);
-  let outR := dump(e, 18, 6291456);
+  let outR := dump(e, 18, res);
   let accL := runElement(e, 7, 1);
   let syncL := mSync(ctx);
-  let outL := dump(e, 18, 6291456);
+  let outL := dump(e, 18, res);
   let cl := Metal.close(ctx);
   0

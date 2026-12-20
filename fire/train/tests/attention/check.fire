@@ -56,21 +56,23 @@ partial def main() : u64 uses [Clock, Console.Write, Files.Read, Disk.Write, Met
   let s0 := st(e, 0, ctx);
   let s1 := st(e, 1, lib);
   let init := attnInit(e);
-  let s2 := st(e, 2, uploadFile(ctx, Store.lit("q.bin"), 6291456));
-  let s3 := st(e, 3, uploadFile(ctx, Store.lit("k.bin"), 1048576));
-  let s4 := st(e, 4, uploadFile(ctx, Store.lit("v.bin"), 1048576));
-  let s5 := st(e, 5, uploadFile(ctx, Store.lit("dout.bin"), 6291456));
-  let s6 := st(e, 6, mAlloc(ctx, 6291456));
-  let s7 := st(e, 7, mAlloc(ctx, 6291456));
-  let s8 := st(e, 8, mAlloc(ctx, 1048576));
-  let s9 := st(e, 9, mAlloc(ctx, 1048576));
-  let s10 := st(e, 10, mAlloc(ctx, 50331648));
+  let qBytes := 1024 * attnHeads() * 128 * 2;
+  let kvBytes := 1024 * attnKvHeads() * 128 * 2;
+  let s2 := st(e, 2, uploadFile(ctx, Store.lit("q.bin"), qBytes));
+  let s3 := st(e, 3, uploadFile(ctx, Store.lit("k.bin"), kvBytes));
+  let s4 := st(e, 4, uploadFile(ctx, Store.lit("v.bin"), kvBytes));
+  let s5 := st(e, 5, uploadFile(ctx, Store.lit("dout.bin"), qBytes));
+  let s6 := st(e, 6, mAlloc(ctx, qBytes));
+  let s7 := st(e, 7, mAlloc(ctx, qBytes));
+  let s8 := st(e, 8, mAlloc(ctx, kvBytes));
+  let s9 := st(e, 9, mAlloc(ctx, kvBytes));
+  let s10 := st(e, 10, mAlloc(ctx, 4 * attnPlane()));
   -- Only the first complete forward/backward pass writes numerical fixtures.
   let a := benchPass(e, 1);
-  let b := dumpFile(ctx, ld(e, 6), 6291456, Store.lit("out.bin"));
-  let c := dumpFile(ctx, ld(e, 7), 6291456, Store.lit("dq.bin"));
-  let d := dumpFile(ctx, ld(e, 8), 1048576, Store.lit("dk.bin"));
-  let g := dumpFile(ctx, ld(e, 9), 1048576, Store.lit("dv.bin"));
+  let b := dumpFile(ctx, ld(e, 6), qBytes, Store.lit("out.bin"));
+  let c := dumpFile(ctx, ld(e, 7), qBytes, Store.lit("dq.bin"));
+  let d := dumpFile(ctx, ld(e, 8), kvBytes, Store.lit("dk.bin"));
+  let g := dumpFile(ctx, ld(e, 9), kvBytes, Store.lit("dv.bin"));
   -- Compute-only timing reuses these buffers. Repeated RoPE mutates Q and K.
   let j := showTime(e);
   let f := showTime(e);

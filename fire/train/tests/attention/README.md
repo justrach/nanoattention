@@ -5,12 +5,20 @@ From the nanoattention checkout on an Apple GPU with Metal 4, set
 interpreter must have Python 3.10+ and NumPy.
 
 ```sh
-FIRELANG_ROOT=../firelang DENSE_CONTROL=1 sh fire/train/tests/attention/test.sh
+export FIRELANG_ROOT=../firelang
+for model in 20m 20m-study 3b; do
+    FIRE_MODEL=$model DENSE_CONTROL=1 sh fire/train/tests/attention/test.sh
+done
 ```
 
-Fire compiles and runs the production kernels with four sequences of 256
-tokens, 24 query heads, four KV heads and head dimension 128. Python only
-prepares fixtures and checks the returned tensors. The CPU oracle checks its
+Fire compiles and runs the production kernels at head dimension 128. The
+default 3b configuration has 24 query heads and four KV heads. Both compact
+variants use four query heads sharing one KV head. All configurations store
+four rows of 256 positions. The 20m-study shader resets RoPE and the causal
+mask every eight positions. Its oracle treats the batch as 128 separate
+eight-token sequences to detect leakage between adjacent segments.
+
+Python only prepares fixtures and checks the returned tensors. The CPU oracle checks its
 gradients by finite differences on a small case, then checks the full GPU
 output and all three input gradients. Each batch and head must have relative
 L2 error at most 1% against FP32 calculations with BF16 inputs and rounded

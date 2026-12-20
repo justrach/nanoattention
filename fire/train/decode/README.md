@@ -1,14 +1,29 @@
-# Native greedy decoding for the 3B trainer
+# Native greedy decoding for the 20M and 3B trainers
 
-From the nanoattention root, point `FIRELANG_ROOT` to a bootstrapped Firelang checkout. Use the same Metal 4 toolchain as the trainer.
+From the nanoattention root, point `FIRELANG_ROOT` to a bootstrapped Firelang checkout. Use the same Metal 4 toolchain and `FIRE_MODEL` setting as the trainer. For the six-layer 20M decoder, run
 
 ```sh
+export FIRE_MODEL=20m
+sh scripts/build_fire_decode.sh
+python3 fire/train/decode/test.py build/decode-20m
+build/decode-20m/fire-decode build/decode-20m/decode.metal weights.naf prompts.bin 128 > completions.tsv
+```
+
+For the default 32-layer 3B decoder, run
+
+```sh
+export FIRE_MODEL=3b
 sh scripts/build_fire_decode.sh
 python3 fire/train/decode/test.py build/decode
 build/decode/fire-decode build/decode/decode.metal weights.naf prompts.bin 128 > completions.tsv
 ```
 
-The executable accepts full or weights-only NAFIRE01 checkpoints. It checks the tensor directory, length and footer, then binds the original file to Metal. The file must stay unchanged until the process exits. Only the leading BF16 weights are read by the kernels. For full checkpoints the mapping covers the FP32 optimizer state too, so the reported buffer allocation can exceed physical residency.
+The executable accepts full or weights-only NAFIRE01 checkpoints of the selected size. It checks the tensor directory, length and footer, then binds the original file to Metal. The file must stay unchanged until the process exits. Only the leading BF16 weights are read by the kernels. For full checkpoints the mapping covers the FP32 optimizer state too, so the reported buffer allocation can exceed physical residency.
+
+| Build | Tensors | Channels | Query / KV heads | Cache |
+|---|---:|---:|---:|---:|
+| 20M | 56 | 512 | 4 / 1 | 48 MiB |
+| 3B | 290 | 3,072 | 24 / 4 | 1 GiB |
 
 The prompt file contains 16,416 little-endian unsigned 32-bit integers.
 
@@ -44,7 +59,7 @@ To reuse existing decoder output, append `--replay completions.tsv` from exactly
 
 ## Evaluate answer cross-entropy
 
-After building the trainer, supply packed SFT batches and one or more checkpoints. No decoder build is needed for this command.
+After building the trainer, supply packed SFT batches and one or more checkpoints. No decoder build is needed for this command. To evaluate the segmented 20M study, build and evaluate with `FIRE_MODEL=20m-study`. This evaluation uses the trainer's eight-position segments. Greedy decoding and the comparison above support the regular 20M and 3B contexts only.
 
 ```sh
 python3 -B fire/train/decode/evaluate.py dev-answers.bin first.naf second.naf

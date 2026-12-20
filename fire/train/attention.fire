@@ -1,6 +1,18 @@
--- Causal GQA, B=4, T=256, H=24, Hkv=4, head dim=128.
--- Per-layer scratch: P and dS in BF16 (12 MiB each) followed by 24 MiB FP32
--- shared by score, dP and per-query-head dK,dV partial sums.
+-- Causal GQA, B=4, T=256, head dim=128. Query and KV heads per sequence.
+def attnHeads() : u64
+  ensures result = 4 || result = 24
+:= if compactModel() then 4 else 24
+
+def attnKvHeads() : u64
+  ensures result = 1 || result = 4
+:= if compactModel() then 1 else 4
+
+-- Per-layer scratch: P and dS occupy one BF16 plane each. The following
+-- two planes are shared FP32 storage for scores, dP, and dK/dV partials.
+def attnPlane() : u64
+  ensures result = 2097152 || result = 12582912
+:= attnHeads() * 4 * 256 * 256 * 2
+
 partial def attnInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let a := trainPso(e, 200, Store.lit("attn_rope"));
   let b := trainPso(e, 201, Store.lit("attn_score"));
@@ -17,47 +29,45 @@ partial def attnRope(e: u64, q: u64, k: u64, inverse: u64) : u64
   let a := mSetBuf(ctx, 0, q, 0);
   let b := mSetBuf(ctx, 1, k, 0);
   let c := mSetP(ctx, 0, inverse);
-  let d := mDisp1(ctx, ld(e, 200), 7168, 256);
+  let d := mDisp1(ctx, ld(e, 200), (attnHeads() + attnKvHeads()) * 256, 256);
   mBarrier(ctx)
 
 partial def attnScores(e: u64, a: u64, b: u64, tmp: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
   let x := mSetBuf(ctx, 0, a, 0);
   let y := mSetBuf(ctx, 1, b, 0);
-  let z := mSetBuf(ctx, 2, tmp, 25165824);
-  let d := mDisp(ctx, ld(e, 201), 8, 8, 96, 32, 1, 1);
+  let z := mSetBuf(ctx, 2, tmp, 2 * attnPlane());
+  let d := mDisp(ctx, ld(e, 201), 8, 8, 4 * attnHeads(), 32, 1, 1);
   mBarrier(ctx)
 
 partial def attnSoftmax(e: u64, tmp: u64, backward: bool) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  let x := mSetBuf(ctx, 0, tmp, 25165824);
+  let x := mSetBuf(ctx, 0, tmp, 2 * attnPlane());
   let y := mSetBuf(ctx, 1, tmp, 0);
-  let z := if backward then mSetBuf(ctx, 2, tmp, 12582912) else 0;
-  let d := mDisp1(ctx, ld(e, if backward then 206 else 205), 6144, 128);
+  let z := if backward then mSetBuf(ctx, 2, tmp, attnPlane()) else 0;
+  let d := mDisp1(ctx, ld(e, if backward then 206 else 205), 256 * attnHeads(), 128);
   mBarrier(ctx)
 
-partial def attnMix(e: u64, tmp: u64, offset: u64, b: u64, dst: u64) : u64
-  uses [Console.Write, Metal, Store]
-  requires offset = 0 || offset = 12582912 :=
+partial def attnMix(e: u64, tmp: u64, useDS: bool, b: u64, dst: u64) : u64
+  uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  let x := mSetBuf(ctx, 0, tmp, offset);
+  let x := mSetBuf(ctx, 0, tmp, if useDS then attnPlane() else 0);
   let y := mSetBuf(ctx, 1, b, 0);
   let z := mSetBuf(ctx, 2, dst, 0);
-  let d := mDisp(ctx, ld(e, 202), 4, 8, 96, 32, 1, 1);
+  let d := mDisp(ctx, ld(e, 202), 4, 8, 4 * attnHeads(), 32, 1, 1);
   mBarrier(ctx)
 
-partial def attnReduce(e: u64, tmp: u64, offset: u64, b: u64, dst: u64) : u64
-  uses [Console.Write, Metal, Store]
-  requires offset = 0 || offset = 12582912 :=
+partial def attnReduce(e: u64, tmp: u64, useDS: bool, b: u64, dst: u64) : u64
+  uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  let x := mSetBuf(ctx, 0, tmp, offset);
+  let x := mSetBuf(ctx, 0, tmp, if useDS then attnPlane() else 0);
   let y := mSetBuf(ctx, 1, b, 0);
-  let z := mSetBuf(ctx, 2, tmp, 25165824);
-  let d := mDisp(ctx, ld(e, 203), 4, 8, 96, 32, 1, 1);
+  let z := mSetBuf(ctx, 2, tmp, 2 * attnPlane());
+  let d := mDisp(ctx, ld(e, 203), 4, 8, 4 * attnHeads(), 32, 1, 1);
   let bar := mBarrier(ctx);
-  let s := mSetBuf(ctx, 0, tmp, 25165824);
+  let s := mSetBuf(ctx, 0, tmp, 2 * attnPlane());
   let t := mSetBuf(ctx, 1, dst, 0);
-  let r := mDisp1(ctx, ld(e, 204), 2048, 256);
+  let r := mDisp1(ctx, ld(e, 204), 512 * attnKvHeads(), 256);
   mBarrier(ctx)
 
 partial def attnForward(e: u64, q: u64, k: u64, v: u64, out: u64, tmp: u64) : u64
@@ -65,18 +75,18 @@ partial def attnForward(e: u64, q: u64, k: u64, v: u64, out: u64, tmp: u64) : u6
   let rot := attnRope(e, q, k, 0);
   let score := attnScores(e, q, k, tmp);
   let p := attnSoftmax(e, tmp, false);
-  attnMix(e, tmp, 0, v, out)
+  attnMix(e, tmp, false, v, out)
 
 -- Compute dP = dO V^T, then dS and dQ in rotated coordinates.
 partial def attnBackward(e: u64, q: u64, k: u64, v: u64, dout: u64, dq: u64, tmp: u64) : u64
   uses [Console.Write, Metal, Store] :=
   let dp := attnScores(e, dout, v, tmp);
   let ds := attnSoftmax(e, tmp, true);
-  attnMix(e, tmp, 12582912, k, dq)
+  attnMix(e, tmp, true, k, dq)
 
--- Sum dK and dV over each group of six, then inverse-rotate dQ and dK.
+-- Sum dK and dV over each query group, then inverse-rotate dQ and dK.
 partial def attnKV(e: u64, q: u64, dout: u64, dq: u64, dk: u64, dv: u64, tmp: u64) : u64
   uses [Console.Write, Metal, Store] :=
-  let a := attnReduce(e, tmp, 12582912, q, dk);
-  let b := attnReduce(e, tmp, 0, dout, dv);
+  let a := attnReduce(e, tmp, true, q, dk);
+  let b := attnReduce(e, tmp, false, dout, dv);
   attnRope(e, dq, dk, 1)

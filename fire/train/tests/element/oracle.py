@@ -30,12 +30,13 @@ def check(stream, name, expected, *, fp32=False, exact=False):
 
 
 def main():
-    size = 1024 * 7680
-    residual = 1024 * 3072
-    source = np.random.default_rng(2001).standard_normal(3 * size + 3072, dtype=np.float32)
-    source[:3072] = 0
-    source[3072:6144] *= 1e-5
-    source[6144:9216] *= 8
+    width, hidden = {"20m": (512, 1280), "3b": (3072, 7680)}[sys.argv[1]]
+    size = 1024 * hidden
+    residual = 1024 * width
+    source = np.random.default_rng(2001).standard_normal(3 * size + width, dtype=np.float32)
+    source[:width] = 0
+    source[width : 2 * width] *= 1e-5
+    source[2 * width : 3 * width] *= 8
     inputs = pack(source)
     inputs.tofile("data.bin")
     with open("output.bin", "wb") as output:
@@ -51,8 +52,8 @@ def main():
         print(f"{name}: {elapsed / 1000:.2f}")
 
     x, up, dy, w = np.split(unpack(inputs), [size, 2 * size, 3 * size])
-    xr = x[:residual].reshape(1024, 3072).astype(np.float64)
-    dr = dy[:residual].reshape(1024, 3072).astype(np.float64)
+    xr = x[:residual].reshape(1024, width).astype(np.float64)
+    dr = dy[:residual].reshape(1024, width).astype(np.float64)
     inv = 1 / np.sqrt(np.square(xr).mean(1, keepdims=True) + 1e-5)
     with open("output.bin", "rb") as output:
         check(output, "rms", xr * inv * w)

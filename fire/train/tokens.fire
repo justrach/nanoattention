@@ -157,12 +157,17 @@ partial def validationBatch(e: u64) : u64 uses [Console.Write,Metal,Store] :=
   if ld(e,282) < 1025 then die(Store.lit("Expected validation corpus")) else
   tokGather(e,ld(e,281),0,256,512,768)
 
+-- 1024 rows times (width / 4) bfloat4 values, in groups of 256 threads.
+def tokLookupGroups() : u64
+  ensures result = 512 || result = 3072
+:= if compactModel() then 512 else 3072
+
 partial def lookupF(e: u64, w: u64, x: u64) : u64 uses [Console.Write,Metal,Store] :=
   let ctx := ld(e,0);
   let a := mSetBuf(ctx,0,ld(e,283),0);
   let b := mSetBuf(ctx,1,w,0);
   let c := mSetBuf(ctx,2,x,0);
-  let run := mDisp1(ctx,ld(e,272),3072,256);
+  let run := mDisp1(ctx,ld(e,272),tokLookupGroups(),256);
   mBarrier(ctx)
 
 partial def lookupB(e: u64, dx: u64, dw: u64) : u64 uses [Console.Write,Metal,Store] :=
@@ -173,7 +178,7 @@ partial def lookupB(e: u64, dx: u64, dw: u64) : u64 uses [Console.Write,Metal,St
   let bar := mBarrier(ctx);
   let c := mSetBuf(ctx,2,dx,0);
   let d := mSetBuf(ctx,3,dw,0);
-  let run := mDisp1(ctx,ld(e,274),3072,256);
+  let run := mDisp1(ctx,ld(e,274),tokLookupGroups(),256);
   mBarrier(ctx)
 
 partial def lossB(e: u64, logits: u64, dlogits: u64) : u64 uses [Console.Write,Metal,Store] :=

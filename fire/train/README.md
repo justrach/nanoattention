@@ -1,5 +1,7 @@
 # Training a 3B decoder in Fire
 
+See [compact training and the modular-addition study](COMPACT.md) for the 20M build, packed epochs and periodic accuracy checks.
+
 This is a separate executable in nanoattention. Checked Fire owns initialization, sampling, the layer graph, explicit reverse pass, global clipping, AdamW, validation, profiling and checkpoints. Metal 4 shaders do the tensor arithmetic. No autograd framework, Python interpreter or pretrained weights are needed to train on packed IDs.
 
 ## Build

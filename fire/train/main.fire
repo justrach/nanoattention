@@ -1,53 +1,3 @@
--- Tab-separated unsigned values keep loss and time logging locale-independent.
-partial def field(sb: u64, number: u64) : u64 uses [Store] :=
-  let sep := sbByte(sb, 9);
-  sbU64(sb, number)
-
-partial def emitLine(sb: u64) : u64 uses [Store, Console.Write] :=
-  let nl := sbNl(sb);
-  let sent := sbFlush(sb, 1);
-  sbFree(sb)
-
--- Profile 2 deliberately splits the stream, to distinguish actual elapsed
--- phase time from GPU samples that may move relative to subsequent commands.
-partial def phase(e: u64, i: u64) : u64 uses [Clock, Metal, Store, Console.Write] :=
-  if ld(e, 7) != 2 then mark(e, i) else
-  if i > 3 then die(Store.lit("invalid phase")) else
-  let sync := if i = 0 then 0 else mSync(ld(e, 0));
-  st(e, 300 + i, Clock.ns())
-
-partial def elapsedPhase(e: u64, a: u64, b: u64) : u64 uses [Store, Metal, Console.Write] :=
-  if ld(e, 7) = 0 || a >= 64 || b >= 64 then 0 else
-  if ld(e, 7) = 2 then
-    if a > 3 || b > 3 then 0 else chkSub(ld(e, 300 + b), ld(e, 300 + a))
-  else
-  let ctx := ld(e, 0);
-  let start := Metal.stat(ctx, 128 + a);
-  let end := Metal.stat(ctx, 128 + b);
-  if start = 0 || end < start then die(Store.lit("invalid GPU timestamp")) else end - start
-
-partial def logStep(e: u64, i: u64, rate: u64, wall: u64, encode: u64) : u64
-  uses [Console.Write, Metal, Store] :=
-  let sb := sbNew(512);
-  let a := sbStr(sb, Store.lit("step"));
-  let b := field(sb, i);
-  let c := field(sb, rate);
-  let d := field(sb, readLoss(e));
-  let f := field(sb, optNormMicro(e));
-  let g := field(sb, wall);
-  let h := field(sb, encode);
-  let j := field(sb, elapsedPhase(e, 0, 1));
-  let k := field(sb, elapsedPhase(e, 1, 2));
-  let l := field(sb, elapsedPhase(e, 2, 3));
-  let m := field(sb, elapsedPhase(e, 5, 6));
-  let n := field(sb, elapsedPhase(e, 7, 8));
-  let o := field(sb, elapsedPhase(e, 9, 10));
-  let p := field(sb, elapsedPhase(e, 11, 12));
-  let q := field(sb, supervisedCount(e));
-  let r := field(sb, flowMetric(e, 0));
-  let u := field(sb, flowMetric(e, 4));
-  emitLine(sb)
-
 partial def validateModel(e: u64, i: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let sb := sbNew(256);
   let start := Clock.ns();
@@ -66,7 +16,7 @@ partial def trainSteps(e: u64, i: u64, stop: u64, horizon: u64) : u64
   if i >= stop then 0 else
   let start := Clock.ns();
   let sft := ld(e, 290) = 1;
-  let rate := stepRate(i, horizon, if sft then 20000 else 80000);
+  let rate := stepRate(i, horizon, if compactModel() then (if sft then 100000 else 600000) else (if sft then 20000 else 80000));
   let t0 := phase(e, 0);
   let data := if sft then sftBatch(e, i) else batch(e, 43);
   let fwd := forwardPass(e);
@@ -126,6 +76,7 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write
   let e := zalloc(2560);
   let c := st(e, 0, ctx);
   let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
   let s := st(e, 6, mode);
   let t := st(e, 7, profile);
   let resume := st(e, 8, if argc >= 11 && stage != 1 && stage != 3 then 1 else 0);
@@ -146,7 +97,7 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write
   let predictor := if stage = 3 then flowInit(e) else 0;
   let run := runTrainer(e, start, stop, horizon);
   -- The decoder checkpoint needs no velocity head or frozen targets.
-  let discard := if stage = 3 then st(e, 3, 290) else 0;
+  let discard := if stage = 3 then st(e, 3, 2 + 9 * modelDepth()) else 0;
   let save := if argc >= 10 then checkpointSave(e, Cli.argStore(8), stop, full, horizon) else 0;
   let close := Metal.close(ctx);
   let files := tokensClose(e);

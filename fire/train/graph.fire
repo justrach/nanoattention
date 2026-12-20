@@ -31,8 +31,8 @@ partial def blockForward(e: u64, l: u64, probe: bool) : u64 uses [Console.Write,
   addAct(e, ld(l, 15), ld(e, 50), ld(l, 21))
 
 partial def forwardLayers(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if i >= 32 then 0 else
-  let f := blockForward(e, ld(ld(e, 4), i), i = 16);
+  if i >= modelDepth() then 0 else
+  let f := blockForward(e, ld(ld(e, 4), i), i = modelDepth() / 2);
   forwardLayers(e, i + 1)
 
 partial def forwardPass(e: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -77,7 +77,7 @@ partial def blockBackward(e: u64, l: u64, probe: bool) : u64 uses [Console.Write
 
 partial def reverseLayers(e: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
   if n = 0 then 0 else
-  let b := blockBackward(e, ld(ld(e, 4), n - 1), n = 17);
+  let b := blockBackward(e, ld(ld(e, 4), n - 1), n = modelDepth() / 2 + 1);
   reverseLayers(e, n - 1)
 
 partial def backwardPass(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -87,5 +87,5 @@ partial def backwardPass(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store
   let fence := mBarrier(ld(e, 0));
   let aux := flowBackward(e, i);
   let norm := rmsB(e, ld(e, 61), ld(w, 0), ld(e, 65), ld(e, 30), ld(w, 1));
-  let body := reverseLayers(e, 32);
+  let body := reverseLayers(e, modelDepth());
   lookupB(e, ld(e, 30), ld(embed, 1))

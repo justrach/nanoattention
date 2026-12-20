@@ -1,16 +1,32 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The fixed training shape is [4,256,H,128]. Heads 6j..6j+5 share KV head j.
+// [4,256,H,128]. Contiguous query groups share each key/value head.
+enum : uint {
+#ifdef FIRE_COMPACT
+    attn_q_heads = 4, attn_kv_heads = 1,
+#else
+    attn_q_heads = 24, attn_kv_heads = 4,
+#endif
+#ifdef FIRE_SEGMENT8
+    attn_segment = 8,
+#else
+    attn_segment = 256,
+#endif
+    attn_group = attn_q_heads / attn_kv_heads,
+    attn_q_width = attn_q_heads * 128, attn_kv_width = attn_kv_heads * 128
+};
+
 // Rotate pairs from the two halves of a head, never across a sequence boundary.
 kernel void attn_rope(device bfloat *q [[buffer(0)]],
                       device bfloat *k [[buffer(1)]],
                       constant uint *params [[buffer(11)]],
                       uint idx [[thread_position_in_grid]]) {
-    const uint token = idx / (28*64), h = idx / 64 % 28, i = idx % 64;
-    device bfloat *p = (h < 24 ? q + token*3072 + h*128
-                                : k + token*512 + (h-24)*128) + i;
-    const float theta = (params[0] ? -1.f : 1.f) * float(token % 256)
+    constexpr uint heads = attn_q_heads + attn_kv_heads;
+    const uint token = idx / (heads*64), h = idx / 64 % heads, i = idx % 64;
+    device bfloat *p = (h < attn_q_heads ? q + token*attn_q_width + h*128
+                      : k + token*attn_kv_width + (h-attn_q_heads)*128) + i;
+    const float theta = (params[0] ? -1.f : 1.f) * float(token % attn_segment)
         * exp2(-13.287712379549449f * (float(i) / 64.f));
     float c, s = sincos(theta, c);
     const float a = float(p[0]), b = float(p[64]);
@@ -24,15 +40,18 @@ template<bool score, bool transposeLeft, typename T>
 inline void attn_tile(device const bfloat *a, device const bfloat *b, device T *c, uint3 tg) {
     const uint row = tg.y * 32, col = tg.x * 32;
     if (score && col > row) return; // never read by the row reductions
-    const uint head = tg.z, batch = head / 24, kv = head / 6;
-    const uint aStride = score ? 3072 : 256;
-    const uint bStride = transposeLeft ? 3072 : 512;
-    const uint cStride = score ? 256 : 3072;
+    const uint head = tg.z, batch = head / attn_q_heads;
+    const uint qHead = head % attn_q_heads, kvHead = qHead / attn_group;
+    const uint qBase = batch*256*attn_q_width + qHead*128;
+    const uint kvBase = batch*256*attn_kv_width + kvHead*128;
+    const uint aStride = score ? attn_q_width : 256;
+    const uint bStride = transposeLeft ? attn_q_width : attn_kv_width;
+    const uint cStride = score ? 256 : attn_q_width;
     const uint start = transposeLeft ? row : 0;
     const uint end = score ? 128 : (transposeLeft ? 256 : row + 32);
-    a += score ? batch*256*3072 + (head % 24)*128 : head*256*256;
-    b += transposeLeft ? batch*256*3072 + (head % 24)*128 : batch*256*512 + (kv % 4)*128;
-    c += score ? head*256*256 : batch*256*3072 + (head % 24)*128;
+    a += score ? qBase : head*256*256;
+    b += transposeLeft ? qBase : kvBase;
+    c += score ? head*256*256 : qBase;
     simdgroup_float8x8 acc[4][4];
     #pragma unroll
     for (uint i = 0; i < 4; ++i) {
@@ -97,14 +116,20 @@ kernel void attn_split(device const bfloat *a [[buffer(0)]],
 kernel void attn_merge(device const float *pieces [[buffer(0)]],
                        device bfloat *result [[buffer(1)]],
                        uint idx [[thread_position_in_grid]]) {
-    const uint base = (idx / 128)*768 + idx%128;
+    const uint base = (idx / 128)*attn_group*128 + idx%128;
     float v = 0.f;
     #pragma unroll
-    for (uint i = 0; i < 6; ++i) v += pieces[base + 128*i];
+    for (uint i = 0; i < attn_group; ++i) v += pieces[base + 128*i];
     result[idx] = bfloat(v);
 }
 
 constant float attn_inv_sqrt_dim = 0.08838834764831844f;
+
+// row is a flattened batch/head/query index. col stays local to [0,256).
+inline bool attn_visible(uint row, uint col) {
+    const uint local = row % 256;
+    return col <= local && col / attn_segment == local / attn_segment;
+}
 
 kernel void attn_softmax(device const float *scores [[buffer(0)]],
                          device bfloat *prob [[buffer(1)]],
@@ -114,7 +139,7 @@ kernel void attn_softmax(device const float *scores [[buffer(0)]],
     #pragma unroll
     for (uint i = 0; i < 8; ++i) {
         const uint col = lane + 32*i;
-        x[i] = col <= row%256 ? scores[row*256 + col] * attn_inv_sqrt_dim : -INFINITY;
+        x[i] = attn_visible(row, col) ? scores[row*256 + col] * attn_inv_sqrt_dim : -INFINITY;
         peak = max(peak, x[i]);
     }
     peak = simd_max(peak);
@@ -138,7 +163,7 @@ kernel void attn_dsoftmax(device const float *dp [[buffer(0)]],
     for (uint i = 0; i < 8; ++i) {
         const uint col = lane + 32*i;
         p[i] = float(prob[row*256 + col]);
-        d[i] = col <= row%256 ? dp[row*256 + col] : 0.f;
+        d[i] = attn_visible(row, col) ? dp[row*256 + col] : 0.f;
         sum += p[i]*d[i];
     }
     const float correction = simd_sum(sum);

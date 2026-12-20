@@ -26,13 +26,13 @@ partial def main() : u64 uses [Console.Write, Files.Read, Disk.Write, Metal, Sto
   let elements := elemInit(e);
   let embed := st(e, 67, testWeight(ctx, Store.lit("embed.bin")));
   let norm := st(e, 66, testWeight(ctx, Store.lit("norm.bin")));
-  let x := st(e, 60, mAlloc(ctx, 6291456));
+  let x := st(e, 60, mAlloc(ctx, elemWidth() * 2048));
   let passthrough := st(e, 61, ld(e, 60));
-  let y := st(e, 62, mAlloc(ctx, 6291456));
+  let y := st(e, 62, mAlloc(ctx, elemWidth() * 2048));
   let count := ld(e, 291);
   if count < 1 || count > 65536 then die(Store.lit("Invalid test horizon")) else
   let cache := prepareTargets(e, count);
-  let targets := dump(ctx, ld(e, 305), targetBytes(count), Store.lit("targets.bin"));
+  let targets := dump(ctx, ld(e, 305), targetBytes(count, compactModel()), Store.lit("targets.bin"));
   let rows := dump(ctx, ld(e, 306), count * 16, Store.lit("rows.bin"));
   let xy := dump(ctx, ld(e, 283), 4096, Store.lit("xy.bin"));
   let close := Metal.close(ctx);

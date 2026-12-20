@@ -1,31 +1,42 @@
--- Fixed NAFIRE01 3B layout, tied embedding. No GPU optimizer allocation.
+-- Build-time NAFIRE01 layout, tied embedding. No GPU optimizer allocation.
 -- Engine slots 0..3 follow trainPso and ckHeader. 4 = mapped weights,
 -- 5/6 = GPU/host token table, 7 = KV cache, 8 = split-K partials,
 -- 9..19 = activations, 20..23 = counts, 24..32 = pipeline handles.
-def decSize(i: u64) : u64
-  requires i < 290
-  ensures result >= 3072 && result <= 25165824 :=
-  if i = 0 then 8192 * 3072 else if i = 289 then 3072 else
+def decCount(small: bool) : u64
+  ensures small -> result = 56
+  ensures small = false -> result = 290
+:= if small then 56 else 290
+
+def decSize(i: u64, small: bool) : u64
+  requires i < 290 && (small -> i < 56)
+  ensures small -> result >= 512 && result <= 4194304
+  ensures small = false -> result >= 3072 && result <= 25165824 :=
+  let width := if small then 512 else 3072;
+  if i = 0 then 8192 * width else if i + 1 = decCount(small) then width else
   let j := (i - 1) % 9;
-  if j = 0 || j = 5 then 3072 else
-  if j = 2 || j = 3 then 3072 * 512 else
-  if j = 1 || j = 4 then 3072 * 3072 else 3072 * 7680
+  if j = 0 || j = 5 then width else
+  if j = 2 || j = 3 then width * (if small then 128 else 512) else
+  if j = 1 || j = 4 then width * width else width * (if small then 1280 else 7680)
 
 partial def decDirectory(table: u64, i: u64, off: u64) : u64 uses [Store] :=
-  if i >= 290 then off else
+  let small := compactModel();
+  if i >= decCount(small) then off else
   let h := zalloc(48);
-  let sz := decSize(i);
+  let sz := decSize(i, small);
   let a := st(h, 0, off);
   let b := st(h, 5, sz);
   let c := st(table, i, h);
   decDirectory(table, i + 1, chkAdd(off, 2 * sz))
 
 partial def decLoad(e: u64, path: u64) : u64 uses [Console.Write, Files.Read, Store, Metal] :=
-  let table := zalloc(2320);
+  let count := decCount(compactModel());
+  let bytes := 48 + 8 * count;
+  let table := zalloc(8 * count);
   let a := st(e, 2, table);
-  let b := st(e, 3, 290);
-  let endPos := decDirectory(table, 0, 2368);
-  if endPos != 2368 + 2 * 2994932736 then die(Store.lit("model size")) else
+  let b := st(e, 3, count);
+  let endPos := decDirectory(table, 0, bytes);
+  let elements := if compactModel() then 19929600 else 2994932736;
+  if endPos != bytes + 2 * elements then die(Store.lit("model size")) else
   let mm := Files.mmapOpen(path, 0, Store.len(path));
   if mm = 0 || Files.mmapLen(mm) < 48 then die(Store.lit("missing checkpoint or header")) else
   let hdr := ckHeader(e, Files.mmapU64(mm, 16), Files.mmapU64(mm, 32), Files.mmapU64(mm, 24));
@@ -68,20 +79,25 @@ partial def decInput(e: u64, path: u64, budget: u64) : u64 uses [Console.Write, 
 
 partial def decSetup(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  let kv := st(e, 7, mAlloc(ctx, 32 * 32 * 4 * 512 * 256 * 2));
+  let small := compactModel();
+  let width := if small then 512 else 3072;
+  let kvWidth := if small then 128 else 512;
+  let ff := if small then 1280 else 7680;
+  let depth := if small then 6 else 32;
+  let kv := st(e, 7, mAlloc(ctx, depth * 32 * 512 * kvWidth * 2 * 2));
   let partials := st(e, 8, mAlloc(ctx, 8 * 32 * 8192 * 4));
-  let x := st(e, 9, mAlloc(ctx, 32 * 3072 * 2));
-  let y := st(e, 10, mAlloc(ctx, 32 * 3072 * 2));
-  let q := st(e, 11, mAlloc(ctx, 32 * 3072 * 2));
-  let k := st(e, 12, mAlloc(ctx, 32 * 512 * 2));
-  let v := st(e, 13, mAlloc(ctx, 32 * 512 * 2));
-  let att := st(e, 14, mAlloc(ctx, 32 * 3072 * 2));
-  let delta := st(e, 15, mAlloc(ctx, 32 * 3072 * 2));
-  let gate := st(e, 16, mAlloc(ctx, 32 * 7680 * 2));
-  let up := st(e, 17, mAlloc(ctx, 32 * 7680 * 2));
-  let sw := st(e, 18, mAlloc(ctx, 32 * 7680 * 2));
+  let x := st(e, 9, mAlloc(ctx, 32 * width * 2));
+  let y := st(e, 10, mAlloc(ctx, 32 * width * 2));
+  let q := st(e, 11, mAlloc(ctx, 32 * width * 2));
+  let k := st(e, 12, mAlloc(ctx, 32 * kvWidth * 2));
+  let v := st(e, 13, mAlloc(ctx, 32 * kvWidth * 2));
+  let att := st(e, 14, mAlloc(ctx, 32 * width * 2));
+  let delta := st(e, 15, mAlloc(ctx, 32 * width * 2));
+  let gate := st(e, 16, mAlloc(ctx, 32 * ff * 2));
+  let up := st(e, 17, mAlloc(ctx, 32 * ff * 2));
+  let sw := st(e, 18, mAlloc(ctx, 32 * ff * 2));
   let logits := st(e, 19, mAlloc(ctx, 32 * 8192 * 2));
-  let a := trainPso(e, 24, Store.lit("dec_lookup"));
+  let a := trainPso(e, 24, if small then Store.lit("dec_lookup_20m") else Store.lit("dec_lookup"));
   let b := trainPso(e, 25, Store.lit("train_rms_f"));
   let c := trainPso(e, 26, Store.lit("dec_split"));
   let d := trainPso(e, 27, Store.lit("dec_reduce"));
@@ -92,7 +108,7 @@ partial def decSetup(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   trainPso(e, 32, Store.lit("dec_select"))
 
 partial def decWeight(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if i >= 290 then die(Store.lit("weight index")) else
+  if i >= decCount(compactModel()) then die(Store.lit("weight index")) else
   mSetBuf(ld(e, 0), 1, ld(e, 4), ld(ld(ld(e, 2), i), 0))
 
 partial def decNorm(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -105,9 +121,11 @@ partial def decNorm(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
 
 partial def decLinear(e: u64, i: u64, x: u64, y: u64, n: u64, k: u64) : u64
   uses [Console.Write, Metal, Store]
-  requires n = 512 || n = 3072 || n = 7680 || n = 8192
-  requires k = 3072 || k = 7680 :=
-  if i >= 290 || decSize(i) != n*k then die(Store.lit("projection shape")) else
+  requires n = 128 || n = 512 || n = 1280 || n = 3072 || n = 7680 || n = 8192
+  requires k = 512 || k = 1280 || k = 3072 || k = 7680 :=
+  let small := compactModel();
+  if i >= decCount(small) then die(Store.lit("projection index")) else
+  if decSize(i, small) != n*k then die(Store.lit("projection shape")) else
   let ctx := ld(e, 0);
   let a := mSetBuf(ctx, 0, ld(e, x), 0);
   let b := decWeight(e, i);
@@ -123,26 +141,28 @@ partial def decLinear(e: u64, i: u64, x: u64, y: u64, n: u64, k: u64) : u64
 partial def decAttention(e: u64, layer: u64, t: u64) : u64 uses [Console.Write, Metal, Store]
   requires layer < 32 :=
   let ctx := ld(e, 0);
-  let off := layer * 33554432;
+  let small := compactModel();
+  if small && layer >= 6 then die(Store.lit("cache index")) else
+  let off := layer * (if small then 8388608 else 33554432);
   let a := mSetBuf(ctx, 0, ld(e, 11), 0);
   let b := mSetBuf(ctx, 1, ld(e, 12), 0);
   let c := mSetBuf(ctx, 2, ld(e, 13), 0);
   let d := mSetBuf(ctx, 3, ld(e, 7), off);
   let f := mSetBuf(ctx, 4, ld(e, 5), 0);
   let p := mSetP3(ctx, t, ld(e, 20), 0);
-  let g := mDisp1(ctx, ld(e, 28), 224, 256);
+  let g := mDisp1(ctx, ld(e, 28), if small then 40 else 224, 256);
   let bar := mBarrier(ctx);
   let h := mSetBuf(ctx, 1, ld(e, 7), off);
   let j := mSetBuf(ctx, 2, ld(e, 14), 0);
   let s := mSetBuf(ctx, 3, ld(e, 5), 0);
-  let m := mDisp1(ctx, ld(e, 29), 768, 128);
+  let m := mDisp1(ctx, ld(e, 29), if small then 128 else 768, 128);
   mBarrier(ctx)
 
 partial def decResidual(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
   let a := mSetBuf(ctx, 0, ld(e, 9), 0);
   let b := mSetBuf(ctx, 1, ld(e, 15), 0);
-  let d := mDisp1(ctx, ld(e, 30), 96, 256);
+  let d := mDisp1(ctx, ld(e, 30), if compactModel() then 16 else 96, 256);
   mBarrier(ctx)
 
 partial def decSwiglu(e: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -150,31 +170,35 @@ partial def decSwiglu(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let a := mSetBuf(ctx, 0, ld(e, 16), 0);
   let b := mSetBuf(ctx, 1, ld(e, 17), 0);
   let c := mSetBuf(ctx, 2, ld(e, 18), 0);
-  let d := mDisp1(ctx, ld(e, 31), 240, 256);
+  let d := mDisp1(ctx, ld(e, 31), if compactModel() then 40 else 240, 256);
   mBarrier(ctx)
 
 partial def decLayers(e: u64, layer: u64, t: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if layer >= 32 then 0 else
+  let small := compactModel();
+  if layer >= (if small then 6 else 32) then 0 else
+  let width := if small then 512 else 3072;
+  let kvWidth := if small then 128 else 512;
+  let ff := if small then 1280 else 7680;
   let i := 1 + 9 * layer;
   let rn := decNorm(e, i);
-  let q := decLinear(e, i+1, 10, 11, 3072, 3072);
-  let k := decLinear(e, i+2, 10, 12, 512, 3072);
-  let v := decLinear(e, i+3, 10, 13, 512, 3072);
+  let q := decLinear(e, i+1, 10, 11, width, width);
+  let k := decLinear(e, i+2, 10, 12, kvWidth, width);
+  let v := decLinear(e, i+3, 10, 13, kvWidth, width);
   let att := decAttention(e, layer, t);
-  let out := decLinear(e, i+4, 14, 15, 3072, 3072);
+  let out := decLinear(e, i+4, 14, 15, width, width);
   let add := decResidual(e);
   let fn := decNorm(e, i+5);
-  let gate := decLinear(e, i+6, 10, 16, 7680, 3072);
-  let up := decLinear(e, i+7, 10, 17, 7680, 3072);
+  let gate := decLinear(e, i+6, 10, 16, ff, width);
+  let up := decLinear(e, i+7, 10, 17, ff, width);
   let sw := decSwiglu(e);
-  let down := decLinear(e, i+8, 18, 15, 3072, 7680);
+  let down := decLinear(e, i+8, 18, 15, width, ff);
   let res := decResidual(e);
   decLayers(e, layer + 1, t)
 
 partial def decPredict(e: u64, t: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(e, 0);
-  let n := decNorm(e, 289);
-  let head := decLinear(e, 0, 10, 19, 8192, 3072);
+  let n := decNorm(e, decCount(compactModel()) - 1);
+  let head := decLinear(e, 0, 10, 19, 8192, if compactModel() then 512 else 3072);
   let a := mSetBuf(ctx, 0, ld(e, 19), 0);
   let b := mSetBuf(ctx, 1, ld(e, 5), 0);
   let p := mSetP3(ctx, t, ld(e, 20), 0);
@@ -191,7 +215,7 @@ partial def decSteps(e: u64, t: u64, stop: u64) : u64 uses [Console.Write, Metal
   let b := decWeight(e, 0);
   let c := mSetBuf(ctx, 2, ld(e, 9), 0);
   let p := mSetP3(ctx, t, ld(e, 20), 0);
-  let d := mDisp1(ctx, ld(e, 24), 96, 256);
+  let d := mDisp1(ctx, ld(e, 24), if compactModel() then 16 else 96, 256);
   let bar := mBarrier(ctx);
   let layers := decLayers(e, 0, t);
   let out := if t + 1 >= ld(e, 20) then decPredict(e, t) else 0;
@@ -259,6 +283,7 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Metal, Sto
   let e := zalloc(264);
   let c := st(e, 0, ctx);
   let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
   let input := decInput(e, Cli.argStore(3), budget);
   let mm := decLoad(e, Cli.argStore(2));
   let setup := decSetup(e);

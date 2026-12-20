@@ -41,7 +41,7 @@ def run(batch, embeddings, scales):
         code = code[code != 2]
         if not valid or not code.size:
             rows.append(0xffffffff)
-            expected.append(np.zeros(3072))
+            expected.append(np.zeros(scales.size))
             continue
         rows.append(256 * (i % 4) + supervised[0])
         codes[i, 1:1 + len(code), 0] = code
@@ -61,14 +61,14 @@ def run(batch, embeddings, scales):
     print(f"{n} active targets, variance {int(diagnostic) * 1e-9:.9f} vs {variance:.9f}")
 
 
-def main():
+def main(width):
     rng = np.random.default_rng(43)
-    embeddings = rng.choice([-1, 1], (512, 3072)).astype("<f4")
-    scales = rng.choice([0.5, 1, 2], 3072).astype("<f4")
+    embeddings = rng.choice([-1, 1], (512, width)).astype("<f4")
+    scales = rng.choice([0.5, 1, 2], width).astype("<f4")
     for path, array in (("embed.bin", embeddings), ("norm.bin", scales)):
         (array.view("<u4") >> 16).astype("<u2").tofile(path)
     with open("embed.bin", "ab") as f:
-        f.truncate(8192 * 3072 * 2)
+        f.truncate(8192 * width * 2)
     first = sample(6, [4, 5, 6])
     same = sample(101, [4, 5, 6])
     continuation = sample(128, [10, 11], continuation=True)
@@ -85,4 +85,4 @@ def main():
 
 if __name__ == "__main__":
     os.chdir(sys.argv[1])
-    main()
+    main(int(sys.argv[2]))

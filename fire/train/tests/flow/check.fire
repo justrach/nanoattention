@@ -1,41 +1,45 @@
-partial def flowBuffer(ctx: u64, slot: u64, n: u64) : u64 uses [Console.Write, Metal, Store]
-  requires slot < 8 :=
-  let buf := mAlloc(ctx, n);
-  let bind := mSetBuf(ctx, slot, buf, 0);
-  buf
-
+-- Exercise the real head and a nonzero cache offset. The parent is represented
+-- by its tensor count only. No decoder weights are needed for this fixture.
 partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := Metal.open();
-  let e := zalloc(32);
+  let e := zalloc(2560);
   let c := st(e, 0, ctx);
   let l := st(e, 1, mLoadLib(ctx, Store.lit("flow.metal"), 4));
-  let a := trainPso(e, 2, Store.lit("flow_step"));
-  let b := trainPso(e, 3, Store.lit("flow_mean"));
+  let width := modelWidth();
+  let states := width * 1024 * 2;
+  let targets := width * 4 * 4;
+  let weights := width * 4 * 2;
+  let parent := 2 + 9 * modelDepth();
+  let tensors := st(e, 2, zalloc(8 * (parent + 1)));
+  let n := st(e, 3, parent);
+  let optim := optInit(e);
+  let paired := st(e, 304, 1);
+  let steps := st(e, 291, 7);
+  let init := flowInit(e);
+  let ready := mSync(ctx);
+  let head := ld(e, 314);
+  if ld(e, 3) != parent + 1 || ld(head, 5) != width * 4 then die(Store.lit("bad head shape")) else
   let path := Store.lit("data.bin");
   let data := Files.readStore(path, 0, Store.len(path));
-  if data = 0 || Store.len(data) != 12656656 then die(Store.lit("bad flow fixture")) else
-  let h := flowBuffer(ctx, 0, 6291456);
-  let dh := flowBuffer(ctx, 1, 6291456);
-  let z := flowBuffer(ctx, 2, 49152);
-  let rows := flowBuffer(ctx, 3, 16);
-  let w := flowBuffer(ctx, 4, 24576);
-  let dw := flowBuffer(ctx, 5, 49152);
-  let errors := flowBuffer(ctx, 6, 12288);
-  let out := flowBuffer(ctx, 7, 8);
-  let uh := mUpload(ctx, h, 0, data, 0, 6291456);
-  let udh := mUpload(ctx, dh, 0, data, 6291456, 6291456);
-  let uz := mUpload(ctx, z, 0, data, 12582912, 49152);
-  let ur := mUpload(ctx, rows, 0, data, 12632064, 16);
-  let uw := mUpload(ctx, w, 0, data, 12632080, 24576);
-  let step := mSetP(ctx, 0, 7);
-  let run := mDisp1(ctx, ld(e, 2), 12, 256);
-  let fence := mBarrier(ctx);
-  let mean := mDisp1(ctx, ld(e, 3), 1, 256);
+  let rowOffset := 2 * states + targets;
+  if data = 0 || Store.len(data) != rowOffset + 16 + weights then die(Store.lit("bad flow fixture")) else
+  let h := st(e, 62, mAlloc(ctx, states));
+  let dh := st(e, 65, mAlloc(ctx, states));
+  let z := st(e, 305, mAlloc(ctx, targets * 7));
+  let rows := st(e, 306, mAlloc(ctx, 16 * 7));
+  let uh := mUpload(ctx, ld(e, 62), 0, data, 0, states);
+  let udh := mUpload(ctx, ld(e, 65), 0, data, states, states);
+  let uz := mUpload(ctx, ld(e, 305), targets * 6, data, 2 * states, targets);
+  let ur := mUpload(ctx, ld(e, 306), 16 * 6, data, rowOffset, 16);
+  let uw := mUpload(ctx, ld(head, 0), 0, data, rowOffset + 16, weights);
+  let run := flowBackward(e, 6);
   let sync := mSync(ctx);
-  let odh := mDownload(ctx, data, 0, dh, 0, 6291456);
-  let odw := mDownload(ctx, data, 6291456, dw, 0, 49152);
-  let oe := mDownload(ctx, data, 6340608, errors, 0, 12288);
-  let oo := mDownload(ctx, data, 6352896, out, 0, 8);
-  let dump := writeSliceFd(1, data, 0, 6352904);
+  let endGrad := states + targets;
+  let endErrors := endGrad + width * 4;
+  let odh := mDownload(ctx, data, 0, ld(e, 65), 0, states);
+  let odw := mDownload(ctx, data, states, ld(head, 1), 0, targets);
+  let oe := mDownload(ctx, data, endGrad, ld(e, 317), 0, width * 4);
+  let oo := mDownload(ctx, data, endErrors, ld(e, 318), 0, 8);
+  let dump := writeSliceFd(1, data, 0, endErrors + 8);
   let close := Metal.close(ctx);
   0

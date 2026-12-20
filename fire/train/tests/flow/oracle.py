@@ -1,6 +1,7 @@
 """Independent scalar reference for the native paired velocity loss."""
 
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -98,8 +99,11 @@ def check(raw, inputs, rows):
             f"active/MSE micro {(active, micro)}, expected {(count, expected_micro)}"
         )
     for j, expected in changed.items():
-        # Allow an alternate BF16 result only at a rounding boundary.
-        if out[j] not in (bf16(expected), bf16(expected - 1e-9), bf16(expected + 1e-9)):
+        # Cancellation can leave several BF16 bins inside this absolute
+        # error interval. Compare signed values after rounding both endpoints.
+        lo = value(bf16(expected - 1e-9))
+        hi = value(bf16(expected + 1e-9))
+        if not lo <= value(out[j]) <= hi:
             raise AssertionError(f"dh[{j}] got {value(out[j])}, expected {expected}")
         out[j] = dh[j]
     if out != dh:
@@ -127,4 +131,6 @@ def main():
 
 
 if __name__ == "__main__":
+    os.chdir(sys.argv[1])
+    CHANNELS = int(sys.argv[2])
     main()

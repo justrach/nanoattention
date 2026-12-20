@@ -80,8 +80,8 @@ partial def optApply(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   let d := mDisp1(ctx, ld(e, 243), ceilDiv(n, 1024), 256);
   optApply(e, chkAdd(i, 1))
 
-partial def optStep(e: u64, step: u64, lrNano: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if step = 0 || lrNano > 1000000000 || ld(e, 3) > 300 then die(Store.lit("invalid AdamW schedule")) else
+partial def optDecayStep(e: u64, step: u64, lrNano: u64, wdMilli: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if step = 0 || wdMilli > 10000 || lrNano > 1000000000 || ld(e, 3) > 300 then die(Store.lit("invalid AdamW schedule")) else
   let ctx := ld(e, 0);
   let barrier := mBarrier(ctx);
   let squares := optReduce(e);
@@ -92,13 +92,18 @@ partial def optStep(e: u64, step: u64, lrNano: u64) : u64 uses [Console.Write, M
   let betaV := F32.div(F32.fromU64(19), F32.fromU64(20));
   let mScale := F32.div(lr, F32.sub(one, F32.pow(betaM, t)));
   let vScale := F32.div(one, F32.sqrt(F32.sub(one, F32.pow(betaV, t))));
-  let decay := F32.sub(one, F32.div(lr, F32.fromU64(10)));
+  let regularizer := if wdMilli = 100 then F32.div(lr, F32.fromU64(10)) else
+    F32.mul(lr, F32.div(F32.fromU64(wdMilli), F32.fromU64(1000)));
+  let decay := F32.sub(one, regularizer);
   let clip := mSetBuf(ctx, 5, ld(e, 246), 0);
   let p1 := mSetP(ctx, 1, mScale);
   let p2 := mSetP(ctx, 2, vScale);
   let p3 := mSetP(ctx, 3, decay);
   let update := optApply(e, 0);
   mBarrier(ctx)
+
+partial def optStep(e: u64, step: u64, lrNano: u64) : u64 uses [Console.Write, Metal, Store] :=
+  optDecayStep(e, step, lrNano, 100)
 
 -- Read only after mSync. The Metal update skips nonfinite norms.
 partial def optNormBits(e: u64) : u64 uses [Console.Write, Metal, Store] :=

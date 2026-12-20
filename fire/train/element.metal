@@ -1,4 +1,4 @@
-// M = 4 x 256 packed tokens. RMS width 3072, SwiGLU width 7680.
+// M = 4 x 256 packed tokens. RMS width 512 or 3072, SwiGLU width 1280 or 7680.
 // Each row reduction uses 256 threads (8 SIMD groups). Inputs and outputs
 // are BF16, internal arithmetic and parameter gradients are FP32.
 #include <metal_stdlib>
@@ -12,48 +12,60 @@ inline float2 elemReduce(float2 s, uint tid, threadgroup float2 *partial) {
     return simd_sum(lane < 8 ? partial[lane] : float2(0));
 }
 
+// Each thread owns two channels at compact width, twelve at full width.
+#ifdef FIRE_COMPACT
+using RmsStorage = bfloat2;
+using RmsVector = float2;
+constant constexpr uint rmsSteps = 1;
+#else
+using RmsStorage = bfloat4;
+using RmsVector = float4;
+constant constexpr uint rmsSteps = 3;
+#endif
+constant constexpr uint rmsWidth = 256 * rmsSteps * (sizeof(RmsStorage) / sizeof(bfloat));
+
 kernel void train_rms_f(
-    device const bfloat4 *x [[buffer(0)]],
-    device const bfloat4 *w [[buffer(1)]],
-    device bfloat4 *y [[buffer(2)]],
+    device const RmsStorage *x [[buffer(0)]],
+    device const RmsStorage *w [[buffer(1)]],
+    device RmsStorage *y [[buffer(2)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
 {
     threadgroup float2 partial[8];
-    const uint base = 768 * row + tid;
-    float4 xs[3];
+    const uint base = (256 * rmsSteps) * row + tid;
+    RmsVector xs[rmsSteps];
     float ss = 0;
-    for (uint i = 0; i < 3; ++i) {
-        xs[i] = float4(x[base + i * 256]);
+    for (uint i = 0; i < rmsSteps; ++i) {
+        xs[i] = RmsVector(x[base + i * 256]);
         ss += dot(xs[i], xs[i]);
     }
-    float inv = rsqrt(elemReduce(float2(ss, 0), tid, partial).x / 3072.f + 1e-5f);
-    for (uint i = 0; i < 3; ++i)
-        y[base + i * 256] = bfloat4(xs[i] * inv * float4(w[tid + i * 256]));
+    float inv = rsqrt(elemReduce(float2(ss, 0), tid, partial).x / float(rmsWidth) + 1e-5f);
+    for (uint i = 0; i < rmsSteps; ++i)
+        y[base + i * 256] = RmsStorage(xs[i] * inv * RmsVector(w[tid + i * 256]));
 }
 
 kernel void train_rms_dx(
-    device const bfloat4 *x [[buffer(0)]],
-    device const bfloat4 *w [[buffer(1)]],
-    device const bfloat4 *dy [[buffer(2)]],
-    device bfloat4 *dx [[buffer(3)]],
+    device const RmsStorage *x [[buffer(0)]],
+    device const RmsStorage *w [[buffer(1)]],
+    device const RmsStorage *dy [[buffer(2)]],
+    device RmsStorage *dx [[buffer(3)]],
     device float *scales [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
 {
     threadgroup float2 partial[8];
-    const uint base = 768 * row + tid;
-    float4 xs[3], grad[3];
+    const uint base = (256 * rmsSteps) * row + tid;
+    RmsVector xs[rmsSteps], grad[rmsSteps];
     float2 s = 0;
-    for (uint i = 0; i < 3; ++i) {
-        xs[i] = float4(x[base + i * 256]);
-        grad[i] = float4(dy[base + i * 256]) * float4(w[tid + i * 256]);
+    for (uint i = 0; i < rmsSteps; ++i) {
+        xs[i] = RmsVector(x[base + i * 256]);
+        grad[i] = RmsVector(dy[base + i * 256]) * RmsVector(w[tid + i * 256]);
         s += float2(dot(xs[i], xs[i]), dot(xs[i], grad[i]));
     }
-    float2 mean = elemReduce(s, tid, partial) / 3072.f;
+    float2 mean = elemReduce(s, tid, partial) / float(rmsWidth);
     float inv = rsqrt(mean.x + 1e-5f);
     if (tid == 0) scales[row] = inv;
     float coeff = inv * inv * mean.y;
-    for (uint i = 0; i < 3; ++i)
-        dx[base + i * 256] = bfloat4(inv * (grad[i] - coeff * xs[i]));
+    for (uint i = 0; i < rmsSteps; ++i)
+        dx[base + i * 256] = RmsStorage(inv * (grad[i] - coeff * xs[i]));
 }
 
 // One SIMD group per 32 channels and 32 rows. Contiguous loads across
@@ -65,10 +77,10 @@ kernel void train_rms_dw_partial(
     device float *partials [[buffer(3)]],
     uint index [[thread_position_in_grid]])
 {
-    const uint start = (index / 3072) * 32;
+    const uint start = (index / rmsWidth) * 32;
     float sum = 0;
     for (uint r = start; r < start + 32; ++r) {
-        const uint off = r * 3072 + index % 3072;
+        const uint off = r * rmsWidth + index % rmsWidth;
         sum += float(x[off]) * float(dy[off]) * scales[r];
     }
     partials[index] = sum;
@@ -80,7 +92,7 @@ kernel void train_rms_dw(
     uint col [[thread_position_in_grid]])
 {
     float sum = 0;
-    for (uint i = 0; i < 32; ++i) sum += partials[3072 * i + col];
+    for (uint i = 0; i < 32; ++i) sum += partials[rmsWidth * i + col];
     dw[col] = sum;
 }
 

@@ -17,7 +17,11 @@ os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "4")
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-B, T, H, KV, D = 4, 256, 24, 4, 128
+MODEL = os.getenv("FIRE_MODEL", "3b")
+H, KV = (4, 1) if MODEL in ("20m", "20m-study") else (24, 4)
+# The oracle treats each eight-token segment as a fully independent sequence.
+B, T = (128, 8) if MODEL == "20m-study" else (4, 256)
+D = 128
 INPUTS = ("q", "k", "v", "dout")
 OUTPUTS = ("out", "dq", "dk", "dv")
 
@@ -95,13 +99,13 @@ def ref(q, k, v, dout, mode="fp32"):
     w = np.exp(dot - dot.max(axis=-1, keepdims=True))
     p = w / w.sum(axis=-1, keepdims=True)
     coeff = rounding(p)
-    O = rows(coeff @ V)
+    out = rows(coeff @ V)
     dV = rows((tr(coeff) @ dO).sum(axis=2))
     dP = dO @ tr(V)
     dS = rounding(scale * coeff * (dP - (coeff * dP).sum(axis=-1, keepdims=True)))
     dQ = rope(rounding(rows(dS @ K)), -1)
     dK = rope(rounding(rows((tr(dS) @ Q).sum(axis=2))), -1)
-    return O, dQ, dK, dV
+    return out, dQ, dK, dV
 
 
 def verify():
