@@ -196,7 +196,8 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
 
     let uf := targetForward(eng, nThis, startIdx, lMode, lRow, recTr, 0, tokOff);
     let ud := if recTr = 1 then
-      draftCommitContext(eng, nThis, startIdx)
+      let skip := if startIdx < draftCut then chkSub(draftCut, startIdx) else 0;
+      draftCommitContext(eng, chkSub(nThis, skip), chkAdd(startIdx, skip), skip)
     else if ld(eng, 18) = 1 then
       st(eng, 19, endIdx)
     else 0;
@@ -214,7 +215,7 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         dispArgmax(eng, 1)
       else 0
     else if isLast = 0 then
-      if nThis >= 128 || useOffset = 0 then mSync(ctx) else Metal.stat(ctx, 6)
+      mSync(ctx)
     else 0;
 
     let wPos := st(eng, 15, endIdx);
@@ -274,8 +275,10 @@ partial def decodeSpecLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, m
         decodeAutoLoop(eng, genBox, anchorTok, maxTok, ignoreEos)
       else
         let ctx := ld(eng, 0);
+        let tb := tapeBegin(eng);
         let up := draftPropose(eng, anchorTok, curPos, blockR);
         let uv := targetForward(eng, blockR, curPos, 1, 0, 1, 0, 0);
+        let te := tapeEnd(eng);
         let sy := mSync(ctx);
 
         let propP := chkSub(blockR, 1);
@@ -290,7 +293,7 @@ partial def decodeSpecLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, m
 
         if hitEos = 1 || ld(genBox, 1) >= maxTok then 0
         else
-          let uc := draftCommitContext(eng, nCommitted, curPos);
+          let uc := draftCommitContext(eng, nCommitted, curPos, 0);
           decodeSpecLoop(eng, genBox, nextAnchor, blockR, maxTok, ignoreEos, statsBox, res2)
 
 -- Full-context O(1) hash-chained 3-gram + 4-gram reverse lookup -> writes eng[79] (hist_buf)
@@ -450,8 +453,10 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let useHist := ld(tState, 7);
         let hPack := histIdxProbe(ctx, ld(eng, 79), ld(tState, 8), allBox, useHist, 4);
         let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
+        let tb := tapeBegin(eng);
         let up := draftProposeTree(eng, anchorTok, curPos, blockR, treeBudget, hPack, ignoreEos, calPack);
         let uv := targetForward(eng, treeBudget, curPos, 1, 0, 1, 1, 0);
+        let te := tapeEnd(eng);
         let sy := mSync(ctx);
 
         let kAcc := acceptSpecTree(eng, tState, 0, 0, 0);
@@ -466,8 +471,10 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
 
         if hitEos = 1 || ld(genBox, 1) >= maxTok then 0
         else
+          let tb2 := tapeBegin(eng);
           let uCmp := if needCmp = 1 && kAcc > 0 then compactKvAndTrace(eng, curPos, kAcc) else 0;
-          let uc := draftCommitContext(eng, nCommitted, curPos);
+          let uc := draftCommitContext(eng, nCommitted, curPos, 0);
+          let te2 := tapeEnd(eng);
           decodeSpecTreeLoop(eng, tState, nextAnchor)
 
 partial def copyPromptToAll(allBox: u64, promptIds: u64, nPrompt: u64) : u64 uses [Store] :=

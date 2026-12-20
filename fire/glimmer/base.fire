@@ -267,6 +267,15 @@ partial def mAllocFast(ctx: u64, bytes: u64) : u64 uses [Console.Write, Metal, S
   let bh := Metal.allocFast(ctx, sz);
   if bh = 0 then dieMetal(ctx, Store.lit("Metal.allocFast")) else bh
 
+partial def mAllocPrivate(ctx: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sz := if bytes < 64 then 64 else bytes;
+  let bh := Metal.allocPrivate(ctx, sz);
+  if bh = 0 then dieMetal(ctx, Store.lit("Metal.allocPrivate")) else bh
+
+partial def mZero(ctx: u64, bh: u64, off: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ok := Metal.zero(ctx, bh, off, bytes);
+  if ok = 0 then dieMetal(ctx, Store.lit("Metal.zero")) else ok
+
 partial def mCopyBuf(ctx: u64, dst: u64, dstOff: u64, src: u64, srcOff: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ok := Metal.copyBuf(ctx, dst, dstOff, src, srcOff, bytes);
   if ok = 0 then dieMetal(ctx, Store.lit("Metal.copyBuf")) else ok
@@ -366,15 +375,21 @@ partial def tapeFlush(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
 partial def tapeBegin(eng: u64) : u64 uses [Store] :=
   if ld(eng, 17) = 1 then st(eng, 107, 0)
   else
-    let w0 := st(eng, 106, 0);
-    let w1 := st(eng, 107, 1);
-    tapeZeroCmd(ld(eng, 105), 0)
+    let d := ld(eng, 107);
+    let w1 := st(eng, 107, chkAdd(d, 1));
+    if d = 0 then
+      let w0 := st(eng, 106, 0);
+      tapeZeroCmd(ld(eng, 105), 0)
+    else 0
 
 partial def tapeEnd(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if ld(eng, 107) = 0 then 0
-  else
+  let d := ld(eng, 107);
+  if d = 0 then 0
+  else if d = 1 then
     let fl := tapeFlush(eng);
     st(eng, 107, 0)
+  else
+    st(eng, 107, chkSub(d, 1))
 
 partial def eSetBuf(eng: u64, slot: u64, bh: u64, off: u64) : u64 uses [Metal, Store]
   requires slot < 11
@@ -403,6 +418,11 @@ partial def eSetParam(eng: u64, idx: u64, val: u64) : u64 uses [Metal, Store]
     let u0 := Store.setU32(tape, chkAdd(base, 4), bitOr(fl, 65536));
     Store.setU32(tape, chkAdd(base, chkAdd(192, chkMul(idx, 4))), val)
 
+partial def tapeStep(eng: u64, cnt: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let nxt := chkAdd(cnt, 1);
+  let u1 := st(eng, 106, nxt);
+  if nxt >= 1022 then tapeFlush(eng) else tapeZeroCmd(ld(eng, 105), chkMul(nxt, 256))
+
 partial def eDisp(eng: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ld(eng, 107) = 0 then mDispatch(ld(eng, 0), pso, gx, gy, gz, tx, 1, 1)
   else
@@ -416,9 +436,72 @@ partial def eDisp(eng: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64) : u64 
     let w5 := Store.setU32(tape, chkAdd(base, 20), tx);
     let w6 := Store.setU32(tape, chkAdd(base, 24), 1);
     let w7 := Store.setU32(tape, chkAdd(base, 28), 1);
-    let nxt := chkAdd(cnt, 1);
-    let u1 := st(eng, 106, nxt);
-    if nxt >= 638 then tapeFlush(eng) else tapeZeroCmd(tape, chkMul(nxt, 256))
+    tapeStep(eng, cnt)
+
+partial def eDispInd(eng: u64, pso: u64, indBuf: u64, indOff: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then mDispInd(ld(eng, 0), pso, indBuf, indOff, tx, 1, 1)
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let fl := Store.u32(tape, chkAdd(base, 4));
+    let w0 := Store.setU32(tape, base, pso);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), bitOr(fl, 4));
+    let w2 := Store.setU32(tape, chkAdd(base, 8), indBuf);
+    let w3 := Store.setU32(tape, chkAdd(base, 12), indOff);
+    let w4 := Store.setU32(tape, chkAdd(base, 16), 0);
+    let w5 := Store.setU32(tape, chkAdd(base, 20), tx);
+    let w6 := Store.setU32(tape, chkAdd(base, 24), 1);
+    let w7 := Store.setU32(tape, chkAdd(base, 28), 1);
+    tapeStep(eng, cnt)
+
+partial def eCopyBuf(eng: u64, dst: u64, dstOff: u64, src: u64, srcOff: u64, bytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then mCopyBuf(ld(eng, 0), dst, dstOff, src, srcOff, bytes)
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), 131072);
+    let w8 := Store.setU32(tape, chkAdd(base, 32), dst);
+    let w9 := Store.setU32(tape, chkAdd(base, 36), src);
+    let o0 := Store.setU64(tape, chkAdd(base, 80), dstOff);
+    let o1 := Store.setU64(tape, chkAdd(base, 88), srcOff);
+    let o2 := Store.setU64(tape, chkAdd(base, 96), bytes);
+    tapeStep(eng, cnt)
+
+partial def eFillBuf(eng: u64, dst: u64, dstOff: u64, bytes: u64, valByte: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then
+    if valByte = 0 then mZero(ld(eng, 0), dst, dstOff, bytes) else 0
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), 262144);
+    let w2 := Store.setU32(tape, chkAdd(base, 8), valByte);
+    let w8 := Store.setU32(tape, chkAdd(base, 32), dst);
+    let o0 := Store.setU64(tape, chkAdd(base, 80), dstOff);
+    let o1 := Store.setU64(tape, chkAdd(base, 88), bytes);
+    tapeStep(eng, cnt)
+
+partial def eCommit(eng: u64, waitPrev: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then Metal.stat(ld(eng, 0), 6)
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let fl := if waitPrev != 0 then 393218 else 393216;
+    let w1 := Store.setU32(tape, chkAdd(base, 4), fl);
+    tapeStep(eng, cnt)
+
+partial def eTimestamp(eng: u64, slot: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then Metal.stat(ld(eng, 0), chkAdd(64, slot))
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), 524288);
+    let w2 := Store.setU32(tape, chkAdd(base, 8), slot);
+    tapeStep(eng, cnt)
 
 partial def eBarrier(eng: u64) : u64 uses [Metal, Store] :=
   if ld(eng, 107) = 0 then mBarrier(ld(eng, 0))

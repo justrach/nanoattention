@@ -7,7 +7,7 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 | `./nano run`, `./nano chat` | Chat with Nanbeige4.3-3B (`--draft` with DFlash2), Qwen4-35B-A3B (`--draft` with DFlash2), Liquid AI LFM3, or Thinking Machines Inkling 2 Mini. Qwen4 and Inkling also accept image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
 | `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
 | `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
-| `./build/glimmer/nano-glimmer` | Run Muse-Glimmer-1.5-30B-INT4 (with optional DFlash2 speculative decoding) using a pure checked Firelang (`0.0.3.8`) + Metal 3.2/4.0 runtime. |
+| `./build/glimmer/nano-glimmer` | Run Muse-Glimmer-1.5-30B-INT4 (with optional DFlash2 speculative decoding) using a pure checked Firelang (`v0.0.3.10`) + Metal 3.2/4.0 runtime. |
 
 ## Transcribe a WAV file
 
@@ -52,7 +52,7 @@ For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [In
 ./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32
 ```
 
-For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure checked Firelang (`0.0.3.8`, NO `--system`) + public Metal 3.2/4.0 binary (`nano-glimmer`, requiring [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) [merged] and [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) [open]). On Apple M3 Ultra (Climb 5B), it runs at `39.9 tok/s` AR (`13.87 GiB` Metal alloc), up to `108.3 tok/s` on 256t `math_reasoning` (`126.9 tok/s` / Climb 5A `148.2 tok/s` on `math 128t`), beats official Splash `1.9.0` median decode on 4/7 workloads and mean acceptance on 7/7, hits `340.9–344.5 tok/s` uncached pure-GPU prefill (`91–92%` of Apple9 roof-line), and restores a `3,919t` prompt in `9.33 ms` (`419.7K tok/s`) via `--prefix-cache`.
+For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure checked Firelang (`v0.0.3.10`, NO `--system`) + public Metal 3.2/4.0 binary (`nano-glimmer`, requiring [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) [merged] and [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) [`MERGEABLE` on `v0.0.3.10`]). On Apple M3 Ultra (Climb 6), it runs at `36.3–39.5 tok/s` AR (beating `mlx_ar` on `7/7` workloads), reaches `125.1 tok/s` on 256t `math_reasoning` and `141.5 tok/s` on `math 128t`, beats Official Splash `1.9.0` on `7/7` median decode (`gs=64`) / `6/7` (`INT4`) and `7/7` `ms/step` (`40.79–48.87 ms`), hits `348.9 tok/s` `M512` pure-GPU prefill (`93.4%` of Apple9's roof-line), restores a `3,919t` prompt in `45.39 / 59.69 ms` (AR / INT4 draft, `2.0× / 1.5×` faster than Splash `1.9.0`) via `--prefix-cache`, and uses `13.87–15.55 GiB` Metal alloc with `0.025–0.073 GiB` post-load steady-state RSS (`allocPrivate`).
 
 ```sh
 FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
