@@ -8,6 +8,8 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 | `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
 | `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
 
+For experimental training from random weights on Apple Silicon, see [the 3B Firelang trainer](fire/train/README.md). It builds separate training and decoding executables from source.
+
 ## Transcribe a WAV file
 
 For English with punctuated, cased output, download the self-hosted [Parakeet Q8_0 GGUF](https://codegraff.com/parakeet) (mirrored from [`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) under the NVIDIA Open Model License) into the directory containing `nano`. Convert the weights once, then transcribe a clip.

@@ -12,12 +12,12 @@ base="$root/fire/nemochonk/base.fire"
 {
   sed '/^partial def mGemm(/,$d' "$base"
   sed -n '/^partial def mZeroBuf(/,/^partial def profAdd(/{ /^partial def profAdd(/!p; }' "$base"
-  for mod in schedule pso optimizer engine linear tokens element attention graph checkpoint main; do
+  for mod in schedule pso optimizer engine linear tokens element attention flow graph targets checkpoint main; do
     cat "$src/$mod.fire"
     echo
   done
 } > "$out/train.fire"
-for mod in gemm altgemm tokens element attention optimizer; do
+for mod in gemm altgemm tokens element attention optimizer flow targets; do
   cat "$src/$mod.metal"
   echo
 done > "$out/train.metal"

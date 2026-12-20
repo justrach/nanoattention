@@ -1,0 +1,40 @@
+-- Stage 3 adds a training-only, per-channel conditional velocity head.
+-- It is appended after the decoder so it participates in clipping and AdamW.
+partial def flowInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  if ld(e, 3) != 290 || ld(e, 8) != 0 then die(Store.lit("invalid flow parent")) else
+  let a := trainPso(e, 315, Store.lit("flow_step"));
+  let b := trainPso(e, 316, Store.lit("flow_mean"));
+  let c := st(e, 317, mAlloc(ctx, 12288));
+  let d := st(e, 318, mAlloc(ctx, 8));
+  let head := st(e, 314, param(e, 3072, 4, 1));
+  mBarrier(ctx)
+
+def flowOffset(i: u64) : u64
+  requires i < 65536
+  ensures result = i * 49152 && result + 49152 <= 3221225472
+:= i * 49152
+
+partial def flowBackward(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(e, 304) = 0 then 0 else
+  if i >= 65536 || i >= ld(e, 291) then die(Store.lit("invalid target index")) else
+  let ctx := ld(e, 0);
+  let head := ld(e, 314);
+  let a := mSetBuf(ctx, 0, ld(e, 62), 0);
+  let b := mSetBuf(ctx, 1, ld(e, 65), 0);
+  let c := mSetBuf(ctx, 2, ld(e, 305), flowOffset(i));
+  let d := mSetBuf(ctx, 3, ld(e, 306), i * 16);
+  let f := mSetBuf(ctx, 4, ld(head, 0), 0);
+  let g := mSetBuf(ctx, 5, ld(head, 1), 0);
+  let h := mSetBuf(ctx, 6, ld(e, 317), 0);
+  let p := mSetP(ctx, 0, i + 1);
+  let run := mDisp1(ctx, ld(e, 315), 12, 256);
+  let bar := mBarrier(ctx);
+  let out := mSetBuf(ctx, 7, ld(e, 318), 0);
+  let mean := mDisp1(ctx, ld(e, 316), 1, 256);
+  mBarrier(ctx)
+
+partial def flowMetric(e: u64, offset: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(e, 304) = 0 then 0 else
+  let value := Metal.readU32(ld(e, 0), ld(e, 318), offset);
+  if value = 4294967295 then die(Store.lit("nonfinite flow loss")) else value

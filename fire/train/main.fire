@@ -44,6 +44,8 @@ partial def logStep(e: u64, i: u64, rate: u64, wall: u64, encode: u64) : u64
   let o := field(sb, elapsedPhase(e, 9, 10));
   let p := field(sb, elapsedPhase(e, 11, 12));
   let q := field(sb, supervisedCount(e));
+  let r := field(sb, flowMetric(e, 0));
+  let u := field(sb, flowMetric(e, 4));
   emitLine(sb)
 
 partial def validateModel(e: u64, i: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -69,7 +71,7 @@ partial def trainSteps(e: u64, i: u64, stop: u64, horizon: u64) : u64
   let data := if sft then sftBatch(e, i) else batch(e, 43);
   let fwd := forwardPass(e);
   let t1 := phase(e, 1);
-  let rev := backwardPass(e);
+  let rev := backwardPass(e, i);
   let t2 := phase(e, 2);
   let opt := optStep(e, i + 1, rate);
   let t3 := phase(e, 3);
@@ -90,6 +92,7 @@ partial def runTrainer(e: u64, start: u64, stop: u64, horizon: u64) : u64
   let policy := field(setup, ld(e, 6));
   let h := field(setup, horizon);
   let stage := field(setup, ld(e, 290));
+  let flow := field(setup, ld(e, 304));
   let pre := emitLine(setup);
   let first := validateModel(e, start);
   let seek := tokensSeek(e, start);
@@ -115,7 +118,8 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write
   let profile := parseU64Strict(Cli.argStore(7));
   let full := if argc >= 10 then parseU64Strict(Cli.argStore(9)) else 0;
   let stage := if argc = 12 then parseU64Strict(Cli.argStore(11)) else 0;
-  if stage > 2 || mode > 2 || profile > 2 || full > 1 || stop = 0 || stop > horizon || horizon > 1000000 then die(Store.lit("invalid training configuration")) else
+  if stage = 3 && (horizon > 65536 || full != 0 || stop != horizon) then die(Store.lit("flow requires a full pass and BF16 export")) else
+  if stage > 3 || mode > 2 || profile > 2 || full > 1 || stop = 0 || stop > horizon || horizon > 1000000 then die(Store.lit("invalid training configuration")) else
   if argc >= 10 && Files.exists(Cli.argStore(8), 0, Store.len(Cli.argStore(8))) != 0 then die(Store.lit("checkpoint already exists")) else
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("open")) else
@@ -124,8 +128,9 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write
   let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
   let s := st(e, 6, mode);
   let t := st(e, 7, profile);
-  let resume := st(e, 8, if argc >= 11 && stage != 1 then 1 else 0);
+  let resume := st(e, 8, if argc >= 11 && stage != 1 && stage != 3 then 1 else 0);
   let sft := st(e, 290, if stage = 0 then 0 else 1);
+  let paired := st(e, 304, if stage = 3 then 1 else 0);
   let g := gemmInit(e);
   let elem := elemInit(e);
   let att := attnInit(e);
@@ -135,9 +140,13 @@ partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write
   let val := validationInit(e, Cli.argStore(3));
   let model := buildModel(e);
   let sync := mSync(ctx);
-  let start := if stage = 1 then checkpointParent(e, Cli.argStore(10)) else
+  let start := if stage = 1 || stage = 3 then checkpointParent(e, Cli.argStore(10)) else
                if argc >= 11 then checkpointLoad(e, Cli.argStore(10), horizon) else 0;
+  let targets := if stage = 3 then prepareTargets(e, horizon) else 0;
+  let predictor := if stage = 3 then flowInit(e) else 0;
   let run := runTrainer(e, start, stop, horizon);
+  -- The decoder checkpoint needs no velocity head or frozen targets.
+  let discard := if stage = 3 then st(e, 3, 290) else 0;
   let save := if argc >= 10 then checkpointSave(e, Cli.argStore(8), stop, full, horizon) else 0;
   let close := Metal.close(ctx);
   let files := tokensClose(e);

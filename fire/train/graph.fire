@@ -80,11 +80,12 @@ partial def reverseLayers(e: u64, n: u64) : u64 uses [Console.Write, Metal, Stor
   let b := blockBackward(e, ld(ld(e, 4), n - 1), n = 17);
   reverseLayers(e, n - 1)
 
-partial def backwardPass(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def backwardPass(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   let embed := ld(e, 67);
   let w := ld(e, 66);
   let head := linearB(e, embed, ld(e, 62), ld(e, 64), ld(e, 65));
   let fence := mBarrier(ld(e, 0));
+  let aux := flowBackward(e, i);
   let norm := rmsB(e, ld(e, 61), ld(w, 0), ld(e, 65), ld(e, 30), ld(w, 1));
   let body := reverseLayers(e, 32);
   lookupB(e, ld(e, 30), ld(embed, 1))

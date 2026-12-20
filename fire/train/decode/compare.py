@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
-def build(out):
+def build(out, program="compare"):
     fire = Path(os.environ["FIRELANG_ROOT"])
     train = ROOT / "build/train"
     # The generated source contains the same forwardPass and parameter directory
@@ -20,13 +20,17 @@ def build(out):
     alloc = "mAlloc(ctx, count * 4)"
     if src.count(alloc) != 4:
         raise ValueError("Unexpected optimizer layout")
-    src = src.replace(alloc, "0") + (HERE / "compare.fire").read_text()
-    obj = out / "compare.o"
+    src = (
+        src.replace(alloc, "0")
+        + (HERE / "eval_setup.fire").read_text()
+        + (HERE / f"{program}.fire").read_text()
+    )
+    obj = out / f"{program}.o"
     with obj.open("wb") as f:
         subprocess.run(
             [fire / ".fire-build/firec"], input=src.encode(), stdout=f, check=True
         )
-    binary = out / "compare"
+    binary = out / program
     subprocess.run(
         ["sh", fire / "bootstrap/link.sh", "program", obj, binary], check=True
     )

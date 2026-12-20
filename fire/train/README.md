@@ -51,6 +51,20 @@ steps=$(($(wc -c < answers.bin) / 4096))
 
 For STAGE 1 or 2, TRAIN contains one 4 KiB block per update. Each block is four 256-position sequences of little-endian uint16 pairs (input ID, next-token label). Use 65535 as the label to ignore prompts and padding. The number of blocks must equal HORIZON. Use a valid input ID even for ignored slots. The GPU checks every block for invalid IDs or empty masks, zeros ignored gradients and divides the loss and gradient by the number of supervised labels. Validation always uses the plain corpus. See [greedy decoding](decode/README.md) for KV-cached inference.
 
+### Predicting code representations
+
+STAGE 3 uses the same supervised batches as STAGE 1 and adds a training-only conditional flow objective. Pass a full parent, use STOP equal to HORIZON (at most 65,536), and set FULL to 0. The exported decoder discards the predictor. This stage currently has no mid-pass resumption.
+
+```sh
+"$bin" "$shader" answers.bin val.bin "$steps" "$steps" 0 0 flow.naf 0 final.naf 3 > flow.tsv
+```
+
+For each paired window the first supervised input must be the answer delimiter (ID 3). The GPU packs a separate BOS (1) plus code-only view, leaving out ignored labels, EOS (2), the prompt and any code in later windows. Before any update, the parent encodes all these views. The cache stores the mean of the final code states after normalization, RMS-normalized again without learned weights. No gradient flows into the cache. Windows without this boundary or without code still contribute their supervised labels to cross-entropy. Use one contiguous answer per window.
+
+The causal state at the delimiter gives the prompt representation h. Given the cached code vector z, normal noise e and a sampled time t, the auxiliary input is x = (1−t)e + tz. Four learned coefficients per channel predict A·h + B·x + C·t + D. The target velocity is z−e. Each update optimizes mean answer cross-entropy plus 0.1 times the mean squared velocity error across paired examples and channels. The flow gradient enters the decoder before final RMSNorm backward. All 12,288 extra parameters participate in the same clip and AdamW step.
+
+This small coding experiment adapts [D-JEPA's flow-matching alternative](https://arxiv.org/abs/2410.03755) and the [paired-view hypothesis](https://arxiv.org/abs/2610.39302). Text specifications and code can be ambiguous. The two views may leak information about one another. Low feature variance or a predictor that ignores h can undermine this auxiliary task. Measure held-out answers against a matched STAGE 1 control.
+
 ### Checkpoints and state
 
 NAFIRE01 starts with the eight-byte magic and little-endian uint64 values for tensor count, completed steps, horizon, full flag, file size, and element count per tensor. The 2,368-byte directory also ends the file. An interrupted write or mismatched layout is rejected. The format has no payload checksum or concurrent-writer protection. Use unique paths and trusted files.
@@ -68,6 +82,8 @@ DENSE_CONTROL=1 sh fire/train/tests/attention/test.sh
 sh fire/train/tests/element/run.sh
 sh fire/train/tests/optimizer/check.sh
 sh fire/train/tests/tokens/check.sh
+sh fire/train/tests/targets/check.sh
+sh fire/train/tests/flow/test.sh
 sh fire/train/tests/checkpoint/run.sh
 python3 fire/train/decode/test.py build/decode
 ```
@@ -78,9 +94,10 @@ The tab-separated rows contain integers. Timing fields use nanoseconds.
 
 | Row | Fields after the tag |
 |---|---|
-| model | Parameters, allocated Metal bytes, policy, horizon, SFT flag |
+| targets | Active pairs, mean per-coordinate population variance × 1e9 (STAGE 3 only) |
+| model | Training parameters, allocated Metal bytes, policy, horizon, SFT flag, flow flag |
 | validation | Step, mean cross-entropy × 1e6, wall time |
-| step | Step, rate × 1e9, mean cross-entropy × 1e6, unclipped norm × 1e6, step wall, CPU encode, forward, backward, optimizer, layer 16 attention forward, FFN forward, FFN backward, attention backward, supervised labels |
+| step | Step, rate × 1e9, mean cross-entropy × 1e6, unclipped norm × 1e6, step wall, CPU encode, forward, backward, optimizer, layer 16 attention forward, FFN forward, FFN backward, attention backward, supervised labels, unweighted flow MSE × 1e6, active pairs |
 | complete | Processed positions including padding, loop wall including logging, cumulative dispatches, barriers, commits |
 
 GPU timestamps wait for preceding commands but may overlap following work. Their intervals need not cover the step. PROFILE 2 is the cross-check for phase totals. Missing measurements use zero. Step wall starts before sampling and ends after the optimizer fence. It excludes printing, setup, initial and final validation, and checkpoint I/O. Report supervised labels separately from padded positions for SFT.

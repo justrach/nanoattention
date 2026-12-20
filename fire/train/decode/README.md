@@ -41,3 +41,15 @@ python3 fire/train/decode/compare.py weights.naf prompts.bin
 ```
 
 To reuse existing decoder output, append `--replay completions.tsv` from exactly those inputs and a budget of at least two. The test packs up to four prompts of length 1–255 and appends each decoder's first prediction. One checked training forward pass produces BF16 logits at both decision positions. The test compares greedy IDs, stopping at EOS, and exits nonzero on disagreement. The second position is conditioned on the decoder's first ID even if the two implementations diverged. The temporary trainer omits FP32 gradient, master and moment allocations and restores only the BF16 parameter group.
+
+## Evaluate answer cross-entropy
+
+After building the trainer, supply packed SFT batches and one or more checkpoints. No decoder build is needed for this command.
+
+```sh
+python3 -B fire/train/decode/evaluate.py dev-answers.bin first.naf second.naf
+```
+
+Each 4,096-byte batch contains 1,024 little-endian pairs of unsigned 16-bit input and target IDs. Target 65535 masks a position. Every batch must contain at least one unmasked target. Use the same examples, tokenization and masking for all compared checkpoints. Include only development examples when choosing a checkpoint.
+
+The evaluator loads the BF16 decoder weights and executes the training forward pass in file order. It reads only the supervised count and mean loss from each completed batch. Fire weights the batch means by supervised token count before summation. The trainer reports each mean rounded to the nearest millionth of a nat. The Python launcher emits one JSON object per checkpoint with the batch count, total answer tokens and weighted mean `ce` in nats per supervised token. There is no backward pass, parameter update or auxiliary flow loss. Track execution success separately from this teacher-forced prediction metric.

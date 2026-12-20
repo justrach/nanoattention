@@ -24,7 +24,7 @@ partial def act(e: u64, width: u64) : u64 uses [Console.Write, Metal, Store] :=
 -- Matrix storage is [output, input]. Vectors have one row.
 partial def param(e: u64, k: u64, n: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
   let idx := ld(e, 3);
-  if k = 0 || n = 0 || k > 8192 || n > 8192 || idx >= 290 then die(Store.lit("parameter shape")) else
+  if k = 0 || n = 0 || k > 8192 || n > 8192 || idx >= 291 then die(Store.lit("parameter shape")) else
   let count := matrixSize(k, n);
   let ctx := ld(e, 0);
   let h := zalloc(64);
@@ -78,7 +78,7 @@ partial def scratch(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   scratch(e, i + 1)
 
 partial def buildModel(e: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let p := st(e, 2, zalloc(2320));
+  let p := st(e, 2, zalloc(2328));
   let b := st(e, 4, zalloc(256));
   let tok := st(e, 67, param(e, 3072, 8192, 0));
   let first := st(e, 60, act(e, 3072));
