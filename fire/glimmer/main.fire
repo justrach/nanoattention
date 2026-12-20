@@ -5,93 +5,119 @@
 --  6=maxTok(64), 7=maxCtx(8192), 8=chunk(512), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
 --  16=detokCsv(0), 17=ignoreEos(0), 18=shadersDir("build/glimmer"), 19=noDraft(0), 20=raw(0),
---  21=draftTree(1), 22=treeBudget(16), 23=repeats(1), 24=useHist(1)
+--  21=draftTree(1), 22=treeBudget(8), 23=repeats(1), 24=useHist(1),
+--  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20)
+
+partial def parseCliArgsB(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if strEq(a, Store.lit("--warmup")) = 1 then
+    let w := st(opts, 9, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--bench")) = 1 then
+    let w := st(opts, 10, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--profile")) = 1 then
+    let w := st(opts, 11, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--force-m3")) = 1 then
+    let w := st(opts, 12, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--dump-logits")) = 1 && hasNext = 1 then
+    let w := st(opts, 13, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--dump-pos")) = 1 && hasNext = 1 then
+    let w := st(opts, 14, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--tokenize")) = 1 && hasNext = 1 then
+    let w := st(opts, 15, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--detok")) = 1 && hasNext = 1 then
+    let w := st(opts, 16, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--ignore-eos")) = 1 then
+    let w := st(opts, 17, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--shaders")) = 1 && hasNext = 1 then
+    let w := st(opts, 18, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--no-draft")) = 1 then
+    let w := st(opts, 19, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--raw")) = 1 then
+    let w := st(opts, 20, 1);
+    chkAdd(i, 1)
+  else
+    chkAdd(i, 1)
+
+partial def parseCliArgsA(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if strEq(a, Store.lit("--model")) = 1 && hasNext = 1 then
+    let w := st(opts, 0, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--draft")) = 1 && hasNext = 1 then
+    let w := st(opts, 1, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--draft-block")) = 1 && hasNext = 1 then
+    let w := st(opts, 2, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--draft-tree")) = 1 then
+    let w := st(opts, 21, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--draft-chain")) = 1 then
+    let w := st(opts, 21, 0);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--tree-size")) = 1 && hasNext = 1 then
+    let w := st(opts, 22, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--repeats")) = 1 && hasNext = 1 then
+    let w := st(opts, 23, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--no-hist")) = 1 then
+    let w := st(opts, 24, 0);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--prefix-cache")) = 1 && hasNext = 1 then
+    let w := st(opts, 25, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--no-tree-cal")) = 1 then
+    let w1 := st(opts, 26, 100);
+    let w2 := st(opts, 27, 0);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--tree-cal")) = 1 then
+    let w1 := st(opts, 26, 92);
+    let w2 := st(opts, 27, 20);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--tree-gamma")) = 1 && hasNext = 1 then
+    let w := st(opts, 26, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--tree-tail")) = 1 && hasNext = 1 then
+    let w := st(opts, 27, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--prompt")) = 1 && hasNext = 1 then
+    let w := st(opts, 3, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--prompt-file")) = 1 && hasNext = 1 then
+    let w := st(opts, 4, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--prompt-tokens")) = 1 && hasNext = 1 then
+    let w := st(opts, 5, Cli.argStore(chkAdd(i, 1)));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--max-tokens")) = 1 && hasNext = 1 then
+    let w := st(opts, 6, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--max-ctx")) = 1 && hasNext = 1 then
+    let w := st(opts, 7, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--chunk")) = 1 && hasNext = 1 then
+    let w := st(opts, 8, parseU64(Cli.argStore(chkAdd(i, 1))));
+    chkAdd(i, 2)
+  else
+    parseCliArgsB(argc, i, opts, a, hasNext)
 
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0
   else
     let a := Cli.argStore(i);
     let hasNext := if chkAdd(i, 1) < argc then 1 else 0;
-    if strEq(a, Store.lit("--model")) = 1 && hasNext = 1 then
-      let w := st(opts, 0, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--draft")) = 1 && hasNext = 1 then
-      let w := st(opts, 1, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--draft-block")) = 1 && hasNext = 1 then
-      let w := st(opts, 2, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--draft-tree")) = 1 then
-      let w := st(opts, 21, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--draft-chain")) = 1 then
-      let w := st(opts, 21, 0);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--tree-size")) = 1 && hasNext = 1 then
-      let w := st(opts, 22, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--repeats")) = 1 && hasNext = 1 then
-      let w := st(opts, 23, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--no-hist")) = 1 then
-      let w := st(opts, 24, 0);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--prompt")) = 1 && hasNext = 1 then
-      let w := st(opts, 3, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--prompt-file")) = 1 && hasNext = 1 then
-      let w := st(opts, 4, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--prompt-tokens")) = 1 && hasNext = 1 then
-      let w := st(opts, 5, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--max-tokens")) = 1 && hasNext = 1 then
-      let w := st(opts, 6, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--max-ctx")) = 1 && hasNext = 1 then
-      let w := st(opts, 7, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--chunk")) = 1 && hasNext = 1 then
-      let w := st(opts, 8, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--warmup")) = 1 then
-      let w := st(opts, 9, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--bench")) = 1 then
-      let w := st(opts, 10, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--profile")) = 1 then
-      let w := st(opts, 11, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--force-m3")) = 1 then
-      let w := st(opts, 12, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--dump-logits")) = 1 && hasNext = 1 then
-      let w := st(opts, 13, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--dump-pos")) = 1 && hasNext = 1 then
-      let w := st(opts, 14, parseU64(Cli.argStore(chkAdd(i, 1))));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--tokenize")) = 1 && hasNext = 1 then
-      let w := st(opts, 15, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--detok")) = 1 && hasNext = 1 then
-      let w := st(opts, 16, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--ignore-eos")) = 1 then
-      let w := st(opts, 17, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--shaders")) = 1 && hasNext = 1 then
-      let w := st(opts, 18, Cli.argStore(chkAdd(i, 1)));
-      parseCliArgs(argc, chkAdd(i, 2), opts)
-    else if strEq(a, Store.lit("--no-draft")) = 1 then
-      let w := st(opts, 19, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else if strEq(a, Store.lit("--raw")) = 1 then
-      let w := st(opts, 20, 1);
-      parseCliArgs(argc, chkAdd(i, 1), opts)
-    else
-      parseCliArgs(argc, chkAdd(i, 1), opts)
+    let nxt := parseCliArgsA(argc, i, opts, a, hasNext);
+    parseCliArgs(argc, nxt, opts)
 
 partial def parseCsvSkipDigits(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
   if pos >= n then n
@@ -188,8 +214,7 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         dispArgmax(eng, 1)
       else 0
     else if isLast = 0 then
-      let chunkIdx := chkDiv(endIdx, chunkSz);
-      if useOffset = 1 && chkMod(chunkIdx, 16) != 0 then mBarrier(ctx) else mSync(ctx)
+      if nThis >= 128 || useOffset = 0 then mSync(ctx) else Metal.stat(ctx, 6)
     else 0;
 
     let wPos := st(eng, 15, endIdx);
@@ -268,46 +293,101 @@ partial def decodeSpecLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, m
           let uc := draftCommitContext(eng, nCommitted, curPos);
           decodeSpecLoop(eng, genBox, nextAnchor, blockR, maxTok, ignoreEos, statsBox, res2)
 
--- Fast 3/4-gram history suffix matcher over recent prompt+output tokens -> writes eng[79] (hist_buf)
+-- Full-context O(1) hash-chained 3-gram + 4-gram reverse lookup -> writes eng[79] (hist_buf)
+-- hi struct (40 bytes): [0]=headBuf(65536 u32s), [1]=prevBuf(cap u32s), [2]=indexedEnd, [3]=prevCap, [4]=hSize
+def histHash3(a: u64, b: u64, c: u64) : u64 :=
+  let a1 := chkMod(a, 1048576);
+  let b1 := chkMod(b, 1048576);
+  let c1 := chkMod(c, 1048576);
+  let s1 := chkAdd(chkMul(a1, 1315423911), chkMul(b1, 2654435761));
+  let m1 := chkMod(s1, 4294967296);
+  let s2 := chkAdd(chkMul(m1, 2246822519), chkMul(c1, 3266489917));
+  let m2 := chkMod(chkDiv(s2, 65536), 4294967296);
+  chkMod(chkAdd(m2, chkDiv(m2, 65536)), 65536)
+
+partial def histIdxNew(cap: u64) : u64 uses [Store] :=
+  let hi := zalloc(40);
+  let w0 := st(hi, 0, Store.alloc(262144));
+  let w1 := st(hi, 1, Store.alloc(chkMul(cap, 4)));
+  let w2 := st(hi, 2, 0);
+  let w3 := st(hi, 3, cap);
+  let w4 := st(hi, 4, 65536);
+  hi
+
+partial def histIdxFree(hi: u64) : u64 uses [Store] :=
+  if hi = 0 then 0
+  else
+    let f0 := Store.free(ld(hi, 0));
+    let f1 := Store.free(ld(hi, 1));
+    Store.free(hi)
+
+partial def histIdxSyncLoop(headBuf: u64, prevBuf: u64, ids: u64, pos: u64, endExcl: u64) : u64 uses [Store] :=
+  if pos >= endExcl then pos
+  else
+    let h := histHash3(ld32(ids, pos), ld32(ids, chkAdd(pos, 1)), ld32(ids, chkAdd(pos, 2)));
+    let old := ld32(headBuf, h);
+    let w1 := st32(prevBuf, pos, old);
+    let w2 := st32(headBuf, h, chkAdd(pos, 1));
+    histIdxSyncLoop(headBuf, prevBuf, ids, chkAdd(pos, 1), endExcl)
+
+partial def histIdxSync(hi: u64, ids: u64, endExcl: u64) : u64 uses [Store] :=
+  let lim := u64Min(endExcl, ld(hi, 3));
+  let cur := ld(hi, 2);
+  if cur >= lim then cur
+  else
+    let nxt := histIdxSyncLoop(ld(hi, 0), ld(hi, 1), ids, cur, lim);
+    st(hi, 2, nxt)
+
 partial def writeHistSlice(ctx: u64, histGpu: u64, allIds: u64, startPos: u64, i: u64, cnt: u64) : u64 uses [Metal, Store] :=
   if i >= cnt then cnt
   else
     let w := Metal.writeU32(ctx, histGpu, chkMul(i, 4), ld32(allIds, chkAdd(startPos, i)));
     writeHistSlice(ctx, histGpu, allIds, startPos, chkAdd(i, 1), cnt)
 
-partial def scanHist4(allIds: u64, cur: u64, minIdx: u64, t0: u64, t1: u64, t2: u64, t3: u64) : u64 uses [Store] :=
-  if ld32(allIds, cur) = t0 && ld32(allIds, chkAdd(cur, 1)) = t1 && ld32(allIds, chkAdd(cur, 2)) = t2 && ld32(allIds, chkAdd(cur, 3)) = t3 then
-    chkAdd(cur, 4)
-  else if cur <= minIdx then u64Max()
-  else scanHist4(allIds, chkSub(cur, 1), minIdx, t0, t1, t2, t3)
+partial def histIdxProbeLoop(prevBuf: u64, ids: u64, curP1: u64, steps: u64, nAll: u64, best3: u64) : u64 uses [Store] :=
+  if curP1 = 0 || steps >= 32 then
+    if best3 != 0 then chkMul(best3, 2) else 0
+  else
+    let pos := chkSub(curP1, 1);
+    let nxt := ld32(prevBuf, pos);
+    let t1 := ld32(ids, chkSub(nAll, 3));
+    let t2 := ld32(ids, chkSub(nAll, 2));
+    let t3 := ld32(ids, chkSub(nAll, 1));
+    if ld32(ids, pos) = t1 && ld32(ids, chkAdd(pos, 1)) = t2 && ld32(ids, chkAdd(pos, 2)) = t3 then
+      let mStart := chkAdd(pos, 3);
+      let t0 := ld32(ids, chkSub(nAll, 4));
+      if pos > 0 && ld32(ids, chkSub(pos, 1)) = t0 then
+        chkAdd(chkMul(mStart, 2), 1)
+      else
+        let nb3 := if best3 = 0 then mStart else best3;
+        histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, nb3)
+    else
+      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, best3)
 
-partial def scanHist3(allIds: u64, cur: u64, minIdx: u64, t1: u64, t2: u64, t3: u64) : u64 uses [Store] :=
-  if ld32(allIds, cur) = t1 && ld32(allIds, chkAdd(cur, 1)) = t2 && ld32(allIds, chkAdd(cur, 2)) = t3 then
-    chkAdd(cur, 3)
-  else if cur <= minIdx then u64Max()
-  else scanHist3(allIds, chkSub(cur, 1), minIdx, t1, t2, t3)
-
-partial def findHistMatch(ctx: u64, histGpu: u64, allBox: u64, useHist: u64, maxHist: u64) : u64 uses [Metal, Store] :=
-  if useHist = 0 || maxHist = 0 then 0
+partial def histIdxProbe(ctx: u64, histGpu: u64, hi: u64, allBox: u64, useHist: u64, maxHist: u64) : u64 uses [Metal, Store] :=
+  if useHist = 0 || maxHist = 0 || hi = 0 then 0
   else
     let nAll := ld(allBox, 1);
-    if nAll < 6 then 0
+    if nAll < 5 then 0
     else
       let ids := ld(allBox, 0);
-      let t0 := ld32(ids, chkSub(nAll, 4));
-      let t1 := ld32(ids, chkSub(nAll, 3));
-      let t2 := ld32(ids, chkSub(nAll, 2));
-      let t3 := ld32(ids, chkSub(nAll, 1));
-      let min4 := if nAll > 2052 then chkSub(nAll, 2052) else 0;
-      let m4 := scanHist4(ids, chkSub(nAll, 5), min4, t0, t1, t2, t3);
-      if m4 != u64Max() then
-        let avail := chkSub(chkSub(nAll, 1), m4);
+      let uSync := histIdxSync(hi, ids, chkSub(nAll, 4));
+      let h := histHash3(ld32(ids, chkSub(nAll, 3)), ld32(ids, chkSub(nAll, 2)), ld32(ids, chkSub(nAll, 1)));
+      let headP1 := ld32(ld(hi, 0), h);
+      let res := histIdxProbeLoop(ld(hi, 1), ids, headP1, 0, nAll, 0);
+      if res = 0 then 0
+      else
+        let mStart := chkDiv(res, 2);
+        let is4 := chkMod(res, 2);
+        let avail := chkSub(nAll, mStart);
         let cnt := u64Min(avail, maxHist);
-        if cnt > 0 then writeHistSlice(ctx, histGpu, ids, m4, 0, cnt) else 0
-      else 0
+        if cnt = 0 then 0
+        else
+          let uw := writeHistSlice(ctx, histGpu, ids, mStart, 0, cnt);
+          chkAdd(cnt, chkMul(is4, 8))
 
 -- Exact Z3-verified greedy speculative tree acceptance (matches fire/mg_tree_accept.fire!)
--- tState: [0]=genBox, [1]=allBox, [2]=opts, [3]=statsBox, [4]=res3, [5]=blockR, [6]=treeBudget, [7]=useHist
+-- tState: [0]=genBox, [1]=allBox, [2]=opts, [3]=statsBox, [4]=res3, [5]=blockR, [6]=treeBudget, [7]=useHist, [8]=hi
 partial def findTreeChild(ctx: u64, propBuf: u64, parBuf: u64, limit: u64, curNode: u64, wantTok: u64, scan: u64) : u64 uses [Metal] :=
   if scan >= limit then limit
   else if Metal.readU32(ctx, parBuf, chkMul(scan, 4)) = curNode && Metal.readU32(ctx, propBuf, chkMul(scan, 4)) = wantTok then scan
@@ -368,9 +448,9 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let res3 := ld(tState, 4);
         let blockR := ld(tState, 5);
         let useHist := ld(tState, 7);
-        let maxH := if treeBudget <= 8 then 2 else 4;
-        let hLen := findHistMatch(ctx, ld(eng, 79), allBox, useHist, maxH);
-        let up := draftProposeTree(eng, anchorTok, curPos, blockR, treeBudget, hLen);
+        let hPack := histIdxProbe(ctx, ld(eng, 79), ld(tState, 8), allBox, useHist, 4);
+        let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
+        let up := draftProposeTree(eng, anchorTok, curPos, blockR, treeBudget, hPack, ignoreEos, calPack);
         let uv := targetForward(eng, treeBudget, curPos, 1, 0, 1, 1, 0);
         let sy := mSync(ctx);
 
@@ -394,7 +474,50 @@ partial def copyPromptToAll(allBox: u64, promptIds: u64, nPrompt: u64) : u64 use
   let cp := copySlice(ld(allBox, 0), 0, promptIds, 0, chkMul(nPrompt, 4));
   st(allBox, 1, nPrompt)
 
-partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, out2: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let chunkSz := ld(opts, 8);
+  let dumpPath := ld(opts, 13);
+  let dumpPosRaw := ld(opts, 14);
+  let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
+  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 then 1 else 0;
+  let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
+  let pcRes4 := zalloc(32);
+
+  let tPre0 := Clock.ns();
+  let hitFull := if usePc = 1 then pcTryLoad(eng, opts, cfgHash, promptIds, nPrompt, nPrompt, pcRes4) else 0;
+  let pFloor := chkMul(chkDiv(nPrompt, chunkSz), chunkSz);
+  let hitPart := if usePc = 1 && hitFull = 0 && pFloor > 0 && pFloor < nPrompt then
+    pcTryLoad(eng, opts, cfgHash, promptIds, pFloor, nPrompt, pcRes4)
+  else 0;
+  let startIdx := if hitFull = 1 then nPrompt else if hitPart = 1 then pFloor else 0;
+
+  let uPre := if startIdx < nPrompt then
+    let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
+    let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
+    let up := prefillChunks(eng, promptIds, nPrompt, startIdx, chunkSz, dumpPath, dumpPos);
+    mSync(ctx)
+  else 0;
+  let tPre1 := Clock.ns();
+  let preNs := chkSub(tPre1, tPre0);
+  let firstTok := if hitFull = 1 then ld(pcRes4, 1) else Metal.readU32(ctx, ld(eng, 69), 0);
+
+  let uPcLog := if usePc = 1 then
+    if hitFull = 1 then
+      pcLogHit(1, nPrompt, 0, ld(pcRes4, 2), preNs)
+    else
+      let lPart := if hitPart = 1 then pcLogHit(0, startIdx, chkSub(nPrompt, startIdx), ld(pcRes4, 2), preNs) else 0;
+      let tSv0 := Clock.ns();
+      let svBytes := pcSave(eng, opts, cfgHash, promptIds, nPrompt, firstTok);
+      let tSv1 := Clock.ns();
+      if hitPart = 0 then pcLogMiss(nPrompt, svBytes, chkSub(tSv1, tSv0)) else 0
+  else 0;
+
+  let fPc := Store.free(pcRes4);
+  let w0 := st(out2, 0, preNs);
+  st(out2, 1, firstTok)
+
+partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let wPos0 := st(eng, 15, 0);
   let wDctx0 := st(eng, 19, 0);
@@ -403,10 +526,6 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let brStart := Metal.stat(ctx, 2);
 
   let maxTok := ld(opts, 6);
-  let chunkSz := ld(opts, 8);
-  let dumpPath := ld(opts, 13);
-  let dumpPosRaw := ld(opts, 14);
-  let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
   let ignoreEos := ld(opts, 17);
   let draftTree := ld(opts, 21);
   let optBlock := ld(opts, 2);
@@ -415,14 +534,12 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let useHist := ld(opts, 24);
 
   let pr0 := profReset(eng);
-  let tPre0 := Clock.ns();
-  let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
-  let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
-  let up := prefillChunks(eng, promptIds, nPrompt, 0, chunkSz, dumpPath, dumpPos);
-  let sy0 := mSync(ctx);
-  let tPre1 := Clock.ns();
+  let preOut2 := zalloc(16);
+  let uPre := prefillWithCache(eng, promptIds, nPrompt, opts, preOut2);
+  let preNs := ld(preOut2, 0);
+  let firstTok := ld(preOut2, 1);
+  let fPre := Store.free(preOut2);
 
-  let firstTok := Metal.readU32(ctx, ld(eng, 69), 0);
   let genBox := zalloc(24);
   let gw0 := st(genBox, 0, Store.alloc(chkMul(u64Max2(maxTok, 16), 4)));
   let gw1 := st(genBox, 1, 0);
@@ -443,7 +560,8 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
         let aw2 := st(allBox, 2, allCap);
         let ucp := copyPromptToAll(allBox, promptIds, nPrompt);
         let pf2 := outPushTok(allBox, firstTok);
-        let tState := zalloc(64);
+        let hi := if useHist = 1 then histIdxNew(allCap) else 0;
+        let tState := zalloc(72);
         let ts0 := st(tState, 0, genBox);
         let ts1 := st(tState, 1, allBox);
         let ts2 := st(tState, 2, opts);
@@ -452,7 +570,9 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
         let ts5 := st(tState, 5, blockR);
         let ts6 := st(tState, 6, treeBudget);
         let ts7 := st(tState, 7, useHist);
+        let ts8 := st(tState, 8, hi);
         let ud := decodeSpecTreeLoop(eng, tState, firstTok);
+        let fh := histIdxFree(hi);
         let ft := Store.free(tState);
         let fa1 := Store.free(ld(allBox, 0));
         Store.free(allBox)
@@ -467,7 +587,7 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let m4End := Metal.stat(ctx, 1);
   let brEnd := Metal.stat(ctx, 2);
 
-  let wm0 := st(metrics, 0, chkSub(tPre1, tPre0));
+  let wm0 := st(metrics, 0, preNs);
   let wm1 := st(metrics, 1, chkSub(tDec1, tDec0));
   let wm2 := st(metrics, 2, chkSub(m3End, m3Start));
   let wm3 := st(metrics, 3, chkSub(m4End, m4Start));
@@ -557,7 +677,7 @@ partial def sortU64Loop(arr: u64, i: u64, n: u64) : u64 uses [Store] :=
     sortU64Loop(arr, chkAdd(i, 1), n)
 
 -- repState: [0]=promptIds, [1]=nPrompt, [2]=opts, [3]=loadNs, [4]=metrics, [5]=preArr, [6]=decArr, [7]=nReps
-partial def runRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBox: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+partial def runRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBox: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let nReps := ld(repState, 7);
   if repIdx >= nReps then lastGenBox
   else
@@ -619,6 +739,17 @@ partial def printProfile(eng: u64) : u64 uses [Console.Write, Store] :=
     let fl := sbFlushFd(2, sb);
     sbFree(sb)
 
+-- Auto-select gs-aware DFlash2 tree calibration when not overridden on CLI:
+--   BF16->gs=64 draft (eng[18]=1, eng[103]=1): gamma=1.00 (100), tail_k=0.0 (0)
+--   INT4 gs=256 draft (or no draft):           gamma=0.92 (92),  tail_k=2.0 (20)
+partial def applyAutoTreeCal(eng: u64, opts: u64) : u64 uses [Store] :=
+  let isGs64 := if ld(eng, 18) = 1 && ld(eng, 103) = 1 then 1 else 0;
+  let autoG := if isGs64 = 1 then 100 else 92;
+  let autoT := if isGs64 = 1 then 0 else 20;
+  let u1 := if ld(opts, 26) = u64Max() then st(opts, 26, autoG) else 0;
+  let u2 := if ld(opts, 27) = u64Max() then st(opts, 27, autoT) else 0;
+  0
+
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let opts := zalloc(224);
   let d2 := st(opts, 2, 0);
@@ -631,6 +762,9 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d22 := st(opts, 22, 8);
   let d23 := st(opts, 23, 1);
   let d24 := st(opts, 24, 1);
+  let d25 := st(opts, 25, 0);
+  let d26 := st(opts, 26, u64Max());
+  let d27 := st(opts, 27, u64Max());
   let up := parseCliArgs(Cli.argc(), 1, opts);
 
   let modelDir := ld(opts, 0);
@@ -660,6 +794,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
     let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), ld(opts, 8), ld(opts, 12), ld(opts, 11), wantDraft);
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir) else 0;
+    let uCal := applyAutoTreeCal(eng, opts);
     let needTok := if ld(opts, 5) = 0 || ld(opts, 10) = 0 then 1 else 0;
     let tok := if needTok = 1 then tokLoad(modelDir, ld(eng, 1)) else 0;
     let tLoad1 := Clock.ns();

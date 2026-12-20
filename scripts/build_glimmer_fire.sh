@@ -25,6 +25,7 @@ LC_ALL=C sed '/^[[:blank:]]*--/d' \
     "$ROOT/fire/glimmer/engine_load.fire" \
     "$ROOT/fire/glimmer/engine_step.fire" \
     "$ROOT/fire/glimmer/dflash.fire" \
+    "$ROOT/fire/glimmer/prefix_cache.fire" \
     "$ROOT/fire/glimmer/main.fire" > "$OUT_DIR/glimmer_runtime.fire"
 
 SRC_BYTES=$(wc -c < "$OUT_DIR/glimmer_runtime.fire" | tr -d '[:space:]')

@@ -143,9 +143,10 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s44 := st(eng, 44, mPipe(ctx, l3, Store.lit("mg_draft_knorm_rope_kv")));
   let s45 := st(eng, 45, mPipe(ctx, l3, Store.lit("mg_draft_attn_gqa4")));
   let s46 := st(eng, 46, mPipe(ctx, l3, Store.lit("mg_draft_select_chain")));
-  let s47 := st(eng, 47, mPipe(ctx, l3, Store.lit("mg_q4_gemv_m1_sk")));
+  let s47 := st(eng, 47, mPipe(ctx, l3, Store.lit("mg_repack_q4_tiles")));
   let s48 := st(eng, 48, mPipe(ctx, l3, Store.lit("mg_bf16_group_sum")));
   let s49 := st(eng, 49, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_f32")));
+  let s128 := st(eng, 128, mPipe(ctx, l3, Store.lit("mg_quant_bf16_q4_gs64_tiles")));
   let s130 := st(eng, 130, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_multi")));
   let s131 := st(eng, 131, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_swiglu")));
   let s132 := st(eng, 132, mPipe(ctx, l3, Store.lit("mg_draft_select_tree")));
@@ -156,15 +157,25 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s137 := st(eng, 137, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m8")));
   1
 
+partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s129 := st(eng, 129, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_sal_m8")));
+  let s139 := st(eng, 139, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_sal_m16")));
+  let s140 := st(eng, 140, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_sal_m8")));
+  let s141 := st(eng, 141, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_sal_m16")));
+  let s142 := st(eng, 142, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m8")));
+  let s143 := st(eng, 143, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m16")));
+  let s144 := st(eng, 144, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_m32")));
+  let s145 := st(eng, 145, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m32")));
+  1
+
 partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let s110 := st(eng, 110, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m8")));
-  let s111 := st(eng, 111, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m16")));
   let s112 := st(eng, 112, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m32")));
   let s113 := st(eng, 113, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m64")));
-  let s114 := st(eng, 114, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sk_m8")));
-  let s115 := st(eng, 115, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sk_m16")));
-  let s116 := st(eng, 116, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sk_m8")));
-  let s117 := st(eng, 117, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sk_m16")));
+  let s114 := st(eng, 114, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m8_sg1")));
+  let s127 := st(eng, 127, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m8_sg2")));
+  let s115 := st(eng, 115, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m16")));
+  let s116 := st(eng, 116, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sal_m8")));
+  let s117 := st(eng, 117, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sal_m16")));
   let s118 := st(eng, 118, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_m32")));
   let s119 := st(eng, 119, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_m64")));
   let s120 := st(eng, 120, mPipe(ctx, l4, Store.lit("mg_m4_q4_gu_sk_m8")));
@@ -175,7 +186,7 @@ partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, M
   let s125 := st(eng, 125, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m16")));
   let s126 := st(eng, 126, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m32")));
   let s138 := st(eng, 138, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_sk_m8")));
-  1
+  loadPsosM4Gs64(eng, ctx, l4)
 
 partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, wantDraft: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(cfg, 0);
@@ -203,16 +214,20 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s71 := st(eng, 71, mAlloc(ctx, 64));
   let trBytes := if wantDraft = 1 then chkMul(chkMul(maxChunk, chkMul(5, hDim)), 2) else 64;
   let s72 := st(eng, 72, mAlloc(ctx, trBytes));
-  -- Climb 4 scratch: x_sum [maxChunk, 130] f32 + splitk_part (16 MiB for gu SK=8 & lm_head SK=2!) + tree/compact bufs
-  let s74 := st(eng, 74, mAlloc(ctx, chkMul(chkMul(maxChunk, 130), 4)));
-  let s75 := st(eng, 75, mAlloc(ctx, 16777216));
+  -- Climb 5A scratch: x_sum [maxChunk, 520] f32 (gs=256 & gs=64) + 32 MiB PartSal + zeroed SAL locks + 160 KiB execBatch tape!
+  let s74 := st(eng, 74, mAlloc(ctx, chkMul(chkMul(maxChunk, 520), 4)));
+  let s75 := st(eng, 75, mAllocFast(ctx, 33554432));
   let s76 := st(eng, 76, mAlloc(ctx, 64));
   let s77 := st(eng, 77, mAlloc(ctx, 64));
   let s79 := st(eng, 79, mAlloc(ctx, 64));
+  let s105 := st(eng, 105, Store.alloc(chkMul(640, 256)));
+  let s106 := st(eng, 106, 0);
+  let s107 := st(eng, 107, 0);
+  let s108 := st(eng, 108, mAlloc(ctx, 32768));
   1
 
 partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, forceM3: u64, profile: u64, wantDraft: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
-  let maxChunk := u64Max2(maxChunk0, 16);
+  let maxChunk := chkMul(ceilDiv(u64Max2(maxChunk0, 64), 64), 64);
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
   else
@@ -232,11 +247,11 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up3 := loadPsosM3(eng, ctx, l3);
     let up4 := loadPsosM4(eng, ctx, l4);
 
-    -- Text-only LM: skipVision = 1 (never mmaps shard 4 vision tower!)
-    let stObj := stLoadDir(ctx, modelDir, 1);
+    -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
     let w2 := st(eng, 2, stObj);
 
-    let uEmb := stLoadLinear(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
+    let uEmb := stLoadEmbed(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
     let w8 := st(eng, 8, stRequire(stObj, Store.lit("model.language_model.norm.weight")));
     let uLm := stLoadLinear(stObj, Store.lit("lm_head"), eng, 9);
 

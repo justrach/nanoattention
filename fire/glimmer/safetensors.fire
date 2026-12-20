@@ -1,6 +1,9 @@
--- Safetensors multi-shard zero-copy mmap loader (vision-shard skipping for text-only LM).
+-- Safetensors multi-shard streaming GPU tile-repack loader (vision-shard skipping).
+-- Streams 1 shard at a time: mmap -> copy misc/embed/cross-shard -> GPU repack/quant -> sync -> free+unmap!
+-- Steady-state Metal RAM stays ~13.85 GiB AR / ~15.56 GiB DFlash2 (both INT4 gs=256 and BF16->gs=64).
 -- ht struct (40 bytes): [0]=keyStores, [1]=keyOffs, [2]=keyLens, [3]=vals, [4]=mask
--- stStore struct (256 bytes): [0]=ht, [1]=shardCnt, [2..9]=mhs, [10..17]=mbs, [18..25]=hdrBufs
+-- stStore struct (256 bytes): [0]=resHt, [1]=shardCnt, [2..9]=hdrBufs, [10]=isGs64,
+--   [11]=crossCnt, [12..19]=crossBufs, [20]=psoRepack, [21]=psoQuant64, [22]=totalShardBytes
 
 partial def djb2Slice(buf: u64, off: u64, slen: u64, i: u64, h: u64) : u64 uses [Store] :=
   if i >= slen then h
@@ -22,6 +25,13 @@ partial def htNew(cap: u64) : u64 uses [Store] :=
   let s3 := st(ht, 3, vl);
   let s4 := st(ht, 4, chkSub(cap, 1));
   ht
+
+partial def htFree(ht: u64) : u64 uses [Store] :=
+  let f0 := Store.free(ld(ht, 0));
+  let f1 := Store.free(ld(ht, 1));
+  let f2 := Store.free(ld(ht, 2));
+  let f3 := Store.free(ld(ht, 3));
+  Store.free(ht)
 
 partial def htPutProbe(ht: u64, buf: u64, off: u64, slen: u64, val: u64, idx: u64) : u64 uses [Store] :=
   let ks := ld(ht, 0);
@@ -53,11 +63,13 @@ partial def htGetProbe(ht: u64, buf: u64, off: u64, slen: u64, idx: u64) : u64 u
       let mask := ld(ht, 4);
       htGetProbe(ht, buf, off, slen, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
 
-partial def htGet(ht: u64, nameH: u64) : u64 uses [Store] :=
-  let slen := Store.len(nameH);
-  let h := djb2Slice(nameH, 0, slen, 0, 5381);
+partial def htGetSlice(ht: u64, buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  let h := djb2Slice(buf, off, slen, 0, 5381);
   let mask := ld(ht, 4);
-  htGetProbe(ht, nameH, 0, slen, chkMod(h, chkAdd(mask, 1)))
+  htGetProbe(ht, buf, off, slen, chkMod(h, chkAdd(mask, 1)))
+
+partial def htGet(ht: u64, nameH: u64) : u64 uses [Store] :=
+  htGetSlice(ht, nameH, 0, Store.len(nameH))
 
 partial def isVisionKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
   if sliceHasPrefix(buf, off, slen, Store.lit("model.vision_")) = 1 then 1
@@ -67,24 +79,58 @@ partial def isVisionKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
   else if sliceHasPrefix(buf, off, slen, Store.lit("model.multi_modal_projector.")) = 1 then 1
   else 0
 
--- Parse data_offsets array [off0, off1] inside a tensor JSON object -> returns off0
-partial def stParseDataOff0(hdr: u64, hLen: u64, objPos: u64) : u64 uses [Store] :=
-  let doPos := jsonFindKey(hdr, hLen, objPos, Store.lit("data_offsets"));
-  if doPos = 0 then 0
-  else
-    let p0 := jsonSkipWs(hdr, hLen, doPos);
-    if p0 >= hLen || ld8(hdr, p0) != 91 then 0
-    else jsonReadU64At(hdr, hLen, chkAdd(p0, 1))
+partial def isEmbedKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  sliceHasPrefix(buf, off, slen, Store.lit("model.language_model.embed_tokens."))
 
-partial def stIndexHdrLoop(ht: u64, hdr: u64, hLen: u64, pos0: u64, mb: u64, baseOff: u64, skipVis: u64, span3: u64) : u64 uses [Store] :=
+partial def isBf16DraftLinear(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  if sliceEqLit(buf, off, slen, Store.lit("fc.weight")) = 1 then 1
+  else if sliceHasSuffix(buf, off, slen, Store.lit("_proj.weight")) = 1 then 1
+  else 0
+
+-- Parse 2-element u64 JSON array [v0, v1] for keyH inside objPos into out2[0..1]
+partial def stParsePair(hdr: u64, hLen: u64, objPos: u64, keyH: u64, out2: u64) : u64 uses [Store] :=
+  let kp := jsonFindKey(hdr, hLen, objPos, keyH);
+  if kp = 0 then
+    let z0 := st(out2, 0, 0);
+    st(out2, 1, 0)
+  else
+    let p0 := jsonSkipWs(hdr, hLen, kp);
+    if p0 >= hLen || ld8(hdr, p0) != 91 then
+      let z0 := st(out2, 0, 0);
+      st(out2, 1, 0)
+    else
+      let p1 := jsonSkipWs(hdr, hLen, chkAdd(p0, 1));
+      let v0 := jsonReadU64At(hdr, hLen, p1);
+      let pAfter0 := jsonSkipWs(hdr, hLen, jsonSkipPrim(hdr, hLen, p1));
+      let v1 := if pAfter0 < hLen && ld8(hdr, pAfter0) = 44 then
+        jsonReadU64At(hdr, hLen, chkAdd(pAfter0, 1))
+      else 0;
+      let w0 := st(out2, 0, v0);
+      st(out2, 1, v1)
+
+-- Build temporary prefix + suffix Store for shardHt / resHt lookup
+partial def buildPrefSuf(hdr: u64, kOff: u64, prefLen: u64, sufH: u64) : u64 uses [Store] :=
+  let sLen := Store.len(sufH);
+  let out := Store.alloc(chkAdd(prefLen, sLen));
+  let c1 := copySlice(out, 0, hdr, kOff, prefLen);
+  let c2 := copySlice(out, prefLen, sufH, 0, sLen);
+  out
+
+-- Parse shard header into entries array (6 words/entry: kOff, kLen, dataOff, byteLen, d0, d1)
+-- state6: [0]=hdr, [1]=hLen, [2]=baseOff, [3]=skipVis, [4]=entries, [5]=meta4([0]=nEnt,[1]=hasQ4,[2]=shardHt,[3]=span3)
+partial def stParseHdrLoop(st6: u64, pos0: u64, pair2: u64) : u64 uses [Store] :=
+  let hdr := ld(st6, 0);
+  let hLen := ld(st6, 1);
   let pos := jsonSkipWs(hdr, hLen, pos0);
   if pos >= hLen then 0
   else
     let c := ld8(hdr, pos);
     if c = 125 then 0
-    else if c = 44 then stIndexHdrLoop(ht, hdr, hLen, chkAdd(pos, 1), mb, baseOff, skipVis, span3)
+    else if c = 44 then stParseHdrLoop(st6, chkAdd(pos, 1), pair2)
     else if c != 34 then 0
     else
+      let meta4 := ld(st6, 5);
+      let span3 := ld(meta4, 3);
       let ok := jsonReadStr(hdr, hLen, pos, span3);
       if ok = 0 then 0
       else
@@ -95,15 +141,164 @@ partial def stIndexHdrLoop(ht: u64, hdr: u64, hLen: u64, pos0: u64, mb: u64, bas
         else
           let valPos := jsonSkipWs(hdr, hLen, chkAdd(pCol, 1));
           let isMeta := sliceEqLit(hdr, kOff, kLen, Store.lit("__metadata__"));
-          let isVis := if skipVis = 1 then isVisionKey(hdr, kOff, kLen) else 0;
-          let ins := if isMeta = 0 && isVis = 0 then
-            let off0 := stParseDataOff0(hdr, hLen, valPos);
-            htPut(ht, hdr, kOff, kLen, trMake(mb, chkAdd(baseOff, off0)))
+          let isVis := if ld(st6, 3) = 1 then isVisionKey(hdr, kOff, kLen) else 0;
+          let rec := if isMeta = 0 && isVis = 0 then
+            let idx := ld(meta4, 0);
+            let entries := ld(st6, 4);
+            let eb := chkMul(idx, 6);
+            let uDo := stParsePair(hdr, hLen, valPos, Store.lit("data_offsets"), pair2);
+            let off0 := ld(pair2, 0);
+            let off1 := ld(pair2, 1);
+            let uSh := stParsePair(hdr, hLen, valPos, Store.lit("shape"), pair2);
+            let w0 := st(entries, eb, kOff);
+            let w1 := st(entries, chkAdd(eb, 1), kLen);
+            let w2 := st(entries, chkAdd(eb, 2), chkAdd(ld(st6, 2), off0));
+            let w3 := st(entries, chkAdd(eb, 3), chkSub(off1, off0));
+            let w4 := st(entries, chkAdd(eb, 4), ld(pair2, 0));
+            let w5 := st(entries, chkAdd(eb, 5), ld(pair2, 1));
+            let uHt := htPut(ld(meta4, 2), hdr, kOff, kLen, chkAdd(idx, 1));
+            let uQ4 := if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then st(meta4, 1, 1) else 0;
+            st(meta4, 0, chkAdd(idx, 1))
           else 0;
           let nextPos := jsonSkipValue(hdr, hLen, valPos);
-          stIndexHdrLoop(ht, hdr, hLen, nextPos, mb, baseOff, skipVis, span3)
+          stParseHdrLoop(st6, nextPos, pair2)
 
-partial def stLoadOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+def align64(x: u64) : u64 := chkMul(ceilDiv(x, 64), 64)
+
+-- Classify entry for Pass 1 misc copy: 1 = copy into miscBuf, 2 = cross-shard temp buf, 0 = Q4/BF16 linear (Pass 2)
+partial def classifyEntry(hdr: u64, kOff: u64, kLen: u64, hasQ4: u64, shardHt: u64) : u64 uses [Store] :=
+  if hasQ4 = 1 then
+    if isEmbedKey(hdr, kOff, kLen) = 1 then 1
+    else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then 0
+    else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_scale")) = 1 then
+      let kp := buildPrefSuf(hdr, kOff, chkSub(kLen, 13), Store.lit(".weight_packed"));
+      let f := htGet(shardHt, kp);
+      let fr := Store.free(kp);
+      if f = 0 then 2 else 0
+    else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_offset")) = 1 then
+      let kp := buildPrefSuf(hdr, kOff, chkSub(kLen, 14), Store.lit(".weight_packed"));
+      let f := htGet(shardHt, kp);
+      let fr := Store.free(kp);
+      if f = 0 then 2 else 0
+    else 1
+  else
+    if isBf16DraftLinear(hdr, kOff, kLen) = 1 then 0 else 1
+
+partial def sumMiscBytesLoop(hdr: u64, entries: u64, i: u64, nEnt: u64, hasQ4: u64, shardHt: u64, acc: u64) : u64 uses [Store] :=
+  if i >= nEnt then acc
+  else
+    let eb := chkMul(i, 6);
+    let cls := classifyEntry(hdr, ld(entries, eb), ld(entries, chkAdd(eb, 1)), hasQ4, shardHt);
+    let nxt := if cls = 1 then chkAdd(acc, align64(ld(entries, chkAdd(eb, 3)))) else acc;
+    sumMiscBytesLoop(hdr, entries, chkAdd(i, 1), nEnt, hasQ4, shardHt, nxt)
+
+-- Pass 1: copy all misc/embed tensors into miscBuf + any cross-shard .weight_offset into temp allocFast buf
+-- p1Ctx: [0]=ctx, [1]=storeObj, [2]=hdr, [3]=entries, [4]=mb, [5]=miscBuf, [6]=shardHt, [7]=hasQ4
+partial def copyMiscLoop(p1Ctx: u64, i: u64, nEnt: u64, curOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nEnt then curOff
+  else
+    let ctx := ld(p1Ctx, 0);
+    let storeObj := ld(p1Ctx, 1);
+    let hdr := ld(p1Ctx, 2);
+    let entries := ld(p1Ctx, 3);
+    let mb := ld(p1Ctx, 4);
+    let miscBuf := ld(p1Ctx, 5);
+    let shardHt := ld(p1Ctx, 6);
+    let hasQ4 := ld(p1Ctx, 7);
+    let eb := chkMul(i, 6);
+    let kOff := ld(entries, eb);
+    let kLen := ld(entries, chkAdd(eb, 1));
+    let dOff := ld(entries, chkAdd(eb, 2));
+    let bLen := ld(entries, chkAdd(eb, 3));
+    let cls := classifyEntry(hdr, kOff, kLen, hasQ4, shardHt);
+    if cls = 1 then
+      let cp := mCopyBuf(ctx, miscBuf, curOff, mb, dOff, bLen);
+      let ins := htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(miscBuf, curOff));
+      copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, chkAdd(curOff, align64(bLen)))
+    else if cls = 2 then
+      let tmpBh := mAllocFast(ctx, bLen);
+      let cp := mCopyBuf(ctx, tmpBh, 0, mb, dOff, bLen);
+      let ins := htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(tmpBh, 0));
+      let cc := ld(storeObj, 11);
+      let rc := if cc < 8 then
+        let w1 := st(storeObj, chkAdd(12, cc), tmpBh);
+        st(storeObj, 11, chkAdd(cc, 1))
+      else 0;
+      copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, curOff)
+    else
+      copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, curOff)
+
+-- Lookup helper for .weight_scale / .weight_offset (first in current shardHt, then in persistent resHt for cross-shard!)
+partial def lookupQ4AuxTR(storeObj: u64, hdr: u64, entries: u64, mb: u64, shardHt: u64, kOff: u64, prefLen: u64, sufH: u64) : u64 uses [Console.Write, Store] :=
+  let keyH := buildPrefSuf(hdr, kOff, prefLen, sufH);
+  let e1 := htGet(shardHt, keyH);
+  if e1 != 0 then
+    let fr := Store.free(keyH);
+    let eb := chkMul(chkSub(e1, 1), 6);
+    trMake(mb, ld(entries, chkAdd(eb, 2)))
+  else
+    let tr := htGet(ld(storeObj, 0), keyH);
+    if tr = 0 then die2(Store.lit("Missing Q4 aux tensor: "), keyH)
+    else
+      let fr := Store.free(keyH);
+      tr
+
+-- Pass 2: GPU repack all Q4 (gs=256) or BF16->gs=64 linear tensors in this shard into [wp_tiled | wso_tiled]
+-- p2Ctx: [0]=ctx, [1]=storeObj, [2]=hdr, [3]=entries, [4]=mb, [5]=shardHt, [6]=hasQ4
+partial def repackLinearsLoop(p2Ctx: u64, i: u64, nEnt: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nEnt then 0
+  else
+    let ctx := ld(p2Ctx, 0);
+    let storeObj := ld(p2Ctx, 1);
+    let hdr := ld(p2Ctx, 2);
+    let entries := ld(p2Ctx, 3);
+    let mb := ld(p2Ctx, 4);
+    let shardHt := ld(p2Ctx, 5);
+    let hasQ4 := ld(p2Ctx, 6);
+    let eb := chkMul(i, 6);
+    let kOff := ld(entries, eb);
+    let kLen := ld(entries, chkAdd(eb, 1));
+    let dOff := ld(entries, chkAdd(eb, 2));
+    let d0 := ld(entries, chkAdd(eb, 4));
+    let d1 := ld(entries, chkAdd(eb, 5));
+    let u := if hasQ4 = 1 then
+      if isEmbedKey(hdr, kOff, kLen) = 0 && sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then
+        let prefLen := chkSub(kLen, 14);
+        let wsTR := lookupQ4AuxTR(storeObj, hdr, entries, mb, shardHt, kOff, prefLen, Store.lit(".weight_scale"));
+        let woTR := lookupQ4AuxTR(storeObj, hdr, entries, mb, shardHt, kOff, prefLen, Store.lit(".weight_offset"));
+        let n := d0;
+        let k := chkMul(d1, 2);
+        let wpBytes := chkDiv(chkMul(n, k), 2);
+        let wsoBytes := chkMul(n, chkDiv(k, 64));
+        let dstBh := mAllocFast(ctx, chkAdd(wpBytes, wsoBytes));
+        let b0 := mSetBuf(ctx, 0, mb, dOff);
+        let b1 := mSetTR(ctx, 1, wsTR);
+        let b2 := mSetTR(ctx, 2, woTR);
+        let b3 := mSetBuf(ctx, 3, dstBh, 0);
+        let b4 := mSetBuf(ctx, 4, dstBh, wpBytes);
+        let p0 := mSetParam(ctx, 0, n);
+        let p1 := mSetParam(ctx, 1, k);
+        let disp := mDispatch(ctx, ld(storeObj, 20), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
+        htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(dstBh, 0))
+      else 0
+    else
+      if isBf16DraftLinear(hdr, kOff, kLen) = 1 then
+        let n := d0;
+        let k := d1;
+        let wpBytes := chkDiv(chkMul(n, k), 2);
+        let wsoBytes := chkDiv(chkMul(n, k), 16);
+        let dstBh := mAllocFast(ctx, chkAdd(wpBytes, wsoBytes));
+        let b0 := mSetBuf(ctx, 0, mb, dOff);
+        let b1 := mSetBuf(ctx, 1, dstBh, 0);
+        let b2 := mSetBuf(ctx, 2, dstBh, wpBytes);
+        let p0 := mSetParam(ctx, 0, n);
+        let p1 := mSetParam(ctx, 1, k);
+        let disp := mDispatch(ctx, ld(storeObj, 21), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
+        htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(dstBh, 0))
+      else 0;
+    repackLinearsLoop(p2Ctx, chkAdd(i, 1), nEnt)
+
+partial def stProcessOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let idx := ld(storeObj, 1);
   if idx >= 8 then die(Store.lit("Too many safetensors shards (>8)"))
   else
@@ -113,22 +308,73 @@ partial def stLoadOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64) : 
       let mb := Metal.mmapBuf(ctx, mh);
       if mb = 0 then dieMetal(ctx, Store.lit("Metal.mmapBuf"))
       else
+        let shLen := Files.mmapLen(mh);
+        let wBytes := st(storeObj, 22, chkAdd(ld(storeObj, 22), shLen));
         let hdrLen := Files.mmapU64(mh, 0);
         let hdr := Store.alloc(hdrLen);
         let cp := Files.mmapCopy(mh, 8, hdr, 0, hdrLen);
-        let w1 := st(storeObj, chkAdd(2, idx), mh);
-        let w2 := st(storeObj, chkAdd(10, idx), mb);
-        let w3 := st(storeObj, chkAdd(18, idx), hdr);
-        let w4 := st(storeObj, 1, chkAdd(idx, 1));
-        let p0 := jsonSkipWs(hdr, hdrLen, 0);
+        let wH := st(storeObj, chkAdd(2, idx), hdr);
+        let wC := st(storeObj, 1, chkAdd(idx, 1));
+
+        let entries := zalloc(chkMul(2048, 48));
+        let shardHt := htNew(4096);
         let span3 := zalloc(24);
+        let pair2 := zalloc(16);
+        let meta4 := zalloc(32);
+        let m2 := st(meta4, 2, shardHt);
+        let m3 := st(meta4, 3, span3);
+        let st6 := zalloc(48);
+        let s0 := st(st6, 0, hdr);
+        let s1 := st(st6, 1, hdrLen);
+        let s2 := st(st6, 2, chkAdd(8, hdrLen));
+        let s3 := st(st6, 3, skipVis);
+        let s4 := st(st6, 4, entries);
+        let s5 := st(st6, 5, meta4);
+
+        let p0 := jsonSkipWs(hdr, hdrLen, 0);
         let lp := if p0 < hdrLen && ld8(hdr, p0) = 123 then
-          stIndexHdrLoop(ld(storeObj, 0), hdr, hdrLen, chkAdd(p0, 1), mb, chkAdd(8, hdrLen), skipVis, span3)
+          stParseHdrLoop(st6, chkAdd(p0, 1), pair2)
         else 0;
-        let fr := Store.free(span3);
+        let nEnt := ld(meta4, 0);
+        let hasQ4 := ld(meta4, 1);
+        let wGs := if hasQ4 = 0 then st(storeObj, 10, 1) else 0;
+
+        let miscBytes := sumMiscBytesLoop(hdr, entries, 0, nEnt, hasQ4, shardHt, 0);
+        let miscBuf := if miscBytes > 0 then mAllocFast(ctx, miscBytes) else 0;
+        let p1Ctx := zalloc(64);
+        let c0 := st(p1Ctx, 0, ctx);
+        let c1 := st(p1Ctx, 1, storeObj);
+        let c2 := st(p1Ctx, 2, hdr);
+        let c3 := st(p1Ctx, 3, entries);
+        let c4 := st(p1Ctx, 4, mb);
+        let c5 := st(p1Ctx, 5, miscBuf);
+        let c6 := st(p1Ctx, 6, shardHt);
+        let c7 := st(p1Ctx, 7, hasQ4);
+        let uP1 := copyMiscLoop(p1Ctx, 0, nEnt, 0);
+
+        let p2Ctx := zalloc(56);
+        let q0 := st(p2Ctx, 0, ctx);
+        let q1 := st(p2Ctx, 1, storeObj);
+        let q2 := st(p2Ctx, 2, hdr);
+        let q3 := st(p2Ctx, 3, entries);
+        let q4 := st(p2Ctx, 4, mb);
+        let q5 := st(p2Ctx, 5, shardHt);
+        let q6 := st(p2Ctx, 6, hasQ4);
+        let uP2 := repackLinearsLoop(p2Ctx, 0, nEnt);
+
+        let sy := mSync(ctx);
+        let fb := mFreeBuf(ctx, mb);
+        let mc := Files.mmapClose(mh);
+        let f1 := Store.free(p2Ctx);
+        let f2 := Store.free(p1Ctx);
+        let f3 := Store.free(st6);
+        let f4 := Store.free(meta4);
+        let f5 := Store.free(pair2);
+        let f6 := Store.free(span3);
+        let f7 := htFree(shardHt);
+        let f8 := Store.free(entries);
         1
 
--- Check if shard filename already in unique list (arr of Store handles)
 partial def shardInList(arr: u64, cnt: u64, i: u64, buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
   if i >= cnt then 0
   else
@@ -136,7 +382,34 @@ partial def shardInList(arr: u64, cnt: u64, i: u64, buf: u64, off: u64, slen: u6
     if sliceEq(cur, 0, Store.len(cur), buf, off, slen) = 1 then 1
     else shardInList(arr, cnt, chkAdd(i, 1), buf, off, slen)
 
--- Collect unique shard filenames for non-vision tensors from weight_map
+partial def strLtLoop(aH: u64, bH: u64, i: u64, m: u64, la: u64, lb: u64) : u64 uses [Store] :=
+  if i >= m then (if la < lb then 1 else 0)
+  else
+    let ca := ld8(aH, i);
+    let cb := ld8(bH, i);
+    if ca != cb then (if ca < cb then 1 else 0)
+    else strLtLoop(aH, bH, chkAdd(i, 1), m, la, lb)
+
+partial def strLt(aH: u64, bH: u64) : u64 uses [Store] :=
+  let la := Store.len(aH);
+  let lb := Store.len(bH);
+  strLtLoop(aH, bH, 0, u64Min(la, lb), la, lb)
+
+partial def sortShardInsert(arr: u64, j: u64, key: u64) : u64 uses [Store] :=
+  if j = 0 then st(arr, 0, key)
+  else
+    let prev := ld(arr, chkSub(j, 1));
+    if strLt(key, prev) = 1 then
+      let sh := st(arr, j, prev);
+      sortShardInsert(arr, chkSub(j, 1), key)
+    else st(arr, j, key)
+
+partial def sortShardList(arr: u64, i: u64, cnt: u64) : u64 uses [Store] :=
+  if i >= cnt then 0
+  else
+    let u := sortShardInsert(arr, i, ld(arr, i));
+    sortShardList(arr, chkAdd(i, 1), cnt)
+
 partial def collectShardsLoop(buf: u64, n: u64, pos0: u64, skipVis: u64, listArr: u64, cntBox: u64, span3: u64) : u64 uses [Store] :=
   let pos := jsonSkipWs(buf, n, pos0);
   if pos >= n then 0
@@ -172,20 +445,28 @@ partial def collectShardsLoop(buf: u64, n: u64, pos0: u64, skipVis: u64, listArr
             else 0;
             collectShardsLoop(buf, n, nextPos, skipVis, listArr, cntBox, span3)
 
-partial def loadShardList(ctx: u64, storeObj: u64, dirH: u64, listArr: u64, cnt: u64, i: u64, skipVis: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def processShardList(ctx: u64, storeObj: u64, dirH: u64, listArr: u64, cnt: u64, i: u64, skipVis: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   if i >= cnt then 0
   else
     let fname := ld(listArr, i);
     let fullP := joinPath(dirH, fname);
-    let u1 := stLoadOneShard(ctx, storeObj, fullP, skipVis);
+    let u1 := stProcessOneShard(ctx, storeObj, fullP, skipVis);
     let f1 := Store.free(fullP);
     let f2 := Store.free(fname);
-    loadShardList(ctx, storeObj, dirH, listArr, cnt, chkAdd(i, 1), skipVis)
+    processShardList(ctx, storeObj, dirH, listArr, cnt, chkAdd(i, 1), skipVis)
 
-partial def stLoadDir(ctx: u64, dirH: u64, skipVis: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def freeCrossBufsLoop(ctx: u64, storeObj: u64, i: u64, cnt: u64) : u64 uses [Metal, Store] :=
+  if i >= cnt then 0
+  else
+    let fb := mFreeBuf(ctx, ld(storeObj, chkAdd(12, i)));
+    freeCrossBufsLoop(ctx, storeObj, chkAdd(i, 1), cnt)
+
+partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, psoQuant64: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let storeObj := zalloc(256);
   let ht := htNew(8192);
   let s0 := st(storeObj, 0, ht);
+  let s20 := st(storeObj, 20, psoRepack);
+  let s21 := st(storeObj, 21, psoQuant64);
   let idxPath := joinPath(dirH, Store.lit("model.safetensors.index.json"));
   let idxBuf := Files.readStore(idxPath, 0, Store.len(idxPath));
   let fp := Store.free(idxPath);
@@ -202,7 +483,9 @@ partial def stLoadDir(ctx: u64, dirH: u64, skipVis: u64) : u64 uses [Console.Wri
         collectShardsLoop(idxBuf, n, chkAdd(wmStart, 1), skipVis, listArr, cntBox, span3)
       else 0;
       let cnt := ld(cntBox, 0);
-      let u2 := loadShardList(ctx, storeObj, dirH, listArr, cnt, 0, skipVis);
+      let uSort := sortShardList(listArr, 1, cnt);
+      let u2 := processShardList(ctx, storeObj, dirH, listArr, cnt, 0, skipVis);
+      let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
       let f1 := Store.free(span3);
       let f2 := Store.free(cntBox);
       let f3 := Store.free(listArr);
@@ -210,7 +493,8 @@ partial def stLoadDir(ctx: u64, dirH: u64, skipVis: u64) : u64 uses [Console.Wri
       storeObj
   else
     let singleP := joinPath(dirH, Store.lit("model.safetensors"));
-    let u3 := stLoadOneShard(ctx, storeObj, singleP, skipVis);
+    let u3 := stProcessOneShard(ctx, storeObj, singleP, skipVis);
+    let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
     let f5 := Store.free(singleP);
     storeObj
 
@@ -218,9 +502,8 @@ partial def stRequire(storeObj: u64, nameH: u64) : u64 uses [Console.Write, Stor
   let tr := htGet(ld(storeObj, 0), nameH);
   if tr = 0 then die2(Store.lit("Missing tensor: "), nameH) else tr
 
--- Load either fractional_q4 (.weight_packed/.weight_scale/.weight_offset) or BF16 (.weight)
--- Writes 4 words at arr[base..base+3]: [0]=is_q4, [1]=tr_wp_or_bf16, [2]=tr_ws, [3]=tr_wo
-partial def stLoadLinear(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 uses [Console.Write, Store] :=
+-- Load row-major embedding (fractional_q4 or BF16)
+partial def stLoadEmbed(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 uses [Console.Write, Store] :=
   let ht := ld(storeObj, 0);
   let kPacked := strCat2(prefH, Store.lit(".weight_packed"));
   let trP := htGet(ht, kPacked);
@@ -246,3 +529,27 @@ partial def stLoadLinear(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 u
     let w2 := st(arr, chkAdd(base, 2), 0);
     let w3 := st(arr, chkAdd(base, 3), 0);
     0
+
+-- Load repacked tiled linear ([wp_tiled | wso_tiled]):
+-- Writes 4 words at arr[base..base+3]: [0]=1 (tiled Q4), [1]=tr_wp, [2]=0, [3]=flags(0=gs256, 1=gs64)
+partial def stLoadLinear(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 uses [Console.Write, Store] :=
+  let ht := ld(storeObj, 0);
+  let kPacked := strCat2(prefH, Store.lit(".weight_packed"));
+  let trP := htGet(ht, kPacked);
+  let fp := Store.free(kPacked);
+  if trP != 0 then
+    let w0 := st(arr, base, 1);
+    let w1 := st(arr, chkAdd(base, 1), trP);
+    let w2 := st(arr, chkAdd(base, 2), 0);
+    let w3 := st(arr, chkAdd(base, 3), 0);
+    1
+  else
+    let kW := strCat2(prefH, Store.lit(".weight"));
+    let trW := stRequire(storeObj, kW);
+    let fw := Store.free(kW);
+    let isGs64 := ld(storeObj, 10);
+    let w0 := st(arr, base, 1);
+    let w1 := st(arr, chkAdd(base, 1), trW);
+    let w2 := st(arr, chkAdd(base, 2), 0);
+    let w3 := st(arr, chkAdd(base, 3), isGs64);
+    1

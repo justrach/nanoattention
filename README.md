@@ -52,14 +52,17 @@ For image prompts or MLX 4-bit Inkling checkpoints, use Qwen4-35B-A3B or the [In
 ./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32
 ```
 
-For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure-Firelang + Metal 3.2/4.0 binary (`nano-glimmer`, requiring `firelang` `0.0.3.8` with runtime support from [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98)):
+For [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) with [DFlash2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) speculative decoding, build the standalone pure checked Firelang (`0.0.3.8`, NO `--system`) + public Metal 3.2/4.0 binary (`nano-glimmer`, requiring [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) [merged] and [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) [open]). On Apple M3 Ultra (Climb 5B), it runs at `39.9 tok/s` AR (`13.87 GiB` Metal alloc), up to `108.3 tok/s` on 256t `math_reasoning` (`126.9 tok/s` / Climb 5A `148.2 tok/s` on `math 128t`), beats official Splash `1.9.0` median decode on 4/7 workloads and mean acceptance on 7/7, hits `340.9–344.5 tok/s` uncached pure-GPU prefill (`91–92%` of Apple9 roof-line), and restores a `3,919t` prompt in `9.33 ms` (`419.7K tok/s`) via `--prefix-cache`.
 
 ```sh
 FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
 ./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
   --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --prefix-cache /tmp/glimmer-kv-cache \
   --prompt "Write an LRU cache in Python" --max-tokens 128
 ```
+
+Pass `--prefix-cache <dir>` for opt-in on-disk KV/draft prefix reuse; DFlash2 tree scoring auto-calibrates by draft group size (`gs=256` -> `92/20`, `BF16→gs=64` -> `100/0`) and can be overridden with `--tree-cal`, `--no-tree-cal`, `--tree-gamma <x100>`, and `--tree-tail <x10>`. See the [hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) and [benchmark JSON](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json).
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 

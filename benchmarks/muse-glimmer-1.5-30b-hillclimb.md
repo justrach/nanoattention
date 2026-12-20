@@ -283,33 +283,168 @@ Exhaustive side-by-side benchmark across **SIMT FP32** (`1r/2r/4r`, L1, TG-stage
 
 ---
 
-## Provenance, Reproducibility & Upstream PR
+## Climb 5A Engineering Notes (Unified `wp_tiled` + `h4f_sg4_r8` + Deterministic SAL + `Metal.execBatch` + BF16→`gs=64` Draft)
 
-- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json)
-- **Upstream Firelang Runtime PR**: [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) (`v0.0.3.8` checked Metal/LLM runtime primitives, `mmapBuf` residency registration, `bufGpuAddr`, and Metal 4.0 support).
+*(Architectural foundation for Climb 5; see **Climb 5B Summary** below for the complete idle-GPU scoreboard, standalone prefill sweep, and official Splash `1.9.0` head-to-head.)*
+
+- **Build**: Pure checked Firelang (`firec 0.0.3.8`, `feat/metal4-graph-icb`, default checked mode, NO `--system`, **`182,340` bytes** combined Climb 5B source ≤ 524,288 B limit), Metal 3.2 (`264 KB`) + Metal 4.0 (`353 KB`) compiled with `-O2 -Wall -Werror` (0 warnings/errors), `otool -L` Apple system frameworks only.
+- **Load-Time Streaming GPU Tile Repack & BF16→`gs=64` Auto-Detection (`fire/glimmer/safetensors.fire`, `src/glimmer/mg_kernels_m3.metal`)**:
+  - Streams safetensors shards lexicographically one shard at a time (`Metal.mmapBuf` → `Metal.allocFast` → `mg_repack_q4_tiles` / `mg_quant_bf16_q4_gs64_tiles` → `Metal.sync` → `Metal.freeBuf` + `Files.mmapClose`), preserving cross-shard `.weight_offset` slices (`layers.22.self_attn.q_proj` shard 1→2, `layers.42.mlp.gate_proj` shard 2→3) in tiny temp buffers freed immediately after repack.
+  - Packs every Q4 linear into a single `[wp_tiled (N*K/2 B) | wso_tiled]` buffer (`MGLinearDesc { wp, wso, flags, N, K }`, `flags & 1` = `gs=64`), keeping steady-state Metal allocation **lower than Climb 4**: AR **`13.77 GiB`** (`13.87 GiB` @ `max-ctx=16384`, peak footprint `14.18 GiB`, `max_rss=4.94 GiB`), INT4 `gs=256` DFlash2 **`15.48 GiB`** (`15.58 GiB` @ `16384`, peak `15.92 GiB`, `max_rss=5.01 GiB`), BF16→`gs=64` DFlash2 **`15.59 GiB`** (`15.69 GiB` @ `16384`, peak `16.03 GiB`, `max_rss=5.58 GiB`). Warm OS-cache load + GPU tile repack: **`1.04–1.91 s`** AR, **`1.81–2.63 s`** INT4 DFlash2, **`4.42–4.74 s`** BF16→`gs=64` DFlash2.
+- **Unified Tile-Planar Kernels & Deterministic `split_arrive_last` (SAL) (`mg_kernels_m3.metal`, `mg_kernels_m4.metal`)**:
+  - `M=1` AR: `q4_h4f_raw_dot_u32` (`0x6400` exact integer `half4` unpack + FP32 dot) on `wp_tiled` (`32r/TG`, 2-stage 8-reg `gate+up+SwiGLU`, `SK=1` optimal on 13.7 GB DRAM streaming -> **`41.25–41.34 tok/s`** idle short-ctx vs Climb 4's `38.9 tok/s`, `+6.3%`).
+  - `M=2..8` / `M=9..16`: Metal 4 `C2c` `uint4b_format` with `tensor_inline` explicit strides `{1, 256}` + deterministic Apple9 SAL (`coherent(device)`, `seq_cst` fences, `#pragma clang fp reassociate(off)`, zeroed `salLocksBuf`), eliminating `dispSplitkReduceF32`, `dispSplitkReduceMulti`, and draft BF16 reduce passes (`M=8` Tree `math` reached **`47.56 ms/step` / `148.17 tok/s`** idle vs Climb 4's `50.2 ms/step`).
+  - `M >= 32` Prefill: `pf_t32 <64,32,4>` on `wp_tiled` with single-accumulator reuse in `mg_m4_q4_gate_up_swiglu_m64` -> standalone idle prefill **`M=256: 336.93 tok/s`** (`+12.8%` vs Climb 4 `298.8`), **`M=512: 340.25 tok/s`** (`+7.4%` vs `316.7`), **`M=1024: 317.51 tok/s`**; AR prompt prefill `code_gen` **`259.8 tok/s`** (`+8.6%`), `json_tool` **`245.9 tok/s`** (`+6.4%`), `math_reasoning` **`291.2 tok/s`** (`+8.5%`).
+  - `gs=64` Draft (`gs64_sub` sub-slice + inline `x_sum64` in norm/conv/attn/reduce_swiglu): lifted `code_gen` acceptance to **`3.80`** (`+8.9%` vs Climb 4 `3.49`) and `math_reasoning` to **`5.10`** (`+2.0%` vs `5.00`) at only `+0.11 GiB` Metal RAM vs INT4 `gs=256` draft.
+- **Checked `Metal.execBatch` Command Tapes (`fire/glimmer/base.fire`, `engine_step.fire`, `dflash.fire`)**: Packs 256-byte (`64 × u32`) descriptors into a reusable 160 KiB `Store` tape (`eng[105]`), executing entire 52-layer target forwards and 5-layer draft passes in a single `Metal.execBatch` call (bypassed automatically when `--profile`).
+- **Draft Hot-Vocab Subsetting Empirically Rejected (<95% threshold)**: Token coverage in `[0, 65536) ∪ [199936, 202048)` on the 4 core prompts was `coding`: `33/37 (89.2%)`, `json`: `33/35 (94.3%)`, `math`: `29/29 (100.0%)`, `prose`: `19/28 (67.9%)` — skipped to avoid frequent fallback overhead.
+- **Parity Gate (All Passed)**: `--tokenizer` **6/6 exact**; `--logits` vs NumPy ref `top1_match=True` (`13796:' Paris'`), `max_abs=0.04161`, `rms=0.00806`, `cos=0.999999`, `KL=0.000010`, `top5=5/5`; `--chunk 1 == --chunk 512` **64/64 exact**; `1024t ch512 vs ch128` **bit-exact `max_diff=0.000000`, `mean_diff=0.000000`**; `--force-m3` **128/128 exact** across `AR == INT4-Tree == BF16-gs64-Tree` on `coding` and `json`.
+
+---
+
+## Climb 5B Summary (Tree/Trie/PrefixCache + Auto `gs` Calibration + Official Splash `1.9.0` Head-to-Head)
+
+### 5B.1 Engineering Additions over Climb 5A
+
+- **Upgraded Speculative Tree Selector (`mg_draft_select_tree`)**: Added lossless EOS pruning (stopping speculative expansion past EOS), calibrated tail-proxy + depth-decay scoring, and dedup-first lookup grafting with topological rebuild enforcing `parent[i] < i`.
+- **Auto `gs`-Aware Tree Calibration**: Automatically selects tree scoring defaults by loaded draft group size — INT4 `gs=256` uses `gamma=0.92 / tail=2.0` (`92/20`), while BF16→`gs=64` uses uncalibrated `gamma=1.00 / tail=0.0` (`100/0`). Explicit CLI overrides: `--tree-cal`, `--no-tree-cal`, `--tree-gamma <x100>`, `--tree-tail <x10>`.
+- **O(1) Full-Context 3-Gram / 4-Gram Hash Chain (`fire/glimmer/main.fire`)**: 65,536-bucket hash-chained reverse n-gram index replacing linear history scan for tree grafting at long context.
+- **Zero-Spill Attention (`mg_attn_gqa16_split_m8`)**: Extended to `M = 3..16` (covering both `M=8` verify trees and `M=9..16` paths).
+- **Opt-In On-Disk Prefix Cache (`--prefix-cache <dir>`, `fire/glimmer/prefix_cache.fire`)**: FNV-1a64 prompt keying + exact `Store.cmp` token verification + ring-unwrapped KV & draft context save/restore (`kv_<hash>.mgkv`), zero-overhead when omitted.
+
+### 5B.2 Full 7-Workload Scoreboard (All `contended=false`, 256 Decode Tokens, `max-ctx=16384`)
+
+All numbers below are pulled verbatim from [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (`merged_at: 2026-12-20T11:08:04Z`; `nano_*` resident `--warmup 1 --repeats 3` short / `2` long; official `splash_dflash2` `1.9.0` `5ec5eb7` `3` short / `2` long; retained `splash_dflash2_pre190` `0da2e22` & `mlx_*` `repeats=2`).
+
+#### Decode Throughput (`median / best tok/s` and mean accepted tokens/step `acc`)
+
+| Workload (Prompt Tok) | `nano_ar` | `nano_dflash2` (`gs=256`, auto `92/20`) | `nano_dflash2_gs64` (`BF16→gs=64`, auto `100/0`) | Official `splash_dflash2` `1.9.0` (`5ec5eb7`) | `splash_dflash2_pre190` (`0da2e22`) | `mlx_ar` | `mlx_dflash2` (`bs=8`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `code_gen` (109t) | `39.93 / 39.98` | `66.49 / 69.41` (`3.40`) | `78.16 / 78.21` (**`3.80`**) | **`85.81 / 92.58`** (`3.77`) | `87.95` (`3.97`) | `36.99` | `53.52` (`2.37`) |
+| `json_tool` (148t) | `39.75 / 39.76` | `87.72 / 89.18` (**`4.47`**) | **`90.98 / 90.98`** (**`4.47`**) | `82.76 / 97.25` (`4.34`) | `98.63` (`4.38`) | `36.99` | `66.32` (`3.05`) |
+| `math_reasoning` (124t) | `38.85 / 39.83` | `103.00 / 103.32` (`5.00`) | **`108.25 / 108.33`** (**`5.31`**) | `86.10 / 87.91` (`4.41`) | `101.31` (`4.41`) | `34.94` | `75.95` (`3.61`) |
+| `tech_prose` (145t) | `39.80 / 39.92` | `51.30 / 51.48` (**`2.50`**) | `48.16 / 48.20` (`2.36`) | **`55.10 / 59.14`** (`2.41`) | `55.47` (`2.41`) | `36.82` | `46.12` (`2.02`) |
+| `long_context_1024` | `37.57 / 37.87` | **`79.65 / 80.26`** (**`4.25`**) | `77.01 / 77.22` (`4.11`) | `71.06 / 71.69` (`3.86`) | `89.79` (`4.10`) | `36.06` | `57.39` (`2.60`) |
+| `long_context_4096` | `34.61 / 34.67` | `61.58 / 61.59` (**`3.44`**) | `48.05 / 49.11` (`3.35`) | **`69.44 / 69.56`** (`3.33`) | `69.88` (`3.23`) | `35.67` | `41.66` (`2.27`) |
+| `long_context_8192` | `33.37 / 33.51` | **`68.60 / 70.10`** (**`4.04`**) | `52.46 / 53.25` (`3.69`) | `65.49 / 66.64` (`3.25`) | `82.62` (`3.96`) | `35.09` | `65.15` (`4.06`) |
+
+- **Key Decode Highlights**:
+  - **Beats Official Splash `1.9.0` median decode on 4/7 workloads**: `math_reasoning` **`+25.7%`** (`108.25` vs `86.10`), `long_context_1024` **`+12.1%`** (`79.65` vs `71.06`), `json_tool` **`+9.9%`** (`90.98` vs `82.76`), and `long_context_8192` **`+4.7%`** (`68.60` vs `65.49`).
+  - **Beats Official Splash `1.9.0` mean acceptance on 7/7 workloads** (`3.80` vs `3.77`, `4.47` vs `4.34`, `5.31` vs `4.41`, `2.50` vs `2.41`, `4.25` vs `3.86`, `3.44` vs `3.33`, `4.04` vs `3.25`).
+  - **Beats MLX DFlash2 (`bs=8`) on 7/7 workloads** (`+5.3%` to `+47.8%`) and beats MLX AR on 5/7 workloads (`39.93` vs `36.99` short-ctx).
+  - **1.7–5.6 GiB lower RAM** than Splash `1.9.0` & MLX (`1.7–3.4 GiB` lower `metal_alloc_gib` vs Splash `1.9.0`; `2.5–4.2 GiB` lower `process_footprint_gib` vs Splash `1.9.0`; `2.6–4.4 GiB` lower `metal_alloc_gib` and `5.5–5.7 GiB` lower `process_footprint_gib` vs MLX DFlash2).
+
+#### Prefill Throughput (`median tok/s`) & Time-to-First-Token (`TTFT ms`)
+
+| Workload | `nano_ar` | `nano_dflash2` | `nano_dflash2_gs64` | Official `splash_dflash2` `1.9.0` (ANE FFN) | `splash_dflash2_pre190` | `mlx_ar` | `mlx_dflash2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `code_gen` (109t) | `260.49` (`418.4 ms`) | `253.17` (`430.5 ms`) | `256.70` (`424.6 ms`) | `303.41` (`359.4 ms`) | `307.69` (`354.4 ms`) | `228.95` (`478.0 ms`) | `240.30` (`455.6 ms`) |
+| `json_tool` (148t) | `249.48` (`593.2 ms`) | `243.74` (`607.2 ms`) | `244.74` (`604.7 ms`) | `309.16` (`478.9 ms`) | `313.74` (`471.9 ms`) | `259.28` (`572.7 ms`) | `267.18` (`556.1 ms`) |
+| `math_reasoning` (124t) | `294.34` (`421.3 ms`) | `290.82` (`426.4 ms`) | `289.88` (`427.8 ms`) | `315.46` (`393.2 ms`) | `321.36` (`386.0 ms`) | `258.33` (`481.8 ms`) | `271.80` (`458.1 ms`) |
+| `tech_prose` (145t) | `244.32` (`593.5 ms`) | `241.01` (`601.6 ms`) | `241.36` (`600.8 ms`) | `303.93` (`477.2 ms`) | `306.02` (`474.0 ms`) | `254.68` (`571.2 ms`) | `265.02` (`549.0 ms`) |
+| `long_context_1024` | **`340.86`** (`3004.1 ms`) | `334.51` (`3061.1 ms`) | `334.27` (`3063.3 ms`) | `386.23` (`2652.3 ms`) | `458.35` (`2234.3 ms`) | `332.94` (`3078.7 ms`) | `335.80` (`3052.5 ms`) |
+| `long_context_4096` | `293.62` (`13949.9 ms`) | `318.87` (`12845.2 ms`) | `256.34` (`15978.2 ms`)* | `510.26` (`8027.6 ms`) | `513.61` (`7975.1 ms`) | `330.64` (`12394.1 ms`) | `331.40` (`12365.8 ms`) |
+| `long_context_8192` | `312.10` (`26247.5 ms`) | `310.11` (`26416.3 ms`) | `248.28` (`32994.8 ms`)* | `492.68` (`16638.3 ms`) | `506.11` (`16186.6 ms`) | `325.73` (`25159.4 ms`) | `326.06` (`25133.7 ms`) |
+
+*\*Note: `nano_dflash2_gs64` `long_context_4096` and `long_context_8192` are uncontended (`contended: false`, `repeats_n: 2`), showing lower prefill throughput (`256.34` / `248.28 tok/s` vs `318.87` / `310.11 tok/s` on `nano_dflash2`) during the sustained long-context sweep.*
+
+#### Memory Footprint (`GiB`) & Load Latency Across 7 Workloads
+
+| Engine | `static_weights_gib` | `metal_alloc_gib` | `process_footprint_gib` | `max_rss_gib` | Load Latency |
+|---|---:|---:|---:|---:|---:|
+| `nano_ar` | `13.378` | **`13.872`** | **`14.182–14.199`** | **`4.937–5.018`** | `1.05–6.96 s` (`1049–6959 ms`) |
+| `nano_dflash2` (`gs=256`) | `15.008` | **`15.577`** | **`15.891–15.907`** | **`4.940–5.018`** | `1.11–7.92 s` (`1106–7921 ms`) |
+| `nano_dflash2_gs64` (`BF16→gs=64`) | `18.542` (`15.118` packed) | **`15.688`** | **`16.003–16.018`** | **`5.581–5.662`** | `1.19–8.86 s` (`1193–8862 ms`) |
+| Official `splash_dflash2` `1.9.0` | `18.542` | `17.368–18.987` (peak `19.292`) | `18.531–20.109` (peak `20.415`) | N/A (server) | N/A (persistent server) |
+| `splash_dflash2_pre190` | `18.542` (`16.199` loaded) | `17.342–18.403` | `18.524–19.510` | N/A (server) | N/A (persistent server) |
+| `mlx_ar` | `16.183` | `16.531–17.721` | `18.803` | `16.848` | `3.57 s` |
+| `mlx_dflash2` (`bs=8`) | `17.925` | `18.282–19.945` | `21.557` | `18.554` | `3.86 s` |
+
+### 5B.3 Standalone Prefill Sweep (`standalone_prefill`, `--no-draft`, `contended=false`)
+
+| Case | Prompt Tokens | Median Prefill | Best Prefill | Median Time | `metal_alloc_gib` | `peak_footprint_gib` | `max_rss_gib` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `M256` | `256` | `263.75 tok/s` | `273.47 tok/s` | `970.60 ms` | `13.872` | `14.154` | `4.940` |
+| `M512` | `512` | **`325.70 tok/s`** | **`344.47 tok/s`** | `1571.98 ms` | `13.872` | `14.181` | `5.018` |
+| `M1024` | `1024` | `271.94 tok/s` | `273.61 tok/s` | `3765.49 ms` | `13.872` | `14.183` | `5.018` |
+| `long_context_1024` (`nano_ar`) | `1024` | **`340.86 tok/s`** | **`340.88 tok/s`** | `3004.11 ms` | `13.872` | `14.196` | `5.018` |
+
+### 5B.4 Official Splash `1.9.0` Peak-Speed Challenge (`peak_challenge`, All `contended=false`)
+
+| Challenge | Engine / Mode | Median | Best | Notes / Acceptance / Cache |
+|---|---|---:|---:|---|
+| **`math 128t`** (29t prompt, 128 gen) | **`nano_dflash2` (INT4 `gs=256`)** | **`126.88 tok/s`** | **`127.09 tok/s`** | `mean_acc=6.04` (`21` steps, `1000.90 ms`) — beats Splash `1.9.0` on M3 Ultra (`+5.9%`) |
+| **`math 128t`** (29t prompt, 128 gen) | `nano_dflash2_gs64` (`BF16→gs=64`) | `102.26 tok/s` | `105.95 tok/s` | `mean_acc=5.77` (`22` steps, `1241.91 ms`) |
+| **`math 128t`** (29t prompt, 128 gen) | Official `splash_dflash2` `1.9.0` | `119.78 tok/s` | `120.28 tok/s` | `mean_acc=5.33` on M3 Ultra |
+| **`math 128t`** (reference) | Climb 5A `nano` / M5 Max Splash `1.9.0` | `148.17` / `142.0 tok/s` | — | Climb 5A idle reference (`148.17`); published Splash `1.9.0` M5 Max release reference (`142.0`) |
+| **`3,919t` Prefill (Uncached)** | `nano` AR / INT4 draft / `gs=64` draft | `272.69` / `264.46` / `243.04 tok/s` | `280.80` / `271.82` / `254.62` | `14.37 s` / `14.82 s` / `16.12 s`; 100% public Metal 3.2/4.0 |
+| **`3,919t` Prefill (Uncached)** | Official `splash_dflash2` `1.9.0` (M3 Ultra) | `437.02 tok/s` | `492.36 tok/s` | `8967.68 ms` median (`7959.81 ms` best) via private `_ANEClient` W8A8 FFN offload |
+| **`3,919t` Prefill (Uncached, ref)** | M5 Max Splash `1.9.0` (release ref) | `1,181.0 tok/s` | — | Apple10 GPU Neural Accelerators + ANE |
+| **`3,919t` Prefill (Cached, Warm)** | **`nano --prefix-cache` (AR)** | **`9.33 ms`** (**`419.7K tok/s`**) | **`9.11 ms`** (**`429.9K tok/s`**) | `127.77 MiB` on disk (`save=61.68 ms`), **`9.7×` lower TTFT** than Splash `1.9.0`; `cold_eq_warm_exact_all=true` |
+| **`3,919t` Prefill (Cached, Warm)** | **`nano --prefix-cache` (INT4 draft)** | **`18.68 ms`** (**`209.8K tok/s`**) | **`18.00 ms`** (**`217.6K tok/s`**) | `167.77 MiB` on disk (`save=85.72 ms`), **`4.9×` lower TTFT** than Splash `1.9.0`; `cold_eq_warm_exact_all=true` |
+| **`3,919t` Prefill (Cached, Warm)** | Official `splash_dflash2` `1.9.0` (in-memory) | `90.91 ms` (`43.1K tok/s`) | `84.97 ms` | Same prompt (`3,904` cached); follow-up turn (`3,934t`): `145.81 ms` (`26.9K tok/s` eff., best `144.84 ms`) |
+
+### 5B.5 Transparent Prefill Roof-Line Physics
+
+- `Muse-Glimmer-1.5-30B` dense linear prefill computes **`50.3275 GFLOPs/tok`** across its 52 transformer layers (`QKV+gate`, `O`, `gate+up`, `down`).
+- On the 60-core Apple M3 Ultra (`Apple9`, **`18.80 TFLOPS`** measured dense matrix ceiling across both FP16 and FP32 accumulate), the **pure GPU-only uncached prefill ceiling is `373.6 tok/s`** (`18,800 / 50.3275`).
+- `nano-glimmer` reaches **`340.86–344.47 tok/s`** (**`91.2%–92.2%`** of the theoretical Apple9 GPU roof-line) using **100% public Metal 3.2/4.0 APIs** with zero private framework calls.
+- Official Splash `1.9.0` achieves `437–510 tok/s` on M3 Ultra by `dlopen`-ing Apple's private `_ANEClient` framework for W8A8 FFN offload alongside GPU attention/projections; Apple M5 Max (`Apple10` GPU Neural Accelerators + ANE) reaches `1,181 tok/s`.
+
+### 5B.6 Climb 5B Parity & Correctness Gate
+
+- **Tokenizer (`--tokenizer`)**: **`[PASS]` 6/6 exact** (`code`, `json`, `math`, `prose`, `unicode`, `special_tokens`).
+- **CPU NumPy Reference Logits (`--logits`)**: **`[PASS]`** `top1_match=True`, `cos=0.999999`, `KL=0.000010`, `top5=5/5`.
+- **Chunked Prefill (`--chunk 1 == --chunk 512`)**: **`[PASS]` 64/64 exact**.
+- **Auto-Calibrated Speculative Parity (`AR == INT4 gs=256 == BF16→gs=64`)**: **`[PASS]` 32/32 exact**.
+- **Prefix-Cache Exactness**: **`[PASS]` `4,150t` prefix-cache `64/64` exact** and **`3,919t` prefix-cache `cold == warm` exact across all runs** (`cold_eq_warm_exact_all=true` for both AR and INT4 draft).
+
+---
+
+## Provenance, Reproducibility & Upstream PRs
+
+- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (`timestamp` / `merged_at`: `2026-12-20T11:08:04Z`).
+- **Upstream Firelang Runtime PRs**:
+  - [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) — **merged to `main` at `eba781f`** (`v0.0.3.8` checked Metal/LLM runtime primitives, `mmapBuf` residency registration, `bufGpuAddr`, and Metal 4.0 support).
+  - [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) — **`feat/metal4-graph-icb` at `0bcee87`** (`Metal.execBatch` command tapes and Metal 4.0 graph/ICB runtime additions; stacked on `#98` and currently flagged `CONFLICTING` with newer `origin/main` `93e6bea`).
 
 ### Source JSON Timestamps & Schema Notes
 
-- **Merged dataset** (`merged_at: 2026-12-19T21:43:17Z`): combines `baseline_splash_mlx` (`2026-12-19T18:03:33Z`; `splash_dflash2`, `mlx_ar`, `mlx_dflash2`, plus `mlx_dflash2_bs16_probe`, `--warmup 1 --repeats 2`) with `climb4_nano_bench` (`2026-12-19T21:26:59Z`; `nano_ar`, `nano_dflash2`, resident `--warmup 1 --repeats 3`).
-- **Resident median `repeats` array**: Climb 4 ran `nano-glimmer` in resident mode (`--warmup --repeats 3`), where the binary executes 1 warmup + 3 timed passes in-process and emits a single median `STATS` line per workload; consequently, each `nano_*` workload's `repeats` array has length `1` holding that resident median record.
-- **Cold vs warm model load latency**: Cold load was `load_ms=1013 ms` (first `nano_dflash2` run on `code_gen`), while warm OS-page-cache loads were `load_ms=345–411 ms` (`345–371 ms` for `nano_ar`, `384–411 ms` for `nano_dflash2`).
-- **`draft_tree` harness metadata fix**: `nano_dflash2` ran default DFlash2 Tree `M=8` (`nano_extra_args=[]`), so `draft_tree` is set to `true` in the merged JSON (correcting the raw `tools/bench_glimmer_vs_splash_mlx.py` run where harness metadata defaulted `draft_tree` to `false` despite `nano-glimmer` defaulting to tree mode).
+- **Merged dataset** (`merged_at: 2026-12-20T11:08:04Z`) combines:
+  - `climb5b_nano_full` (`2026-12-20T11:02:27Z`; `nano_ar`, `nano_dflash2`, `nano_dflash2_gs64`; resident `--warmup 1 --repeats 3` short / `2` long; `auto_gs_tree_cal: true`; all `contended: false`).
+  - `climb5b_splash190` (`2026-12-20T09:04:30Z`; official `splash_dflash2` tag `1.9.0`, commit `5ec5eb7`; `--warmup 1 --repeats 3` short / `2` long; all repeat runs `contended: false`).
+  - `standalone_prefill` (`M256`, `M512`, `M1024`; `--no-draft`; `contended: false`; uses `peak_footprint_gib` `14.154–14.183 GiB`).
+  - `peak_challenge` (`2026-12-20T11:08:04Z`; `single_stream_256t_peak`, `math_128t`, `prefill_3919` uncached & `--prefix-cache` warm runs, plus `reference_m5_max_splash_190`).
+  - `baseline_splash_mlx` (`2026-12-19T18:03:33Z`; retained `splash_dflash2_pre190` commit `0da2e22`, `mlx_ar`, `mlx_dflash2`, plus `mlx_dflash2_bs16_probe`, `--warmup 1 --repeats 2`).
 
 ### Memory Reporting Caveats & Splash Prefill Architecture
 
-- **`process_footprint_gib` vs `metal_alloc_gib` / `max_rss_gib`**: macOS `phys_footprint` (`process_footprint_gib`) excludes clean file-backed `mmap` pages used by `nano-glimmer` for zero-copy safetensors mapping. Always compare `metal_alloc_gib` and `max_rss_gib` alongside `process_footprint_gib`.
-- **Splash weight accounting**: Splash's `static_weights_gib=18.542` sums on-disk safetensors file sizes (`13.378 GiB` target LM + `5.164 GiB` BF16 draft), whereas Splash's reported in-memory loaded weight budget is `splash_actual_weights_gib=16.199` (`15,683,878,912 B` target + `1,709,703,168 B` draft).
-- **Splash ANE prefill offload**: Splash uses runtime-sized Apple Neural Engine (ANE) FFN offload during prefill (`>=512` rows, calibrated at 520-row minimum / `0.38–0.44` split share in `status_initial`) and pure GPU Metal 3.2/4.0 execution during decode.
+- **Climb 5B streaming tile repack memory tracking**: `nano-glimmer` streams shards one at a time, repacks quantized tiles into GPU `Metal.allocFast` buffers, and immediately closes safetensors `mmap`s. Consequently, macOS `process_footprint_gib` (`14.182–16.018 GiB` across workloads; `peak_footprint_gib` `14.154–14.183 GiB` on `standalone_prefill`) closely tracks `metal_alloc_gib` (`13.872–15.688 GiB`), while host `max_rss_gib` stays `4.937–5.662 GiB`. Always compare `metal_alloc_gib`, `process_footprint_gib` (or `peak_footprint_gib`), and `max_rss_gib` together.
+- **Splash weight accounting**: Splash's `static_weights_gib=18.542` sums on-disk safetensors file sizes (`13.378 GiB` target LM + `5.164 GiB` BF16 draft), while `nano_dflash2_gs64` consumes the exact same `5.164 GiB` BF16 draft directory and streams it on GPU into `15.118 GiB` packed weights (`15.688 GiB` total Metal alloc).
+- **Splash ANE prefill offload**: Official Splash `1.9.0` uses runtime-sized private `_ANEClient` W8A8 FFN offload during prefill (`>=512` rows) and GPU Metal 3.2/4.0 execution during decode.
 
 ### Reproducing Build, Verification & Benchmarks
 
 ```sh
-# 1. Build pure Firelang + Metal 3.2/4.0 binary (requires firelang 0.0.3.8 + justrach/firelang#98)
+# 1. Build pure checked Firelang + Metal 3.2/4.0 binary (NO --system; requires firelang 0.0.3.8 + #98 & #107)
 FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
 
 # 2. Run tokenizer, CPU NumPy reference logits, chunked prefill, and DFlash2 parity checks
 python3 tools/verify_glimmer_fire.py --all --ref-backend numpy --check-draft-tree
 
-# 3. Run standardized benchmark suite (resident --warmup 1 --repeats 3)
+# 3. Run with opt-in on-disk prefix cache and explicit tree-calibration overrides
+./build/glimmer/nano-glimmer \
+  --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --prefix-cache /tmp/glimmer-kv-cache \
+  --prompt "Compute 7^2025 mod 100 step by step." --max-tokens 128
+
+# Explicit tree calibration controls (auto default: gs=256 -> 92/20, BF16->gs=64 -> 100/0)
+./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --tree-cal --tree-gamma 92 --tree-tail 20 --prompt "..." --max-tokens 256
+# Or disable calibration explicitly: --no-tree-cal
+
+# 4. Run standardized benchmark suite (resident --warmup 1 --repeats 3)
 python3 tools/bench_glimmer_vs_splash_mlx.py --engines nano_ar nano_dflash2 --warmup 1 --repeats 3
 ```
