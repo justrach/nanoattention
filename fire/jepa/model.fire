@@ -1,0 +1,63 @@
+-- EMA encoders have the same shape and weight slots as the online network.
+-- They are detached, so the optimizer list contains only the four online matrices.
+partial def jTarget(e: u64, k: u64, n: u64) : u64 uses [Console.Write, Metal, Store]
+  requires 1 <= k && k <= 8192 && 1 <= n && n <= 8192 :=
+  let count := matrixSize(k, n);
+  let ctx := ld(e, 0);
+  let h := zalloc(64);
+  let w := st(h, 0, mAlloc(ctx, count * 2));
+  let master := st(h, 2, mAlloc(ctx, count * 4));
+  let size := st(h, 5, count);
+  let input := st(h, 6, k);
+  let output := st(h, 7, n);
+  h
+
+-- je_ema has no tail guard. Each group updates 256 vectors of four scalars.
+def jEMAGroups(n: u64) : u64
+  requires 1024 <= n && n <= 67108864 && n % 1024 = 0
+  ensures result * 1024 = n && result <= 65536
+:= n / 1024
+
+partial def jEMAWeights(e: u64, online: u64, target: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let n := ld(online, 5);
+  if n < 1024 || n > 67108864 || n % 1024 != 0 || n != ld(target, 5) then die(Store.lit("JEPA EMA shape")) else
+  let ctx := ld(e, 0);
+  let a := mSetBuf(ctx, 0, ld(online, 2), 0);
+  let b := mSetBuf(ctx, 1, ld(target, 2), 0);
+  let c := mSetBuf(ctx, 2, ld(target, 0), 0);
+  mDisp1(ctx, ld(e, 64), jEMAGroups(n), 256)
+
+-- Step zero copies freshly initialized weights. Later steps follow AdamW.
+partial def jEMA(e: u64, step: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let start := mBarrier(ctx);
+  let mode := mSetP(ctx, 0, if step = 0 then 0 else 1);
+  let first := jEMAWeights(e, ld(e, 20), ld(e, 24));
+  let second := jEMAWeights(e, ld(e, 21), ld(e, 25));
+  mBarrier(ctx)
+
+partial def jInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(e, 3) != 0 || ld(e, 5) != 0 then die(Store.lit("JEPA already initialized")) else
+  let g := gemmInit(e);
+  let o := optInit(e);
+  let s := trainPso(e, 60, Store.lit("je_silu"));
+  let sb := trainPso(e, 61, Store.lit("je_silu_b"));
+  let n := trainPso(e, 62, Store.lit("je_norm"));
+  let nb := trainPso(e, 63, Store.lit("je_norm_b"));
+  let ema := trainPso(e, 64, Store.lit("je_ema"));
+  let t := trainPso(e, 65, Store.lit("jd_train"));
+  let loss := trainPso(e, 66, Store.lit("jd_loss"));
+  let dh := trainPso(e, 67, Store.lit("jd_dh"));
+  let sample := trainPso(e, 68, Store.lit("jd_sample"));
+  let step := trainPso(e, 69, Store.lit("jd_step"));
+  let reduce := trainPso(e, 70, Store.lit("j_reduce"));
+  let anchor := trainPso(e, 71, Store.lit("je_anchor"));
+  let params := st(e, 2, zalloc(32));
+  let w1 := st(e, 20, param(e, 8192, 2048, 0));
+  let w2 := st(e, 21, param(e, 2048, 512, 0));
+  let w3 := st(e, 22, param(e, 1536, 1024, 0));
+  let w4 := st(e, 23, param(e, 1024, 512, 0));
+  if ld(e, 3) != 4 || ld(e, 5) != 19922944 then die(Store.lit("JEPA parameter count")) else
+  let target1 := st(e, 24, jTarget(e, 8192, 2048));
+  let target2 := st(e, 25, jTarget(e, 2048, 512));
+  if ld(e, 8) = 0 then jEMA(e, 0) else 0

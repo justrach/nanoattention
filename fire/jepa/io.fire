@@ -1,0 +1,120 @@
+-- Little-endian BF16 inference snapshot with optional 8-byte anchor tag. Online encoder, predictor,
+-- EMA encoder, two tensors each. Loading leaves FP32 masters and moments alone.
+def jWeightElements(i: u64) : u64
+  requires i < 6
+  ensures result > 0 && result <= 16777216
+:= if i = 0 || i = 4 then 16777216 else
+   if i = 1 || i = 5 then 1048576 else
+   if i = 2 then 1572864 else 524288
+
+partial def jWeight(e: u64, i: u64) : u64
+  uses [Console.Write, Store]
+  requires i < 6 :=
+  let w := ld(e, 20 + i);
+  if w = 0 || ld(w, 0) = 0 || ld(w, 5) != jWeightElements(i) then
+    die(Store.lit("invalid JEPA weight shape")) else ld(w, 0)
+
+partial def jOpenOutput(path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Store] :=
+  if Files.exists(path, 0, Store.len(path)) != 0 then die(Store.lit("JEPA output exists")) else
+  let fd := Disk.openWrite(path, 0, Store.len(path));
+  if fd = 0 then die(Store.lit("cannot create JEPA output")) else fd
+
+partial def jFinish(fd: u64, path: u64, size: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Store] :=
+  let closed := Disk.closeWrite(fd);
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) != size then die(Store.lit("incomplete JEPA output")) else
+  Files.mmapClose(mm)
+
+partial def jWrite(ctx: u64, fd: u64, tmp: u64, buf: u64, bytes: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  let got := mDownload(ctx, tmp, 0, buf, 0, bytes);
+  if Disk.writeStore(fd, tmp, 0, bytes) != bytes then die(Store.lit("short JEPA write")) else 0
+
+partial def jSaveWeights(e: u64, fd: u64, tmp: u64, i: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= 6 then 0 else
+  let written := jWrite(ld(e, 0), fd, tmp, jWeight(e, i), 2 * jWeightElements(i));
+  jSaveWeights(e, fd, tmp, i + 1)
+
+partial def jSave(e: u64, path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let sync := mSync(ld(e, 0));
+  let fd := jOpenOutput(path);
+  let tmp := Store.alloc(33554432);
+  let meta := if ld(e, 113) = 0 then 0 else (
+    let tag := st(tmp, 0, 1380275012);
+    if Disk.writeStore(fd, tmp, 0, 8) != 8 then die(Store.lit("short JEPA header")) else 8);
+  let written := jSaveWeights(e, fd, tmp, 0);
+  let released := Store.free(tmp);
+  jFinish(fd, path, chkAdd(75497472, meta))
+
+partial def jCopyIn(ctx: u64, mm: u64, tmp: u64, off: u64, buf: u64, bytes: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  let got := Files.mmapCopy(mm, off, tmp, 0, bytes);
+  mUpload(ctx, buf, 0, tmp, 0, bytes)
+
+partial def jLoadWeights(e: u64, mm: u64, tmp: u64, i: u64, off: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= 6 then off else
+  let bytes := 2 * jWeightElements(i);
+  if off > 75497472 then die(Store.lit("invalid JEPA weight offset")) else
+  let sent := jCopyIn(ld(e, 0), mm, tmp, off, jWeight(e, i), bytes);
+  jLoadWeights(e, mm, tmp, i + 1, off + bytes)
+
+partial def jLoad(e: u64, path: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || (Files.mmapLen(mm) != 75497472 && Files.mmapLen(mm) != 75497480) then die(Store.lit("wrong JEPA checkpoint length")) else
+  let sync := mSync(ld(e, 0));
+  let tmp := Store.alloc(33554432);
+  let size := Files.mmapLen(mm);
+  let header := if size = 75497472 then 0 else (
+    let got := Files.mmapCopy(mm, 0, tmp, 0, 8);
+    if ld(tmp, 0) != 1380275012 then die(Store.lit("bad JEPA anchor tag")) else 8);
+  let anchor := st(e, 113, if header = 8 then 1 else 0);
+  let endPos := jLoadWeights(e, mm, tmp, 0, header);
+  let released := Store.free(tmp);
+  let closed := Files.mmapClose(mm);
+  if endPos != size then die(Store.lit("incomplete JEPA load")) else 0
+
+-- A single active binding per engine. Slots 100..102 hold the mapping,
+-- one reusable half-block staging buffer and the number of blocks.
+partial def jDataClose(e: u64) : u64 uses [Files.Read, Store] :=
+  let mm := ld(e, 100);
+  if mm = 0 then 0 else
+  let closed := Files.mmapClose(mm);
+  let released := Store.free(ld(e, 101));
+  let a := st(e, 100, 0);
+  let b := st(e, 101, 0);
+  st(e, 102, 0)
+
+partial def jData(e: u64, path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 then die(Store.lit("cannot map JEPA data")) else
+  let size := Files.mmapLen(mm);
+  if size = 0 || size % 4194304 != 0 then die(Store.lit("expected whole 4 MiB JEPA blocks")) else
+  let closed := jDataClose(e);
+  let a := st(e, 100, mm);
+  let b := st(e, 101, Store.alloc(2097152));
+  let c := st(e, 102, size / 4194304);
+  size / 4194304
+
+partial def jRead(e: u64, i: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let count := ld(e, 102);
+  if i >= count || count > 4398046511103 then die(Store.lit("JEPA block out of range")) else
+  let ctx := ld(e, 0);
+  let sync := mSync(ctx);
+  let off := i * 4194304;
+  let mm := ld(e, 100);
+  let tmp := ld(e, 101);
+  let x := jCopyIn(ctx, mm, tmp, off, ld(e, 30), 2097152);
+  jCopyIn(ctx, mm, tmp, off + 2097152, ld(e, 31), 2097152)
+
+-- Prediction followed by EMA target, each 128 x 512 BF16 values.
+partial def jDump(e: u64, path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let sync := mSync(ctx);
+  let fd := jOpenOutput(path);
+  let tmp := Store.alloc(131072);
+  let pred := jWrite(ctx, fd, tmp, ld(e, 40), 131072);
+  let target := jWrite(ctx, fd, tmp, ld(e, 41), 131072);
+  let released := Store.free(tmp);
+  jFinish(fd, path, 262144)
