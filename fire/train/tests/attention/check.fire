@@ -1,0 +1,79 @@
+partial def uploadFile(ctx: u64, path: u64, bytes: u64) : u64 uses [Files.Read, Console.Write, Metal, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("missing input")) else
+  let n := Store.len(raw);
+  if n != bytes then die(Store.lit("wrong input size")) else
+  let b := mAlloc(ctx, n);
+  let cp := mUpload(ctx, b, 0, raw, 0, n);
+  let drop := Store.free(raw);
+  b
+
+partial def dumpFile(ctx: u64, b: u64, n: u64, path: u64) : u64 uses [Disk.Write, Console.Write, Metal, Store] :=
+  let f := Disk.openWrite(path, 0, Store.len(path));
+  if f = 0 then die(Store.lit("opening result failed")) else
+  let tmp := Store.alloc(n);
+  let cp := mDownload(ctx, tmp, 0, b, 0, n);
+  let w := Disk.writeStore(f, tmp, 0, n);
+  if w != n then die(Store.lit("short write")) else
+  let drop := Store.free(tmp);
+  Disk.closeWrite(f)
+
+partial def fullPass(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let q := ld(e, 2);
+  let k := ld(e, 3);
+  let v := ld(e, 4);
+  let dout := ld(e, 5);
+  let out := ld(e, 6);
+  let dq := ld(e, 7);
+  let dk := ld(e, 8);
+  let dv := ld(e, 9);
+  let tmp := ld(e, 10);
+  let p := attnForward(e, q, k, v, out, tmp);
+  let b := attnBackward(e, q, k, v, dout, dq, tmp);
+  attnKV(e, q, dout, dq, dk, dv, tmp)
+
+partial def benchPass(e: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if n = 0 then mSync(ld(e, 0)) else
+  let x := fullPass(e);
+  benchPass(e, n-1)
+
+partial def showTime(e: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let t0 := Clock.ns();
+  let x := benchPass(e, 32);
+  let dt := chkSub(Clock.ns(), t0);
+  let s := sbNew(128);
+  let msg := sbStr(s, Store.lit("32-pass attention time (ns) "));
+  let a := sbU64(s, dt);
+  let b := sbNl(s);
+  let print := sbFlush(s, 1);
+  sbFree(s)
+
+partial def main() : u64 uses [Clock, Console.Write, Files.Read, Disk.Write, Metal, Store] :=
+  let e := zalloc(2048);
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open failed")) else
+  let lib := mLoadLib(ctx, Store.lit("attention.metal"), 4);
+  let s0 := st(e, 0, ctx);
+  let s1 := st(e, 1, lib);
+  let init := attnInit(e);
+  let s2 := st(e, 2, uploadFile(ctx, Store.lit("q.bin"), 6291456));
+  let s3 := st(e, 3, uploadFile(ctx, Store.lit("k.bin"), 1048576));
+  let s4 := st(e, 4, uploadFile(ctx, Store.lit("v.bin"), 1048576));
+  let s5 := st(e, 5, uploadFile(ctx, Store.lit("dout.bin"), 6291456));
+  let s6 := st(e, 6, mAlloc(ctx, 6291456));
+  let s7 := st(e, 7, mAlloc(ctx, 6291456));
+  let s8 := st(e, 8, mAlloc(ctx, 1048576));
+  let s9 := st(e, 9, mAlloc(ctx, 1048576));
+  let s10 := st(e, 10, mAlloc(ctx, 50331648));
+  -- Only the first complete forward/backward pass writes numerical fixtures.
+  let a := benchPass(e, 1);
+  let b := dumpFile(ctx, ld(e, 6), 6291456, Store.lit("out.bin"));
+  let c := dumpFile(ctx, ld(e, 7), 6291456, Store.lit("dq.bin"));
+  let d := dumpFile(ctx, ld(e, 8), 1048576, Store.lit("dk.bin"));
+  let g := dumpFile(ctx, ld(e, 9), 1048576, Store.lit("dv.bin"));
+  -- Compute-only timing reuses these buffers. Repeated RoPE mutates Q and K.
+  let j := showTime(e);
+  let f := showTime(e);
+  let h := showTime(e);
+  let done := Metal.close(ctx);
+  0

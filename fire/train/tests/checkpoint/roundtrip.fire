@@ -1,0 +1,46 @@
+-- Cross an 8 MiB staging boundary by eight bytes, then write another tensor.
+-- Distinct sentinels at both ends of each buffer catch state/offset mistakes.
+partial def fixtureBuffer(ctx: u64, bytes: u64, sentinel: u64) : u64
+  uses [Console.Write, Metal, Store] :=
+  let bh := mAlloc(ctx, bytes);
+  let first := Metal.writeU32(ctx, bh, 0, sentinel);
+  let last := Metal.writeU32(ctx, bh, chkSub(bytes, 4), chkAdd(sentinel, 1));
+  if first = 0 || last = 0 then die(Store.lit("fixture write failed")) else bh
+
+partial def fixtureRecord(ctx: u64, count: u64, seed: u64) : u64
+  uses [Console.Write, Metal, Store] :=
+  let h := zalloc(48);
+  let small := chkMul(count, 2);
+  let wide := chkMul(count, 4);
+  let a := st(h, 0, fixtureBuffer(ctx, small, seed));
+  let b := st(h, 1, fixtureBuffer(ctx, wide, chkAdd(seed, 10)));
+  let c := st(h, 2, fixtureBuffer(ctx, wide, chkAdd(seed, 20)));
+  let d := st(h, 3, fixtureBuffer(ctx, wide, chkAdd(seed, 30)));
+  let f := st(h, 4, fixtureBuffer(ctx, wide, chkAdd(seed, 40)));
+  let g := st(h, 5, count);
+  h
+
+partial def fixtureEngine(ctx: u64, seed: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let e := zalloc(32);
+  let params := zalloc(16);
+  let a := st(e, 0, ctx);
+  let b := st(e, 2, params);
+  let c := st(e, 3, 2);
+  let d := st(params, 0, fixtureRecord(ctx, 4194308, seed));
+  let f := st(params, 1, fixtureRecord(ctx, 8, chkAdd(100, seed)));
+  e
+
+partial def main() : u64 uses [Cli, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  if Cli.argc() != 3 then die(Store.lit("expected mode and path")) else
+  let mode := Cli.argStore(1);
+  let path := Cli.argStore(2);
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  if strEq(mode, Store.lit("save")) then checkpointSave(fixtureEngine(ctx, 10), path, 7, 1, 42) else
+  if strEq(mode, Store.lit("bf16")) then checkpointSave(fixtureEngine(ctx, 10), path, 7, 0, 42) else
+  let fresh := fixtureEngine(ctx, 999);
+  let horizon := if strEq(mode, Store.lit("wrong")) then 40 else 42;
+  let step := checkpointLoad(fresh, path, horizon);
+  if step != 7 then die(Store.lit("wrong restored step")) else
+  if Metal.readU32(ctx, ld(ld(ld(fresh, 2), 0), 1), 0) != 1009 then die(Store.lit("changed gradient")) else
+  checkpointSave(fresh, Store.lit("restored.ckpt"), step, 1, 42)

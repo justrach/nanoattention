@@ -1,0 +1,90 @@
+-- Dispatches in one step share a command stream. Markers are optional
+-- and are resolved only after the final completion fence.
+partial def mark(e: u64, i: u64) : u64 uses [Metal, Store, Console.Write] :=
+  if ld(e, 7) != 1 then 0 else
+  let ctx := ld(e, 0);
+  if i >= 64 || Metal.stat(ctx, 64 + i) = 0 then die(Store.lit("GPU markers unavailable, use PROFILE=0 or Fire with timestamp support")) else
+  mBarrier(ctx)
+
+partial def blockForward(e: u64, l: u64, probe: bool) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let rn := rmsF(e, ld(l, 9), ld(ld(l, 0), 0), ld(l, 10));
+  let q := linearF(e, ld(l, 1), ld(l, 10), ld(l, 11));
+  let k := linearF(e, ld(l, 2), ld(l, 10), ld(l, 12));
+  let v := linearF(e, ld(l, 3), ld(l, 10), ld(l, 13));
+  let fence := mBarrier(ctx);
+  let t0 := if probe then mark(e, 5) else 0;
+  let a := attnForward(e, ld(l, 11), ld(l, 12), ld(l, 13), ld(l, 14), ld(l, 20));
+  let t1 := if probe then mark(e, 6) else 0;
+  let o := linearF(e, ld(l, 4), ld(l, 14), ld(e, 50));
+  let fence2 := mBarrier(ctx);
+  let residual := addAct(e, ld(l, 9), ld(e, 50), ld(l, 15));
+  let fnorm := rmsF(e, ld(l, 15), ld(ld(l, 5), 0), ld(l, 16));
+  let t2 := if probe then mark(e, 7) else 0;
+  let gate := linearF(e, ld(l, 6), ld(l, 16), ld(l, 17));
+  let up := linearF(e, ld(l, 7), ld(l, 16), ld(l, 18));
+  let fence3 := mBarrier(ctx);
+  let sw := swigluF(e, ld(l, 17), ld(l, 18), ld(l, 19));
+  let down := linearF(e, ld(l, 8), ld(l, 19), ld(e, 50));
+  let fence4 := mBarrier(ctx);
+  let t3 := if probe then mark(e, 8) else 0;
+  addAct(e, ld(l, 15), ld(e, 50), ld(l, 21))
+
+partial def forwardLayers(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= 32 then 0 else
+  let f := blockForward(e, ld(ld(e, 4), i), i = 16);
+  forwardLayers(e, i + 1)
+
+partial def forwardPass(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let x := lookupF(e, ld(ld(e, 67), 0), ld(e, 60));
+  let body := forwardLayers(e, 0);
+  let norm := rmsF(e, ld(e, 61), ld(ld(e, 66), 0), ld(e, 62));
+  let logits := linearF(e, ld(e, 67), ld(e, 62), ld(e, 63));
+  let fence := mBarrier(ld(e, 0));
+  lossB(e, ld(e, 63), ld(e, 64))
+
+-- Incoming and outgoing residual gradients occupy engine slot 30.
+-- Slot 37 preserves the post-attention skip until the final sum.
+partial def blockBackward(e: u64, l: u64, probe: bool) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let t0 := if probe then mark(e, 9) else 0;
+  let down := linearB(e, ld(l, 8), ld(l, 19), ld(e, 30), ld(e, 31));
+  let f1 := mBarrier(ctx);
+  let sw := swigluB(e, ld(l, 17), ld(l, 18), ld(e, 31), ld(e, 32), ld(e, 33));
+  let gate := linearB(e, ld(l, 6), ld(l, 16), ld(e, 32), ld(e, 34));
+  let up := linearB(e, ld(l, 7), ld(l, 16), ld(e, 33), ld(e, 35));
+  let f2 := mBarrier(ctx);
+  let t1 := if probe then mark(e, 10) else 0;
+  let du := addAct(e, ld(e, 34), ld(e, 35), ld(e, 34));
+  let w2 := ld(l, 5);
+  let r2 := rmsB(e, ld(l, 15), ld(w2, 0), ld(e, 34), ld(e, 36), ld(w2, 1));
+  let skip := addAct(e, ld(e, 30), ld(e, 36), ld(e, 37));
+  let o := linearB(e, ld(l, 4), ld(l, 14), ld(e, 37), ld(e, 38));
+  let f3 := mBarrier(ctx);
+  let t2 := if probe then mark(e, 11) else 0;
+  let a := attnBackward(e, ld(l, 11), ld(l, 12), ld(l, 13), ld(e, 38), ld(e, 39), ld(l, 20));
+  let kv := attnKV(e, ld(l, 11), ld(e, 38), ld(e, 39), ld(e, 40), ld(e, 41), ld(l, 20));
+  let t3 := if probe then mark(e, 12) else 0;
+  let q := linearB(e, ld(l, 1), ld(l, 10), ld(e, 39), ld(e, 42));
+  let k := linearB(e, ld(l, 2), ld(l, 10), ld(e, 40), ld(e, 43));
+  let v := linearB(e, ld(l, 3), ld(l, 10), ld(e, 41), ld(e, 44));
+  let f4 := mBarrier(ctx);
+  let sum := addAct(e, ld(e, 42), ld(e, 43), ld(e, 42));
+  let sum2 := addAct(e, ld(e, 42), ld(e, 44), ld(e, 42));
+  let w1 := ld(l, 0);
+  let r1 := rmsB(e, ld(l, 9), ld(w1, 0), ld(e, 42), ld(e, 45), ld(w1, 1));
+  addAct(e, ld(e, 45), ld(e, 37), ld(e, 30))
+
+partial def reverseLayers(e: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if n = 0 then 0 else
+  let b := blockBackward(e, ld(ld(e, 4), n - 1), n = 17);
+  reverseLayers(e, n - 1)
+
+partial def backwardPass(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let embed := ld(e, 67);
+  let w := ld(e, 66);
+  let head := linearB(e, embed, ld(e, 62), ld(e, 64), ld(e, 65));
+  let fence := mBarrier(ld(e, 0));
+  let norm := rmsB(e, ld(e, 61), ld(w, 0), ld(e, 65), ld(e, 30), ld(w, 1));
+  let body := reverseLayers(e, 32);
+  lookupB(e, ld(e, 30), ld(embed, 1))

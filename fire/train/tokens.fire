@@ -1,0 +1,202 @@
+-- 270..276 pipelines. 277 training mmap, 278 GPU alias, 279 token count.
+-- 280..282 validation equivalent. 283 xy, 284 links, 285 losses, 286 mean.
+-- 287:288 PCG64 state, low word first. 289 startup ID validation result.
+-- 290 SFT flag, 291 SFT updates, 292..293 SFT pipelines, 294 supervised count.
+-- Keep files unchanged during the run, and close mappings after Metal.close.
+
+def tokHighProduct(x: u64, y: u64) : u64 :=
+  let x0 := x % 4294967296;
+  let x1 := x / 4294967296;
+  let y0 := y % 4294967296;
+  let y1 := y / 4294967296;
+  let a := Bit.mul(x0,y1);
+  let b := Bit.mul(x1,y0);
+  let middle := Bit.add(Bit.mul(x0,y0) / 4294967296, Bit.add(a % 4294967296, b % 4294967296));
+  Bit.add(Bit.mul(x1,y1), Bit.add(middle / 4294967296, Bit.add(a / 4294967296,b / 4294967296)))
+
+-- PCG XSL RR 128/64. The initial state and increment are NumPy PCG64(43).
+partial def tokenReset(e: u64) : u64 uses [Store] :=
+  let l := st(e,287,15870339978187046604);
+  st(e,288,4477942545441299970)
+
+partial def tokNext(e: u64) : u64 uses [Store] :=
+  let lo := ld(e,287);
+  let hi := ld(e,288);
+  let mul := 4865540595714422341;
+  let prod := Bit.mul(lo,mul);
+  let low := Bit.add(prod,14824523699951591487);
+  let carry := if low < prod then 1 else 0;
+  let cross := Bit.add(Bit.mul(hi,mul),Bit.mul(lo,2549297995355413924));
+  let high := Bit.add(Bit.add(cross,tokHighProduct(lo,mul)),Bit.add(1358809508233362594,carry));
+  let l := st(e,287,low);
+  let h := st(e,288,high);
+  let x := Bit.xor(low,high);
+  let r := high / 288230376151711744;
+  if r = 0 then x else Bit.or(Bit.shr(x,r),Bit.shl(x,64 - r))
+
+partial def tokAdvance(e: u64, steps: u64) : u64 uses [Store] :=
+  if steps = 0 then 0 else
+  let a := tokNext(e);
+  let b := tokNext(e);
+  let c := tokNext(e);
+  let d := tokNext(e);
+  tokAdvance(e, steps - 1)
+
+partial def tokensSeek(e: u64, step: u64) : u64 uses [Store] :=
+  let start := tokenReset(e);
+  tokAdvance(e,step)
+
+-- Keep the modulo identity separate from the span witness. In combined
+-- programs Z3 may time out on a variable-divisor remainder inequality.
+def tokOffset(word: u64, count: u64) : u64
+  requires 256 < count
+  ensures result = word % (count - 256)
+:= word % (count - 256)
+
+def tokWindow(start: u64, count: u64) : bool
+  requires 256 < count
+  ensures result -> start + 256 < count
+  ensures start < count - 256 -> result
+:= start < count - 256
+
+-- An SFT update is 1024 little-endian (input, target) uint16 pairs.
+def sftOffset(i: u64, updates: u64) : u64
+  requires i < updates && updates < 4194304
+  ensures result = i * 4096 && result + 4096 <= updates * 4096
+:= i * 4096
+
+partial def tokOpen(e: u64, path: u64, validation: bool) : u64 uses [Console.Write,Metal,Store,Files.Read] :=
+  let ctx := ld(e,0);
+  let mm := Files.mmapOpen(path,0,Store.len(path));
+  if mm = 0 then die(Store.lit("Cannot map token file")) else
+  let bytes := Files.mmapLen(mm);
+  let sft := validation = false && ld(e,290) = 1;
+  let n := if sft then bytes / 4 else bytes / 2;
+  if sft && (bytes % 4096 != 0 || n < 1024 || n >= 4294967296) then
+    die(Store.lit("Invalid SFT update length"))
+  else
+  if bytes % 2 != 0 || n < 257 || n >= 4294967296 || (validation && n < 1025) then
+    die(Store.lit("Invalid uint16 corpus length"))
+  else
+  let ids := Metal.mmapBuf(ctx,mm);
+  if ids = 0 then dieMetal(Store.lit("Cannot bind token file")) else
+  let a := st(e,if validation then 280 else 277,mm);
+  let b := st(e,if validation then 281 else 278,ids);
+  let c := st(e,if validation then 282 else 279,n);
+  let b0 := mSetBuf(ctx,0,ids,0);
+  let b1 := mSetBuf(ctx,1,ld(e,289),0);
+  let p := mSetP(ctx,0,n);
+  let d := if sft then mDisp1(ctx,ld(e,292),n / 1024,32)
+    else mDisp1(ctx,ld(e,270),ceilDiv(n,256),256);
+  let bar := mBarrier(ctx);
+  let sync := mSync(ctx);
+  if Metal.readU32(ctx,ld(e,289),0) != 0 then
+    die(if sft then Store.lit("Invalid SFT token or empty target mask") else Store.lit("Token exceeds vocabulary"))
+  else if sft then st(e,291,n / 1024) else 0
+
+partial def tokensInit(e: u64, corpusPath: u64) : u64 uses [Console.Write,Metal,Store,Files.Read] :=
+  let ctx := ld(e,0);
+  let p0 := trainPso(e,270,Store.lit("tok_check"));
+  let p1 := trainPso(e,271,Store.lit("tok_gather"));
+  let p2 := trainPso(e,272,Store.lit("tok_fetch"));
+  let p3 := trainPso(e,273,Store.lit("tok_link"));
+  let p4 := trainPso(e,274,Store.lit("tok_scatter"));
+  let p5 := trainPso(e,275,Store.lit("tok_ce"));
+  let p6 := trainPso(e,276,Store.lit("tok_mean"));
+  let s0 := trainPso(e,292,Store.lit("tok_sft_check"));
+  let s1 := trainPso(e,293,Store.lit("tok_sft_batch"));
+  let s2 := st(e,294,mAlloc(ctx,64));
+  let s3 := st(e,291,0);
+  let a := st(e,283,mAlloc(ctx,4096));
+  let b := st(e,284,mAlloc(ctx,4096));
+  let c := st(e,285,mAlloc(ctx,4096));
+  let d := st(e,286,mAlloc(ctx,64));
+  let f := st(e,289,mAlloc(ctx,64));
+  let z := mZeroBuf(ctx,ld(e,289),0,4);
+  let r := tokenReset(e);
+  tokOpen(e,corpusPath,false)
+
+partial def validationInit(e: u64, path: u64) : u64 uses [Console.Write,Metal,Store,Files.Read] :=
+  tokOpen(e,path,true)
+
+partial def tokensClose(e: u64) : u64 uses [Store,Files.Read] :=
+  let a := Files.mmapClose(ld(e,277));
+  if ld(e,280) = 0 then 0 else Files.mmapClose(ld(e,280))
+
+partial def tokGather(e: u64, ids: u64, a: u64, b: u64, c: u64, d: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let b0 := mSetBuf(ctx,0,ids,0);
+  let b1 := mSetBuf(ctx,1,ld(e,283),0);
+  let b2 := mSetBuf(ctx,2,ld(e,294),0);
+  let p := mSetP3(ctx,a,b,c);
+  let p3 := mSetP(ctx,3,d);
+  let run := mDisp1(ctx,ld(e,271),4,256);
+  mBarrier(ctx)
+
+partial def batch(e: u64, seed: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let count := ld(e,279);
+  if ld(e,290) != 0 || count < 257 || count >= 4294967296 || seed != 43 then die(Store.lit("Expected corpus and seed 43")) else
+  let a := tokOffset(tokNext(e),count);
+  let b := tokOffset(tokNext(e),count);
+  let c := tokOffset(tokNext(e),count);
+  let d := tokOffset(tokNext(e),count);
+  if tokWindow(a,count) && tokWindow(b,count) && tokWindow(c,count) && tokWindow(d,count)
+  then tokGather(e,ld(e,278),a,b,c,d) else die(Store.lit("Window exceeds token file"))
+
+partial def sftBatch(e: u64, i: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let updates := ld(e,291);
+  if ld(e,290) != 1 || i >= updates || updates >= 4194304 then die(Store.lit("Invalid SFT update index")) else
+  let a := mSetBuf(ctx,0,ld(e,278),sftOffset(i,updates));
+  let b := mSetBuf(ctx,1,ld(e,283),0);
+  let c := mSetBuf(ctx,2,ld(e,294),0);
+  let run := mDisp1(ctx,ld(e,293),1,32);
+  mBarrier(ctx)
+
+partial def validationBatch(e: u64) : u64 uses [Console.Write,Metal,Store] :=
+  if ld(e,282) < 1025 then die(Store.lit("Expected validation corpus")) else
+  tokGather(e,ld(e,281),0,256,512,768)
+
+partial def lookupF(e: u64, w: u64, x: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let a := mSetBuf(ctx,0,ld(e,283),0);
+  let b := mSetBuf(ctx,1,w,0);
+  let c := mSetBuf(ctx,2,x,0);
+  let run := mDisp1(ctx,ld(e,272),3072,256);
+  mBarrier(ctx)
+
+partial def lookupB(e: u64, dx: u64, dw: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let a := mSetBuf(ctx,0,ld(e,283),0);
+  let b := mSetBuf(ctx,1,ld(e,284),0);
+  let link := mDisp1(ctx,ld(e,273),1024,32);
+  let bar := mBarrier(ctx);
+  let c := mSetBuf(ctx,2,dx,0);
+  let d := mSetBuf(ctx,3,dw,0);
+  let run := mDisp1(ctx,ld(e,274),3072,256);
+  mBarrier(ctx)
+
+partial def lossB(e: u64, logits: u64, dlogits: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let a := mSetBuf(ctx,0,ld(e,283),0);
+  let b := mSetBuf(ctx,1,logits,0);
+  let c := mSetBuf(ctx,2,dlogits,0);
+  let d := mSetBuf(ctx,3,ld(e,285),0);
+  let f := mSetBuf(ctx,4,ld(e,294),0);
+  let ce := mDisp1(ctx,ld(e,275),1024,256);
+  let bar := mBarrier(ctx);
+  let r0 := mSetBuf(ctx,0,ld(e,285),0);
+  let r1 := mSetBuf(ctx,1,ld(e,286),0);
+  let r2 := mSetBuf(ctx,2,ld(e,294),0);
+  let run := mDisp1(ctx,ld(e,276),1,256);
+  mBarrier(ctx)
+
+partial def readLoss(e: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let value := Metal.readU32(ld(e,0),ld(e,286),0);
+  if value = 4294967295 then die(Store.lit("Nonfinite or overflowing loss")) else value
+
+-- Read after the same sync as readLoss, before gathering a different batch.
+partial def supervisedCount(e: u64) : u64 uses [Console.Write,Metal,Store] :=
+  if ld(e,290) = 0 then 1024 else
+  let count := Metal.readU32(ld(e,0),ld(e,294),0);
+  if count = 0 || count > 1024 then die(Store.lit("Invalid supervised count")) else count

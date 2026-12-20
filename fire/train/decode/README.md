@@ -1,0 +1,43 @@
+# Native greedy decoding for the 3B trainer
+
+From the nanoattention root, point `FIRELANG_ROOT` to a bootstrapped Firelang checkout. Use the same Metal 4 toolchain as the trainer.
+
+```sh
+sh scripts/build_fire_decode.sh
+python3 fire/train/decode/test.py build/decode
+build/decode/fire-decode build/decode/decode.metal weights.naf prompts.bin 128 > completions.tsv
+```
+
+The executable accepts full or weights-only NAFIRE01 checkpoints. It checks the tensor directory, length and footer, then binds the original file to Metal. The file must stay unchanged until the process exits. Only the leading BF16 weights are read by the kernels. For full checkpoints the mapping covers the FP32 optimizer state too, so the reported buffer allocation can exceed physical residency.
+
+The prompt file contains 16,416 little-endian unsigned 32-bit integers.
+
+1. Write 32 lengths. Use zero for inactive lanes.
+2. Write 32 rows of 512 IDs each, starting each prompt at column zero and padding the rest with zeros. For a coding prompt, include BOS, prompt IDs and the answer delimiter from the matching tokenizer.
+
+All IDs must be below 8192. Supply at least one active lane and a positive generation budget. Each prompt plus the budget must fit in 512 positions. This cache size exceeds the 256-token training windows. Accuracy at longer positions requires separate evaluation.
+
+The decoder processes one position per lane per pass. It aligns the last prompt position across the batch while indexing the KV cache and applying RoPE at each row's own positions. Every output row starts with `completion`, its zero-based lane number and generated IDs. The first EOS (2) is included when present. Execution runs to the requested budget even when a row finishes earlier.
+
+The final tab-separated row contains `profile`, active lanes, prompt tokens, reported generated tokens, longest prompt, elapsed nanoseconds, Metal buffer bytes, prefill nanoseconds and decode nanoseconds. Prefill includes the first generated token per active lane. Timings bracket Fire dispatch and GPU completion. Startup, checkpoint validation and printing are excluded. Page faults during computation are included. For aggregate useful throughput, count actual generated tokens across the batch.
+
+```sh
+awk '$1 == "profile" {
+  printf "Overall %.2f generated tokens/s\n", $4 * 1e9 / $6
+  if ($9 > 0 && $4 > $2)
+    printf "After prefill %.2f generated tokens/s\n", ($4 - $2) * 1e9 / $9
+}' completions.tsv
+```
+
+The GPU sums eight FP32 partial products per projection and rounds activations to BF16. This and the incremental attention reduction order can change logits compared with the trainer. Ties select the lowest ID. The sparse test uses a full-size file with holes to exercise cached history, grouped queries, tied logits, unequal lengths, EOS and invalid inputs. It needs a filesystem that supports sparse files. Python only constructs the fixture and checks results. Fire checks host code contracts. Shader arithmetic, runtime services and hardware remain trusted. See the generated `axioms.txt`, `imports.txt` and `links.txt` in the build directory for the external dependencies.
+
+## Optional comparison with full-sequence training
+
+Build both programs with the default output directories, then run the following with the same checkpoint and prompt file.
+
+```sh
+sh scripts/build_fire_train.sh
+python3 fire/train/decode/compare.py weights.naf prompts.bin
+```
+
+To reuse existing decoder output, append `--replay completions.tsv` from exactly those inputs and a budget of at least two. The test packs up to four prompts of length 1–255 and appends each decoder's first prediction. One checked training forward pass produces BF16 logits at both decision positions. The test compares greedy IDs, stopping at EOS, and exits nonzero on disagreement. The second position is conditioned on the decoder's first ID even if the two implementations diverged. The temporary trainer omits FP32 gradient, master and moment allocations and restores only the BF16 parameter group.

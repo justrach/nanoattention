@@ -1,0 +1,33 @@
+-- One fixed-size teacher-forced forward pass. Output is 1024 x 8192 BF16.
+partial def main() : u64 uses [Cli, Console.Write, Files.Read, Metal, Store] :=
+  if Cli.argc() != 4 then die(Store.lit("usage: compare SHADER WEIGHTS IDS")) else
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let e := zalloc(2560);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let resume := st(e, 8, 1);
+  let gemm := gemmInit(e);
+  let elem := elemInit(e);
+  let att := attnInit(e);
+  let tokens := tokensInit(e, Cli.argStore(3));
+  let val := validationInit(e, Cli.argStore(3));
+  let model := buildModel(e);
+  let sync := mSync(ctx);
+  let path := Cli.argStore(2);
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) < 48 then die(Store.lit("missing checkpoint")) else
+  let hdr := ckHeader(e, Files.mmapU64(mm, 16), Files.mmapU64(mm, 32), Files.mmapU64(mm, 24));
+  let check := ckVerify(mm, hdr);
+  let tmp := Store.alloc(8388608);
+  let loaded := ckRestoreAll(e, mm, tmp, 0, ld(e, 3), Store.len(hdr));
+  let unmap := Files.mmapClose(mm);
+  let data := validationBatch(e);
+  let forward := forwardPass(e);
+  let done := mSync(ctx);
+  let logits := Store.alloc(16777216);
+  let copy := mDownload(ctx, logits, 0, ld(e, 63), 0, 16777216);
+  let close := Metal.close(ctx);
+  let files := tokensClose(e);
+  let out := writeSliceFd(1, logits, 0, 16777216);
+  0

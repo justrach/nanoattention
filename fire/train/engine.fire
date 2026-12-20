@@ -1,0 +1,94 @@
+-- The host is ordinary checked Fire. All native GPU resources are opaque handles.
+-- Engine words 0=context, 1=library, 2=parameter list, 3=count, 4=blocks,
+-- 5=elements, 6=kernel policy, 7=timestamp enable. See README for tensor layout.
+def matrixSize(k: u64, n: u64) : u64
+  requires 1 <= k && k <= 8192 && 1 <= n && n <= 8192
+  ensures result = k * n
+  ensures 1 <= result && result <= 67108864
+:= k * n
+
+def blockIndex(i: u64) : u64
+  requires i < 32
+  ensures result = 1 + i * 9 && result + 8 < 289
+:= 1 + i * 9
+
+def tileCount(width: u64) : u64
+  requires 64 <= width && width <= 8192 && width % 64 = 0
+  ensures result * 64 = width && result <= 128
+:= width / 64
+
+partial def act(e: u64, width: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if width = 0 || width > 8192 then die(Store.lit("activation shape")) else
+  mAlloc(ld(e, 0), 2048 * width)
+
+-- Matrix storage is [output, input]. Vectors have one row.
+partial def param(e: u64, k: u64, n: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let idx := ld(e, 3);
+  if k = 0 || n = 0 || k > 8192 || n > 8192 || idx >= 290 then die(Store.lit("parameter shape")) else
+  let count := matrixSize(k, n);
+  let ctx := ld(e, 0);
+  let h := zalloc(64);
+  let a := st(h, 0, mAlloc(ctx, count * 2));
+  let b := st(h, 1, mAlloc(ctx, count * 4));
+  let c := st(h, 2, mAlloc(ctx, count * 4));
+  let d := st(h, 3, mAlloc(ctx, count * 4));
+  let f := st(h, 4, mAlloc(ctx, count * 4));
+  let g := st(h, 5, count);
+  let x := st(h, 6, k);
+  let y := st(h, 7, n);
+  let p := st(ld(e, 2), idx, h);
+  let j := st(e, 3, idx + 1);
+  let s := st(e, 5, chkAdd(ld(e, 5), count));
+  let init := if ld(e, 8) = 0 then initParam(e, h, 43 + idx, k, kind) else 0;
+  h
+
+partial def allocBlocks(e: u64, i: u64, input: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= 32 then input else
+  if ld(e, 3) != blockIndex(i) then die(Store.lit("bad block parameter offset")) else
+  let l := zalloc(176);
+  let save := st(ld(e, 4), i, l);
+  let a0 := st(l, 0, param(e, 3072, 1, 3));
+  let a1 := st(l, 1, param(e, 3072, 3072, 1));
+  let a2 := st(l, 2, param(e, 3072, 512, 1));
+  let a3 := st(l, 3, param(e, 3072, 512, 1));
+  let a4 := st(l, 4, param(e, 3072, 3072, 2));
+  let a5 := st(l, 5, param(e, 3072, 1, 3));
+  let a6 := st(l, 6, param(e, 3072, 7680, 1));
+  let a7 := st(l, 7, param(e, 3072, 7680, 1));
+  let a8 := st(l, 8, param(e, 7680, 3072, 2));
+  let a9 := st(l, 9, input);
+  let b0 := st(l, 10, act(e, 3072));
+  let b1 := st(l, 11, act(e, 3072));
+  let b2 := st(l, 12, act(e, 512));
+  let b3 := st(l, 13, act(e, 512));
+  let b4 := st(l, 14, act(e, 3072));
+  let b5 := st(l, 15, act(e, 3072));
+  let b6 := st(l, 16, act(e, 3072));
+  let b7 := st(l, 17, act(e, 7680));
+  let b8 := st(l, 18, act(e, 7680));
+  let b9 := st(l, 19, act(e, 7680));
+  let b10 := st(l, 20, mAlloc(ld(e, 0), 50331648));
+  let b11 := st(l, 21, act(e, 3072));
+  allocBlocks(e, i + 1, ld(l, 21))
+
+partial def scratch(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i > 45 then 0 else
+  let width := if i >= 31 && i <= 33 then 7680 else if i = 40 || i = 41 then 512 else 3072;
+  let r := st(e, i, act(e, width));
+  scratch(e, i + 1)
+
+partial def buildModel(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let p := st(e, 2, zalloc(2320));
+  let b := st(e, 4, zalloc(256));
+  let tok := st(e, 67, param(e, 3072, 8192, 0));
+  let first := st(e, 60, act(e, 3072));
+  let last := st(e, 61, allocBlocks(e, 0, ld(e, 60)));
+  let norm := st(e, 66, param(e, 3072, 1, 3));
+  let h := st(e, 62, act(e, 3072));
+  let logits := st(e, 63, act(e, 8192));
+  let dl := st(e, 64, act(e, 8192));
+  let dh := st(e, 65, act(e, 3072));
+  let tmp := st(e, 50, act(e, 3072));
+  let g := scratch(e, 30);
+  if ld(e, 3) != 290 || ld(e, 5) != 2994932736 then die(Store.lit("parameter count mismatch")) else
+  mBarrier(ld(e, 0))

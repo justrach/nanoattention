@@ -16,3 +16,6 @@ models/
 weights/
 *.safetensors
 *.gguf
+/build/train/
+/build/decode/
+*.naf

@@ -1,0 +1,86 @@
+partial def tin(ctx: u64, path: u64) : u64 uses [Console.Write,Files.Read,Metal,Store] :=
+  let data := Files.readStore(path,0,Store.len(path));
+  let n := Store.len(data);
+  let gpu := mAlloc(ctx,n);
+  let cp := mUpload(ctx,gpu,0,data,0,n);
+  let del := Store.free(data);
+  gpu
+
+partial def tout(ctx: u64, gpu: u64, n: u64, path: u64) : u64 uses [Console.Write,Disk.Write,Metal,Store] :=
+  let data := Store.alloc(n);
+  let cp := mDownload(ctx,data,0,gpu,0,n);
+  let fd := Disk.openWrite(path,0,Store.len(path));
+  let write := Disk.writeStore(fd,data,0,n);
+  let finish := Disk.closeWrite(fd);
+  Store.free(data)
+
+partial def show(n: u64) : u64 uses [Store,Console.Write] :=
+  let sb := sbNew(128);
+  let a := sbU64(sb,n);
+  let b := sbNl(sb);
+  let c := sbFlush(sb,1);
+  sbFree(sb)
+
+partial def printRandom(e: u64, count: u64) : u64 uses [Store,Console.Write] :=
+  if count = 0 then 0 else
+  let p := show(tokNext(e));
+  printRandom(e,count - 1)
+
+partial def checkPretrain(eng: u64, ctx: u64) : u64 uses [Console.Write,Files.Read,Disk.Write,Store,Metal] :=
+  let r := printRandom(eng,256);
+  let w := tin(ctx,Store.lit("w.bin"));
+  let x := mAlloc(ctx,6291456);
+  let dx := tin(ctx,Store.lit("dx.bin"));
+  let dw := tin(ctx,Store.lit("dw.bin"));
+  let logits := tin(ctx,Store.lit("z.bin"));
+  let dz := mAlloc(ctx,16777216);
+  let seek := tokensSeek(eng,41);
+  let a := batch(eng,43);
+  let b := lookupF(eng,w,x);
+  let d := lossB(eng,logits,dz);
+  let f := lookupB(eng,dx,dw);
+  let sync := mSync(ctx);
+  let loss := show(readLoss(eng));
+  let count := show(supervisedCount(eng));
+  let xy := tout(ctx,ld(eng,283),4096,Store.lit("xy.bin"));
+  let xo := tout(ctx,x,6291456,Store.lit("x.bin"));
+  let dwo := tout(ctx,dw,100663296,Store.lit("dwo.bin"));
+  let dzo := tout(ctx,dz,16777216,Store.lit("dz.bin"));
+  let val := validationBatch(eng);
+  let s2 := mSync(ctx);
+  tout(ctx,ld(eng,283),4096,Store.lit("vxy.bin"))
+
+partial def checkSft(eng: u64, ctx: u64) : u64 uses [Console.Write,Files.Read,Disk.Write,Store,Metal] :=
+  let total := show(ld(eng,291));
+  let logits := tin(ctx,Store.lit("z.bin"));
+  let dz := mAlloc(ctx,16777216);
+  -- Reuse dlogits so ignored positions must actively overwrite nonzero gradients.
+  let first := sftBatch(eng,0);
+  let firstLoss := lossB(eng,logits,dz);
+  let last := sftBatch(eng,1);
+  let lastLoss := lossB(eng,logits,dz);
+  let sync := mSync(ctx);
+  let count := show(supervisedCount(eng));
+  let loss := show(readLoss(eng));
+  let xy := tout(ctx,ld(eng,283),4096,Store.lit("sxy.bin"));
+  let dzo := tout(ctx,dz,16777216,Store.lit("sdz.bin"));
+  let reset := validationBatch(eng);
+  let after := lossB(eng,logits,dz);
+  let sync2 := mSync(ctx);
+  let vc := show(supervisedCount(eng));
+  let vl := show(readLoss(eng));
+  tout(ctx,ld(eng,283),4096,Store.lit("svxy.bin"))
+
+partial def main() : u64 uses [Cli,Console.Write,Files.Read,Disk.Write,Store,Metal] :=
+  let ctx := Metal.open();
+  let eng := zalloc(4096);
+  let c := st(eng,0,ctx);
+  let lib := st(eng,1,mLoadLib(ctx,Store.lit("tokens.metal"),4));
+  let sft := Cli.argc() = 2;
+  let flag := st(eng,290,if sft then 1 else 0);
+  let t := tokensInit(eng,Store.lit("train.bin"));
+  let v := validationInit(eng,Store.lit("val.bin"));
+  let run := if sft then checkSft(eng,ctx) else checkPretrain(eng,ctx);
+  let stop := Metal.close(ctx);
+  let files := tokensClose(eng);
+  Store.free(eng)
