@@ -508,6 +508,74 @@ All numbers below are pulled verbatim from [`benchmarks/muse-glimmer-1.5-30b-vs-
 - **Metal 3 Fallback (`--force-m3`)**: **`[PASS]` 32/32 exact**.
 - **Prefix-Cache Exactness**: **`[PASS]` `3,919t --prefix-cache` `64/64` exact** (`cold_eq_warm_exact_all=true` across all AR and INT4 draft runs).
 
+### Live Same-Session Back-to-Back Re-Check vs Latest Splash 1.9.0 (5ec5eb7 / f3e5792)
+
+To eliminate cross-session thermal/OS drift, Climb 6 `nano-glimmer` and official Splash `1.9.0` were re-run **back-to-back in a single idle session** (`2026-12-20T16:39:55Z`, Apple M3 Ultra 256 GiB, macOS 27.0; all runs `contended: false`; stored verbatim under `live_back_to_back_recheck` in [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json)).
+
+- **Upstream Splash Check**: Verified against `incoai/splash` `origin/main` — tag `1.9.0` (commit `5ec5eb7`) is identical to `origin/main` engine code; only docs commit `f3e5792` followed.
+
+#### 1. `bst_coding_512t` Release-Note Challenge (`P=190`, `G=512`, `ignore_eos=true`, Median & Best of 3)
+
+| Engine / Mode | Median Decode (`tok/s`) | Best Decode (`tok/s`) | Mean Accepted (`tok/step`) | Step Latency (`med / best ms`) | Prefill (`med / best tok/s`) | TTFT (`med / best ms`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`nano_gs64` (`BF16→gs=64`)** | **`118.97`** | **`119.16`** | `4.96` | `41.700 / 41.633` | `315.80 / 315.90` | `601.64 / 601.45` |
+| **`nano_int4` (`gs=256`)** | **`115.32`** | **`115.54`** | `4.77` | **`41.411 / 41.333`** | `315.90 / 316.05` | `601.44 / 601.15` |
+| Official Splash `1.9.0` default (`auto`) | `104.07` | `105.32` | `5.069` | `48.618 / 48.520` | `330.76 / 332.31` | `574.64 / 571.94` |
+| Official Splash `1.9.0` `--verify-rows all` | `97.23` | `114.86` | `5.069` | `52.036 / 44.049` | `331.89 / 332.16` | `572.68 / 572.14` |
+
+- Both `nano` configs beat Splash `1.9.0` in median and best decode (`nano_gs64` **`+14.3%`** vs default, **`+22.4%`** vs `--verify-rows all`; `nano_int4` **`+10.8%`** vs default) via **`41.411–41.700 ms/step`** vs `48.618–52.036 ms/step`.
+
+#### 2. Same-Session 7-Workload (`256t`) + `math_128t` Decode (`median / best tok/s`, `acc`, `ms/step`)
+
+| Workload (`P → G`) | `nano INT4` (`gs=256`) | `nano gs=64` (`BF16→gs=64`) | Splash `1.9.0` default (`auto`) | Splash `1.9.0` `--verify-rows all` |
+|---|---:|---:|---:|---:|
+| `code_gen` (`109 → 256`) | `83.86 / 84.00` (`3.44`, `41.089 ms`) | `92.09 / 92.14` (`3.80`, `41.327 ms`) | **`92.52 / 94.02`** (`4.113`, `44.454 ms`) | `76.47 / 83.59` (`3.710`, `48.328 ms`) |
+| `json_tool` (`148 → 256`) | `108.54 / 108.69` (`4.47`, `41.214 ms`) | **`111.55 / 111.60`** (`4.63`, `41.562 ms`) | `99.50 / 99.68` (`4.414`, `44.187 ms`) | `99.05 / 99.08` (`4.339`, `43.634 ms`) |
+| `math_reasoning` (`124 → 256`) | **`126.26 / 126.37`** (`5.20`, `41.217 ms`) | `121.10 / 121.11` (`5.00`, `41.286 ms`) | `99.20 / 100.94` (`4.414`, `43.570 ms`) | `93.37 / 94.59` (`4.339`, `46.289 ms`) |
+| `tech_prose` (`145 → 256`) | `58.51 / 59.03` (`2.42`, `41.502 ms`) | **`60.59 / 60.66`** (`2.50`, `41.260 ms`) | `55.22 / 55.45` (`2.406`, `43.562 ms`) | `52.09 / 54.60` (`2.393`, `45.755 ms`) |
+| `long_context_1024` (`1024 → 256`) | **`97.87 / 99.34`** (`4.25`, `43.424 ms`) | `95.63 / 95.70` (`4.11`, `43.005 ms`) | `81.045 / 85.69` (`3.923`, `48.566 ms`) | `81.40 / 81.41` (`3.806`, `46.756 ms`) |
+| `long_context_4096` (`4096 → 256`) | **`75.94 / 75.97`** (`3.44`, `45.372 ms`) | `74.72 / 75.91` (`3.44`, `46.116 ms`) | `63.14 / 63.52` (`3.325`, `52.451 ms`) | `69.28 / 69.47` (`3.325`, `47.8015 ms`) |
+| `long_context_8192` (`8192 → 256`) | **`85.91 / 86.38`** (`4.04`, `47.114 ms`) | `77.51 / 77.53` (`3.64`, `46.993 ms`) | `58.825 / 59.53` (`3.2285`, `54.8815 ms`) | `65.425 / 65.83` (`3.269`, `49.9705 ms`) |
+| **7-WL Geomean** | **`88.62 / 89.05`** (**`+16.0%`** vs default) | **`88.27 / 88.51`** (**`+15.5%`** vs default) | `76.39 / 77.63` | `75.19 / 76.91` |
+| **7-WL Arithmetic Mean** | **`90.98 / 91.40`** (`acc 3.89`, `42.99 ms`) | **`90.46 / 90.66`** (`acc 3.87`, `43.08 ms`) | `78.49 / 79.83` (`acc 3.69`, `47.38 ms`) | `76.73 / 78.37` (`acc 3.60`, `46.93 ms`) |
+| `math_128t` (`29 → 128`) | **`141.93 / 142.07`** (`5.77`, `40.673 ms`) | **`141.22 / 141.24`** (`5.77`, `40.877 ms`) | `121.77 / 121.77` (`5.333`, `43.456 ms`) | `121.74 / 121.78` (`5.333`, `43.466 ms`) |
+
+- Both `nano INT4` and `nano gs=64` beat Splash `1.9.0` default (`auto`) on **`6/7`** workloads (trailing only `code_gen` by `0.43 tok/s` for `gs=64`), beat Splash `1.9.0 --verify-rows all` on **`7/7`** workloads, beat both Splash modes in `ms/step` on **`7/7`** workloads + `math_128t`, and lead `math_128t` by **`+16.6%`** (`141.93` vs `121.77`).
+
+#### 3. Pure-GPU Uncached Prefill (`nano` vs Splash `--disable-ane`) vs ANE-Assisted Default vs Cached `3,919t` / Follow-Up `3,935t`
+
+| Scenario (`P → G`) | Engine / Mode | Median Prefill (`tok/s`) | Best Prefill (`tok/s`) | Median TTFT (`ms`) | Best TTFT (`ms`) | Notes / Cache / Decode |
+|---|---|---:|---:|---:|---:|---|
+| Uncached `1,024t` (`64g`) | `nano` AR (pure GPU) | `337.54` | `345.56` | `3033.65` | `2963.22` | `decode=38.09 tok/s` |
+| Uncached `1,024t` (`256g`) | `nano INT4` (pure GPU) | `341.08` | `341.34` | `3002.15` | `2999.93` | `decode=97.87 tok/s` (`4.25`) |
+| Uncached `1,024t` (`64g`) | Splash `1.9.0 --disable-ane` (pure GPU) | `360.475` | `360.54` | `2840.88` | `2840.39` | `decode=81.105 tok/s` (`3.719`) |
+| Uncached `1,024t` (`256g`) | Splash `1.9.0` default (ANE FFN) | `427.66` | `435.34` | `2395.355` | `2352.32` | `decode=81.045 tok/s` (`3.923`) |
+| Uncached `3,919t` (`64g`) | `nano` AR (pure GPU) | `331.10` | `331.12` | `11835.94` | `11835.58` | `decode=36.71 tok/s` |
+| Uncached `3,919t` (`64g`) | `nano INT4` (pure GPU) | `328.71` | `329.16` | `11922.00` | `11905.77` | `decode=63.71 tok/s` (`2.86`) |
+| Uncached `3,919t` (`64g`) | Splash `1.9.0 --disable-ane` (pure GPU) | `364.23` | `365.66` | `10759.74` | `10717.67` | `decode=62.05 tok/s` (`2.864`) |
+| Uncached `3,919t` (`64g`) | Splash `1.9.0` default (ANE FFN) | `454.82` | `473.22` | `8616.73` | `8281.67` | `decode=53.70 tok/s` (`2.909`) |
+| Uncached `4,096t` (`64g`) | `nano` AR (pure GPU) | `331.61` | `332.01` | `12351.62` | `12336.97` | `decode=36.52 tok/s` |
+| Uncached `4,096t` (`256g`) | `nano INT4` (pure GPU) | `330.27` | `330.28` | `12401.60` | `12401.57` | `decode=75.94 tok/s` (`3.44`) |
+| Uncached `4,096t` (`64g`) | Splash `1.9.0 --disable-ane` (pure GPU) | `362.38` | `363.91` | `11303.40` | `11255.65` | `decode=65.01 tok/s` (`3.048`) |
+| Uncached `4,096t` (`256g`) | Splash `1.9.0` default (ANE FFN) | `469.17` | `472.69` | `8730.97` | `8665.47` | `decode=63.14 tok/s` (`3.325`) |
+| **Cached `3,919t` (Warm)** | **`nano --prefix-cache` AR (disk)** | **`89,336.19`** | **`89,466.71`** | **`43.86`** | **`43.80`** | `127.77 MiB` on disk, `cold_eq_warm_exact_all=true`, **`2.04×`** faster TTFT vs Splash |
+| **Cached `3,919t` (Warm)** | **`nano --prefix-cache` INT4 (disk)** | **`69,954.66`** | **`88,120.88`** | **`56.02`** | **`44.47`** | `167.77 MiB` on disk, `cold_eq_warm_exact_all=true`, **`1.59×`** faster med (`1.99×` best) vs Splash |
+| Cached `3,919t` (Warm) | Splash `1.9.0` default (in-memory) | `43,876.0` eff. (`168.7` tail) | — | `89.32` | `88.62` | `3,904` cached (`15` tail), `decode=65.54 tok/s` (`3.048`) |
+| Cached Follow-Up `3,935t` | Splash `1.9.0` default (token-IDs, in-mem) | `27,149.2` eff. (`214.51` tail) | — | `144.94` | `143.89` | `3,904` cached (`31` new), `decode=120.33 / 120.35 tok/s` (`5.818`, `47.598 ms/step`) |
+
+- Disabling ANE (`--disable-ane`) confirms the physics directly: Splash's pure-GPU prefill sits at `360.475–364.23 tok/s` (within `~9%` of `nano`'s `328.71–341.08 tok/s` and right below Apple9's `373.6 tok/s` GPU roof-line), while enabling private `_ANEClient` FFN offload provides Splash's `+18.6–29.5%` uncached prefill lift (`427.66–469.17 tok/s`: `+18.6%` at `1,024t`, `+24.9%` at `3,919t`, `+29.5%` at `4,096t`).
+
+#### 4. Same-Session Memory Footprint Comparison (`GiB`, All Live Re-Check Tasks)
+
+| Engine / Mode | `metal_alloc_gib` | `process_footprint_gib` | `steady_rss_gib` | `max_rss_gib` (load peak) |
+|---|---:|---:|---:|---:|
+| `nano` AR (`--no-draft`, `1K/3919/4K`) | **`13.873`** | **`14.170–14.189`** | **`0.0240–0.0242`** (`~25 MiB`) | `4.940–5.018` |
+| `nano INT4` (`gs=256`) | **`15.435`** | **`15.749–15.764`** | **`0.0251–0.0262`** (`~26 MiB`) | `4.940–5.019` |
+| `nano gs=64` (`BF16→gs=64`) | **`15.546`** | **`15.860–15.876`** | **`0.0248–0.0262`** (`~26 MiB`) | `5.106–5.186` |
+| Splash `1.9.0 --disable-ane` (`1K/3919/4K`) | `16.922–17.613` | `17.878–18.520` | `2.1165–2.2155` | N/A (server) |
+| Splash `1.9.0 --verify-rows all` | `17.368–18.970` | `18.473–20.084` | `2.4020–3.1370` | N/A (server) |
+| Splash `1.9.0` default (`auto`, incl. cached) | `17.368–19.266` | `18.474–20.380` | `2.4200–3.2620` | N/A (server) |
+
 ---
 
 ## Provenance, Reproducibility & Upstream PRs
