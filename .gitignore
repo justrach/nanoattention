@@ -24,3 +24,6 @@ weights/
 /build/decode-20m*/
 
 /build/jepa/
+
+/build/discrete/
+/build/jepa-condition/

@@ -4,7 +4,7 @@
 partial def jBuffers(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i > 57 then 0 else
   let width := if i = 30 || i = 31 then 8192 else
-    if i = 32 || i = 33 || i = 36 || i = 37 || i = 53 || i = 54 then 2048 else
+    if i = 32 || i = 33 || i = 36 || i = 37 || i = 53 || i = 54 then jHidden() else
     if i = 39 || i = 50 then 1536 else
     if i = 42 || i = 43 || i = 46 || i = 48 || i = 49 then 1024 else 512;
   let put := st(e, i, mAlloc(ld(e, 0), if i = 57 then 4 else width * 256));
@@ -37,14 +37,14 @@ partial def jReverse(e: u64, w: u64, x: u64, dy: u64, dx: u64) : u64 uses [Conso
 
 partial def jEncode(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let a := jLinear(e, 20, 30, 32);
-  let b := jPair(e, 60, 32, 33, 1024);
+  let b := jPair(e, 60, 32, 33, jHidden() / 2);
   let c := jLinear(e, 21, 33, 34);
   let norm := jPair(e, 62, 34, 35, 128);
   if ld(e, 113) = 1 then jPair(e, 71, 30, 35, 128) else 0
 
 partial def jCode(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let a := jLinear(e, 24, 31, 36);
-  let b := jPair(e, 60, 36, 37, 1024);
+  let b := jPair(e, 60, 36, 37, jHidden() / 2);
   let c := jLinear(e, 25, 37, 38);
   let norm := jPair(e, 62, 38, 41, 128);
   if ld(e, 113) = 1 then jPair(e, 71, 31, 41, 128) else 0
@@ -74,7 +74,7 @@ partial def jLearn(e: u64, step: u64, n: u64) : u64 uses [Console.Write, Metal, 
   let dh := jPair(e, 67, 50, 51, 256);
   let dn := jTriple(e, 63, 34, 51, 52, 128);
   let d2 := jReverse(e, 21, 33, 52, 53);
-  let du := jTriple(e, 61, 32, 53, 54, 1024);
+  let du := jTriple(e, 61, 32, 53, 54, jHidden() / 2);
   let d1 := matmul(e, 2, ld(e, 20), ld(e, 54), ld(e, 30), ld(ld(e, 20), 1));
   mBarrier(ctx)
 
