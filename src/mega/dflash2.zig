@@ -818,6 +818,7 @@ pub const Draft = struct {
             target.findWeight("embed.weight") orelse
             target.findWeight("model.embed_tokens.weight") orelse
             target.findWeight("model.language_model.embed_tokens.weight") orelse
+            target.findWeight("language_model.model.embed_tokens.weight") orelse
             target.findWeight("language_model.embed_tokens.weight") orelse
             target.findWeight("embed_tokens.weight") orelse
             return error.MissingWeight;
@@ -856,7 +857,7 @@ pub const Draft = struct {
         }
         if (embed_norm) |en| if (en.tensor.shape.len != 1 or en.tensor.shape[0] != cfg.hidden_size) return error.DraftWeightShapeMismatch;
 
-        var store = try weights.Store.init(gpa, target.ctx, draft_dir, 0);
+        var store = try weights.Store.init(gpa, target.ctx, draft_dir, try exec.quantGroup(sa, cfg_bytes));
         errdefer store.deinit();
 
         const H = cfg.hidden_size;
@@ -1046,7 +1047,9 @@ pub const Draft = struct {
         const vsplit: u32 = 98304;
         const vtail_len_min: u32 = 320;
         const vtail_start: u32 = if (valid_vocab > vsplit + vtail_len_min + 32) ((valid_vocab - vtail_len_min) / 32) * 32 else 0;
-        const active_vocab_enabled = active_vocab_env and valid_vocab >= 200000 and vtail_start > vsplit and
+        const is_glimmer = std.mem.eql(u8, target.program.meta.model_type, "muse_glimmer") or
+            std.mem.eql(u8, target.program.meta.model_type, "muse_glimmer_text");
+        const active_vocab_enabled = active_vocab_env and !is_glimmer and valid_vocab >= 200000 and vtail_start > vsplit and
             unembed.quant != null and unembed.quant.?.bits == 4 and unembed.quant.?.group_size == 64 and
             unembed.quant.?.scale_dtype == 2 and unembed.quant.?.bias_dtype == 2 and H % 128 == 0;
 
@@ -1449,7 +1452,7 @@ pub const Draft = struct {
             .flags = (if (round_in) gpu.flag_round_bf16 else 0) | (if (round_out) gpu.flag_round_out else 0),
         };
         if (w.quant) |q| {
-            if (!metal.is_cuda and rows <= 16 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+            if (!metal.is_cuda and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                 p.s = q.scale_offset;
                 p.b = q.bias_offset;
                 p.sdtype = q.scale_dtype;
@@ -1458,7 +1461,20 @@ pub const Draft = struct {
                 p.group = q.group_size;
                 if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out and n % 128 == 0) {
                     const al16 = w.tensor.offset % 16 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0;
-                    if (al16 and rows >= 3 and rows <= 8 and m >= 32768 and
+                    if (rows > 16) {
+                        const kname: [:0]const u8 = if (al16) "df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db_al16" else "df_mlx_q4_g64_regmma_half_4s_nt2_m16_k128_db";
+                        var r0: u32 = 0;
+                        while (r0 < rows) : (r0 += 16) {
+                            const cr = @min(@as(u32, 16), rows - r0);
+                            p.row0 = 0;
+                            p.x = src_off + r0 * src_stride;
+                            p.y = dst_off + r0 * dst_stride;
+                            p.rows = cr;
+                            var chunk_ctx = if (r0 == 0) first_ctx else ctx;
+                            if (r0 > 0) chunk_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                            try gpu.dispatch(chunk_ctx, kname, &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
+                        }
+                    } else if (al16 and rows >= 3 and rows <= 8 and m >= 32768 and
                         (if (std.c.getenv("NANO_VERIFY_DSPARK")) |v| v[0] != '0' else true))
                     {
                         if (if (std.c.getenv("NANO_VERIFY_DSPARK_V2")) |v| v[0] != '0' else !self.wide_gpu) {
