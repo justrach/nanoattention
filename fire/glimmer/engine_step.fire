@@ -127,6 +127,8 @@ partial def glRunLayerAttnTree(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u
   let lOff := glLayerKvOff(eng, lay);
   let lOffLo := lOff % 4294967296;
   let lOffHi := lOff / 4294967296;
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
   if ld(eng, 19) != 0 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
     let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
     let splits := if span >= 4096 then 32 else if span >= 1024 then 16 else if span >= 256 then 8 else 4;
@@ -144,13 +146,14 @@ partial def glRunLayerAttnTree(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u
     let tp3 := mSetP(ctx, 8, lOffLo);
     let tp4 := mSetP(ctx, 9, lOffHi);
     let tp5 := mSetP(ctx, 10, slotIdx);
-    let td := mDisp1(ctx, ld(eng, 91), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
+    let td := mDisp1(ctx, if isQ4 then ld(eng, 124) else ld(eng, 91), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
     let bm := mBarrier(ctx);
     let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
     let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
     let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
     let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
     let rp := mSetP3(ctx, T, nH, splits);
+    let rw := mSetP(ctx, 3, doWht);
     let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
     mBarrier(ctx)
   ) else (
@@ -166,7 +169,232 @@ partial def glRunLayerAttnTree(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u
     let tp2 := mSetP(ctx, 7, lOffLo);
     let tp3 := mSetP(ctx, 8, lOffHi);
     let tp4 := mSetP(ctx, 9, slotIdx);
-    let td := mDisp2(ctx, ld(eng, 88), T, nH, 128, 1);
+    let tp5 := if isQ4 then mSetP(ctx, 10, 1) else 0;
+    let tp6 := if isQ4 then mSetP(ctx, 11, doWht) else 0;
+    let td := mDisp2(ctx, if isQ4 then ld(eng, 115) else ld(eng, 88), T, nH, 128, 1);
+    mBarrier(ctx)
+  )
+
+partial def glRunLayerAttnBatTree(eng: u64, lay: u64, T: u64, btCtx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let hd := ld(cfg, 5);
+  let attnScale := ld(cfg, 24);
+  let isFull := ld(lay, 28);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let lOff := glLayerKvOff(eng, lay);
+  let lOffLo := lOff % 4294967296;
+  let lOffHi := lOff / 4294967296;
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
+  let B := ld(btCtx, 0);
+  let K_ag := ld(btCtx, 1);
+  if ld(eng, 19) != 0 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+    let maxS := chkDiv(2048, u64Max2(T, 1));
+    let splits := u64Max2(1, u64Min(maxS, if win != 0 then 16 else 8));
+    let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, kSlab, 0);
+    let t2 := mSetBuf(ctx, 2, vSlab, 0);
+    let t3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
+    let t5 := mSetBuf(ctx, 5, ld(btCtx, 2), 0);
+    let t6 := mSetBuf(ctx, 6, ld(btCtx, 3), 0);
+    let t7 := mSetBuf(ctx, 7, ld(btCtx, 4), 0);
+    let tp0 := mSetP6(ctx, K_ag, nH, nKv, B, win, cap);
+    let tp1 := mSetP(ctx, 6, attnScale);
+    let tp2 := mSetP(ctx, 7, splits);
+    let tp3 := mSetP(ctx, 8, lOffLo);
+    let tp4 := mSetP(ctx, 9, lOffHi);
+    let td := mDisp1(ctx, if isQ4 then ld(eng, 126) else ld(eng, 122), chkMul(B, chkMul(ceilDiv(K_ag, 16), chkMul(chkMul(nKv, qgPerKv), splits))), 128);
+    let bm := mBarrier(ctx);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
+    let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
+    let rp := mSetP3(ctx, T, nH, splits);
+    let rw := mSetP(ctx, 3, doWht);
+    let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
+    mBarrier(ctx)
+  ) else (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let t5 := mSetBuf(ctx, 5, ld(btCtx, 2), 0);
+    let t6 := mSetBuf(ctx, 6, ld(btCtx, 3), 0);
+    let t7 := mSetBuf(ctx, 7, ld(btCtx, 4), 0);
+    let tp0 := mSetP6(ctx, K_ag, nH, nKv, B, win, cap);
+    let tp1 := mSetP(ctx, 6, attnScale);
+    let tp2 := mSetP(ctx, 7, lOffLo);
+    let tp3 := mSetP(ctx, 8, lOffHi);
+    let tp4 := mSetP(ctx, 9, if isQ4 then 1 else 0);
+    let tp5 := mSetP(ctx, 10, doWht);
+    let td := mDisp2(ctx, ld(eng, 116), T, nH, 128, 1);
+    mBarrier(ctx)
+  )
+
+partial def glRunLayerAttnSingle(eng: u64, lay: u64, pos0: u64, slotIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let isFull := ld(lay, 28);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
+  let rowUnits := if isQ4 then chkMul(nKv, 80) else chkMul(nKv, ld(cfg, 5));
+  let sBase := chkAdd(glLayerKvOff(eng, lay), chkMul(slotIdx, chkMul(cap, rowUnits)));
+  let span := if win != 0 && chkAdd(pos0, 1) > win then win else chkAdd(pos0, 1);
+  let splits := if span >= 1024 then 16 else if span >= 512 then 8 else if span >= 256 then 4 else 1;
+  let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+  let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+  let t2 := mSetBuf(ctx, 2, kSlab, 0);
+  let t3 := mSetBuf(ctx, 3, vSlab, 0);
+  let t4 := mSetBuf(ctx, 4, ld(eng, 44), 0);
+  let t5 := mSetBuf(ctx, 5, ld(eng, 37), 0);
+  let tp0 := mSetP6(ctx, nH, nKv, pos0, win, cap, ld(cfg, 24));
+  let tp1 := mSetP(ctx, 6, splits);
+  let tp2 := mSetP(ctx, 7, sBase % 4294967296);
+  let tp3 := mSetP(ctx, 8, sBase / 4294967296);
+  let tp4 := if isQ4 then mSetP(ctx, 9, doWht) else 0;
+  let td0 := mDisp1(ctx, if isQ4 then ld(eng, 109) else ld(eng, 63), chkMul(nKv, splits), 256);
+  let bm := mBarrier(ctx);
+  if splits > 1 then (
+    let r0 := mSetBuf(ctx, 0, ld(eng, 44), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 37), 0);
+    let rp := mSetP3(ctx, nH, splits, doWht);
+    let rd := mDisp1(ctx, ld(eng, 64), nH, 32);
+    mBarrier(ctx)
+  ) else 0
+
+partial def glRunLayerAttnQ4(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let isFull := ld(lay, 28);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let lOff := glLayerKvOff(eng, lay);
+  let doWht := ld(eng, 96);
+  let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
+  let maxS := chkDiv(2048, u64Max2(T, 1));
+  if ld(eng, 19) != 0 && maxS >= 1 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+    let wantS := if span >= 4096 then 32 else if span >= 1024 then 16 else if span >= 256 then 8 else 1;
+    let splits := u64Max2(1, u64Min(maxS, wantS));
+    let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, kSlab, 0);
+    let t2 := mSetBuf(ctx, 2, vSlab, 0);
+    let t3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let tp2 := mSetP(ctx, 7, splits);
+    let tp3 := mSetP(ctx, 8, lOff % 4294967296);
+    let tp4 := mSetP(ctx, 9, lOff / 4294967296);
+    let tp5 := mSetP(ctx, 10, slotIdx);
+    let td := mDisp1(ctx, ld(eng, 123), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
+    let bm := mBarrier(ctx);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
+    let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
+    let rp := mSetP3(ctx, T, nH, splits);
+    let rw := mSetP(ctx, 3, doWht);
+    let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
+    mBarrier(ctx)
+  ) else (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let tp2 := mSetP(ctx, 7, lOff % 4294967296);
+    let tp3 := mSetP(ctx, 8, lOff / 4294967296);
+    let tp4 := mSetP(ctx, 9, slotIdx);
+    let tp5 := mSetP(ctx, 10, 0);
+    let tp6 := mSetP(ctx, 11, doWht);
+    let td := mDisp2(ctx, ld(eng, 115), T, nH, 128, 1);
+    mBarrier(ctx)
+  )
+
+partial def glRunLayerAttnBf16(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let isFull := ld(lay, 28);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let lOff := glLayerKvOff(eng, lay);
+  let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
+  if ld(eng, 19) != 0 && T <= 64 && span >= 256 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+    let splits := if span >= 4096 then 32 else if span >= 1024 then 16 else 8;
+    let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, kSlab, 0);
+    let t2 := mSetBuf(ctx, 2, vSlab, 0);
+    let t3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let tp2 := mSetP(ctx, 7, splits);
+    let tp3 := mSetP(ctx, 8, lOff % 4294967296);
+    let tp4 := mSetP(ctx, 9, lOff / 4294967296);
+    let tp5 := mSetP(ctx, 10, slotIdx);
+    let td := mDisp1(ctx, ld(eng, 82), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
+    let bm := mBarrier(ctx);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
+    let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
+    let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
+    let rp := mSetP3(ctx, T, nH, splits);
+    let rw := mSetP(ctx, 3, 0);
+    let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
+    mBarrier(ctx)
+  ) else if ld(eng, 19) != 0 then (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let tp2 := mSetP(ctx, 7, lOff % 4294967296);
+    let tp3 := mSetP(ctx, 8, lOff / 4294967296);
+    let tp4 := mSetP(ctx, 9, slotIdx);
+    let td := mDisp1(ctx, ld(eng, 72), chkMul(ceilDiv(T, 64), nH), 128);
+    mBarrier(ctx)
+  ) else (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let tp2 := mSetP(ctx, 7, lOff % 4294967296);
+    let tp3 := mSetP(ctx, 8, lOff / 4294967296);
+    let tp4 := mSetP(ctx, 9, slotIdx);
+    let td := mDisp2(ctx, ld(eng, 66), T, nH, 128, 1);
     mBarrier(ctx)
   )
 
@@ -176,125 +404,47 @@ partial def glRunLayerAttn(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64) 
   let H := ld(cfg, 0);
   let nH := ld(cfg, 3);
   let nKv := ld(cfg, 4);
-  let hd := ld(cfg, 5);
-  let qDim := chkMul(nH, hd);
-  let kvDim := chkMul(nKv, hd);
-  let rmsEps := ld(cfg, 7);
-  let attnScale := ld(cfg, 24);
+  let qDim := chkMul(nH, ld(cfg, 5));
+  let kvDim := chkMul(nKv, ld(cfg, 5));
   let isFull := ld(lay, 28);
-  let hasRope := ld(lay, 30);
   let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
-  let win := if isFull != 0 then 0 else ld(cfg, 6);
   let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
   let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
   let lOff := glLayerKvOff(eng, lay);
-  let lOffLo := lOff % 4294967296;
-  let lOffHi := lOff / 4294967296;
-
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
+  let rowUnits := if isQ4 then chkMul(nKv, 80) else kvDim;
   let pk0 := glPackX(eng, ld(eng, 31), T, H);
   let lq := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 4, ld(eng, 33), T, qDim, H);
   let lk := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 7, ld(eng, 34), T, kvDim, H);
   let lv := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 10, ld(eng, 35), T, kvDim, H);
   let lg := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 13, ld(eng, 36), T, qDim, H);
   let b1 := mBarrier(ctx);
-
-  let sBase := chkAdd(lOff, chkMul(slotIdx, chkMul(cap, kvDim)));
-  let sLo := sBase % 4294967296;
-  let sHi := sBase / 4294967296;
+  let btCtx := ld(eng, 127);
+  let isBatTree := btCtx != 0;
+  let sBase := if isBatTree then lOff else chkAdd(lOff, chkMul(slotIdx, chkMul(cap, rowUnits)));
   let treeCtx := ld(eng, 94);
   let isTree := treeCtx != 0;
+  let pFlags := chkAdd(ld(lay, 30), chkAdd(if isBatTree then 16 else if isTree then 4 else 0, if doWht != 0 then 32 else 0));
   let a0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
   let a1 := mSetBuf(ctx, 1, ld(eng, 34), 0);
   let a2 := mSetBuf(ctx, 2, ld(eng, 35), 0);
   let a3 := mSetBuf(ctx, 3, kSlab, 0);
   let a4 := mSetBuf(ctx, 4, vSlab, 0);
   let a5 := mSetBuf(ctx, 5, ld(eng, 22), 0);
-  let a6 := mSetBuf(ctx, 6, ld(eng, 45), 0);
-  let a7 := mSetBuf(ctx, 7, if isTree then ld(treeCtx, 1) else ld(eng, 46), 0);
-  let ap0 := mSetP6(ctx, T, nH, nKv, pos0, cap, rmsEps);
-  let p6 := mSetP(ctx, 6, if isTree then chkAdd(hasRope, 4) else hasRope);
-  let p7 := mSetP(ctx, 7, sLo);
-  let p8 := mSetP(ctx, 8, sHi);
-  let ad := mDisp1(ctx, ld(eng, 62), ceilDiv(chkMul(T, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
+  let a6 := mSetBuf(ctx, 6, if isBatTree then ld(btCtx, 4) else ld(eng, 45), 0);
+  let a7 := mSetBuf(ctx, 7, if isBatTree then ld(btCtx, 3) else if isTree then ld(treeCtx, 1) else ld(eng, 46), 0);
+  let ap0 := mSetP6(ctx, T, nH, nKv, if isBatTree then ld(btCtx, 1) else pos0, cap, ld(cfg, 7));
+  let p6 := mSetP(ctx, 6, pFlags);
+  let p7 := mSetP(ctx, 7, sBase % 4294967296);
+  let p8 := mSetP(ctx, 8, sBase / 4294967296);
+  let ad := mDisp1(ctx, if isQ4 then ld(eng, 108) else ld(eng, 62), ceilDiv(chkMul(T, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
   let b2 := mBarrier(ctx);
-
-  let at := if isTree then glRunLayerAttnTree(eng, lay, T, pos0, slotIdx, treeCtx)
-  else if T = 1 then (
-    let span := if win != 0 && chkAdd(pos0, 1) > win then win else chkAdd(pos0, 1);
-    let splits := if span >= 1024 then 16 else if span >= 512 then 8 else if span >= 256 then 4 else 1;
-    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-    let t2 := mSetBuf(ctx, 2, kSlab, 0);
-    let t3 := mSetBuf(ctx, 3, vSlab, 0);
-    let t4 := mSetBuf(ctx, 4, ld(eng, 44), 0);
-    let t5 := mSetBuf(ctx, 5, ld(eng, 37), 0);
-    let tp0 := mSetP6(ctx, nH, nKv, pos0, win, cap, attnScale);
-    let tp1 := mSetP(ctx, 6, splits);
-    let tp2 := mSetP(ctx, 7, sLo);
-    let tp3 := mSetP(ctx, 8, sHi);
-    let td0 := mDisp1(ctx, ld(eng, 63), chkMul(nKv, splits), 256);
-    let bm := mBarrier(ctx);
-    if splits > 1 then (
-      let r0 := mSetBuf(ctx, 0, ld(eng, 44), 0);
-      let r1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-      let r2 := mSetBuf(ctx, 2, ld(eng, 37), 0);
-      let rp := mSetP3(ctx, nH, splits, 0);
-      let rd := mDisp1(ctx, ld(eng, 64), nH, 32);
-      mBarrier(ctx)
-    ) else 0
-  ) else if ld(eng, 19) != 0 then (
-    let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
-    if T <= 64 && span >= 256 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
-      let splits := if span >= 4096 then 32 else if span >= 1024 then 16 else 8;
-      let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
-      let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-      let t1 := mSetBuf(ctx, 1, kSlab, 0);
-      let t2 := mSetBuf(ctx, 2, vSlab, 0);
-      let t3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
-      let t4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
-      let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
-      let tp1 := mSetP(ctx, 6, attnScale);
-      let tp2 := mSetP(ctx, 7, splits);
-      let tp3 := mSetP(ctx, 8, lOffLo);
-      let tp4 := mSetP(ctx, 9, lOffHi);
-      let tp5 := mSetP(ctx, 10, slotIdx);
-      let td := mDisp1(ctx, ld(eng, 82), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
-      let bm := mBarrier(ctx);
-      let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
-      let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
-      let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
-      let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
-      let rp := mSetP3(ctx, T, nH, splits);
-      let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
-      mBarrier(ctx)
-    ) else (
-      let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-      let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-      let t2 := mSetBuf(ctx, 2, kSlab, 0);
-      let t3 := mSetBuf(ctx, 3, vSlab, 0);
-      let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
-      let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
-      let tp1 := mSetP(ctx, 6, attnScale);
-      let tp2 := mSetP(ctx, 7, lOffLo);
-      let tp3 := mSetP(ctx, 8, lOffHi);
-      let tp4 := mSetP(ctx, 9, slotIdx);
-      let td := mDisp1(ctx, ld(eng, 72), chkMul(ceilDiv(T, 64), nH), 128);
-      mBarrier(ctx)
-    )
-  ) else (
-    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-    let t2 := mSetBuf(ctx, 2, kSlab, 0);
-    let t3 := mSetBuf(ctx, 3, vSlab, 0);
-    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
-    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
-    let tp1 := mSetP(ctx, 6, attnScale);
-    let tp2 := mSetP(ctx, 7, lOffLo);
-    let tp3 := mSetP(ctx, 8, lOffHi);
-    let tp4 := mSetP(ctx, 9, slotIdx);
-    let td := mDisp2(ctx, ld(eng, 66), T, nH, 128, 1);
-    mBarrier(ctx)
-  );
+  let at := if isBatTree then glRunLayerAttnBatTree(eng, lay, T, btCtx)
+            else if isTree then glRunLayerAttnTree(eng, lay, T, pos0, slotIdx, treeCtx)
+            else if T = 1 then glRunLayerAttnSingle(eng, lay, pos0, slotIdx)
+            else if isQ4 then glRunLayerAttnQ4(eng, lay, T, pos0, slotIdx)
+            else glRunLayerAttnBf16(eng, lay, T, pos0, slotIdx);
   let lo := glQ4Linear(eng, ld(eng, 37), lay, 16, ld(eng, 38), T, H, qDim);
   let b3 := mBarrier(ctx);
   let pn1 := glPostAddPreNorm(eng, ld(eng, 30), ld(eng, 38), ld(lay, 1), ld(lay, 2), ld(eng, 31), T, 3);

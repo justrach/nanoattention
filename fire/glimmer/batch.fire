@@ -1,4 +1,96 @@
--- Multi-agent batched decode (B=1..2048) with single-slab BF16 KV and NAX GEMMs.
+-- Multi-agent batched decode (B=1..2048), 4-bit KV, Cascade shared-prefix & batched adaptive DFlash2.
+
+partial def glBatchAttnCas(eng: u64, lay: u64, B: u64, kSlab: u64, vSlab: u64, lOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let isFull := ld(lay, 28);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
+  let P := ld(eng, 98);
+  let pfxCap := if isFull != 0 then ld(eng, 100) else ld(eng, 99);
+  let pfxK := if isFull != 0 then ld(eng, 105) else ld(eng, 103);
+  let pfxV := if isFull != 0 then ld(eng, 106) else ld(eng, 104);
+  let pfxOff := chkMul(ld(lay, 29), if isFull != 0 then ld(eng, 102) else ld(eng, 101));
+  if ld(eng, 19) != 0 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+    let pfxSpan := if win != 0 && P > win then win else P;
+    let tgs0 := chkMul(ceilDiv(B, 16), chkDiv(nH, 4));
+    let wantS := if tgs0 < 128 then ceilDiv(128, u64Max2(tgs0, 1)) else 1;
+    let S := u64Max2(1, u64Min(wantS, u64Min(chkDiv(2048, u64Max2(B, 1)), u64Min(32, ceilDiv(pfxSpan, 32)))));
+    let s0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let s1 := mSetBuf(ctx, 1, pfxK, 0);
+    let s2 := mSetBuf(ctx, 2, pfxV, 0);
+    let s3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
+    let s4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
+    let s5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
+    let sp0 := mSetP6(ctx, B, nH, nKv, P, win, pfxCap);
+    let sp1 := mSetP(ctx, 6, ld(cfg, 24));
+    let sp2 := mSetP(ctx, 7, S);
+    let sp3 := mSetP(ctx, 8, pfxOff % 4294967296);
+    let sp4 := mSetP(ctx, 9, pfxOff / 4294967296);
+    let sd := mDisp1(ctx, if isQ4 then ld(eng, 125) else ld(eng, 121), chkMul(tgs0, S), 128);
+    let b1 := mBarrier(ctx);
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+    let t5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
+    let t6 := mSetBuf(ctx, 6, ld(eng, 37), 0);
+    let t7 := mSetBuf(ctx, 7, ld(eng, 84), 0);
+    let t8 := mSetBuf(ctx, 8, ld(eng, 85), 0);
+    let tp0 := mSetP6(ctx, B, nH, nKv, win, cap, ld(cfg, 24));
+    let tp1 := mSetP(ctx, 6, lOff % 4294967296);
+    let tp2 := mSetP(ctx, 7, lOff / 4294967296);
+    let tp3 := mSetP(ctx, 8, P);
+    let tp4 := mSetP(ctx, 9, S);
+    let tp5 := mSetP(ctx, 10, doWht);
+    let td := mDisp2(ctx, if isQ4 then ld(eng, 112) else ld(eng, 111), nKv, B, 256, 1);
+    mBarrier(ctx)
+  ) else (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+    let t5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
+    let t6 := mSetBuf(ctx, 6, ld(eng, 37), 0);
+    let t7 := mSetBuf(ctx, 7, pfxK, 0);
+    let t8 := mSetBuf(ctx, 8, pfxV, 0);
+    let tp0 := mSetP6(ctx, B, nH, nKv, win, cap, ld(cfg, 24));
+    let tp1 := mSetP(ctx, 6, lOff % 4294967296);
+    let tp2 := mSetP(ctx, 7, lOff / 4294967296);
+    let tp3 := mSetP(ctx, 8, P);
+    let tp4 := mSetP(ctx, 9, pfxCap);
+    let tp5 := mSetP(ctx, 10, pfxOff % 4294967296);
+    let tp6 := mSetP(ctx, 11, pfxOff / 4294967296);
+    let tp7 := mSetP(ctx, 12, doWht);
+    let td := mDisp2(ctx, if isQ4 then ld(eng, 114) else ld(eng, 113), nKv, B, 256, 1);
+    mBarrier(ctx)
+  )
+
+partial def glBatchAttn(eng: u64, lay: u64, B: u64, kSlab: u64, vSlab: u64, lOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 97) != 0 then glBatchAttnCas(eng, lay, B, kSlab, vSlab, lOff) else
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let isFull := ld(lay, 28);
+  let isQ4 := ld(eng, 95) = 4;
+  let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+  let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+  let t2 := mSetBuf(ctx, 2, kSlab, 0);
+  let t3 := mSetBuf(ctx, 3, vSlab, 0);
+  let t4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+  let t5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
+  let t6 := mSetBuf(ctx, 6, ld(eng, 37), 0);
+  let tp0 := mSetP6(ctx, B, ld(cfg, 3), ld(cfg, 4), if isFull != 0 then 0 else ld(cfg, 6), if isFull != 0 then ld(eng, 12) else ld(eng, 13), ld(cfg, 24));
+  let tp1 := mSetP(ctx, 6, lOff % 4294967296);
+  let tp2 := mSetP(ctx, 7, lOff / 4294967296);
+  let tp3 := if isQ4 then mSetP(ctx, 8, ld(eng, 96)) else 0;
+  let td := mDisp2(ctx, if isQ4 then ld(eng, 110) else ld(eng, 65), ld(cfg, 4), B, 256, 1);
+  mBarrier(ctx)
 
 partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -12,17 +104,17 @@ partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Me
   let qDim := chkMul(nH, hd);
   let kvDim := chkMul(nKv, hd);
   let rmsEps := ld(cfg, 7);
-  let postEps := ld(cfg, 8);
-  let attnScale := ld(cfg, 24);
   let isFull := ld(lay, 28);
   let hasRope := ld(lay, 30);
   let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
-  let win := if isFull != 0 then 0 else ld(cfg, 6);
   let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
   let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
   let lOff := glLayerKvOff(eng, lay);
   let lLo := lOff % 4294967296;
   let lHi := lOff / 4294967296;
+  let isQ4 := ld(eng, 95) = 4;
+  let doWht := if isQ4 then ld(eng, 96) else 0;
+  let useCas := ld(eng, 97) != 0;
 
   let pk0 := glPackX(eng, ld(eng, 31), B, H);
   let lq := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 4, ld(eng, 33), B, qDim, H);
@@ -39,25 +131,14 @@ partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Me
   let a5 := mSetBuf(ctx, 5, ld(eng, 22), 0);
   let a6 := mSetBuf(ctx, 6, ld(eng, 45), 0);
   let a7 := mSetBuf(ctx, 7, ld(eng, 46), 0);
-  let ap0 := mSetP6(ctx, B, nH, nKv, 0, cap, rmsEps);
-  let ap1 := mSetP(ctx, 6, chkAdd(hasRope, 2));
+  let ap0 := mSetP6(ctx, B, nH, nKv, if useCas then ld(eng, 98) else 0, cap, rmsEps);
+  let ap1 := mSetP(ctx, 6, chkAdd(hasRope, chkAdd(2, chkAdd(if useCas then 8 else 0, if doWht != 0 then 32 else 0))));
   let ap2 := mSetP(ctx, 7, lLo);
   let ap3 := mSetP(ctx, 8, lHi);
-  let ad := mDisp1(ctx, ld(eng, 62), ceilDiv(chkMul(B, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
+  let ad := mDisp1(ctx, if isQ4 then ld(eng, 108) else ld(eng, 62), ceilDiv(chkMul(B, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
   let b2 := mBarrier(ctx);
 
-  let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-  let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-  let t2 := mSetBuf(ctx, 2, kSlab, 0);
-  let t3 := mSetBuf(ctx, 3, vSlab, 0);
-  let t4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
-  let t5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
-  let t6 := mSetBuf(ctx, 6, ld(eng, 37), 0);
-  let tp0 := mSetP6(ctx, B, nH, nKv, win, cap, attnScale);
-  let tp1 := mSetP(ctx, 6, lLo);
-  let tp2 := mSetP(ctx, 7, lHi);
-  let td := mDisp2(ctx, ld(eng, 65), nKv, B, 256, 1);
-  let b3 := mBarrier(ctx);
+  let b3 := glBatchAttn(eng, lay, B, kSlab, vSlab, lOff);
 
   let lo := glQ4Linear(eng, ld(eng, 37), lay, 16, ld(eng, 38), B, H, qDim);
   let b4 := mBarrier(ctx);
@@ -190,3 +271,383 @@ partial def batchCheckAllSame(outToks: u64, B: u64, maxTok: u64, step: u64, b: u
   let base := chkMul(step, B);
   if ld32(outToks, chkAdd(base, b)) != ld32(outToks, base) then false else
   batchCheckAllSame(outToks, B, maxTok, step, chkAdd(b, 1))
+
+partial def glCascadePrefillOnce(eng: u64, promptH: u64, promptLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sv := zalloc(64);
+  let r0 := st(sv, 0, ld(eng, 12));
+  let r1 := st(sv, 1, ld(eng, 13));
+  let r2 := st(sv, 2, ld(eng, 23));
+  let r3 := st(sv, 3, ld(eng, 24));
+  let r4 := st(sv, 4, ld(eng, 25));
+  let r5 := st(sv, 5, ld(eng, 26));
+  let r6 := st(sv, 6, ld(eng, 27));
+  let r7 := st(sv, 7, ld(eng, 28));
+  let s0 := st(eng, 12, ld(eng, 100));
+  let s1 := st(eng, 13, ld(eng, 99));
+  let s2 := st(eng, 23, ld(eng, 103));
+  let s3 := st(eng, 24, ld(eng, 104));
+  let s4 := st(eng, 25, ld(eng, 105));
+  let s5 := st(eng, 26, ld(eng, 106));
+  let s6 := st(eng, 27, ld(eng, 101));
+  let s7 := st(eng, 28, ld(eng, 102));
+  let tok := glPrefillSlot(eng, 0, promptH, promptLen, 0, 0);
+  let x0 := st(eng, 12, ld(sv, 0));
+  let x1 := st(eng, 13, ld(sv, 1));
+  let x2 := st(eng, 23, ld(sv, 2));
+  let x3 := st(eng, 24, ld(sv, 3));
+  let x4 := st(eng, 25, ld(sv, 4));
+  let x5 := st(eng, 26, ld(sv, 5));
+  let x6 := st(eng, 27, ld(sv, 6));
+  let x7 := st(eng, 28, ld(sv, 7));
+  let fr := Store.free(sv);
+  tok
+
+partial def batchFillInit(bstate: u64, tok: u64, pos: u64, b: u64, B: u64) : u64 uses [Store] :=
+  if b >= B then 0 else
+  let w0 := st32(ld(bstate, 0), b, tok);
+  let w1 := st32(ld(bstate, 1), b, b);
+  let w2 := st32(ld(bstate, 2), b, pos);
+  let w3 := st32(ld(bstate, 3), b, tok);
+  batchFillInit(bstate, tok, pos, chkAdd(b, 1), B)
+
+-- Load newline-delimited non-empty prompts from file into pCtx: [0]=arrs, [1]=lens, [2]=nLines.
+partial def pfCountLines(raw: u64, rlen: u64, i: u64, ls: u64, cnt: u64) : u64 uses [Store] :=
+  if i >= rlen then (if i > ls then chkAdd(cnt, 1) else cnt) else
+  let c := ld8(raw, i);
+  if c = 10 then
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    pfCountLines(raw, rlen, chkAdd(i, 1), chkAdd(i, 1), if le > ls then chkAdd(cnt, 1) else cnt)
+  else pfCountLines(raw, rlen, chkAdd(i, 1), ls, cnt)
+
+partial def pfTokLines(raw: u64, rlen: u64, i: u64, ls: u64, idx: u64, tok: u64, opts: u64, pCtx: u64) : u64 uses [Console.Write, Store] :=
+  if i >= rlen then (
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    if le > ls then (
+      let sl := chkSub(le, ls);
+      let line := sliceDup(raw, ls, sl);
+      let ids := zalloc(chkMulStrict(chkAdd(chkMul(sl, 2), 512), 4));
+      let n := if ld(opts, 9) != 0 then o200kEncodeRaw(tok, line, 0, sl, ids, 0)
+               else o200kEncodeChat(tok, line, ld(opts, 8), 0, 200092, ids);
+      let fl := Store.free(line);
+      let w0 := st(ld(pCtx, 0), idx, ids);
+      let w1 := st(ld(pCtx, 1), idx, n);
+      chkAdd(idx, 1)
+    ) else idx
+  ) else if ld8(raw, i) = 10 then (
+    let le := if i > ls && ld8(raw, chkSub(i, 1)) = 13 then chkSub(i, 1) else i;
+    let ni := if le > ls then (
+      let sl := chkSub(le, ls);
+      let line := sliceDup(raw, ls, sl);
+      let ids := zalloc(chkMulStrict(chkAdd(chkMul(sl, 2), 512), 4));
+      let n := if ld(opts, 9) != 0 then o200kEncodeRaw(tok, line, 0, sl, ids, 0)
+               else o200kEncodeChat(tok, line, ld(opts, 8), 0, 200092, ids);
+      let fl := Store.free(line);
+      let w0 := st(ld(pCtx, 0), idx, ids);
+      let w1 := st(ld(pCtx, 1), idx, n);
+      chkAdd(idx, 1)
+    ) else idx;
+    pfTokLines(raw, rlen, chkAdd(i, 1), chkAdd(i, 1), ni, tok, opts, pCtx)
+  ) else pfTokLines(raw, rlen, chkAdd(i, 1), ls, idx, tok, opts, pCtx)
+
+partial def loadPromptsFile(tok: u64, path: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("failed to read --prompts-file")) else
+  let rlen := Store.len(raw);
+  let nLines := pfCountLines(raw, rlen, 0, 0, 0);
+  if nLines = 0 then die(Store.lit("empty --prompts-file")) else
+  let pCtx := zalloc(24);
+  let w0 := st(pCtx, 0, zalloc(chkMulStrict(nLines, 8)));
+  let w1 := st(pCtx, 1, zalloc(chkMulStrict(nLines, 8)));
+  let got := pfTokLines(raw, rlen, 0, 0, 0, tok, opts, pCtx);
+  let w2 := st(pCtx, 2, got);
+  let fr := Store.free(raw);
+  pCtx
+
+partial def pfMaxLen(pCtx: u64, B: u64, b: u64, mx: u64) : u64 uses [Store] :=
+  if b >= B then mx else
+  let idx := chkMod(b, ld(pCtx, 2));
+  pfMaxLen(pCtx, B, chkAdd(b, 1), u64Max2(mx, ld(ld(pCtx, 1), idx)))
+
+partial def pfSumLen(pCtx: u64, B: u64, b: u64, acc: u64) : u64 uses [Store] :=
+  if b >= B then acc else
+  let idx := chkMod(b, ld(pCtx, 2));
+  pfSumLen(pCtx, B, chkAdd(b, 1), chkAdd(acc, ld(ld(pCtx, 1), idx)))
+
+partial def batchPrefillPrompts(eng: u64, pCtx: u64, bstate: u64, b: u64, B: u64, df: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then 0 else
+  let idx := chkMod(b, ld(pCtx, 2));
+  let pH := ld(ld(pCtx, 0), idx);
+  let pLen := ld(ld(pCtx, 1), idx);
+  let tok := glPrefillSlot(eng, b, pH, pLen, 0, df);
+  let cm := if df != 0 then (
+    let dfWin := ld(df, 8);
+    let wStart := if pLen >= dfWin then chkSub(pLen, chkSub(dfWin, 1)) else 0;
+    let cRows := chkSub(pLen, wStart);
+    let s96 := st(df, 96, chkMul(b, ld(df, 86)));
+    let s97 := st(df, 97, 0);
+    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
+    let z96 := st(df, 96, 0);
+    z96
+  ) else 0;
+  let w0 := st32(ld(bstate, 0), b, tok);
+  let w1 := st32(ld(bstate, 1), b, b);
+  let w2 := st32(ld(bstate, 2), b, pLen);
+  let w3 := st32(ld(bstate, 3), b, tok);
+  batchPrefillPrompts(eng, pCtx, bstate, chkAdd(b, 1), B, df)
+
+-- ---- Batched Adaptive DFlash2 (B=2..8) ----
+
+partial def dfCopyDraftRings(ctx: u64, copyPso: u64, kRing: u64, vRing: u64, slotB: u64, b: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then 0 else
+  let off := chkMul(b, slotB);
+  let k0 := mSetBuf(ctx, 0, kRing, 0);
+  let k1 := mSetBuf(ctx, 1, kRing, off);
+  let kp := mSetP3(ctx, slotB % 4294967296, slotB / 4294967296, 0);
+  let kd := mDisp1(ctx, copyPso, ceilDiv(slotB, 16), 256);
+  let v0 := mSetBuf(ctx, 0, vRing, 0);
+  let v1 := mSetBuf(ctx, 1, vRing, off);
+  let vp := mSetP3(ctx, slotB % 4294967296, slotB / 4294967296, 0);
+  let vd := mDisp1(ctx, copyPso, ceilDiv(slotB, 16), 256);
+  dfCopyDraftRings(ctx, copyPso, kRing, vRing, slotB, chkAdd(b, 1), B)
+
+partial def dfBatchedCloneSlot0(eng: u64, df: u64, B: u64, promptLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let isQ4 := ld(eng, 95) = 4;
+  let rowBytes := if isQ4 then chkMul(ld(cfg, 4), 80) else chkMul(chkMul(ld(cfg, 4), ld(cfg, 5)), 2);
+  let sLayB := if isQ4 then ld(eng, 27) else chkMul(ld(eng, 27), 2);
+  let fLayB := if isQ4 then ld(eng, 28) else chkMul(ld(eng, 28), 2);
+  let nSlide := ld(cfg, 16);
+  let nFull := ld(cfg, 17);
+  let cs := if nSlide > 0 then (
+    let len := u64Min(promptLen, ld(eng, 13));
+    let k0 := mSetBuf(ctx, 0, ld(eng, 23), 0);
+    let k1 := mSetBuf(ctx, 1, ld(eng, 24), 0);
+    let kp := mSetP6(ctx, nSlide, B, len, ld(eng, 13), rowBytes, sLayB % 4294967296);
+    let kp6 := mSetP(ctx, 6, sLayB / 4294967296);
+    mDisp2(ctx, ld(eng, 120), nSlide, chkSub(B, 1), 256, 1)
+  ) else 0;
+  let cf := if nFull > 0 then (
+    let len := u64Min(promptLen, ld(eng, 12));
+    let k0 := mSetBuf(ctx, 0, ld(eng, 25), 0);
+    let k1 := mSetBuf(ctx, 1, ld(eng, 26), 0);
+    let kp := mSetP6(ctx, nFull, B, len, ld(eng, 12), rowBytes, fLayB % 4294967296);
+    let kp6 := mSetP(ctx, 6, fLayB / 4294967296);
+    mDisp2(ctx, ld(eng, 120), nFull, chkSub(B, 1), 256, 1)
+  ) else 0;
+  let slotB := chkMul(ld(df, 86), 2);
+  let copyPso := ld(eng, 50);
+  let cld := dfCopyDraftRings(ctx, copyPso, ld(df, 32), ld(df, 33), slotB, 1, B);
+  mBarrier(ctx)
+
+partial def fillMaskBlockAt(arr: u64, base: u64, anchor: u64, maskTok: u64, i: u64, blk: u64) : u64 uses [Store] :=
+  if i >= blk then 0 else
+  let w := st32(arr, chkAdd(base, i), if i = 0 then anchor else maskTok);
+  fillMaskBlockAt(arr, base, anchor, maskTok, chkAdd(i, 1), blk)
+
+partial def fillMaskBlocks(hostIn: u64, anchors: u64, maskTok: u64, blk: u64, b: u64, B: u64) : u64 uses [Store] :=
+  if b >= B then 0 else
+  let fm := fillMaskBlockAt(hostIn, chkMul(b, blk), ld32(anchors, b), maskTok, 0, blk);
+  fillMaskBlocks(hostIn, anchors, maskTok, blk, chkAdd(b, 1), B)
+
+partial def dfBatchedDraftLoop(eng: u64, df: u64, slotPosH: u64, b: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then 0 else
+  let ctx := ld(df, 0);
+  let H := ld(df, 2);
+  let V := ld(df, 20);
+  let blk := ld(df, 10);
+  let P := chkSub(blk, 1);
+  let s96 := st(df, 96, chkMul(b, ld(df, 86)));
+  let e0 := mSetBuf(ctx, 0, ld(df, 56), chkMul(b, chkMul(blk, 4)));
+  let e1 := mSetTR(ctx, 1, ld(eng, 5));
+  let e2 := mSetTR(ctx, 2, ld(eng, 6));
+  let e3 := mSetTR(ctx, 3, ld(eng, 7));
+  let e4 := mSetBuf(ctx, 4, ld(df, 38), 0);
+  let ep := mSetP6(ctx, blk, H, ld(df, 16), 0, V, 0);
+  let ed := mDisp1(ctx, ld(eng, 53), blk, 256);
+  let eb := mBarrier(ctx);
+  let rl := dfRunLayersLoop(eng, df, 0, ld(df, 4), blk, ld32(slotPosH, b));
+  let nOff := chkMul(b, chkMul(P, chkMul(H, 4)));
+  let n0 := mSetBuf(ctx, 0, ld(df, 38), chkMul(H, 4));
+  let n1 := mSetTR(ctx, 1, ld(df, 28));
+  let n2 := mSetBuf(ctx, 2, ld(df, 87), nOff);
+  let np := mSetP6(ctx, P, H, ld(df, 16), 1, 0, 0);
+  let nd := mDisp1(ctx, ld(eng, 55), P, 1024);
+  let nb := mBarrier(ctx);
+  let z96 := st(df, 96, 0);
+  dfBatchedDraftLoop(eng, df, slotPosH, chkAdd(b, 1), B)
+
+partial def dfBatchedBuildLoop(eng: u64, df: u64, anchorsH: u64, b: u64, B: u64, K_ag: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then 0 else
+  let ctx := ld(df, 0);
+  let V := ld(df, 20);
+  let P := chkSub(ld(df, 10), 1);
+  let topK := ld(df, 13);
+  let t10 := mSetBuf(ctx, 0, ld(df, 88), chkMul(b, chkMul(P, chkMul(V, 4))));
+  let t11 := mSetBuf(ctx, 1, ld(df, 51), 0);
+  let t12 := mSetBuf(ctx, 2, ld(df, 52), 0);
+  let t1p := mSetP6(ctx, P, V, 128, topK, 0, 0);
+  let t1d := mDisp1(ctx, ld(df, 63), chkMul(P, 128), 256);
+  let tb := mBarrier(ctx);
+  let bt := dfBuildTreeSlot(eng, df, ld32(anchorsH, b), K_ag, b);
+  dfBatchedBuildLoop(eng, df, anchorsH, chkAdd(b, 1), B, K_ag)
+
+partial def dfBatchedProposeAll(eng: u64, df: u64, anchorsH: u64, slotPosH: u64, B: u64, K_ag: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let H := ld(df, 2);
+  let V := ld(df, 20);
+  let blk := ld(df, 10);
+  let P := chkSub(blk, 1);
+  let BP := chkMul(B, P);
+  let hostIn := zalloc(chkMul(B, chkMul(blk, 4)));
+  let fm := fillMaskBlocks(hostIn, anchorsH, ld(df, 11), blk, 0, B);
+  let up0 := mUpload(ctx, ld(df, 56), 0, hostIn, 0, chkMul(B, chkMul(blk, 4)));
+  let up1 := mUpload(ctx, ld(eng, 45), 0, slotPosH, 0, chkMul(B, 4));
+  let fh := Store.free(hostIn);
+  let dl := dfBatchedDraftLoop(eng, df, slotPosH, 0, B);
+  let lh := glQ4Linear(eng, ld(df, 87), eng, 9, ld(df, 88), BP, V, H);
+  let s0 := mSetBuf(ctx, 0, ld(df, 87), 0);
+  let s1 := mSetTR(ctx, 1, ld(df, 29));
+  let s2 := mSetBuf(ctx, 2, ld(df, 89), 0);
+  let sp := mSetP3(ctx, BP, ld(df, 12), H);
+  let sd := mDisp2(ctx, ld(df, 62), ceilDiv(ld(df, 12), 4), BP, 128, 1);
+  let sb := mBarrier(ctx);
+  dfBatchedBuildLoop(eng, df, anchorsH, 0, B, K_ag)
+
+partial def dfBatchedVerifyCompact(eng: u64, df: u64, B: u64, K_ag: u64, metaH: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let v0 := mSetBuf(ctx, 0, ld(eng, 43), 0);
+  let v1 := mSetBuf(ctx, 1, ld(eng, 29), 0);
+  let v2 := mSetBuf(ctx, 2, ld(df, 90), 0);
+  let v3 := mSetBuf(ctx, 3, ld(df, 93), 0);
+  let v4 := mSetBuf(ctx, 4, ld(df, 94), 0);
+  let vp := mSetP3(ctx, K_ag, B, 0);
+  let vd := mDisp1(ctx, ld(eng, 117), B, 32);
+  let vb := mBarrier(ctx);
+  let isQ4 := ld(eng, 95) = 4;
+  let kvDim := chkMul(ld(cfg, 4), ld(cfg, 5));
+  let rowBytes := if isQ4 then chkMul(ld(cfg, 4), 80) else chkMul(kvDim, 2);
+  let sLayB := if isQ4 then ld(eng, 27) else chkMul(ld(eng, 27), 2);
+  let fLayB := if isQ4 then ld(eng, 28) else chkMul(ld(eng, 28), 2);
+  let nSlide := ld(cfg, 16);
+  let nFull := ld(cfg, 17);
+  let cs := if nSlide > 0 then (
+    let k0 := mSetBuf(ctx, 0, ld(eng, 23), 0);
+    let k1 := mSetBuf(ctx, 1, ld(eng, 24), 0);
+    let k2 := mSetBuf(ctx, 2, ld(df, 93), 0);
+    let k3 := mSetBuf(ctx, 3, ld(df, 94), 0);
+    let k4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+    let kp := mSetP6(ctx, nSlide, rowBytes, K_ag, ld(eng, 13), sLayB % 4294967296, sLayB / 4294967296);
+    let q6 := mSetP(ctx, 6, B);
+    let q7 := mSetP(ctx, 7, 0);
+    let q8 := mSetP(ctx, 8, 1);
+    mDisp2(ctx, ld(eng, 118), nSlide, B, 256, 1)
+  ) else 0;
+  let cf := if nFull > 0 then (
+    let k0 := mSetBuf(ctx, 0, ld(eng, 25), 0);
+    let k1 := mSetBuf(ctx, 1, ld(eng, 26), 0);
+    let k2 := mSetBuf(ctx, 2, ld(df, 93), 0);
+    let k3 := mSetBuf(ctx, 3, ld(df, 94), 0);
+    let k4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+    let kp := mSetP6(ctx, nFull, rowBytes, K_ag, ld(eng, 12), fLayB % 4294967296, fLayB / 4294967296);
+    let q6 := mSetP(ctx, 6, B);
+    let q7 := mSetP(ctx, 7, 0);
+    let q8 := mSetP(ctx, 8, 1);
+    mDisp2(ctx, ld(eng, 118), nFull, B, 256, 1)
+  ) else 0;
+  let rowFl := chkMul(ld(df, 21), ld(df, 2));
+  let cc0 := mSetBuf(ctx, 0, ld(df, 36), 0);
+  let cc1 := mSetBuf(ctx, 1, ld(df, 93), 0);
+  let cc2 := mSetBuf(ctx, 2, ld(df, 94), 0);
+  let ccp := mSetP3(ctx, rowFl, K_ag, B);
+  let ccd := mDisp2(ctx, ld(eng, 119), ceilDiv(rowFl, 256), B, 256, 1);
+  let cb := mBarrier(ctx);
+  mDownload(ctx, metaH, 0, ld(df, 94), 0, chkMul(B, chkMul(chkAdd(K_ag, 1), 4)))
+
+partial def dfBatchedEmitAgent(bs: u64, metaH: u64, b: u64, acc: u64, i: u64, gPos: u64) : u64 uses [Store] :=
+  let maxTok := ld(bs, 7);
+  if i > acc || gPos >= maxTok then chkAdd(chkMul(gPos, 4294967296), 0) else
+  let tok := ld32(metaH, chkAdd(chkMul(b, chkAdd(ld(bs, 9), 1)), chkAdd(1, i)));
+  let w := st32(ld(bs, 4), chkAdd(chkMul(b, maxTok), gPos), tok);
+  if tok = ld(bs, 5) || tok = ld(bs, 6) then chkAdd(chkMul(chkAdd(gPos, 1), 4294967296), 1) else
+  dfBatchedEmitAgent(bs, metaH, b, acc, chkAdd(i, 1), chkAdd(gPos, 1))
+
+partial def dfBatchedCommitLoop(eng: u64, df: u64, bs: u64, metaH: u64, b: u64, accSums: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let B := ld(bs, 11);
+  if b >= B then accSums else
+  let doneH := ld(bs, 3);
+  if ld32(doneH, b) != 0 then dfBatchedCommitLoop(eng, df, bs, metaH, chkAdd(b, 1), accSums) else
+  let K_ag := ld(bs, 9);
+  let anchorsH := ld(bs, 0);
+  let slotPosH := ld(bs, 1);
+  let gPosH := ld(bs, 2);
+  let mBase := chkMul(b, chkAdd(K_ag, 1));
+  let acc := ld32(metaH, mBase);
+  let kept := chkAdd(acc, 1);
+  let bonus := ld32(metaH, chkAdd(mBase, kept));
+  let gPos := ld32(gPosH, b);
+  let em := dfBatchedEmitAgent(bs, metaH, b, acc, 0, gPos);
+  let ngPos := em / 4294967296;
+  let hitEos := em % 4294967296;
+  let wg := st32(gPosH, b, ngPos);
+  let usedAcc := if ngPos > gPos then u64Min(acc, chkSub(ngPos, gPos)) else 0;
+  let curPos := ld32(slotPosH, b);
+  let isDone := hitEos != 0 || ngPos >= ld(bs, 7);
+  let wd := if isDone then st32(doneH, b, 1) else (
+    let wa := st32(anchorsH, b, bonus);
+    let wp := st32(slotPosH, b, chkAdd(curPos, kept));
+    let s96 := st(df, 96, chkMul(b, ld(df, 86)));
+    let s97 := st(df, 97, chkMul(b, K_ag));
+    let cc := dfCommitContextAt(eng, df, curPos, kept, 0);
+    let z96 := st(df, 96, 0);
+    st(df, 97, 0)
+  );
+  let nSum := chkAdd(accSums, chkAdd(chkMul(usedAcc, 4294967296), 1));
+  dfBatchedCommitLoop(eng, df, bs, metaH, chkAdd(b, 1), nSum)
+
+partial def dfBatchedAnyActive(doneH: u64, b: u64, B: u64) : bool uses [Store] :=
+  if b >= B then false else
+  if ld32(doneH, b) = 0 then true else dfBatchedAnyActive(doneH, chkAdd(b, 1), B)
+
+partial def dfBatchedDecodeLoop(eng: u64, df: u64, bs: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let B := ld(bs, 11);
+  if !dfBatchedAnyActive(ld(bs, 3), 0, B) then 0 else
+  let K_ag := ld(bs, 9);
+  let T_tot := chkMul(B, K_ag);
+  let pr := dfBatchedProposeAll(eng, df, ld(bs, 0), ld(bs, 1), B, K_ag);
+  let bt := ld(df, 95);
+  let bt0 := st(bt, 0, B);
+  let bt1 := st(bt, 1, K_ag);
+  let bt2 := st(bt, 2, ld(df, 92));
+  let bt3 := st(bt, 3, ld(df, 91));
+  let bt4 := st(bt, 4, ld(eng, 45));
+  let cd := zalloc(48);
+  let c0 := st(cd, 0, ld(df, 36));
+  let c1 := st(cd, 1, ld(df, 21));
+  let c2 := st(cd, 2, ld(df, 22));
+  let c3 := st(cd, 3, 0);
+  let c4 := st(cd, 4, T_tot);
+  let c5 := st(cd, 5, 0);
+  let stc := st(eng, 127, bt);
+  let fw := glForward(eng, 0, T_tot, 0, 0, T_tot, 0, cd);
+  let clc := st(eng, 127, 0);
+  let fc := Store.free(cd);
+  let metaH := zalloc(chkMul(B, chkMul(chkAdd(K_ag, 1), 4)));
+  let vc := dfBatchedVerifyCompact(eng, df, B, K_ag, metaH);
+  let sums := dfBatchedCommitLoop(eng, df, bs, metaH, 0, 0);
+  let fm := Store.free(metaH);
+  let sumAcc := sums / 4294967296;
+  let sumAct := sums % 4294967296;
+  let stats := ld(bs, 8);
+  let s0 := st(stats, 0, chkAdd(ld(stats, 0), sumAct));
+  let s1 := st(stats, 1, chkAdd(ld(stats, 1), sumAcc));
+  let s2 := st(stats, 2, chkAdd(ld(stats, 2), chkMul(sumAct, chkSub(K_ag, 1))));
+  let fixedK := ld(bs, 10);
+  let nK := if fixedK != 0 then fixedK else (
+    if chkMul(sumAcc, 4) >= chkMul(sumAct, chkMul(chkSub(K_ag, 1), 3)) && chkMul(chkMul(K_ag, 2), B) <= 64 && K_ag < 16 then chkMul(K_ag, 2)
+    else if chkMul(sumAcc, 4) < chkMul(sumAct, 6) && K_ag > (if B <= 4 then 8 else 4) then chkDiv(K_ag, 2)
+    else K_ag
+  );
+  let wk := st(bs, 9, nK);
+  dfBatchedDecodeLoop(eng, df, bs)

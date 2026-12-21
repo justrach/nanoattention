@@ -106,7 +106,10 @@ partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, capRows: u64) : u64 u
   let kvDim := chkMulStrict(ld(df, 6), hd);
   let layStr := chkMulStrict(ld(df, 9), kvDim);
   let s34 := st(df, 34, layStr);
-  let ringBytes := chkMulStrict(L, chkMulStrict(layStr, 2));
+  let maxB := u64Max2(ld(df, 85), 1);
+  let slotStr := chkMulStrict(L, layStr);
+  let s86 := st(df, 86, slotStr);
+  let ringBytes := chkMulStrict(maxB, chkMulStrict(slotStr, 2));
   let s32 := st(df, 32, mAlloc(ctx, ringBytes));
   let s33 := st(df, 33, mAlloc(ctx, ringBytes));
   let rHost := zalloc(chkMulStrict(chkDiv(hd, 2), 4));
@@ -139,7 +142,7 @@ partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, capRows: u64) : u64 u
   let s53 := st(df, 53, mAlloc(ctx, chkMulStrict(P, chkMulStrict(topK, 4))));
   let s54 := st(df, 54, mAlloc(ctx, chkMulStrict(P, chkMulStrict(topK, 4))));
   let s55 := st(df, 55, mAlloc(ctx, chkMulStrict(blk, 4)));
-  let s56 := st(df, 56, mAlloc(ctx, chkMulStrict(blk, 4)));
+  let s56 := st(df, 56, mAlloc(ctx, chkMulStrict(maxB, chkMulStrict(blk, 4))));
   let s57 := st(df, 57, mAlloc(ctx, chkMulStrict(P, chkMulStrict(vocab, 4))));
   let s58 := st(df, 58, loadPso(ctx, l3, Store.lit("gl_df_grouped_dyn_conv")));
   let s59 := st(df, 59, loadPso(ctx, l3, Store.lit("gl_df_rmsnorm_rope")));
@@ -167,12 +170,25 @@ partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, capRows: u64) : u64 u
   let tc1 := st(tctx, 1, ld(df, 74));
   let s79 := st(df, 79, tctx);
   let specLen := if vocab > 200000 then chkSub(vocab, 200000) else 16;
-  st(df, 84, mAlloc(ctx, chkMulStrict(P, chkMulStrict(specLen, 4))))
+  let s84 := st(df, 84, mAlloc(ctx, chkMulStrict(P, chkMulStrict(specLen, 4))));
+  let bOn := maxB > 1;
+  let s87 := st(df, 87, mAlloc(ctx, if bOn then chkMulStrict(maxB, chkMulStrict(P, chkMulStrict(H, 4))) else 16));
+  let s88 := st(df, 88, mAlloc(ctx, if bOn then chkMulStrict(maxB, chkMulStrict(P, chkMulStrict(vocab, 4))) else 16));
+  let s89 := st(df, 89, mAlloc(ctx, if bOn then chkMulStrict(maxB, chkMulStrict(P, chkMulStrict(rank, 4))) else 16));
+  let s90 := st(df, 90, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s91 := st(df, 91, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s92 := st(df, 92, mAlloc(ctx, if bOn then chkMulStrict(maxB, 512) else 16));
+  let s93 := st(df, 93, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s94 := st(df, 94, mAlloc(ctx, if bOn then chkMulStrict(maxB, 264) else 16));
+  st(df, 95, zalloc(40))
 
 partial def loadDflash2(eng: u64, draftDir: u64, capRows: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
-  let df := zalloc(768);
+  let df := zalloc(832);
   let s0 := st(df, 0, ctx);
+  let s85 := st(df, 85, ld(eng, 14));
+  let s96 := st(df, 96, 0);
+  let s97 := st(df, 97, 0);
   let lc := loadDfCfg(df, draftDir);
   let store := openTensorStore(ctx, draftDir, 1);
   let s1 := st(df, 1, store);
@@ -199,7 +215,7 @@ partial def dfCommitLayer(eng: u64, df: u64, li: u64, chunk: u64, pos0: u64) : u
   let nKv := ld(df, 6);
   let hd := ld(df, 7);
   let kvDim := chkMul(nKv, hd);
-  let lOff := chkMul(li, ld(df, 34));
+  let lOff := chkAdd(ld(df, 96), chkMul(li, ld(df, 34)));
   let pk := glPackX(eng, ld(df, 37), chunk, H);
   let lk := glQ4LinearPrepacked(eng, ld(df, 37), lay, 15, ld(df, 43), chunk, kvDim, H);
   let lv := glQ4LinearPrepacked(eng, ld(df, 37), lay, 18, ld(df, 44), chunk, kvDim, H);
@@ -226,7 +242,7 @@ partial def dfCommitContextAt(eng: u64, df: u64, basePos: u64, rows: u64, offRow
   let H := ld(df, 2);
   let inW := chkMul(ld(df, 21), H);
   let chunk := u64Min(chkSub(rows, offRows), 16);
-  let b0 := mSetBuf(ctx, 0, ld(df, 36), chkMul(offRows, chkMul(inW, 4)));
+  let b0 := mSetBuf(ctx, 0, ld(df, 36), chkMul(chkAdd(ld(df, 97), offRows), chkMul(inW, 4)));
   let b1 := mSetTR(ctx, 1, ld(df, 24));
   let b2 := mSetTR(ctx, 2, ld(df, 25));
   let b3 := mSetTR(ctx, 3, ld(df, 26));
@@ -268,7 +284,7 @@ partial def dfRunLayer(eng: u64, df: u64, li: u64, B: u64, ctxPos: u64) : u64 us
   let kvDim := chkMul(nKv, hd);
   let convProj := chkMul(2, chkMul(ld(df, 14), chkDiv(H, ld(df, 15))));
   let eps := ld(df, 16);
-  let lOff := chkMul(li, ld(df, 34));
+  let lOff := chkAdd(ld(df, 96), chkMul(li, ld(df, 34)));
 
   -- Attention block
   let n1 := glRmsNorm(eng, ld(df, 38), ld(lay, 0), ld(df, 39), B, H, eps, 1);
@@ -587,6 +603,46 @@ partial def dfBuildTreeFromTop16(eng: u64, df: u64, anchor: u64, Kstep: u64, gra
   let trd := mDisp1(ctx, ld(df, 68), 1, 256);
   mBarrier(ctx)
 
+partial def dfBuildTreeSlot(eng: u64, df: u64, anchor: u64, Kstep: u64, ab: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let P := chkSub(ld(df, 10), 1);
+  let topK := ld(df, 13);
+  let t20 := mSetBuf(ctx, 0, ld(df, 51), 0);
+  let t21 := mSetBuf(ctx, 1, ld(df, 52), 0);
+  let t22 := mSetBuf(ctx, 2, ld(df, 53), 0);
+  let t23 := mSetBuf(ctx, 3, ld(df, 54), 0);
+  let t2p := mSetP3(ctx, P, 128, topK);
+  let t2d := mDisp1(ctx, ld(df, 64), P, 256);
+  let tb2 := mBarrier(ctx);
+  let selRows := chkAdd(1, chkMul(chkSub(chkMul(2, P), 1), topK));
+  let sp0 := mSetTR(ctx, 0, ld(df, 30));
+  let sp1 := mSetTR(ctx, 1, ld(df, 31));
+  let sp2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+  let sp3 := mSetBuf(ctx, 3, ld(df, 50), 0);
+  let spp := mSetP3(ctx, P, topK, anchor);
+  let spd := mDisp1(ctx, ld(df, 65), selRows, 32);
+  let sb1 := mBarrier(ctx);
+  let pw0 := mSetBuf(ctx, 0, ld(df, 89), chkMul(ab, chkMul(P, chkMul(ld(df, 12), 4))));
+  let pw1 := mSetBuf(ctx, 1, ld(df, 50), 0);
+  let pw2 := mSetBuf(ctx, 2, ld(df, 53), 0);
+  let pw3 := mSetBuf(ctx, 3, ld(df, 71), 0);
+  let pw4 := mSetBuf(ctx, 4, ld(df, 72), 0);
+  let pwp := mSetP3(ctx, P, topK, 0);
+  let pwd := mDisp1(ctx, ld(df, 67), chkAdd(1, chkMul(chkSub(P, 1), topK)), 512);
+  let pb := mBarrier(ctx);
+  let tOff4 := chkMul(ab, chkMul(Kstep, 4));
+  let tr0 := mSetBuf(ctx, 0, ld(df, 71), 0);
+  let tr1 := mSetBuf(ctx, 1, ld(df, 72), 0);
+  let tr2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+  let tr3 := mSetBuf(ctx, 3, ld(df, 76), 0);
+  let tr4 := mSetBuf(ctx, 4, ld(eng, 29), tOff4);
+  let tr5 := mSetBuf(ctx, 5, ld(df, 90), tOff4);
+  let tr6 := mSetBuf(ctx, 6, ld(df, 91), tOff4);
+  let tr7 := mSetBuf(ctx, 7, ld(df, 92), chkMul(ab, chkMul(Kstep, 8)));
+  let trp := mSetP6(ctx, P, topK, anchor, Kstep, ld(df, 81), 0);
+  let trd := mDisp1(ctx, ld(df, 68), 1, 256);
+  mBarrier(ctx)
+
 -- Zero-sync Pairwise-DDTree propose: writes tree directly into eng[29], df[73..75].
 partial def dfProposeTree(eng: u64, df: u64, anchor: u64, Kstep: u64, sam: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(df, 0);
@@ -636,25 +692,35 @@ partial def dfTreeVerifyAndCompact(eng: u64, df: u64, curPos: u64, Kstep: u64, m
   let vd := mDisp1(ctx, ld(df, 69), 1, 32);
   let vb := mBarrier(ctx);
   let kvDim := chkMul(ld(cfg, 4), ld(cfg, 5));
+  let isQ4 := ld(eng, 95) = 4;
+  let rowBytes := if isQ4 then chkMul(ld(cfg, 4), 80) else chkMul(kvDim, 2);
+  let sLayB := if isQ4 then ld(eng, 27) else chkMul(ld(eng, 27), 2);
+  let fLayB := if isQ4 then ld(eng, 28) else chkMul(ld(eng, 28), 2);
   let nSlide := ld(cfg, 16);
   let nFull := ld(cfg, 17);
   let cs := if nSlide > 0 then (
-    let sLay := ld(eng, 27);
     let k0 := mSetBuf(ctx, 0, ld(eng, 23), 0);
     let k1 := mSetBuf(ctx, 1, ld(eng, 24), 0);
     let k2 := mSetBuf(ctx, 2, ld(df, 77), 0);
     let k3 := mSetBuf(ctx, 3, ld(df, 78), 0);
-    let kp := mSetP6(ctx, nSlide, kvDim, curPos, ld(eng, 13), sLay % 4294967296, sLay / 4294967296);
-    mDisp1(ctx, ld(eng, 89), nSlide, 256)
+    let k4 := mSetBuf(ctx, 4, ld(df, 77), 0);
+    let kp := mSetP6(ctx, nSlide, rowBytes, Kstep, ld(eng, 13), sLayB % 4294967296, sLayB / 4294967296);
+    let kp1b := mSetP(ctx, 6, 1);
+    let kp2 := mSetP(ctx, 7, curPos);
+    let kp3 := mSetP(ctx, 8, 0);
+    mDisp2(ctx, ld(eng, 118), nSlide, 1, 256, 1)
   ) else 0;
   let cf := if nFull > 0 then (
-    let fLay := ld(eng, 28);
     let k0 := mSetBuf(ctx, 0, ld(eng, 25), 0);
     let k1 := mSetBuf(ctx, 1, ld(eng, 26), 0);
     let k2 := mSetBuf(ctx, 2, ld(df, 77), 0);
     let k3 := mSetBuf(ctx, 3, ld(df, 78), 0);
-    let kp := mSetP6(ctx, nFull, kvDim, curPos, ld(eng, 12), fLay % 4294967296, fLay / 4294967296);
-    mDisp1(ctx, ld(eng, 89), nFull, 256)
+    let k4 := mSetBuf(ctx, 4, ld(df, 77), 0);
+    let kp := mSetP6(ctx, nFull, rowBytes, Kstep, ld(eng, 12), fLayB % 4294967296, fLayB / 4294967296);
+    let kp1b := mSetP(ctx, 6, 1);
+    let kp2 := mSetP(ctx, 7, curPos);
+    let kp3 := mSetP(ctx, 8, 0);
+    mDisp2(ctx, ld(eng, 118), nFull, 1, 256, 1)
   ) else 0;
   let rowFl := chkMul(ld(df, 21), ld(df, 2));
   let cc0 := mSetBuf(ctx, 0, ld(df, 36), 0);

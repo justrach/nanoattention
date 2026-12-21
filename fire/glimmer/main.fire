@@ -30,13 +30,14 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let w1 := st(pair, 1, got);
   pair
 
--- opts (26 * 8 = 208 -> 224 bytes):
+-- opts (32 * 8 = 256 bytes):
 --  0: modelDir, 1: draftDir, 2: prompt, 3: promptCsv, 4: promptFile, 5: promptsFile,
 --  6: maxTok(64), 7: maxCtx(4096), 8: reasoning("low"), 9: raw(0), 10: bench(0),
 -- 11: profile(0), 12: forceM3(0), 13: ignoreEos(0), 14: shadersDir("src/glimmer"),
 -- 15: tokenize(0), 16: warmup(0), 17: batchB(1), 18: vramBudGib(0),
 -- 19: provOnly(0), 20: imageFeatsPath(0), 21: dumpLogitsPath(0),
--- 22: treeK(16), 23: treeTempBits(1.4f=1068708659), 24: noGraft(0), 25: draftVocab(0)
+-- 22: treeK(16), 23: treeTempBits(1.4f=1068708659), 24: noGraft(1), 25: draftVocab(0),
+-- 26: kvBits(16), 27: kvWht(1), 28: sharedPfxMode(0=auto,1=on,2=off), 29: promptLen, 30: hasDraft, 31: treeKSet
 partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -73,6 +74,7 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
     let tk := parseU64Strict(Cli.argStore(i1));
     if tk != 0 && (tk < 2 || tk > 64) then die(Store.lit("--tree-k must be 0 or in 2..64")) else
     let w := st(opts, 22, tk);
+    let ws := st(opts, 31, 1);
     parseArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--tree-temp")) && i1 < argc then
     let ts := Cli.argStore(i1);
@@ -85,6 +87,14 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
     if dv > 200000 then die(Store.lit("--draft-vocab must be <= 200000")) else
     let w := st(opts, 25, dv);
     parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--kv-bits")) && i1 < argc then
+    let kb := parseU64Strict(Cli.argStore(i1));
+    if kb != 4 && kb != 16 then die(Store.lit("--kv-bits must be 4 or 16")) else
+    let w := st(opts, 26, kb);
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--no-kv-wht")) then let w := st(opts, 27, 0); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--shared-prefix")) then let w := st(opts, 28, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--no-shared-prefix")) then let w := st(opts, 28, 2); parseArgs(argc, i1, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
@@ -180,7 +190,113 @@ partial def copySlot0(outToks: u64, dst: u64, B: u64, step: u64, maxTok: u64) : 
   let w := st32(dst, step, ld32(outToks, chkMul(step, B)));
   copySlot0(outToks, dst, B, chkAdd(step, 1), maxTok)
 
-partial def runBatchMode(eng: u64, promptH: u64, promptLen: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def sbCsvU32Off(sb: u64, arr: u64, off: u64, n: u64, i: u64) : u64 uses [Store] :=
+  if i >= n then 0 else
+  let sep := if i > 0 then sbByte(sb, 44) else 0;
+  let v := sbU64(sb, ld32(arr, chkAdd(off, i)));
+  sbCsvU32Off(sb, arr, off, n, chkAdd(i, 1))
+
+partial def printBatchGenLines(sb: u64, outToks: u64, gPosH: u64, maxTok: u64, b: u64, B: u64) : u64 uses [Store] :=
+  if b >= B then 0 else
+  let a0 := sbStr(sb, Store.lit("GEN_TOKENS_"));
+  let a1 := sbU64(sb, b);
+  let a2 := sbByte(sb, 32);
+  let c0 := sbCsvU32Off(sb, outToks, chkMul(b, maxTok), ld32(gPosH, b), 0);
+  let nl := sbNl(sb);
+  printBatchGenLines(sb, outToks, gPosH, maxTok, chkAdd(b, 1), B)
+
+partial def initBatchDflashOut(bs: u64, b: u64) : u64 uses [Store] :=
+  let B := ld(bs, 11);
+  if b >= B then 0 else
+  let maxTok := ld(bs, 7);
+  let tok := ld32(ld(bs, 0), b);
+  let w0 := if maxTok > 0 then st32(ld(bs, 4), chkMul(b, maxTok), tok) else 0;
+  let w1 := st32(ld(bs, 2), b, if maxTok > 0 then 1 else 0);
+  let w2 := st32(ld(bs, 3), b, if maxTok <= 1 || tok = ld(bs, 5) || tok = ld(bs, 6) then 1 else 0);
+  initBatchDflashOut(bs, chkAdd(b, 1))
+
+partial def batchSumU32(arr: u64, b: u64, B: u64, acc: u64) : u64 uses [Store] :=
+  if b >= B then acc else batchSumU32(arr, chkAdd(b, 1), B, chkAdd(acc, ld32(arr, b)))
+
+partial def batchCheckAllSameAgent(outToks: u64, maxTok: u64, gPosH: u64, B: u64, b: u64, i: u64) : bool uses [Store] :=
+  if b >= B then true else
+  let g0 := ld32(gPosH, 0);
+  if ld32(gPosH, b) != g0 then false else
+  if i >= g0 then batchCheckAllSameAgent(outToks, maxTok, gPosH, B, chkAdd(b, 1), 0) else
+  if ld32(outToks, chkAdd(chkMul(b, maxTok), i)) != ld32(outToks, i) then false else
+  batchCheckAllSameAgent(outToks, maxTok, gPosH, B, b, chkAdd(i, 1))
+
+partial def runBatchDflashMode(eng: u64, df: u64, pCtx: u64, promptH: u64, promptLen: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let B := ld(opts, 17);
+  let maxTok := ld(opts, 6);
+  let eos0 := if ld(opts, 13) != 0 then u64Max() else 200001;
+  let eos1 := if ld(opts, 13) != 0 then u64Max() else 200008;
+  let anchorsH := zalloc(chkMulStrict(B, 4));
+  let slotPosH := zalloc(chkMulStrict(B, 4));
+  let gPosH := zalloc(chkMulStrict(B, 4));
+  let doneH := zalloc(chkMulStrict(B, 4));
+  let outToks := zalloc(chkMulStrict(chkMulStrict(B, maxTok), 4));
+  let bstate := zalloc(32);
+  let w0 := st(bstate, 0, anchorsH);
+  let w1 := st(bstate, 1, zalloc(chkMulStrict(B, 4)));
+  let w2 := st(bstate, 2, slotPosH);
+  let w3 := st(bstate, 3, zalloc(chkMulStrict(B, 4)));
+  let tp0 := Clock.ns();
+  let nPrompt := if pCtx != 0 then (
+    let pf := batchPrefillPrompts(eng, pCtx, bstate, 0, B, df);
+    pfSumLen(pCtx, B, 0, 0)
+  ) else (
+    let tok := glPrefillSlot(eng, 0, promptH, promptLen, 0, df);
+    let dfWin := ld(df, 8);
+    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
+    let cRows := chkSub(promptLen, wStart);
+    let s96 := st(df, 96, 0);
+    let s97 := st(df, 97, 0);
+    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
+    let cl := dfBatchedCloneSlot0(eng, df, B, promptLen);
+    let fi := batchFillInit(bstate, tok, promptLen, 0, B);
+    chkMul(B, promptLen)
+  );
+  let tPrefillNs := chkSub(Clock.ns(), tp0);
+  let fixedK := if ld(opts, 31) != 0 then u64Min(ld(opts, 22), chkDiv(64, B)) else 0;
+  let kInit := if fixedK != 0 then fixedK else if B <= 4 then 8 else 4;
+  if kInit < 2 then die(Store.lit("--tree-k too small for --batch")) else
+  let dfStats := zalloc(24);
+  let bs := zalloc(96);
+  let bs0 := st(bs, 0, anchorsH);
+  let bs1 := st(bs, 1, slotPosH);
+  let bs2 := st(bs, 2, gPosH);
+  let bs3 := st(bs, 3, doneH);
+  let bs4 := st(bs, 4, outToks);
+  let bs5 := st(bs, 5, eos0);
+  let bs6 := st(bs, 6, eos1);
+  let bs7 := st(bs, 7, maxTok);
+  let bs8 := st(bs, 8, dfStats);
+  let bs9 := st(bs, 9, kInit);
+  let bs10 := st(bs, 10, fixedK);
+  let bs11 := st(bs, 11, B);
+  let initOut := initBatchDflashOut(bs, 0);
+  let clr := Metal.stat(ld(eng, 0), 3);
+  let td0 := Clock.ns();
+  let dl := dfBatchedDecodeLoop(eng, df, bs);
+  let tDecodeNs := chkSub(Clock.ns(), td0);
+  let totalGen := batchSumU32(gPosH, 0, B, 0);
+  let same := batchCheckAllSameAgent(outToks, maxTok, gPosH, B, 1, 0);
+  let sb := sbNew(1024);
+  let a0 := sbStr(sb, Store.lit("BATCH_ALL_SAME "));
+  let a1 := sbU64(sb, if same then 1 else 0);
+  let a2 := sbNl(sb);
+  let gl := if pCtx != 0 then printBatchGenLines(sb, outToks, gPosH, maxTok, 0, B) else (
+    let g0 := sbStr(sb, Store.lit("GEN_TOKENS_0 "));
+    let c0 := sbCsvU32Off(sb, outToks, 0, ld32(gPosH, 0), 0);
+    sbNl(sb)
+  );
+  let fl := sbFlush(sb, 1);
+  let ps := printStats(eng, B, nPrompt, totalGen, tLoadNs, tPrefillNs, tDecodeNs, dfStats);
+  let cl := Metal.close(ld(eng, 0));
+  Console.exit(0)
+
+partial def runBatchMode(eng: u64, pCtx: u64, promptH: u64, promptLen: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let batchB := ld(opts, 17);
   let maxTok := ld(opts, 6);
   let curToks := zalloc(chkMulStrict(batchB, 4));
@@ -193,7 +309,17 @@ partial def runBatchMode(eng: u64, promptH: u64, promptLen: u64, opts: u64, tLoa
   let bs2 := st(bstate, 2, slotPos);
   let bs3 := st(bstate, 3, outToks);
   let tp0 := Clock.ns();
-  let pf := batchPrefillAll(eng, promptH, promptLen, bstate, 0, batchB);
+  let nPrompt := if pCtx != 0 then (
+    let pf := batchPrefillPrompts(eng, pCtx, bstate, 0, batchB, 0);
+    pfSumLen(pCtx, batchB, 0, 0)
+  ) else if ld(eng, 97) != 0 then (
+    let tok := glCascadePrefillOnce(eng, promptH, promptLen);
+    let fi := batchFillInit(bstate, tok, promptLen, 0, batchB);
+    chkMul(batchB, promptLen)
+  ) else (
+    let pf := batchPrefillAll(eng, promptH, promptLen, bstate, 0, batchB);
+    chkMul(batchB, promptLen)
+  );
   let fb := Store.free(bstate);
   let tPrefillNs := chkSub(Clock.ns(), tp0);
   let clr := Metal.stat(ld(eng, 0), 3);
@@ -211,7 +337,7 @@ partial def runBatchMode(eng: u64, promptH: u64, promptLen: u64, opts: u64, tLoa
   let a4 := sbCsvU32(sb, s0arr, maxTok, 0);
   let a5 := sbNl(sb);
   let fl := sbFlush(sb, 1);
-  let ps := printStats(eng, batchB, chkMul(batchB, promptLen), chkMul(batchB, maxTok), tLoadNs, tPrefillNs, tDecodeNs, 0);
+  let ps := printStats(eng, batchB, nPrompt, chkMul(batchB, maxTok), tLoadNs, tPrefillNs, tDecodeNs, 0);
   let cl := Metal.close(ld(eng, 0));
   Console.exit(0)
 
@@ -276,7 +402,7 @@ partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console
   pair
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(224);
+  let opts := zalloc(256);
   let w6 := st(opts, 6, 64);
   let w7 := st(opts, 7, 4096);
   let w8 := st(opts, 8, Store.lit("low"));
@@ -285,6 +411,9 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w22 := st(opts, 22, 16);
   let w23 := st(opts, 23, 1068708659);
   let w24 := st(opts, 24, 1);
+  let w26 := st(opts, 26, 16);
+  let w27 := st(opts, 27, 1);
+  let w28 := st(opts, 28, 0);
   let pa := parseArgs(Cli.argc(), 1, opts);
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
@@ -302,6 +431,14 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     Console.exit(0)
   ) else
   let batchB := ld(opts, 17);
+  let draftDir := ld(opts, 1);
+  let pfPath := ld(opts, 5);
+  if draftDir != 0 && batchB > 8 then die(Store.lit("--draft-model supports --batch 1..8")) else
+  if draftDir != 0 && batchB > 1 && ld(opts, 25) != 0 then die(Store.lit("--draft-vocab is unsupported with --batch > 1")) else
+  let spm := ld(opts, 28);
+  let useCas := if batchB > 1 && draftDir = 0 && pfPath = 0 && spm != 2 then 1 else 0;
+  let w28u := st(opts, 28, useCas);
+  let w30 := st(opts, 30, if draftDir != 0 then 1 else 0);
   let maxTok := ld(opts, 6);
   if ld(opts, 19) != 0 then (
     let kvMax := u64Max2(ld(opts, 7), chkAdd(maxTok, 64));
@@ -309,7 +446,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     Console.exit(0)
   ) else
   let t0 := Clock.ns();
-  let tok := if ld(opts, 3) = 0 then loadO200k(modelDir) else 0;
+  let tok := if ld(opts, 3) = 0 || pfPath != 0 then loadO200k(modelDir) else 0;
   let imgPath := ld(opts, 20);
   if batchB > 1 && imgPath != 0 then die(Store.lit("--image-feats is unsupported with --batch > 1")) else
   let imgNVis := if imgPath != 0 then (
@@ -324,17 +461,19 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let fr := Store.free(rawH);
     nv
   ) else 0;
-  let promptPair := runLoadPrompt(tok, opts, imgNVis);
-  let promptH := ld(promptPair, 0);
-  let promptLen := ld(promptPair, 1);
+  let pCtx := if pfPath != 0 then loadPromptsFile(tok, pfPath, opts) else 0;
+  let promptPair := if pCtx != 0 then 0 else runLoadPrompt(tok, opts, imgNVis);
+  let promptH := if pCtx != 0 then 0 else ld(promptPair, 0);
+  let promptLen := if pCtx != 0 then pfMaxLen(pCtx, batchB, 0, 0) else ld(promptPair, 1);
+  let w29 := st(opts, 29, promptLen);
   let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
   let maxChunk := if batchB > 1 then 512 else 2048;
-  let treeMinMb := if ld(opts, 1) != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;
+  let treeMinMb := if draftDir != 0 && batchB > 1 then 64
+                   else if draftDir != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;
   let mb := u64Max2(if imgNVis > 0 then promptLen else treeMinMb, u64Max2(batchB, u64Min(promptLen, maxChunk)));
   let eng := createGlimmerEngine(modelDir, ld(opts, 14), tok, kvMax, batchB, mb, opts);
   let li := if imgPath != 0 then loadImageFeats(eng, imgPath) else 0;
-  let draftDir := ld(opts, 1);
-  let df := if draftDir != 0 && batchB = 1 then (
+  let df := if draftDir != 0 then (
     let d := loadDflash2(eng, draftDir, u64Max2(2048, mb));
     let u80 := st(d, 80, ld(opts, 22));
     let u81 := st(d, 81, ld(opts, 23));
@@ -343,7 +482,8 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     d
   ) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
-  if batchB > 1 then runBatchMode(eng, promptH, promptLen, opts, tLoadNs)
+  if batchB > 1 && df != 0 then runBatchDflashMode(eng, df, pCtx, promptH, promptLen, opts, tLoadNs)
+  else if batchB > 1 then runBatchMode(eng, pCtx, promptH, promptLen, opts, tLoadNs)
   else runSingleMode(eng, df, tok, promptH, promptLen, imgNVis, opts, tLoadNs)
 
 #eval run()

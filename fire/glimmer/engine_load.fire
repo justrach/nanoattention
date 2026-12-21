@@ -101,6 +101,19 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s88 := st(eng, 88, loadPso(ctx, l3, Store.lit("gl_attention_bf16_tree_m3")));
   let s89 := st(eng, 89, loadPso(ctx, l3, Store.lit("gl_kv_compact_tree")));
   let s90 := st(eng, 90, loadPso(ctx, l3, Store.lit("gl_cap_compact_tree")));
+  let s108 := st(eng, 108, loadPso(ctx, l3, Store.lit("gl_attn_prep_q4")));
+  let s109 := st(eng, 109, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_part_q4")));
+  let s110 := st(eng, 110, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_batched_q4")));
+  let s111 := st(eng, 111, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_cascade_merge_bf16")));
+  let s112 := st(eng, 112, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_cascade_merge_q4")));
+  let s113 := st(eng, 113, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_cascade_m3_bf16")));
+  let s114 := st(eng, 114, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_cascade_m3_q4")));
+  let s115 := st(eng, 115, loadPso(ctx, l3, Store.lit("gl_attention_q4_m3")));
+  let s116 := st(eng, 116, loadPso(ctx, l3, Store.lit("gl_attention_tree_batched_m3")));
+  let s117 := st(eng, 117, loadPso(ctx, l3, Store.lit("gl_df_tree_verify_batched")));
+  let s118 := st(eng, 118, loadPso(ctx, l3, Store.lit("gl_kv_compact_tree_batched")));
+  let s119 := st(eng, 119, loadPso(ctx, l3, Store.lit("gl_cap_compact_tree_batched")));
+  let s120 := st(eng, 120, loadPso(ctx, l3, Store.lit("gl_kv_clone_slot0")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -123,6 +136,12 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s91 := st(eng, 91, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_tree")));
     let s92 := st(eng, 92, loadPso(ctx, l4, Store.lit("gl_m4_df_attention_gqa4_nax")));
     let s93 := st(eng, 93, loadPso(ctx, l4, Store.lit("gl_m4_df_attention_gqa4_reduce")));
+    let s121 := st(eng, 121, loadPso(ctx, l4, Store.lit("gl_m4_cascade_prefix_nax_bf16")));
+    let s122 := st(eng, 122, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_tree_batched")));
+    let s123 := st(eng, 123, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_q4_gqa4_sk")));
+    let s124 := st(eng, 124, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_q4_tree")));
+    let s125 := st(eng, 125, loadPso(ctx, l4, Store.lit("gl_m4_cascade_prefix_nax_q4")));
+    let s126 := st(eng, 126, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_q4_tree_batched")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 
@@ -138,17 +157,30 @@ partial def computeKvBytes(eng: u64) : u64 uses [Console.Write, Store] :=
   let cfg := ld(eng, 1);
   let nSlide := ld(cfg, 16);
   let nFull := ld(cfg, 17);
-  let kvDim := chkMulStrict(ld(cfg, 4), ld(cfg, 5));
+  let nKv := ld(cfg, 4);
+  let kvDim := chkMulStrict(nKv, ld(cfg, 5));
+  let isQ4 := ld(eng, 95) = 4;
+  let rowUnits := if isQ4 then chkMulStrict(nKv, 80) else kvDim;
+  let eBytes := if isQ4 then 1 else 2;
   let slideCap := ld(eng, 13);
   let kvMax := ld(eng, 12);
   let maxB := ld(eng, 14);
-  let sLay := chkMulStrict(maxB, chkMulStrict(slideCap, kvDim));
-  let fLay := if nFull > 0 then chkMulStrict(maxB, chkMulStrict(kvMax, kvDim)) else 0;
+  let sLay := chkMulStrict(maxB, chkMulStrict(slideCap, rowUnits));
+  let fLay := if nFull > 0 then chkMulStrict(maxB, chkMulStrict(kvMax, rowUnits)) else 0;
   let w27 := st(eng, 27, sLay);
   let w28 := st(eng, 28, fLay);
-  let sBytes := if nSlide > 0 then chkMulStrict(2, chkMulStrict(nSlide, chkMulStrict(sLay, 2))) else 0;
-  let fBytes := if nFull > 0 then chkMulStrict(2, chkMulStrict(nFull, chkMulStrict(fLay, 2))) else 0;
-  chkAddStrict(sBytes, fBytes)
+  let sBytes := if nSlide > 0 then chkMulStrict(2, chkMulStrict(nSlide, chkMulStrict(sLay, eBytes))) else 0;
+  let fBytes := if nFull > 0 then chkMulStrict(2, chkMulStrict(nFull, chkMulStrict(fLay, eBytes))) else 0;
+  let pfxBytes := if ld(eng, 97) != 0 then (
+    let pSLay := chkMulStrict(ld(eng, 99), rowUnits);
+    let pFLay := if nFull > 0 then chkMulStrict(ld(eng, 100), rowUnits) else 0;
+    let w101 := st(eng, 101, pSLay);
+    let w102 := st(eng, 102, pFLay);
+    let psb := if nSlide > 0 then chkMulStrict(2, chkMulStrict(nSlide, chkMulStrict(pSLay, eBytes))) else 0;
+    let pfb := if nFull > 0 then chkMulStrict(2, chkMulStrict(nFull, chkMulStrict(pFLay, eBytes))) else 0;
+    chkAddStrict(psb, pfb)
+  ) else 0;
+  chkAddStrict(chkAddStrict(sBytes, fBytes), pfxBytes)
 
 partial def checkProvision(eng: u64, kvBytes: u64, mb: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
@@ -194,12 +226,21 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w22 := st(eng, 22, rBuf);
   let nSlide := ld(cfg, 16);
   let nFull := ld(cfg, 17);
-  let sBytes := if nSlide > 0 then chkMulStrict(nSlide, chkMulStrict(ld(eng, 27), 2)) else 16;
-  let fBytes := if nFull > 0 then chkMulStrict(nFull, chkMulStrict(ld(eng, 28), 2)) else 16;
+  let eBytes := if ld(eng, 95) = 4 then 1 else 2;
+  let sBytes := if nSlide > 0 then chkMulStrict(nSlide, chkMulStrict(ld(eng, 27), eBytes)) else 16;
+  let fBytes := if nFull > 0 then chkMulStrict(nFull, chkMulStrict(ld(eng, 28), eBytes)) else 16;
   let w23 := st(eng, 23, mAlloc(ctx, sBytes));
   let w24 := st(eng, 24, mAlloc(ctx, sBytes));
   let w25 := st(eng, 25, mAlloc(ctx, fBytes));
   let w26 := st(eng, 26, mAlloc(ctx, fBytes));
+  let cas := if ld(eng, 97) != 0 then (
+    let psb := if nSlide > 0 then chkMulStrict(nSlide, chkMulStrict(ld(eng, 101), eBytes)) else 16;
+    let pfb := if nFull > 0 then chkMulStrict(nFull, chkMulStrict(ld(eng, 102), eBytes)) else 16;
+    let w103 := st(eng, 103, mAlloc(ctx, psb));
+    let w104 := st(eng, 104, mAlloc(ctx, psb));
+    let w105 := st(eng, 105, mAlloc(ctx, pfb));
+    st(eng, 106, mAlloc(ctx, pfb))
+  ) else 0;
   let maxK := u64Max2(H, I);
   let w29 := st(eng, 29, mAlloc(ctx, chkMulStrict(mb, 4)));
   let w30 := st(eng, 30, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(H, 4))));
@@ -214,7 +255,7 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w39 := st(eng, 39, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w40 := st(eng, 40, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
-  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(if maxB > 1 then u64Max2(V, chkMulStrict(maxB, 32768)) else chkMulStrict(u64Max2(64, u64Min(mb, 64)), V), 4)));
+  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(if maxB > 1 && ld(eng, 107) = 0 then u64Max2(V, chkMulStrict(maxB, 32768)) else chkMulStrict(u64Max2(64, u64Min(mb, 64)), V), 4)));
   let w43 := st(eng, 43, mAlloc(ctx, chkMulStrict(u64Max2(mb, maxB), 4)));
   let w44 := st(eng, 44, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(16, chkMulStrict(132, 4)))));
   let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(maxB, 4)));
@@ -252,12 +293,15 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let budGib := ld(opts, 18);
   let provOnly := ld(opts, 19);
   let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
-  let eng := zalloc(896);
+  let eng := zalloc(1024);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w3 := st(eng, 3, tok);
-  let w12 := st(eng, 12, kvMax);
-  let w13 := st(eng, 13, u64Min(kvMax, chkAddStrict(ld(cfg, 6), u64Max2(mb, 32))));
+  let useCas := ld(opts, 28) = 1;
+  let fullSlideCap := u64Min(kvMax, chkAddStrict(ld(cfg, 6), u64Max2(mb, 32)));
+  let sufCap := if useCas then u64Min(kvMax, chkAddStrict(ld(opts, 6), 64)) else kvMax;
+  let w12 := st(eng, 12, sufCap);
+  let w13 := st(eng, 13, if useCas then u64Min(fullSlideCap, sufCap) else fullSlideCap);
   let w14 := st(eng, 14, maxB);
   let w15 := st(eng, 15, mb);
   let w16 := st(eng, 16, ld(opts, 12));
@@ -267,6 +311,14 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w78 := st(eng, 78, provOnly);
   let w79 := st(eng, 79, zalloc(64));
   let w94 := st(eng, 94, 0);
+  let w95 := st(eng, 95, ld(opts, 26));
+  let w96 := st(eng, 96, ld(opts, 27));
+  let w97 := st(eng, 97, if useCas then 1 else 0);
+  let w98 := st(eng, 98, ld(opts, 29));
+  let w99 := st(eng, 99, fullSlideCap);
+  let w100 := st(eng, 100, if provOnly != 0 then kvMax else u64Max2(ld(opts, 29), 32));
+  let w107 := st(eng, 107, ld(opts, 30));
+  let w127 := st(eng, 127, 0);
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);
