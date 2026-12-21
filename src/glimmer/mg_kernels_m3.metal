@@ -1432,6 +1432,7 @@ kernel void mg_qk_norm_rope_kv(
     device bfloat       *K_cache [[buffer(3)]],
     device bfloat       *V_cache [[buffer(4)]],
     device const uint   *pos_buf [[buffer(5)]],
+    device bfloat       *Q_pk    [[buffer(6)]],
     constant MGParams   &p       [[buffer(11)]],
     uint2 gid                    [[threadgroup_position_in_grid]],
     uint simd_lane               [[thread_index_in_simdgroup]])
@@ -1443,6 +1444,7 @@ kernel void mg_qk_norm_rope_kv(
     const float q_scale = as_type<float>(p.u[5]);
     const float theta = as_type<float>(p.u[6]);
     const uint use_pos_buf = p.u[7];
+    const uint pack_q_bf16 = p.u[8];
 
     const uint pair_id = gid.x;
     const uint m = gid.y;
@@ -1486,6 +1488,26 @@ kernel void mg_qk_norm_rope_kv(
             Q[qoff + d0 + 64u] = b0;
             Q[qoff + d1] = a1;
             Q[qoff + d1 + 64u] = b1;
+            if (pack_q_bf16 != 0u) {
+                const float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+                const uint m_pad = (M + 3u) & ~3u;
+                const uint kvh = hid >> 4;
+                const uint ql = hid & 15u;
+                const uint64_t pk_off = ((uint64_t(kvh) * uint64_t(m_pad) + uint64_t(m)) * 16ull + uint64_t(ql)) * 128ull;
+                Q_pk[pk_off + d0] = bfloat(a0 * scale_log2);
+                Q_pk[pk_off + d0 + 64u] = bfloat(b0 * scale_log2);
+                Q_pk[pk_off + d1] = bfloat(a1 * scale_log2);
+                Q_pk[pk_off + d1 + 64u] = bfloat(b1 * scale_log2);
+                if (m == M - 1u) {
+                    for (uint zm = M; zm < m_pad; ++zm) {
+                        const uint64_t z_off = ((uint64_t(kvh) * uint64_t(m_pad) + uint64_t(zm)) * 16ull + uint64_t(ql)) * 128ull;
+                        Q_pk[z_off + d0] = 0.0bf;
+                        Q_pk[z_off + d0 + 64u] = 0.0bf;
+                        Q_pk[z_off + d1] = 0.0bf;
+                        Q_pk[z_off + d1 + 64u] = 0.0bf;
+                    }
+                }
+            }
         }
     } else {
         const uint slot = (is_sliding != 0u) ? ((base_pos + m) & 4095u) : (base_pos + m);
@@ -3701,13 +3723,11 @@ kernel void cand_attn_m1_16q_4sg_sal(
 
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 
-    float m_arr[64], l_arr[64];
     float m_max = -INFINITY;
     for (uint s = 0u; s < num_splits; ++s) {
         const uint64_t ml_idx = (uint64_t(kvh) * uint64_t(num_splits) + uint64_t(s)) * 16ull + uint64_t(q_loc);
         const float mv = PartML[ml_idx * 2ull];
         const float lv = PartML[ml_idx * 2ull + 1ull];
-        m_arr[s] = mv; l_arr[s] = lv;
         if (lv > 0.0f) m_max = max(m_max, mv);
     }
 
@@ -3716,9 +3736,11 @@ kernel void cand_attn_m1_16q_4sg_sal(
     {
         #pragma clang fp reassociate(off)
         for (uint s = 0u; s < num_splits; ++s) {
-            const float lv = l_arr[s];
+            const uint64_t ml_idx = (uint64_t(kvh) * uint64_t(num_splits) + uint64_t(s)) * 16ull + uint64_t(q_loc);
+            const float mv = PartML[ml_idx * 2ull];
+            const float lv = PartML[ml_idx * 2ull + 1ull];
             if (lv > 0.0f) {
-                const float w = exp2(m_arr[s] - m_max);
+                const float w = exp2(mv - m_max);
                 const uint64_t sb = (uint64_t(kvh) * uint64_t(num_splits) + uint64_t(s)) * 512ull + uint64_t(q_loc) * 32ull + uint64_t(d_grp * 4u);
                 device coherent(device) float4 *Ps4 = reinterpret_cast<device coherent(device) float4 *>(PartO) + sb;
                 #pragma unroll

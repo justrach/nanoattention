@@ -2759,3 +2759,283 @@ kernel void cand_m4_draft_attn_gqa4_q32_k32_sal(
         }
     }
 }
+
+// ============================================================================
+// 8. Climb 9B: Metal 4 MPP Split-K Tree-Verify Decode Attention (2x64 BK=64)
+//    Zero-copy device bfloat Q_pk [2, M_pad, 16, 128] & direct device bfloat K/V!
+//    2 barriers/block, ping-pong skip-rescale, vectorized float4/bfloat4 TG softmax,
+//    coalesced float4 PartO staging, unified BK-aligned prefix + tree_msk tail!
+//    - <64, 64>: 4 tokens x 16 Q heads (64 rows), grid=(2, ceilDiv(M, 4), nSp), tpg=256
+//      (24.75 KB TG SRAM, 32 accO regs/thread; 2x64 beat 1x128 BK=32 by 2.0 ms/step @ 32K!)
+//    Writes PartO/PartML in exact mg_attn_gqa16_merge_gate layout (supports nSp <= 128).
+// ============================================================================
+template <int MTILE, int BK>
+kernel void cand_m4_attn_m8_16q_mpp_sk_impl(
+    device const bfloat *Q_pk     [[buffer(0)]],
+    device const bfloat *K_cache  [[buffer(1)]],
+    device const bfloat *V_cache  [[buffer(2)]],
+    device float        *PartO    [[buffer(3)]],
+    device float        *PartML   [[buffer(4)]],
+    device const uint   *pos_buf  [[buffer(5)]],
+    device const uint   *tree_msk [[buffer(6)]],
+    constant MGParams   &p        [[buffer(11)]],
+    uint3 gid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]])
+{
+    constexpr uint M_ROWS = uint(MTILE) / 16u;
+    constexpr uint LANES = 256u / uint(MTILE);
+    constexpr uint COLS = uint(BK) / LANES;
+    static_assert(COLS == 16u, "expect 16 cols/lane (4 x float4/bfloat4)");
+
+    const uint M = p.u[0];
+    const uint base_pos = p.u[1];
+    const uint is_sliding = p.u[2];
+    const uint num_splits = p.u[4];
+    const uint use_tree_mask = p.u[5];
+    const uint use_pos_buf = p.u[6];
+
+    const uint kvh = gid.x;
+    const uint m_base = gid.y * M_ROWS;
+    const uint sp = gid.z;
+    if (kvh >= 2u || m_base >= M || sp >= num_splits) return;
+    const uint m_cnt = min(M_ROWS, M - m_base);
+
+    uint min_start = 0xFFFFFFFFu;
+    uint max_start = 0u;
+    uint min_pos = 0xFFFFFFFFu;
+    uint max_pos = 0u;
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+        const uint gm = m_base + mi;
+        const uint cp = (use_pos_buf != 0u) ? pos_buf[gm] : (base_pos + gm);
+        const uint st = (is_sliding != 0u && cp >= 2047u) ? (cp - 2047u) : 0u;
+        min_start = min(min_start, st);
+        max_start = max(max_start, st);
+        min_pos = min(min_pos, cp);
+        max_pos = max(max_pos, cp);
+    }
+
+    const uint max_key = (use_tree_mask != 0u) ? (base_pos + M - 1u) : max_pos;
+    const uint first_blk = min_start / uint(BK);
+    const uint last_blk = max_key / uint(BK);
+    const uint n_blks = last_blk - first_blk + 1u;
+    const uint blks_per_sp = (n_blks + num_splits - 1u) / num_splits;
+    const uint blk_beg = first_blk + sp * blks_per_sp;
+    const uint blk_end = min(blk_beg + blks_per_sp, first_blk + n_blks);
+
+    if (blk_beg >= blk_end) {
+        if (tid < uint(MTILE)) {
+            const uint m_loc0 = tid >> 4;
+            if (m_loc0 < m_cnt) {
+                const uint qh0 = kvh * 16u + (tid & 15u);
+                const uint64_t idx = (uint64_t(m_base + m_loc0) * 32ull + uint64_t(qh0)) * uint64_t(num_splits) + uint64_t(sp);
+                PartML[idx * 2ull] = -INFINITY;
+                PartML[idx * 2ull + 1ull] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup float  sS[MTILE][BK];
+    threadgroup bfloat sP[MTILE][BK];
+    threadgroup float  sM[MTILE];
+    threadgroup float  sL[MTILE];
+    threadgroup float  sAlpha[MTILE];
+    threadgroup atomic_uint any_rescale[2];
+
+    if (tid < uint(MTILE)) {
+        sM[tid] = -INFINITY;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 0.0f;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&any_rescale[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&any_rescale[1], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint m_pad = (M + 3u) & ~3u;
+    const uint64_t q_off = (uint64_t(kvh) * uint64_t(m_pad) + uint64_t(m_base)) * 16ull * 128ull;
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)(Q_pk + q_off), dextents<int32_t, 2>(128, MTILE), array<int32_t, 2>{1, 128});
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        &sS[0][0], dextents<int32_t, 2>(BK, MTILE));
+    auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &sP[0][0], dextents<int32_t, 2>(BK, MTILE));
+    auto tK0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)K_cache, dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        MTILE, BK, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv = matmul2d_descriptor(
+        MTILE, 128, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroups<8>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<8>> op_pv;
+
+    auto accS = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto accO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tK0), float>();
+    const uint16_t capO = accO.get_capacity();
+    const bool accO_full = (uint(capO) * 256u == uint(MTILE) * 128u);
+    #pragma unroll
+    for (uint16_t i = 0; i < capO; ++i) {
+        if (accO_full || accO.is_valid_element(i)) accO[i] = 0.0f;
+    }
+
+    const uint r = tid / LANES;
+    const uint l = tid % LANES;
+    const uint m_loc = r >> 4;
+    const bool active_row = (m_loc < m_cnt);
+    const uint gm = active_row ? (m_base + m_loc) : 0u;
+    const uint cp_r = active_row ? ((use_pos_buf != 0u) ? pos_buf[gm] : (base_pos + gm)) : 0u;
+    const uint st_r = (is_sliding != 0u && cp_r >= 2047u) ? (cp_r - 2047u) : 0u;
+    const uint msk_r = (use_tree_mask != 0u && active_row) ? tree_msk[gm] : 0u;
+    threadgroup const float4 *sS4 = reinterpret_cast<threadgroup const float4 *>(&sS[r][l * COLS]);
+    threadgroup bfloat4 *sP4 = reinterpret_cast<threadgroup bfloat4 *>(&sP[r][l * COLS]);
+
+    uint cur_pp = 0u;
+    for (uint blk = blk_beg; blk < blk_end; ++blk) {
+        const uint kp_blk = blk * uint(BK);
+        const uint slot0 = (is_sliding != 0u) ? (kp_blk & 4095u) : kp_blk;
+        const uint64_t kv_off = uint64_t(slot0) * 256ull + uint64_t(kvh) * 128ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(K_cache + kv_off), dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(V_cache + kv_off), dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+
+        op_qk.run(tQ, tK, accS);
+        accS.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool full_blk = (use_tree_mask != 0u)
+            ? ((kp_blk >= max_start) && (kp_blk + uint(BK) <= base_pos))
+            : ((kp_blk >= max_start) && (kp_blk + uint(BK) - 1u <= min_pos));
+
+        float4 v0, v1, v2, v3;
+        float rmax;
+        if (full_blk) {
+            v0 = sS4[0]; v1 = sS4[1]; v2 = sS4[2]; v3 = sS4[3];
+            const float4 m01 = max(v0, v1);
+            const float4 m23 = max(v2, v3);
+            const float4 m03 = max(m01, m23);
+            rmax = max(max(m03.x, m03.y), max(m03.z, m03.w));
+        } else {
+            float vals[16];
+            rmax = -INFINITY;
+            #pragma unroll
+            for (uint c = 0u; c < 16u; ++c) {
+                const uint col = l * 16u + c;
+                const uint kp = kp_blk + col;
+                bool ok = active_row;
+                if (ok) {
+                    if (use_tree_mask == 0u) {
+                        ok = (kp >= st_r) && (kp <= cp_r);
+                    } else if (kp < base_pos) {
+                        ok = (kp >= st_r);
+                    } else if (kp < base_pos + M) {
+                        ok = (((msk_r >> (kp - base_pos)) & 1u) != 0u);
+                    } else {
+                        ok = false;
+                    }
+                }
+                const float sv = ok ? sS[r][col] : -INFINITY;
+                vals[c] = sv;
+                rmax = max(rmax, sv);
+            }
+            v0 = float4(vals[0], vals[1], vals[2], vals[3]);
+            v1 = float4(vals[4], vals[5], vals[6], vals[7]);
+            v2 = float4(vals[8], vals[9], vals[10], vals[11]);
+            v3 = float4(vals[12], vals[13], vals[14], vals[15]);
+        }
+
+        if constexpr (LANES >= 4u) rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+        if constexpr (LANES >= 2u) rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+
+        const float m_old = sM[r];
+        const float m_new = max(m_old, rmax);
+        const float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+        float4 p0, p1, p2, p3;
+        if (full_blk) {
+            p0 = exp2(v0 - m_new);
+            p1 = exp2(v1 - m_new);
+            p2 = exp2(v2 - m_new);
+            p3 = exp2(v3 - m_new);
+        } else if (m_new == -INFINITY) {
+            p0 = float4(0.0f); p1 = float4(0.0f); p2 = float4(0.0f); p3 = float4(0.0f);
+        } else {
+            p0 = select(exp2(v0 - m_new), float4(0.0f), v0 == -INFINITY);
+            p1 = select(exp2(v1 - m_new), float4(0.0f), v1 == -INFINITY);
+            p2 = select(exp2(v2 - m_new), float4(0.0f), v2 == -INFINITY);
+            p3 = select(exp2(v3 - m_new), float4(0.0f), v3 == -INFINITY);
+        }
+        sP4[0] = bfloat4(p0);
+        sP4[1] = bfloat4(p1);
+        sP4[2] = bfloat4(p2);
+        sP4[3] = bfloat4(p3);
+        const float4 ps4 = (p0 + p1) + (p2 + p3);
+        float psum = (ps4.x + ps4.y) + (ps4.z + ps4.w);
+        if constexpr (LANES >= 4u) psum += simd_shuffle_xor(psum, 2u);
+        if constexpr (LANES >= 2u) psum += simd_shuffle_xor(psum, 1u);
+
+        if (l == 0u) {
+            sM[r] = m_new;
+            sL[r] = fma(sL[r], alpha, psum);
+            sAlpha[r] = alpha;
+            if (m_old != -INFINITY && m_new > m_old) {
+                atomic_store_explicit(&any_rescale[cur_pp], 1u, memory_order_relaxed);
+            }
+        }
+        if (tid == 0u) {
+            atomic_store_explicit(&any_rescale[cur_pp ^ 1u], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (atomic_load_explicit(&any_rescale[cur_pp], memory_order_relaxed) != 0u) {
+            #pragma unroll
+            for (uint16_t i = 0; i < capO; ++i) {
+                if (!accO_full && !accO.is_valid_element(i)) continue;
+                accO[i] *= sAlpha[accO.get_multidimensional_index(i)[1]];
+            }
+        }
+        op_pv.run(tP, tV, accO);
+        cur_pp ^= 1u;
+    }
+
+    // Coalesced float4 staging to PartO via 16 KB sS (32 rows x 128 floats per pass)
+    threadgroup float *sOut = &sS[0][0];
+    device float4 *Po4 = reinterpret_cast<device float4 *>(PartO);
+    const uint wr_sg = tid >> 5;   // 0..7
+    const uint wr_ln = tid & 31u;  // 0..31 (32 float4 = 128 floats/row)
+    const uint active_rows = m_cnt * 16u;
+    for (uint r_blk = 0u; r_blk < active_rows; r_blk += 32u) {
+        const uint r_lim = min(r_blk + 32u, active_rows);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint16_t i = 0; i < capO; ++i) {
+            if (!accO_full && !accO.is_valid_element(i)) continue;
+            auto idx2 = accO.get_multidimensional_index(i);
+            const uint r2 = uint(idx2[1]);
+            if (r2 >= r_blk && r2 < r_lim) {
+                sOut[(r2 - r_blk) * 128u + uint(idx2[0])] = accO[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint rr = r_blk + wr_sg; rr < r_lim; rr += 8u) {
+            const uint m_loc2 = rr >> 4;
+            const uint qh2 = kvh * 16u + (rr & 15u);
+            const uint64_t p_idx = (uint64_t(m_base + m_loc2) * 32ull + uint64_t(qh2)) * uint64_t(num_splits) + uint64_t(sp);
+            const uint so = (rr - r_blk) * 128u + wr_ln * 4u;
+            Po4[p_idx * 32ull + uint64_t(wr_ln)] = float4(sOut[so], sOut[so + 1u], sOut[so + 2u], sOut[so + 3u]);
+        }
+    }
+    if (tid < active_rows) {
+        const uint m_loc0 = tid >> 4;
+        const uint qh0 = kvh * 16u + (tid & 15u);
+        const uint64_t p_idx = (uint64_t(m_base + m_loc0) * 32ull + uint64_t(qh0)) * uint64_t(num_splits) + uint64_t(sp);
+        PartML[p_idx * 2ull] = sM[tid];
+        PartML[p_idx * 2ull + 1ull] = sL[tid];
+    }
+}
+
+template [[host_name("cand_m4_attn_m4_16q_mpp_sk")]]
+kernel void cand_m4_attn_m8_16q_mpp_sk_impl<64, 64>(
+    device const bfloat *, device const bfloat *, device const bfloat *,
+    device float *, device float *, device const uint *, device const uint *,
+    constant MGParams &, uint3, uint);

@@ -744,7 +744,7 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     else
       eDisp(eng, ld(eng, 135), 2, ceilDiv(nTok, 2), 1, 256)
   else if nTok = 1 && useTreeMask = 0 && kvLen >= 1024 then
-    let nSp := if isSl = 0 && kvLen >= 4096 then 64 else if kvLen >= 2048 then 32 else 16;
+    let nSp := if isSl = 0 && kvLen >= 16384 then 128 else if isSl = 0 && kvLen >= 4096 then 64 else if kvLen >= 2048 then 32 else 16;
     let q0 := eSetBuf(eng, 0, ld(eng, 54), 0);
     let q1 := eSetBuf(eng, 1, kc, 0);
     let q2 := eSetBuf(eng, 2, vc, 0);
@@ -759,8 +759,12 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     let ap4 := eSetParam(eng, 4, nSp);
     eDisp(eng, ld(eng, 152), 2, 1, nSp, 128)
   else if nTok >= 2 && nTok <= 8 then
-    let nSp := if isSl = 0 && kvLen >= 4096 then 32 else if kvLen >= 256 then 16 else 8;
-    let q0 := eSetBuf(eng, 0, ld(eng, 54), 0);
+    let useM4Mpp := if forceM3 = 0 && kvLen >= 1024 then 1 else 0;
+    let nSp := if useM4Mpp = 1 then
+                 (if isSl = 1 then 16 else if kvLen >= 49152 then 128 else if kvLen >= 20480 then 64 else if kvLen >= 4096 then 32 else 16)
+               else
+                 (if isSl = 0 && kvLen >= 16384 then 64 else if isSl = 0 && kvLen >= 4096 then 32 else if kvLen >= 256 then 16 else 8);
+    let q0 := eSetBuf(eng, 0, if useM4Mpp = 1 then ld(eng, 187) else ld(eng, 54), 0);
     let q1 := eSetBuf(eng, 1, kc, 0);
     let q2 := eSetBuf(eng, 2, vc, 0);
     let q3 := eSetBuf(eng, 3, ld(eng, 66), 0);
@@ -774,7 +778,10 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     let ap4 := eSetParam(eng, 4, nSp);
     let ap5 := eSetParam(eng, 5, useTreeMask);
     let ap6 := eSetParam(eng, 6, useTreeMask);
-    let ds := eDisp(eng, ld(eng, 153), 2, ceilDiv(nTok, 2), nSp, 128);
+    let ds := if useM4Mpp = 1 then
+      eDisp(eng, ld(eng, 190), 2, ceilDiv(nTok, 4), nSp, 256)
+    else
+      eDisp(eng, ld(eng, 153), 2, ceilDiv(nTok, 2), nSp, 128);
     let bm := eBarrier(eng);
     dispTargetAttnMerge(eng, nTok, nSp)
   else
@@ -845,6 +852,7 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
   let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, basePos);
   let p2 := eSetParam(eng, 2, isSl);
@@ -853,6 +861,7 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
   let p7 := eSetParam(eng, 7, useTreeMask);
+  let p8 := eSetParam(eng, 8, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0);
   let uqk := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
@@ -1064,6 +1073,7 @@ partial def aneHalfAttn(eng: u64, layerIdx: u64, halfIdx: u64) : u64 uses [Conso
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
   let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, posStart);
   let p2 := eSetParam(eng, 2, isSl);
@@ -1072,6 +1082,7 @@ partial def aneHalfAttn(eng: u64, layerIdx: u64, halfIdx: u64) : u64 uses [Conso
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
   let p7 := eSetParam(eng, 7, 0);
+  let p8 := eSetParam(eng, 8, 0);
   let u2 := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b2 := eBarrier(eng);
 
