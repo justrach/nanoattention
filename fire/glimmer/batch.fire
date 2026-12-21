@@ -393,16 +393,6 @@ partial def batchPrefillPrompts(eng: u64, pCtx: u64, bstate: u64, b: u64, B: u64
   let pH := ld(ld(pCtx, 0), idx);
   let pLen := ld(ld(pCtx, 1), idx);
   let tok := glPrefillSlot(eng, b, pH, pLen, 0, df);
-  let cm := if df != 0 then (
-    let dfWin := ld(df, 8);
-    let wStart := if pLen >= dfWin then chkSub(pLen, chkSub(dfWin, 1)) else 0;
-    let cRows := chkSub(pLen, wStart);
-    let s96 := st(df, 96, chkMul(b, ld(df, 86)));
-    let s97 := st(df, 97, 0);
-    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
-    let z96 := st(df, 96, 0);
-    z96
-  ) else 0;
   let w0 := st32(ld(bstate, 0), b, tok);
   let w1 := st32(ld(bstate, 1), b, b);
   let w2 := st32(ld(bstate, 2), b, pLen);

@@ -516,8 +516,8 @@ partial def glRunLayerAttnQ4(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64
   let lOff := glLayerKvOff(eng, lay);
   let doWht := ld(eng, 96);
   let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
-  let maxS := chkDiv(2048, u64Max2(T, 1));
-  if ld(eng, 19) != 0 && maxS >= 1 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+  let maxS := u64Min(32, chkDiv(chkMul(ld(eng, 173), 32), u64Max2(T, 1)));
+  if ld(eng, 19) != 0 && T <= ld(eng, 173) && maxS >= 1 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
     let wantS := if span >= 4096 then 32 else if span >= 1024 then 16 else if span >= 256 then 8 else 1;
     let splits := u64Max2(1, u64Min(maxS, wantS));
     let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
@@ -571,7 +571,7 @@ partial def glRunLayerAttnBf16(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u
   let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
   let lOff := glLayerKvOff(eng, lay);
   let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
-  if ld(eng, 19) != 0 && T <= 64 && span >= 256 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+  if ld(eng, 19) != 0 && T <= ld(eng, 173) && span >= 256 && ld(cfg, 5) = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
     let splits := if span >= 4096 then 32 else if span >= 1024 then 16 else 8;
     let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
     let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
@@ -919,42 +919,3 @@ partial def glForward(eng: u64, tokHost: u64, T: u64, pos0: u64, slotIdx: u64, o
 
 partial def glReadToks(eng: u64, dstHost: u64, count: u64) : u64 uses [Console.Write, Metal, Store] :=
   mDownload(ld(eng, 0), dstHost, 0, ld(eng, 43), 0, chkMul(count, 4))
-
-partial def glPrefillSlotLoop(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, pos: u64, useImg: u64, df: u64, winStart: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let mb := ld(eng, 15);
-  let rem := chkSub(promptLen, pos);
-  let n := u64Min(mb, rem);
-  let last := chkAdd(pos, n) >= promptLen;
-  let outRows := if last then 1 else 0;
-  let chunkH := zalloc(chkMul(n, 4));
-  let cp := copySlice(chunkH, 0, promptH, chkMul(pos, 4), chkMul(n, 4));
-  let needCap := df != 0 && chkAdd(pos, n) > winStart;
-  let capDesc := if needCap then (
-    let cStart := if pos < winStart then winStart else pos;
-    let cd := zalloc(48);
-    let w0 := st(cd, 0, ld(df, 36));
-    let w1 := st(cd, 1, ld(df, 21));
-    let w2 := st(cd, 2, ld(df, 22));
-    let w3 := st(cd, 3, chkSub(cStart, pos));
-    let w4 := st(cd, 4, chkSub(chkAdd(pos, n), cStart));
-    let w5 := st(cd, 5, if pos >= winStart then chkSub(pos, winStart) else 0);
-    cd
-  ) else 0;
-  let fw := glForward(eng, chunkH, n, pos, slotIdx, outRows, if pos = 0 then useImg else 0, capDesc);
-  let fcd := if capDesc != 0 then Store.free(capDesc) else 0;
-  let fr := Store.free(chunkH);
-  if last then (
-    let out1 := zalloc(8);
-    let rd := glReadToks(eng, out1, 1);
-    let tok := ld32(out1, 0);
-    let f1 := Store.free(out1);
-    tok
-  ) else (
-    let sy := mSync(ld(eng, 0));
-    glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, chkAdd(pos, n), useImg, df, winStart)
-  )
-
-partial def glPrefillSlot(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, useImg: u64, df: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let dfWin := if df != 0 then ld(df, 8) else 0;
-  let winStart := if dfWin != 0 && promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
-  glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, 0, useImg, df, winStart)

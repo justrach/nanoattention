@@ -271,16 +271,34 @@ partial def allocQ3Loop(eng: u64, i: u64, nL: u64, skip: u64, totBytes: u64) : u
   let w := st(arr, i, if active then mAlloc(ld(eng, 0), totBytes) else 0);
   allocQ3Loop(eng, chkAdd(i, 1), nL, skip, totBytes)
 
+partial def calcLogitsElems(eng: u64, V: u64, mb: u64, maxB: u64) : u64 uses [Console.Write, Store] :=
+  if maxB > 1 && ld(eng, 107) = 0 then u64Max2(V, chkMulStrict(maxB, 32768))
+  else if maxB > 1 then chkMulStrict(u64Max2(64, u64Min(mb, 64)), V)
+  else if ld(eng, 107) = 0 then V
+  else if ld(eng, 19) != 0 && ld(eng, 164) = 0 && ld(eng, 172) <= 16 then V
+  else chkMulStrict(u64Max2(16, ld(eng, 172)), V)
+
 partial def checkProvision(eng: u64, kvBytes: u64, mb: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let ctx := ld(eng, 0);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let nH := ld(cfg, 3);
+  let qDim := chkMulStrict(nH, ld(cfg, 5));
+  let kvDim := chkMulStrict(ld(cfg, 4), ld(cfg, 5));
+  let V := ld(cfg, 12);
   let weightBytes := 19600000000;
-  let scrBytes := chkMulStrict(mb, chkMulStrict(ld(cfg, 1), 32));
+  let actBytes := chkMulStrict(mb, chkAddStrict(chkAddStrict(chkMulStrict(H, 12), chkMulStrict(qDim, 12)), chkAddStrict(chkMulStrict(kvDim, 8), chkAddStrict(chkMulStrict(I, 12), chkMulStrict(u64Max2(H, I), 2)))));
+  let logBytes := chkMulStrict(calcLogitsElems(eng, V, mb, ld(eng, 14)), 4);
+  let partBytes := chkMulStrict(nH, chkMulStrict(32, chkMulStrict(ld(eng, 173), 520)));
+  let dfBytes := if ld(eng, 107) != 0 then chkAddStrict(1650000000, chkMulStrict(u64Max2(128, mb), 40000)) else 0;
+  let spBytes := if ld(eng, 128) != 0 then chkMulStrict(ld(cfg, 2), chkMulStrict(chkDiv(H, 256), chkMulStrict(I, 144))) else 0;
+  let scrBytes := chkAddStrict(chkAddStrict(actBytes, logBytes), chkAddStrict(partBytes, chkAddStrict(dfBytes, spBytes)));
   let q3Bytes := if ld(eng, 140) = 3 then (
     let nL := ld(cfg, 2);
     let skip := ld(eng, 141);
     let nAct := if chkMul(2, skip) < nL then chkSub(nL, chkMul(2, skip)) else 0;
-    let ql := computeQ3LayerLayout(ld(cfg, 0), ld(cfg, 1));
+    let ql := computeQ3LayerLayout(H, I);
     let qb := chkMulStrict(nAct, ld(ql, 9));
     let fq := Store.free(ql);
     qb
@@ -354,13 +372,14 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w39 := st(eng, 39, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w40 := st(eng, 40, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
-  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(if maxB > 1 && ld(eng, 107) = 0 then u64Max2(V, chkMulStrict(maxB, 32768)) else chkMulStrict(u64Max2(64, u64Min(mb, 64)), V), 4)));
+  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(calcLogitsElems(eng, V, mb, maxB), 4)));
   let w43 := st(eng, 43, mAlloc(ctx, chkMulStrict(u64Max2(mb, maxB), 4)));
   let w44 := st(eng, 44, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(16, chkMulStrict(132, 4)))));
   let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(maxB, 4)));
   let w46 := st(eng, 46, mAlloc(ctx, chkMulStrict(maxB, 4)));
-  let w84 := st(eng, 84, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, chkMulStrict(128, 4))))));
-  let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, 8)))));
+  let pMaxT := ld(eng, 173);
+  let w84 := st(eng, 84, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(pMaxT, chkMulStrict(128, 4))))));
+  let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(pMaxT, 8)))));
   let w87 := st(eng, 87, mAlloc(ctx, chkMulStrict(maxB, 4)));
   let argBytes := chkMulStrict(64, chkMulStrict(ceilDiv(V, 64), 4));
   let w161 := st(eng, 161, mAlloc(ctx, argBytes));
@@ -500,6 +519,10 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w165 := st(eng, 165, ld(opts, 37));
   let w166 := st(eng, 166, ld(opts, 38));
   let w167 := st(eng, 167, ld(opts, 39));
+  let w172 := st(eng, 172, ld(opts, 22));
+  let pMaxT := if maxB = 1 && ld(eng, 107) = 0 then 1 else if maxB = 1 then u64Max2(16, ld(eng, 172)) else 64;
+  let w173 := st(eng, 173, pMaxT);
+  let w19p := if provOnly != 0 then st(eng, 19, if ld(opts, 12) = 0 && Metal.info(ctx, 0) >= 10 then 1 else 0) else 0;
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);

@@ -910,3 +910,49 @@ partial def dfDecodeLoop(eng: u64, df: u64, anchor: u64, eosCtx: u64, outArr: u6
   if hitEos != 0 || ngPos >= maxTok then ngPos else
   let cc := dfCommitContextAt(eng, df, curPos, kept, 0);
   dfDecodeLoop(eng, df, bonus, eosCtx, outArr, ngPos, maxTok, chkAdd(curPos, kept))
+
+partial def glPrefillSlotLoop(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, pos: u64, useImg: u64, df: u64, winStart: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let mb := ld(eng, 15);
+  let rem := chkSub(promptLen, pos);
+  let n := u64Min(mb, rem);
+  let last := chkAdd(pos, n) >= promptLen;
+  let outRows := if last then 1 else 0;
+  let chunkH := zalloc(chkMul(n, 4));
+  let cp := copySlice(chunkH, 0, promptH, chkMul(pos, 4), chkMul(n, 4));
+  let needCap := df != 0 && chkAdd(pos, n) > winStart;
+  let cStart := if pos < winStart then winStart else pos;
+  let cRows := if needCap then chkSub(chkAdd(pos, n), cStart) else 0;
+  let capDesc := if needCap then (
+    let cd := zalloc(48);
+    let w0 := st(cd, 0, ld(df, 36));
+    let w1 := st(cd, 1, ld(df, 21));
+    let w2 := st(cd, 2, ld(df, 22));
+    let w3 := st(cd, 3, chkSub(cStart, pos));
+    let w4 := st(cd, 4, cRows);
+    let w5 := st(cd, 5, 0);
+    cd
+  ) else 0;
+  let fw := glForward(eng, chunkH, n, pos, slotIdx, outRows, if pos = 0 then useImg else 0, capDesc);
+  let fcd := if capDesc != 0 then Store.free(capDesc) else 0;
+  let fr := Store.free(chunkH);
+  let cm := if needCap then (
+    let s96 := st(df, 96, chkMul(slotIdx, ld(df, 86)));
+    let s97 := st(df, 97, 0);
+    let cc := dfCommitContextAt(eng, df, cStart, cRows, 0);
+    st(df, 96, 0)
+  ) else 0;
+  if last then (
+    let out1 := zalloc(8);
+    let rd := glReadToks(eng, out1, 1);
+    let tok := ld32(out1, 0);
+    let f1 := Store.free(out1);
+    tok
+  ) else (
+    let sy := mSync(ld(eng, 0));
+    glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, chkAdd(pos, n), useImg, df, winStart)
+  )
+
+partial def glPrefillSlot(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, useImg: u64, df: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let dfWin := if df != 0 then ld(df, 8) else 0;
+  let winStart := if dfWin != 0 && promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
+  glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, 0, useImg, df, winStart)

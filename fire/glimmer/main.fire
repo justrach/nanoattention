@@ -274,23 +274,11 @@ partial def runBatchDflashMode(eng: u64, df: u64, pCtx: u64, promptH: u64, promp
     pfSumLen(pCtx, B, 0, 0)
   ) else if ld(eng, 97) != 0 then (
     let tok := glCascadePrefillOnce(eng, promptH, promptLen, df);
-    let dfWin := ld(df, 8);
-    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
-    let cRows := chkSub(promptLen, wStart);
-    let s96 := st(df, 96, 0);
-    let s97 := st(df, 97, 0);
-    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
     let cl := dfCopyDraftRingsOnly(eng, df, B);
     let fi := batchFillInit(bstate, tok, promptLen, 0, B);
     chkMul(B, promptLen)
   ) else (
     let tok := glPrefillSlot(eng, 0, promptH, promptLen, 0, df);
-    let dfWin := ld(df, 8);
-    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
-    let cRows := chkSub(promptLen, wStart);
-    let s96 := st(df, 96, 0);
-    let s97 := st(df, 97, 0);
-    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
     let cl := dfBatchedCloneSlot0(eng, df, B, promptLen);
     let fi := batchFillInit(bstate, tok, promptLen, 0, B);
     chkMul(B, promptLen)
@@ -387,12 +375,6 @@ partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: 
   let tp0 := Clock.ns();
   let firstTok := glPrefillSlot(eng, 0, promptH, promptLen, if imgNVis > 0 then 1 else 0, df);
   let tPrefillNs := chkSub(Clock.ns(), tp0);
-  let dfWin := if df != 0 then ld(df, 8) else 0;
-  let dfInit := if df != 0 then (
-    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
-    let cRows := chkSub(promptLen, wStart);
-    dfCommitContextAt(eng, df, wStart, cRows, 0)
-  ) else 0;
   let outArr := zalloc(chkMulStrict(u64Max2(maxTok, 1), 4));
   let wF := if maxTok > 0 then st32(outArr, 0, firstTok) else 0;
   let eosCtx := zalloc(32);
@@ -516,14 +498,14 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let promptLen := if pCtx != 0 then pfMaxLen(pCtx, batchB, 0, 0) else ld(promptPair, 1);
   let w29 := st(opts, 29, promptLen);
   let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
-  let maxChunk := if batchB > 1 then 512 else 2048;
+  let maxChunk := 512;
   let treeMinMb := if draftDir != 0 && batchB > 1 then u64Max2(chkMul(batchB, 16), 64)
                    else if draftDir != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;
   let mb := u64Max2(if imgNVis > 0 then promptLen else treeMinMb, u64Max2(batchB, u64Min(promptLen, maxChunk)));
   let eng := createGlimmerEngine(modelDir, ld(opts, 14), tok, kvMax, batchB, mb, opts);
   let li := if imgPath != 0 then loadImageFeats(eng, imgPath) else 0;
   let df := if draftDir != 0 then (
-    let d := loadDflash2(eng, draftDir, u64Max2(2048, mb));
+    let d := loadDflash2(eng, draftDir, u64Max2(128, mb));
     let u80 := st(d, 80, ld(opts, 22));
     let u81 := st(d, 81, ld(opts, 23));
     let u82 := st(d, 82, if ld(opts, 24) != 0 then 0 else 1);
