@@ -271,9 +271,10 @@ kernel void glv_attention(
     uint lane [[thread_index_in_simdgroup]]) {
     uint S = p.u[0], H = p.u[1], hd = p.u[2];
     float scale = as_type<float>(p.u[3]);
+    if (S == 0u || H == 0u || hd == 0u || hd > 128u) return;
     uint r = tgid / H;
     uint h = tgid % H;
-    if (r >= S || S == 0u || H == 0u || hd == 0u || hd > 128u) return;
+    if (r >= S) return;
     uint lo = seg_bounds[r * 2u + 0u];
     uint hi = seg_bounds[r * 2u + 1u];
     uint E = (hd + 31u) / 32u;

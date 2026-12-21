@@ -3392,9 +3392,8 @@ inline void gl_m4_q4_w4a8_128x64_8sg_impl(
         const uint bs = (g & 1u) * 64u, bm = (g & 1u) * 128u;
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < ci.get_capacity(); ++i) {
-            if (!ci.is_valid_element(i)) continue;
             auto idx = ci.get_multidimensional_index(i);
-            acc[i] = fma(sx_tg[bm + uint(idx[1])] * sw_tg[bs + uint(idx[0])], float(ci[i]), acc[i]);
+            acc[i] = fma(sx_tg[bm + (uint(idx[1]) & 127u)] * sw_tg[bs + (uint(idx[0]) & 63u)], float(ci[i]), acc[i]);
         }
         if (g + 1u < groups) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
