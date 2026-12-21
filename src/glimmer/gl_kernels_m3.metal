@@ -1076,6 +1076,76 @@ kernel void gl_logit_softcap_argmax(
     }
 }
 
+// Chunked-vocab argmax merge for large-B lm_head (bounds logits scratch to B * V_CHUNK * 4).
+// buf0: raw[T, chunk], buf1: best_val[T], buf2: best_tok[T]
+// u0=T, u1=chunk, u2=out_mult_bits, u3=softcap_bits, u4=id_base, u5=is_first
+// Dispatch: T TGs of 256 threads.
+kernel void gl_argmax_chunk(
+    const device float *raw [[buffer(0)]],
+    device float *best_val_buf [[buffer(1)]],
+    device uint *best_tok_buf [[buffer(2)]],
+    constant GLParams &p [[buffer(11)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint T = p.u[0], chunk = p.u[1], id_base = p.u[4];
+    float mult = as_type<float>(p.u[2]);
+    float cap = as_type<float>(p.u[3]);
+    bool is_first = (p.u[5] != 0u);
+    if (r >= T) return;
+
+    const device float *row = raw + ulong(r) * chunk;
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    for (uint i = lid; i < chunk; i += 256u) {
+        float v = row[i] * mult;
+        if (cap > 0.0f) {
+            float s = v / cap;
+            float av = fabs(s);
+            v = (av > 18.0f ? copysign(1.0f, s) : tanh(s)) * cap;
+        }
+        uint gi = id_base + i;
+        if (v > best_v || (v == best_v && gi < best_i)) {
+            best_v = v;
+            best_i = gi;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    if (lane == 0u) { tg_v[simd] = best_v; tg_i[simd] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float gv = tg_v[0];
+        uint gi = tg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (tg_v[s] > gv || (tg_v[s] == gv && tg_i[s] < gi)) {
+                gv = tg_v[s];
+                gi = tg_i[s];
+            }
+        }
+        if (is_first) {
+            best_val_buf[r] = gv;
+            best_tok_buf[r] = gi;
+        } else {
+            float pv = best_val_buf[r];
+            uint pi = best_tok_buf[r];
+            if (gv > pv || (gv == pv && gi < pi)) {
+                best_val_buf[r] = gv;
+                best_tok_buf[r] = gi;
+            }
+        }
+    }
+}
+
 // ---- DFlash2 MSL 3.2 kernels ----
 
 // Grouped 2-tap intra-block causal dynamic conv.

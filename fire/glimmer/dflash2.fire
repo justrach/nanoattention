@@ -182,8 +182,9 @@ partial def dfCommitLayer(eng: u64, df: u64, li: u64, chunk: u64, pos0: u64) : u
   let hd := ld(df, 7);
   let kvDim := chkMul(nKv, hd);
   let lOff := chkMul(li, ld(df, 34));
-  let lk := glQ4Linear(eng, ld(df, 37), lay, 15, ld(df, 43), chunk, kvDim, H);
-  let lv := glQ4Linear(eng, ld(df, 37), lay, 18, ld(df, 44), chunk, kvDim, H);
+  let pk := glPackX(eng, ld(df, 37), chunk, H);
+  let lk := glQ4LinearPrepacked(eng, ld(df, 37), lay, 15, ld(df, 43), chunk, kvDim, H);
+  let lv := glQ4LinearPrepacked(eng, ld(df, 37), lay, 18, ld(df, 44), chunk, kvDim, H);
   let b0 := mBarrier(ctx);
   let c0 := mSetBuf(ctx, 0, ld(df, 43), 0);
   let c1 := mSetBuf(ctx, 1, ld(df, 44), 0);
@@ -213,7 +214,7 @@ partial def dfCommitContextAt(eng: u64, df: u64, basePos: u64, rows: u64, offRow
   let b3 := mSetTR(ctx, 3, ld(df, 26));
   let b4 := mSetBuf(ctx, 4, ld(df, 37), 0);
   let p0 := mSetP6(ctx, chunk, H, inW, 0, 0, 0);
-  let d0 := if ld(eng, 19) != 0 then mDisp1(ctx, ld(eng, 70), chkMul(ceilDiv(chunk, 16), ceilDiv(H, 16)), 256)
+  let d0 := if ld(eng, 19) != 0 then mDisp1(ctx, ld(eng, 71), chkMul(ceilDiv(chunk, 16), ceilDiv(H, 16)), 128)
             else mDisp2(ctx, ld(eng, 61), ceilDiv(H, 4), ceilDiv(chunk, 8), 128, 1);
   let bar0 := mBarrier(ctx);
   let rn := glRmsNorm(eng, ld(df, 37), ld(df, 27), ld(df, 37), chunk, H, ld(df, 16), 1);
@@ -257,9 +258,10 @@ partial def dfRunLayer(eng: u64, df: u64, li: u64, B: u64, ctxPos: u64) : u64 us
   let cp1 := glQ4Linear(eng, ld(df, 39), lay, 6, ld(df, 41), B, convProj, H);
   let b1 := mBarrier(ctx);
   let dc0 := dfDynConv(df, ld(df, 39), ld(lay, 2), ld(df, 38), ld(df, 40), B, 0);
-  let lq := glQ4Linear(eng, ld(df, 40), lay, 12, ld(df, 42), B, qDim, H);
-  let lk := glQ4Linear(eng, ld(df, 40), lay, 15, ld(df, 43), B, kvDim, H);
-  let lv := glQ4Linear(eng, ld(df, 40), lay, 18, ld(df, 44), B, kvDim, H);
+  let pk0 := glPackX(eng, ld(df, 40), B, H);
+  let lq := glQ4LinearPrepacked(eng, ld(df, 40), lay, 12, ld(df, 42), B, qDim, H);
+  let lk := glQ4LinearPrepacked(eng, ld(df, 40), lay, 15, ld(df, 43), B, kvDim, H);
+  let lv := glQ4LinearPrepacked(eng, ld(df, 40), lay, 18, ld(df, 44), B, kvDim, H);
   let b2 := mBarrier(ctx);
 
   let rq0 := mSetBuf(ctx, 0, ld(df, 42), 0);
@@ -297,8 +299,9 @@ partial def dfRunLayer(eng: u64, df: u64, li: u64, B: u64, ctxPos: u64) : u64 us
   let cp2 := glQ4Linear(eng, ld(df, 39), lay, 9, ld(df, 41), B, convProj, H);
   let b7 := mBarrier(ctx);
   let mc0 := dfDynConv(df, ld(df, 39), ld(lay, 3), ld(df, 38), ld(df, 40), B, 0);
-  let lg := glQ4Linear(eng, ld(df, 40), lay, 24, ld(df, 47), B, I, H);
-  let lu := glQ4Linear(eng, ld(df, 40), lay, 27, ld(df, 48), B, I, H);
+  let pk1 := glPackX(eng, ld(df, 40), B, H);
+  let lg := glQ4LinearPrepacked(eng, ld(df, 40), lay, 24, ld(df, 47), B, I, H);
+  let lu := glQ4LinearPrepacked(eng, ld(df, 40), lay, 27, ld(df, 48), B, I, H);
   let b8 := mBarrier(ctx);
   let sw0 := mSetBuf(ctx, 0, ld(df, 47), 0);
   let sw1 := mSetBuf(ctx, 1, ld(df, 48), 0);

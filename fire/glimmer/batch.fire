@@ -88,6 +88,46 @@ partial def glBatchLayersLoop(eng: u64, i: u64, nL: u64, B: u64) : u64 uses [Con
   let r := glBatchLayer(eng, i, B);
   glBatchLayersLoop(eng, chkAdd(i, 1), nL, B)
 
+partial def glBatchLmHeadLoop(eng: u64, B: u64, n0: u64, V: u64, K: u64, vChunk: u64, first: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if n0 >= V then 0 else
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nc := u64Min(vChunk, chkSub(V, n0));
+  let rb := chkDiv(K, 2);
+  let srb := chkMul(chkDiv(K, 64), 2);
+  let wBase := ld(eng, 9);
+  let sBase := ld(eng, 10);
+  let bBase := ld(eng, 11);
+  let wOff := chkAdd(trOff(wBase), chkMul(n0, rb));
+  let sOff := chkAdd(trOff(sBase), chkMul(n0, srb));
+  let bOff := chkAdd(trOff(bBase), chkMul(n0, srb));
+  let useM4 := ld(eng, 19) != 0;
+  let lh := if useM4 && B >= 2 then (
+    let q0 := mSetBuf(ctx, 0, ld(eng, 32), 0);
+    let q1 := mSetBuf(ctx, 1, trBuf(wBase), wOff);
+    let q2 := mSetBuf(ctx, 2, trBuf(sBase), sOff);
+    let q3 := mSetBuf(ctx, 3, trBuf(bBase), bOff);
+    let q4 := mSetBuf(ctx, 4, ld(eng, 42), 0);
+    let qp := mSetP3(ctx, B, nc, K);
+    glDispM4Bf16(eng, B, nc)
+  ) else (
+    let q0 := mSetBuf(ctx, 0, ld(eng, 31), 0);
+    let q1 := mSetBuf(ctx, 1, trBuf(wBase), wOff);
+    let q2 := mSetBuf(ctx, 2, trBuf(sBase), sOff);
+    let q3 := mSetBuf(ctx, 3, trBuf(bBase), bOff);
+    let q4 := mSetBuf(ctx, 4, ld(eng, 42), 0);
+    let qp := mSetP6(ctx, B, nc, K, 0, 0, 0);
+    mDisp2(ctx, ld(eng, 61), ceilDiv(nc, 4), ceilDiv(B, 8), 128, 1)
+  );
+  let hb := mBarrier(ctx);
+  let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+  let a1 := mSetBuf(ctx, 1, ld(eng, 87), 0);
+  let a2 := mSetBuf(ctx, 2, ld(eng, 43), 0);
+  let ap := mSetP6(ctx, B, nc, ld(cfg, 10), ld(cfg, 11), n0, first);
+  let ad := mDisp1(ctx, ld(eng, 86), B, 256);
+  let ab := mBarrier(ctx);
+  glBatchLmHeadLoop(eng, B, chkAdd(n0, nc), V, K, vChunk, 0)
+
 partial def glBatchDecodeStep(eng: u64, tokHost: u64, slotIdsHost: u64, slotPosHost: u64, outTokHost: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -112,13 +152,14 @@ partial def glBatchDecodeStep(eng: u64, tokHost: u64, slotIdsHost: u64, slotPosH
   let n0 := glRmsNorm(eng, ld(eng, 30), ld(l0, 0), ld(eng, 31), B, H, rmsEps, 3);
   let nb := mBarrier(ctx);
   let rl := glBatchLayersLoop(eng, 0, ld(cfg, 2), B);
-  let hd := glQ4Linear(eng, ld(eng, 31), eng, 9, ld(eng, 42), B, V, H);
-  let hb := mBarrier(ctx);
-  let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
-  let a1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
-  let a2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
-  let ap := mSetP6(ctx, B, V, ld(cfg, 10), ld(cfg, 11), 0, 0);
-  let ad := mDisp1(ctx, ld(eng, 67), B, 256);
+  let pkh := if ld(eng, 19) != 0 && B >= 2 then (
+    let f0 := mSetBuf(ctx, 0, ld(eng, 31), 0);
+    let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
+    let fp := mSetP3(ctx, chkMul(B, H), 0, 0);
+    let fd := mDisp1(ctx, ld(eng, 51), ceilDiv(chkMul(B, H), 1024), 256);
+    mBarrier(ctx)
+  ) else 0;
+  let lh := glBatchLmHeadLoop(eng, B, 0, V, H, 32768, 1);
   mDownload(ctx, outTokHost, 0, ld(eng, 43), 0, chkMul(B, 4))
 
 -- bstate: [0]=curToks, [1]=slotIds, [2]=slotPos, [3]=genArr0

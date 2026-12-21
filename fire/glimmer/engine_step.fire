@@ -1,5 +1,17 @@
 -- Muse Glimmer 52-layer forward pass (prefill, AR decode, DFlash2 verify).
 
+partial def glDispM4Bf16(eng: u64, T: u64, M: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
+  else if T >= 65 then mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+  else if T >= 33 then (
+    if M > 19968 then mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+    else mDisp1(ctx, ld(eng, 80), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
+  ) else if T >= 17 then (
+    if M > 19968 then mDisp1(ctx, ld(eng, 81), chkMul(ceilDiv(T, 32), ceilDiv(M, 64)), 128)
+    else mDisp1(ctx, ld(eng, 80), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
+  ) else mDisp1(ctx, ld(eng, 80), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
+
 partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let wTr := ld(wArr, wIdx);
@@ -15,7 +27,7 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
     let b4 := mSetBuf(ctx, 4, yBuf, 0);
     let p0 := mSetP3(ctx, M, K, 0);
     mDisp1(ctx, if al8 then ld(eng, 58) else ld(eng, 59), ceilDiv(M, 8), 128)
-  ) else if useM4 && T >= 64 then (
+  ) else if useM4 && (T >= 17 || M > 19968) then (
     let f0 := mSetBuf(ctx, 0, xBuf, 0);
     let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
     let fp := mSetP3(ctx, chkMul(T, K), 0, 0);
@@ -27,8 +39,7 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
     let b3 := mSetTR(ctx, 3, bTr);
     let b4 := mSetBuf(ctx, 4, yBuf, 0);
     let p0 := mSetP3(ctx, T, M, K);
-    if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
-    else mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+    glDispM4Bf16(eng, T, M)
   ) else if useM4 then (
     let b0 := mSetBuf(ctx, 0, xBuf, 0);
     let b1 := mSetTR(ctx, 1, wTr);
@@ -36,7 +47,7 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
     let b3 := mSetTR(ctx, 3, bTr);
     let b4 := mSetBuf(ctx, 4, yBuf, 0);
     let p0 := mSetP3(ctx, T, M, K);
-    if M <= 6656 then mDisp1(ctx, ld(eng, 70), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 256)
+    if M <= 1024 then mDisp1(ctx, ld(eng, 70), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 256)
     else mDisp1(ctx, ld(eng, 71), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 128)
   ) else (
     let b0 := mSetBuf(ctx, 0, xBuf, 0);
@@ -50,7 +61,7 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
 
 partial def glQ4LinearPrepacked(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
-  if ld(eng, 19) != 0 && T >= 64 then (
+  if ld(eng, 19) != 0 && T >= 17 then (
     let wTr := ld(wArr, wIdx);
     let sTr := ld(wArr, chkAdd(wIdx, 1));
     let bTr := ld(wArr, chkAdd(wIdx, 2));
@@ -60,12 +71,11 @@ partial def glQ4LinearPrepacked(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf:
     let b3 := mSetTR(ctx, 3, bTr);
     let b4 := mSetBuf(ctx, 4, yBuf, 0);
     let p0 := mSetP3(ctx, T, M, K);
-    if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
-    else mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+    glDispM4Bf16(eng, T, M)
   ) else glQ4Linear(eng, xBuf, wArr, wIdx, yBuf, T, M, K)
 
 partial def glPackX(eng: u64, xBuf: u64, T: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if ld(eng, 19) != 0 && T >= 64 then (
+  if ld(eng, 19) != 0 && T >= 17 then (
     let ctx := ld(eng, 0);
     let f0 := mSetBuf(ctx, 0, xBuf, 0);
     let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
@@ -172,18 +182,44 @@ partial def glRunLayerAttn(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64) 
       mBarrier(ctx)
     ) else 0
   ) else if ld(eng, 19) != 0 then (
-    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
-    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
-    let t2 := mSetBuf(ctx, 2, kSlab, 0);
-    let t3 := mSetBuf(ctx, 3, vSlab, 0);
-    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
-    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
-    let tp1 := mSetP(ctx, 6, attnScale);
-    let tp2 := mSetP(ctx, 7, lOffLo);
-    let tp3 := mSetP(ctx, 8, lOffHi);
-    let tp4 := mSetP(ctx, 9, slotIdx);
-    let td := mDisp1(ctx, ld(eng, 72), chkMul(ceilDiv(T, 64), nH), 128);
-    mBarrier(ctx)
+    let span := if win != 0 && chkAdd(pos0, T) > win then win else chkAdd(pos0, T);
+    if T <= 64 && span >= 256 && hd = 128 && chkMod(nH, chkMul(nKv, 4)) = 0 then (
+      let splits := if span >= 4096 then 32 else if span >= 1024 then 16 else 8;
+      let qgPerKv := chkDiv(chkDiv(nH, nKv), 4);
+      let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+      let t1 := mSetBuf(ctx, 1, kSlab, 0);
+      let t2 := mSetBuf(ctx, 2, vSlab, 0);
+      let t3 := mSetBuf(ctx, 3, ld(eng, 84), 0);
+      let t4 := mSetBuf(ctx, 4, ld(eng, 85), 0);
+      let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+      let tp1 := mSetP(ctx, 6, attnScale);
+      let tp2 := mSetP(ctx, 7, splits);
+      let tp3 := mSetP(ctx, 8, lOffLo);
+      let tp4 := mSetP(ctx, 9, lOffHi);
+      let tp5 := mSetP(ctx, 10, slotIdx);
+      let td := mDisp1(ctx, ld(eng, 82), chkMul(ceilDiv(T, 16), chkMul(chkMul(nKv, qgPerKv), splits)), 128);
+      let bm := mBarrier(ctx);
+      let r0 := mSetBuf(ctx, 0, ld(eng, 84), 0);
+      let r1 := mSetBuf(ctx, 1, ld(eng, 85), 0);
+      let r2 := mSetBuf(ctx, 2, ld(eng, 36), 0);
+      let r3 := mSetBuf(ctx, 3, ld(eng, 37), 0);
+      let rp := mSetP3(ctx, T, nH, splits);
+      let rd := mDisp1(ctx, ld(eng, 83), chkMul(nH, T), 32);
+      mBarrier(ctx)
+    ) else (
+      let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+      let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+      let t2 := mSetBuf(ctx, 2, kSlab, 0);
+      let t3 := mSetBuf(ctx, 3, vSlab, 0);
+      let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+      let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+      let tp1 := mSetP(ctx, 6, attnScale);
+      let tp2 := mSetP(ctx, 7, lOffLo);
+      let tp3 := mSetP(ctx, 8, lOffHi);
+      let tp4 := mSetP(ctx, 9, slotIdx);
+      let td := mDisp1(ctx, ld(eng, 72), chkMul(ceilDiv(T, 64), nH), 128);
+      mBarrier(ctx)
+    )
   ) else (
     let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
     let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);

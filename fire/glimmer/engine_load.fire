@@ -97,6 +97,7 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s65 := st(eng, 65, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_batched")));
   let s66 := st(eng, 66, loadPso(ctx, l3, Store.lit("gl_attention_bf16_gated_m3")));
   let s67 := st(eng, 67, loadPso(ctx, l3, Store.lit("gl_logit_softcap_argmax")));
+  let s86 := st(eng, 86, loadPso(ctx, l3, Store.lit("gl_argmax_chunk")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -112,6 +113,10 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s69 := st(eng, 69, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_tg_64x64")));
     let s70 := st(eng, 70, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_16x16_sk8_f32")));
     let s71 := st(eng, 71, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_16x16_sk4_f32")));
+    let s80 := st(eng, 80, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_dir_16x64")));
+    let s81 := st(eng, 81, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_tg_32x64")));
+    let s82 := st(eng, 82, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gqa4_sk")));
+    let s83 := st(eng, 83, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_gqa4_sk_reduce")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 
@@ -203,12 +208,14 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w39 := st(eng, 39, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w40 := st(eng, 40, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
   let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
-  let logitT := u64Max2(16, if maxB > 1 then maxB else u64Min(mb, 16));
-  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(logitT, chkMulStrict(V, 4))));
+  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(if maxB > 1 then u64Max2(V, chkMulStrict(maxB, 32768)) else chkMulStrict(u64Max2(16, u64Min(mb, 16)), V), 4)));
   let w43 := st(eng, 43, mAlloc(ctx, chkMulStrict(u64Max2(mb, maxB), 4)));
   let w44 := st(eng, 44, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(16, chkMulStrict(132, 4)))));
   let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(maxB, 4)));
   let w46 := st(eng, 46, mAlloc(ctx, chkMulStrict(maxB, 4)));
+  let w84 := st(eng, 84, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, chkMulStrict(128, 4))))));
+  let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, 8)))));
+  let w87 := st(eng, 87, mAlloc(ctx, chkMulStrict(maxB, 4)));
   st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16))
 
 partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
@@ -239,7 +246,7 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let budGib := ld(opts, 18);
   let provOnly := ld(opts, 19);
   let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
-  let eng := zalloc(640);
+  let eng := zalloc(768);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w3 := st(eng, 3, tok);
