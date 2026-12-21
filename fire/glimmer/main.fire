@@ -366,9 +366,14 @@ partial def writeHistSlice(ctx: u64, histGpu: u64, allIds: u64, startPos: u64, i
     let w := Metal.writeU32(ctx, histGpu, chkMul(i, 4), ld32(allIds, chkAdd(startPos, i)));
     writeHistSlice(ctx, histGpu, allIds, startPos, chkAdd(i, 1), cnt)
 
-partial def histIdxProbeLoop(prevBuf: u64, ids: u64, curP1: u64, steps: u64, nAll: u64, best3: u64) : u64 uses [Store] :=
-  if curP1 = 0 || steps >= 32 then
-    if best3 != 0 then chkMul(best3, 2) else 0
+partial def histMatchLenLoop(ids: u64, pLeft: u64, qLeft: u64, len: u64) : u64 uses [Store] :=
+  if len >= 64 then len
+  else if ld32(ids, pLeft) != ld32(ids, qLeft) then len
+  else if pLeft = 0 || qLeft = 0 then chkAdd(len, 1)
+  else histMatchLenLoop(ids, chkSub(pLeft, 1), chkSub(qLeft, 1), chkAdd(len, 1))
+
+partial def histIdxProbeLoop(prevBuf: u64, ids: u64, curP1: u64, steps: u64, nAll: u64, bestPack: u64) : u64 uses [Store] :=
+  if curP1 = 0 || steps >= 128 || chkMod(bestPack, 128) >= 64 then bestPack
   else
     let pos := chkSub(curP1, 1);
     let nxt := ld32(prevBuf, pos);
@@ -376,15 +381,12 @@ partial def histIdxProbeLoop(prevBuf: u64, ids: u64, curP1: u64, steps: u64, nAl
     let t2 := ld32(ids, chkSub(nAll, 2));
     let t3 := ld32(ids, chkSub(nAll, 1));
     if ld32(ids, pos) = t1 && ld32(ids, chkAdd(pos, 1)) = t2 && ld32(ids, chkAdd(pos, 2)) = t3 then
-      let mStart := chkAdd(pos, 3);
-      let t0 := ld32(ids, chkSub(nAll, 4));
-      if pos > 0 && ld32(ids, chkSub(pos, 1)) = t0 then
-        chkAdd(chkMul(mStart, 2), 1)
-      else
-        let nb3 := if best3 = 0 then mStart else best3;
-        histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, nb3)
+      let mLen := if pos = 0 then 3 else histMatchLenLoop(ids, chkSub(pos, 1), chkSub(nAll, 4), 3);
+      let oldLen := chkMod(bestPack, 128);
+      let nextBest := if mLen > oldLen then chkAdd(chkMul(chkAdd(pos, 3), 128), mLen) else bestPack;
+      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, nextBest)
     else
-      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, best3)
+      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, bestPack)
 
 partial def histIdxProbe(ctx: u64, histGpu: u64, hi: u64, allBox: u64, useHist: u64, maxHist: u64) : u64 uses [Metal, Store] :=
   if useHist = 0 || maxHist = 0 || hi = 0 then 0
@@ -393,20 +395,20 @@ partial def histIdxProbe(ctx: u64, histGpu: u64, hi: u64, allBox: u64, useHist: 
     if nAll < 5 then 0
     else
       let ids := ld(allBox, 0);
-      let uSync := histIdxSync(hi, ids, chkSub(nAll, 4));
+      let uSync := histIdxSync(hi, ids, chkSub(nAll, 3));
       let h := histHash3(ld32(ids, chkSub(nAll, 3)), ld32(ids, chkSub(nAll, 2)), ld32(ids, chkSub(nAll, 1)));
       let headP1 := ld32(ld(hi, 0), h);
       let res := histIdxProbeLoop(ld(hi, 1), ids, headP1, 0, nAll, 0);
-      if res = 0 then 0
+      let mLen := chkMod(res, 128);
+      if mLen = 0 then 0
       else
-        let mStart := chkDiv(res, 2);
-        let is4 := chkMod(res, 2);
+        let mStart := chkDiv(res, 128);
         let avail := chkSub(nAll, mStart);
         let cnt := u64Min(avail, maxHist);
         if cnt = 0 then 0
         else
           let uw := writeHistSlice(ctx, histGpu, ids, mStart, 0, cnt);
-          chkAdd(cnt, chkMul(is4, 8))
+          chkAdd(cnt, chkMul(mLen, 16))
 
 -- Exact Z3-verified greedy speculative tree acceptance (matches fire/mg_tree_accept.fire!)
 -- tState: [0]=genBox, [1]=allBox, [2]=opts, [3]=statsBox, [4]=res3, [5]=blockR, [6]=treeBudget, [7]=useHist, [8]=hi
@@ -470,10 +472,12 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let res3 := ld(tState, 4);
         let blockR := ld(tState, 5);
         let useHist := ld(tState, 7);
-        let hPack := histIdxProbe(ctx, ld(eng, 79), ld(tState, 8), allBox, useHist, 4);
+        let hPack := histIdxProbe(ctx, ld(eng, 79), ld(tState, 8), allBox, useHist, 7);
         let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
         let tb := tapeBegin(eng);
         let up := draftProposeTree(eng, anchorTok, curPos, blockR, treeBudget, hPack, ignoreEos, calPack);
+        let cm1 := eCommit(eng, 1);
+        let fl1 := tapeFlush(eng);
         let uv := targetForward(eng, treeBudget, curPos, 1, 0, 1, 1, 0);
         let te := tapeEnd(eng);
         let sy := mSync(ctx);
@@ -493,6 +497,7 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
           let tb2 := tapeBegin(eng);
           let uCmp := if needCmp = 1 && kAcc > 0 then compactKvAndTrace(eng, curPos, kAcc) else 0;
           let uc := draftCommitContext(eng, nCommitted, curPos, 0);
+          let cm2 := eCommit(eng, 1);
           let te2 := tapeEnd(eng);
           decodeSpecTreeLoop(eng, tState, nextAnchor)
 
