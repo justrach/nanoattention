@@ -411,7 +411,20 @@ def run_vision_golden(model, raw_cfg, tok, img_path: Path, out_path: Path):
     mx.eval(feats)
     f32 = np.asarray(feats.astype(mx.float32))
     n_vis = f32.shape[0]
-    prompt = "<|start|>system<|message|>Reasoning strength: low<|eot|><|start|>user<|message|><|image_start|>" + ("<|patch|>" * n_vis) + "<|image_end|>Describe the shapes and colors.<|eot|><|start|>assistant"
+    prompt = (
+        "<|begin_of_text|><|start|>system<|message|>"
+        "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        "Knowledge cutoff: 2026-02-28.\n\n"
+        "Reasoning strength: 8.\n\n"
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+        "<|start|>user<|message|><|image_start|>"
+        + ("<|patch|>" * n_vis)
+        + "<|image_end|>Describe the shapes and colors.<|eot|><|start|>assistant"
+    )
     ids = tok.encode(prompt, add_special_tokens=False)
     cache = model.make_cache()
     out = model(

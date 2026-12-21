@@ -564,7 +564,12 @@ pub const Engine = struct {
         if (context == 0 or context > program.meta.max_context) return error.InvalidContextLength;
         if (slots > context) return error.InvalidContextLength;
         const batch = if (slots > 1) @min(@max(knobs.batch, slots), context) else @min(knobs.batch, context);
-        const kv_dtype: u32 = if (metal.is_cuda or knobs.kv_dtype == 1) knobs.kv_dtype else 0;
+        const is_glimmer_model = std.mem.eql(u8, program.meta.model_type, "muse_glimmer") or
+            std.mem.eql(u8, program.meta.model_type, "muse_glimmer_text");
+        if (!metal.is_cuda and knobs.kv_dtype != 0 and !(knobs.kv_dtype == 1 and is_glimmer_model)) {
+            return error.UnsupportedKvDType;
+        }
+        const kv_dtype: u32 = if (metal.is_cuda or (knobs.kv_dtype == 1 and is_glimmer_model)) knobs.kv_dtype else 0;
         const gdn_dtype: u32 = if (metal.is_cuda) knobs.gdn_dtype else 0;
         if (metal.is_cuda) {
             ctx.setKvDtype(kv_dtype);
@@ -967,7 +972,7 @@ pub const Engine = struct {
                         verify_att_heads = @max(verify_att_heads, at.heads);
                     }
                     if (!metal.is_cuda and at.dim == 128 and at.kv_heads != 0 and at.heads == at.kv_heads * 16) {
-                        gqa16_words = @max(gqa16_words, @as(usize, at.heads) * 32 * 130);
+                        gqa16_words = @max(gqa16_words, @as(usize, at.heads) * 32 * 132);
                     }
                 },
                 else => {},
@@ -3905,6 +3910,8 @@ pub const Engine = struct {
                     p.n % 64 == 0 and p.n > 0 and p.m > 0 and
                     (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true))
                 {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
                     if (rows <= self.batch and self.gl_bf16_buf != null) {
                         const bbuf = self.gl_bf16_buf.?;
                         const bkey: PrepKey = .{ .state = l.x.state, .col = l.x.col, .width = l.x.width, .row0 = orig_row0, .rows = rows };
@@ -4810,7 +4817,7 @@ pub const Engine = struct {
                         const st_pos: u32 = if (a.window != 0 and pos_cur + 1 > a.window) pos_cur + 1 - a.window else 0;
                         const span = pos_cur + 1 - st_pos;
                         const n_splits: u32 = @min(@as(u32, 32), @max(@as(u32, 1), (span + 63) / 64));
-                        if (self.scores.?.wordLen() >= @as(usize, a.heads) * n_splits * 130) {
+                        if (self.scores.?.wordLen() >= @as(usize, a.heads) * n_splits * 132) {
                             p.x = q.off;
                             p.xs = q.stride;
                             p.y = o.off;
@@ -4845,12 +4852,15 @@ pub const Engine = struct {
                     p.scale = a.scale;
                     p.capacity = self.stateCapacity(a.keys);
                     if (rows >= 2 and a.dim == 128 and a.kv_heads != 0 and a.heads % a.kv_heads == 0) {
-                        if (rows >= 32 and gpu.hasMpp(self.ctx) and (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true)) {
+                        const al4 = q.off % 4 == 0 and q.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0;
+                        if (al4 and rows >= 32 and gpu.hasMpp(self.ctx) and (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true)) {
                             const tgs = @as(usize, (rows + 63) / 64) * a.heads;
                             try gpu.dispatch(self.ctx, "mk_gl_nax_attention_bf16", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, tgs * 128, 128);
-                        } else {
+                        } else if (al4) {
                             const tgs = @as(usize, (rows + 31) / 32) * a.heads;
                             try gpu.dispatch(self.ctx, "mk_gl_mlx_attention_bf16", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, tgs * 128, 128);
+                        } else {
+                            try gpu.dispatch(self.ctx, "mk_attention_bf16", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
                         }
                     } else {
                         try gpu.dispatch(self.ctx, "mk_attention_bf16", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
@@ -8255,7 +8265,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     const st_pos: u32 = if (a.window != 0 and pos_cur + 1 > a.window) pos_cur + 1 - a.window else 0;
                     const span = pos_cur + 1 - st_pos;
                     const n_splits: u32 = @min(@as(u32, 32), @max(@as(u32, 1), (span + 63) / 64));
-                    if (self.scores.?.wordLen() >= @as(usize, a.heads) * n_splits * 130) {
+                    if (self.scores.?.wordLen() >= @as(usize, a.heads) * n_splits * 132) {
                         p.x = q.off;
                         p.xs = q.stride;
                         p.y = o.off;
@@ -8301,13 +8311,19 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     p.window = a.window;
                     p.scale = a.scale;
                     p.capacity = self.stateCapacity(a.keys);
-                    if (self.kv_dtype == 1 and rows >= 32 and gpu.hasMpp(self.ctx) and (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true)) {
+                    const al4 = q.off % 4 == 0 and q.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0 and g.off % 4 == 0 and g.stride % 4 == 0;
+                    if (al4 and self.kv_dtype == 1 and rows >= 32 and gpu.hasMpp(self.ctx) and (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true)) {
                         const tgs = @as(usize, (rows + 63) / 64) * a.heads;
                         try gpu.dispatch(self.ctx, "mk_gl_nax_attention_bf16_gated_elem", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, tgs * 128, 128);
-                    } else {
+                    } else if (al4) {
                         const tgs = @as(usize, (rows + 31) / 32) * a.heads;
                         const kn: [:0]const u8 = if (self.kv_dtype == 1) "mk_gl_mlx_attention_bf16_gated_elem" else "mk_gl_mlx_attention_f32_gated_elem";
                         try gpu.dispatch(self.ctx, kn, &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, tgs * 128, 128);
+                    } else {
+                        self.ctx.nano_dispatch_flags = null;
+                        self.force_barrier = true;
+                        try self.encode(ops[i], row0, rows);
+                        try self.encode(ops[i + 1], row0, rows);
                     }
                     return;
                 }
@@ -8370,7 +8386,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const other = self.words(b.b);
             const res = self.words(b.out);
             const out = self.words(n.out);
-            if (rows == 1 and n.group == 2048 and !m.round_add and !m.round_out and n.round_normalized == .none and n.weight != null) {
+            if (rows == 1 and n.group == 2048 and !n.add_one and !m.round_add and !m.round_out and n.round_normalized == .none and n.weight != null) {
                 const w = self.bound[n.weight.?];
                 p.x = a.off + row0 * a.stride;
                 p.y = other.off + row0 * other.stride;

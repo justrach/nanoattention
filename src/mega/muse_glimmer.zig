@@ -431,11 +431,43 @@ fn writeEscaped(out: *std.ArrayList(u8), a: Allocator, text: []const u8) !void {
     }
 }
 
+const system_preamble = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n";
+const system_recipients =
+    "\n\nUse the appropriate recipient for each message:\n\n" ++
+    "- \"self\": private reasoning and tool planning.\n" ++
+    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+    "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+    "# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+fn effortNumber(thinking: bool) []const u8 {
+    return if (thinking) "256" else "8";
+}
+
+fn writeSystemBlock(out: *std.ArrayList(u8), a: Allocator, user_sys: ?[]const u8, thinking: bool) !void {
+    try out.appendSlice(a, "<|begin_of_text|><|start|>system<|message|>");
+    try out.appendSlice(a, system_preamble);
+    if (user_sys) |sys| {
+        const trimmed = chat.trim(sys);
+        if (trimmed.len > 0) {
+            try writeEscaped(out, a, trimmed);
+            try out.appendSlice(a, "\n\n");
+        }
+    }
+    try out.print(a, "Reasoning strength: {s}.", .{effortNumber(thinking)});
+    try out.appendSlice(a, system_recipients);
+    try out.appendSlice(a, "<|eot|>");
+}
+
 fn renderChat(a: Allocator, messages: []const chat.Message, options: chat.Options) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    const effort: []const u8 = if (options.thinking) "high" else "low";
-    try out.print(a, "<|start|>system<|message|>Reasoning strength: {s}<|eot|>", .{effort});
-    for (messages) |m| switch (m.role) {
+    var rest = messages;
+    var sys_msg: ?[]const u8 = null;
+    if (messages.len > 0 and messages[0].role == .system) {
+        sys_msg = messages[0].content;
+        rest = messages[1..];
+    }
+    try writeSystemBlock(&out, a, sys_msg, options.thinking);
+    for (rest) |m| switch (m.role) {
         .system => {
             try out.appendSlice(a, "<|start|>system<|message|>");
             try writeEscaped(&out, a, m.content);
@@ -468,16 +500,7 @@ fn nextTurn(a: Allocator, closed: bool, user: []const u8, _: chat.Options) ![]u8
 /// Render an initial Muse Glimmer user turn with image `<|patch|>` placeholders.
 pub fn renderImageTurn(a: Allocator, system: ?[]const u8, user: []const u8, image_token_counts: []const u32, thinking: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    const effort: []const u8 = if (thinking) "high" else "low";
-    try out.print(a, "<|start|>system<|message|>Reasoning strength: {s}<|eot|>", .{effort});
-    if (system) |sys| {
-        const trimmed = chat.trim(sys);
-        if (trimmed.len > 0) {
-            try out.appendSlice(a, "<|start|>system<|message|>");
-            try writeEscaped(&out, a, trimmed);
-            try out.appendSlice(a, "<|eot|>");
-        }
-    }
+    try writeSystemBlock(&out, a, system, thinking);
     try out.appendSlice(a, "<|start|>user<|message|>");
     for (image_token_counts) |count| {
         try out.appendSlice(a, "<|image_start|>");

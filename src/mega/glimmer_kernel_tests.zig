@@ -1135,3 +1135,25 @@ test "glimmer r2 GEMV, multi_r2, swiglu_r2, 16x16 split-K NAX, tiled BF16/elem-g
         }
     }
 }
+
+test "glimmer smartResize matches reference candidate search and tie-break" {
+    const gv = @import("glimmer_vision.zig");
+    const cfg: gv.Config = .{
+        .use_ij_pos_encoding = true,
+        .layer_types = &.{},
+    };
+    const cases = [_]struct { w: u32, h: u32, gh: u32, gw: u32 }{
+        .{ .w = 336, .h = 224, .gh = 16, .gw = 24 },
+        .{ .w = 512, .h = 512, .gh = 38, .gw = 38 },
+        .{ .w = 800, .h = 600, .gh = 42, .gw = 56 },
+        .{ .w = 1000, .h = 1000, .gh = 72, .gw = 72 },
+        .{ .w = 1024, .h = 768, .gh = 54, .gw = 72 },
+        .{ .w = 4032, .h = 3024, .gh = 110, .gw = 146 },
+    };
+    for (cases) |tc| {
+        const d = gv.smartResize(tc.w, tc.h, cfg, 4096);
+        try testing.expectEqual(tc.gh, d.grid_h);
+        try testing.expectEqual(tc.gw, d.grid_w);
+        try testing.expect(d.visual_tokens <= 4096);
+    }
+}

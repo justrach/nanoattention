@@ -115,6 +115,16 @@ typedef struct API_AVAILABLE(macos(26.0), ios(26.0)) FMM4SlotTag {
     uint64_t pending_sig;
 } FMM4Slot API_AVAILABLE(macos(26.0), ios(26.0));
 
+typedef struct FMM4ErrBoxTag {
+    int refs;
+    int failed;
+    char fail_msg[256];
+} FMM4ErrBox;
+
+static void m4_err_release(FMM4ErrBox *box) {
+    if (box && __atomic_sub_fetch(&box->refs, 1, __ATOMIC_ACQ_REL) == 0) free(box);
+}
+
 typedef struct API_AVAILABLE(macos(26.0), ios(26.0)) FMM4StateTag {
     int spin;
     id<MTL4CommandQueue> queue;
@@ -132,6 +142,7 @@ typedef struct API_AVAILABLE(macos(26.0), ios(26.0)) FMM4StateTag {
     int pending_slots[FM_M4_SLOTS];
     size_t pending_count;
     uint64_t last_addrs[9];
+    FMM4ErrBox *err_box;
 } FMM4State API_AVAILABLE(macos(26.0), ios(26.0));
 
 static inline FMM4State *m4_state(const FMContext *c) API_AVAILABLE(macos(26.0), ios(26.0)) {
@@ -161,16 +172,30 @@ static void m4_track_allocation(FMContext *c, id<MTLBuffer> b) {
     }
 }
 
-static void m4_wait_sig(FMContext *c, uint64_t sig) API_AVAILABLE(macos(26.0), ios(26.0)) {
-    if (!sig) return;
+static double fm_d2_host_seconds(void);
+
+static int m4_wait_sig(FMContext *c, uint64_t sig) API_AVAILABLE(macos(26.0), ios(26.0)) {
+    if (!sig) return 1;
     FMM4State *m = m4_state(c);
-    if (m->spin) {
-        while (m->event.signaledValue < sig) {}
-    } else {
-        while (m->event.signaledValue < sig) {
-            [m->event waitUntilSignaledValue:sig timeoutMS:5000];
+    double deadline = fm_d2_host_seconds() + 60.0;
+    while (m->event.signaledValue < sig) {
+        if (m->err_box && __atomic_load_n(&m->err_box->failed, __ATOMIC_ACQUIRE)) {
+            fail([NSString stringWithUTF8String:m->err_box->fail_msg[0] ? m->err_box->fail_msg : "Metal 4 command buffer failed"]);
+            return 0;
+        }
+        if (fm_d2_host_seconds() >= deadline) {
+            fail(@"Metal 4 wait timed out after 60s");
+            return 0;
+        }
+        if (!m->spin) {
+            [m->event waitUntilSignaledValue:sig timeoutMS:1000];
         }
     }
+    if (m->err_box && __atomic_load_n(&m->err_box->failed, __ATOMIC_ACQUIRE)) {
+        fail([NSString stringWithUTF8String:m->err_box->fail_msg[0] ? m->err_box->fail_msg : "Metal 4 command buffer failed"]);
+        return 0;
+    }
+    return 1;
 }
 
 static void m4_destroy(FMContext *c) {
@@ -188,8 +213,10 @@ static void m4_destroy(FMContext *c) {
             m->active_slot = -1;
         }
         if (m->seq > 0 && m->event) {
-            m4_wait_sig(c, m->seq);
+            (void)m4_wait_sig(c, m->seq);
         }
+        m4_err_release(m->err_box);
+        m->err_box = NULL;
         if (m->queue && m->residency) {
             [m->queue removeResidencySet:m->residency];
         }
@@ -225,6 +252,9 @@ static int m4_init(FMContext *c, int spin) {
         c->m4 = m;
         m->active_slot = -1;
         m->spin = spin;
+        m->err_box = calloc(1, sizeof(*m->err_box));
+        if (!m->err_box) { fail(@"Out of memory allocating Metal 4 error box"); m4_destroy(c); return 0; }
+        m->err_box->refs = 1;
         m->queue = [c->device newMTL4CommandQueue];
         if (!m->queue) {
             fail(@"Metal 4 command queue unsupported on this device");
@@ -271,10 +301,11 @@ static int m4_drain(FMContext *c, size_t keep) API_AVAILABLE(macos(26.0), ios(26
         FMM4State *m = m4_state(c);
         if (!m->pending_count) return 1;
         size_t done = 0;
+        int ok = 1;
         while (m->pending_count - done > keep) {
             int slot_idx = m->pending_slots[done++];
             FMM4Slot *s = &m->slots[slot_idx];
-            m4_wait_sig(c, s->pending_sig);
+            if (!m4_wait_sig(c, s->pending_sig)) ok = 0;
             [s->allocator reset];
             s->pending_sig = 0;
             s->params_off = 0;
@@ -284,7 +315,7 @@ static int m4_drain(FMContext *c, size_t keep) API_AVAILABLE(macos(26.0), ios(26
                     (m->pending_count - done) * sizeof(int));
             m->pending_count -= done;
         }
-        return 1;
+        return ok;
     }
 }
 
@@ -304,7 +335,24 @@ static int m4_commit(FMContext *c) API_AVAILABLE(macos(26.0), ios(26.0)) {
             m->residency_dirty = 0;
         }
         id<MTL4CommandBuffer> cb = s->cmd;
-        [m->queue commit:&cb count:1];
+        FMM4ErrBox *box = m->err_box;
+        if (box) {
+            __atomic_fetch_add(&box->refs, 1, __ATOMIC_RELAXED);
+            MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+                NSError *ferr = feedback.error;
+                if (ferr) {
+                    const char *msg = ferr.localizedDescription.UTF8String ?: "Metal 4 command buffer error";
+                    snprintf(box->fail_msg, sizeof(box->fail_msg), "%s", msg);
+                    __atomic_store_n(&box->failed, 1, __ATOMIC_RELEASE);
+                }
+                m4_err_release(box);
+            }];
+            [m->queue commit:&cb count:1 options:opts];
+            [opts release];
+        } else {
+            [m->queue commit:&cb count:1];
+        }
         uint64_t sig = ++m->seq;
         [m->queue signalEvent:m->event value:sig];
         s->pending_sig = sig;
@@ -335,7 +383,7 @@ static int m4_ensure_encoder(FMContext *c) API_AVAILABLE(macos(26.0), ios(26.0))
             int idx = (int)(m->next_slot++ % FM_M4_SLOTS);
             FMM4Slot *s = &m->slots[idx];
             if (s->pending_sig) {
-                m4_wait_sig(c, s->pending_sig);
+                if (!m4_wait_sig(c, s->pending_sig)) return 0;
                 [s->allocator reset];
                 s->pending_sig = 0;
                 for (size_t i = 0; i < m->pending_count; ++i) {
@@ -1392,7 +1440,21 @@ int fm_d2_spin(void *opaque, size_t index, const volatile uint32_t *watch, uint3
             FMM4State *m = m4_state(c);
             if (index >= m->pending_count) { fail(@"fm_d2_spin: no such pending buffer"); return 0; }
             uint64_t sig = m->slots[m->pending_slots[index]].pending_sig;
-            while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && m->event.signaledValue < sig) {}
+            double deadline = fm_d2_host_seconds() + 60.0;
+            while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && m->event.signaledValue < sig) {
+                if (m->err_box && __atomic_load_n(&m->err_box->failed, __ATOMIC_ACQUIRE)) {
+                    fail([NSString stringWithUTF8String:m->err_box->fail_msg[0] ? m->err_box->fail_msg : "Metal 4 command buffer failed"]);
+                    return 0;
+                }
+                if (fm_d2_host_seconds() >= deadline) {
+                    fail(@"fm_d2_spin: Metal 4 wait timed out after 60s");
+                    return 0;
+                }
+            }
+            if (m->err_box && __atomic_load_n(&m->err_box->failed, __ATOMIC_ACQUIRE)) {
+                fail([NSString stringWithUTF8String:m->err_box->fail_msg[0] ? m->err_box->fail_msg : "Metal 4 command buffer failed"]);
+                return 0;
+            }
             return 1;
         }
     }
@@ -1431,6 +1493,10 @@ int fm_d2_reap(void *opaque) {
                     memmove(m->pending_slots, m->pending_slots + done,
                             (m->pending_count - done) * sizeof(int));
                     m->pending_count -= done;
+                }
+                if (m->err_box && __atomic_load_n(&m->err_box->failed, __ATOMIC_ACQUIRE)) {
+                    fail([NSString stringWithUTF8String:m->err_box->fail_msg[0] ? m->err_box->fail_msg : "Metal 4 command buffer failed"]);
+                    return 0;
                 }
                 return 1;
             }

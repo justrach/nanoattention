@@ -184,7 +184,7 @@ pub const source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.
 pub const glimmer_mpp_source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("glimmer_mpp.metal");
 
 pub fn hasMpp(ctx: metal.Context) bool {
-    return if (metal.is_cuda) false else fm_mpp_mode(ctx.handle) > 0;
+    return if (metal.is_cuda) false else fm_mpp_mode(ctx.handle) == 1;
 }
 
 pub fn openGlimmerMpp() !metal.Context {

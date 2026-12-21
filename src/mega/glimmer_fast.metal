@@ -811,14 +811,14 @@ kernel void mk_gl_decode_attn_gqa16_part(
         *reinterpret_cast<device float4 *>(arena + p.y + ulong(row) * p.ys + ulong(h0) * 128ul + d0) = y0;
         *reinterpret_cast<device float4 *>(arena + p.y + ulong(row) * p.ys + ulong(h1) * 128ul + d0) = y1;
     } else {
-        device float *pb0 = partials + (ulong(h0) * n_splits + split) * 130ul;
-        device float *pb1 = partials + (ulong(h1) * n_splits + split) * 130ul;
+        device float *pb0 = partials + (ulong(h0) * n_splits + split) * 132ul;
+        device float *pb1 = partials + (ulong(h1) * n_splits + split) * 132ul;
         if (lane == 0u) {
             pb0[0] = m0; pb0[1] = l0;
             pb1[0] = m1; pb1[1] = l1;
         }
-        *reinterpret_cast<device float4 *>(pb0 + 2u + d0) = o0;
-        *reinterpret_cast<device float4 *>(pb1 + 2u + d0) = o1;
+        *reinterpret_cast<device float4 *>(pb0 + 4u + d0) = o0;
+        *reinterpret_cast<device float4 *>(pb1 + 4u + d0) = o1;
     }
 }
 
@@ -832,22 +832,22 @@ kernel void mk_gl_decode_attn_gqa16_reduce(
     if (h >= p.heads) return;
     const uint n_splits = max(p.taps, 1u);
     const uint d0 = lane * 4u;
-    const device float *hbase = partials + ulong(h) * n_splits * 130ul;
+    const device float *hbase = partials + ulong(h) * n_splits * 132ul;
 
     float gm = -INFINITY;
     for (uint s = 0u; s < n_splits; ++s) {
-        const float ls = hbase[ulong(s) * 130ul + 1ul];
-        if (ls > 0.0f) gm = max(gm, hbase[ulong(s) * 130ul]);
+        const float ls = hbase[ulong(s) * 132ul + 1ul];
+        if (ls > 0.0f) gm = max(gm, hbase[ulong(s) * 132ul]);
     }
     float total = 0.0f;
     float4 acc = float4(0.0f);
     for (uint s = 0u; s < n_splits; ++s) {
-        const device float *sb = hbase + ulong(s) * 130ul;
+        const device float *sb = hbase + ulong(s) * 132ul;
         const float ls = sb[1];
         if (ls <= 0.0f) continue;
         const float f = metal::precise::exp(sb[0] - gm);
         total += ls * f;
-        acc += (*reinterpret_cast<const device float4 *>(sb + 2u + d0)) * f;
+        acc += (*reinterpret_cast<const device float4 *>(sb + 4u + d0)) * f;
     }
     const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
     float4 outv = acc * inv;

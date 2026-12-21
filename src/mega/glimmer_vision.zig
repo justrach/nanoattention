@@ -182,7 +182,7 @@ pub fn smartResize(w: u32, h: u32, cfg: Config, max_tokens: u32) TargetDims {
         for (cws) |cw| {
             if (ch >= 1 and cw >= 1 and @as(f64, @floatFromInt(ch * cw)) <= max_t) {
                 const err = @abs(@as(f64, @floatFromInt(ch)) / @as(f64, @floatFromInt(cw)) - target_ratio);
-                if (err < best_err) {
+                if (err < best_err or (err == best_err and ch * cw > best_h * best_w)) {
                     best_err = err;
                     best_h = ch;
                     best_w = cw;
