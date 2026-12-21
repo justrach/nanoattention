@@ -118,6 +118,10 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s137 := st(eng, 137, loadPso(ctx, l3, Store.lit("gl_z_compact_active")));
   let s138 := st(eng, 138, loadPso(ctx, l3, Store.lit("gl_q4_down_t128_sk")));
   let s139 := st(eng, 139, loadPso(ctx, l3, Store.lit("gl_q4_down_t_reduce")));
+  let s143 := st(eng, 143, loadPso(ctx, l3, Store.lit("gl_q3_repack_from_q4")));
+  let s144 := st(eng, 144, loadPso(ctx, l3, Store.lit("gl_q3_gate_up_swiglu_r1")));
+  let s145 := st(eng, 145, loadPso(ctx, l3, Store.lit("gl_q3_gemv_r2")));
+  let s146 := st(eng, 146, loadPso(ctx, l3, Store.lit("gl_q3_gemm_m3")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -146,6 +150,9 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s124 := st(eng, 124, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_q4_tree")));
     let s125 := st(eng, 125, loadPso(ctx, l4, Store.lit("gl_m4_cascade_prefix_nax_q4")));
     let s126 := st(eng, 126, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_q4_tree_batched")));
+    let s147 := st(eng, 147, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_dir_16x64")));
+    let s148 := st(eng, 148, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_tg_64x64")));
+    let s149 := st(eng, 149, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_tg_128x64")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 
@@ -186,12 +193,56 @@ partial def computeKvBytes(eng: u64) : u64 uses [Console.Write, Store] :=
   ) else 0;
   chkAddStrict(chkAddStrict(sBytes, fBytes), pfxBytes)
 
+partial def computeQ3LayerLayout(H: u64, I: u64) : u64 uses [Console.Write, Store] :=
+  let wGU := chkMulStrict(I, chkMulStrict(chkDiv(H, 64), 24));
+  let wDN := chkMulStrict(H, chkMulStrict(chkDiv(I, 64), 24));
+  let sGU := chkMulStrict(I, chkMulStrict(chkDiv(H, 64), 2));
+  let sDN := chkMulStrict(H, chkMulStrict(chkDiv(I, 64), 2));
+  let o0 := 0;
+  let o1 := chkMulStrict(ceilDiv(chkAddStrict(o0, wGU), 256), 256);
+  let o2 := chkMulStrict(ceilDiv(chkAddStrict(o1, wGU), 256), 256);
+  let o3 := chkMulStrict(ceilDiv(chkAddStrict(o2, wDN), 256), 256);
+  let o4 := chkMulStrict(ceilDiv(chkAddStrict(o3, sGU), 256), 256);
+  let o5 := chkMulStrict(ceilDiv(chkAddStrict(o4, sGU), 256), 256);
+  let o6 := chkMulStrict(ceilDiv(chkAddStrict(o5, sDN), 256), 256);
+  let o7 := chkMulStrict(ceilDiv(chkAddStrict(o6, sGU), 256), 256);
+  let o8 := chkMulStrict(ceilDiv(chkAddStrict(o7, sGU), 256), 256);
+  let tot := chkMulStrict(ceilDiv(chkAddStrict(o8, sDN), 256), 256);
+  let lay := zalloc(80);
+  let w0 := st(lay, 0, o0);
+  let w1 := st(lay, 1, o1);
+  let w2 := st(lay, 2, o2);
+  let w3 := st(lay, 3, o3);
+  let w4 := st(lay, 4, o4);
+  let w5 := st(lay, 5, o5);
+  let w6 := st(lay, 6, o6);
+  let w7 := st(lay, 7, o7);
+  let w8 := st(lay, 8, o8);
+  let w9 := st(lay, 9, tot);
+  lay
+
+partial def allocQ3Loop(eng: u64, i: u64, nL: u64, skip: u64, totBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nL then 0 else
+  let arr := ld(eng, 142);
+  let active := i >= skip && chkAdd(i, skip) < nL;
+  let w := st(arr, i, if active then mAlloc(ld(eng, 0), totBytes) else 0);
+  allocQ3Loop(eng, chkAdd(i, 1), nL, skip, totBytes)
+
 partial def checkProvision(eng: u64, kvBytes: u64, mb: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let ctx := ld(eng, 0);
   let weightBytes := 19600000000;
   let scrBytes := chkMulStrict(mb, chkMulStrict(ld(cfg, 1), 32));
-  let totalBytes := chkAddStrict(weightBytes, chkAddStrict(kvBytes, scrBytes));
+  let q3Bytes := if ld(eng, 140) = 3 then (
+    let nL := ld(cfg, 2);
+    let skip := ld(eng, 141);
+    let nAct := if chkMul(2, skip) < nL then chkSub(nL, chkMul(2, skip)) else 0;
+    let ql := computeQ3LayerLayout(ld(cfg, 0), ld(cfg, 1));
+    let qb := chkMulStrict(nAct, ld(ql, 9));
+    let fq := Store.free(ql);
+    qb
+  ) else 0;
+  let totalBytes := chkAddStrict(weightBytes, chkAddStrict(kvBytes, chkAddStrict(scrBytes, q3Bytes)));
   let hwRec := Metal.info(ctx, 3);
   let userBud := ld(eng, 77);
   let budget := if userBud > 0 then userBud else hwRec;
@@ -202,6 +253,7 @@ partial def checkProvision(eng: u64, kvBytes: u64, mb: u64) : u64 uses [Console.
   let a3 := sbU64(sb, ld(eng, 12));
   let a4 := sbStr(sb, Store.lit(" kv_mib="));
   let a5 := sbU64(sb, kvBytes / 1048576);
+  let aq := if q3Bytes > 0 then (let q0 := sbStr(sb, Store.lit(" q3_mib=")); sbU64(sb, q3Bytes / 1048576)) else 0;
   let a6 := sbStr(sb, Store.lit(" est_total_mib="));
   let a7 := sbU64(sb, totalBytes / 1048576);
   let a8 := sbStr(sb, Store.lit(" budget_mib="));
@@ -268,7 +320,7 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, 8)))));
   let w87 := st(eng, 87, mAlloc(ctx, chkMulStrict(maxB, 4)));
   let w49 := st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16));
-  if ld(eng, 128) != 0 then (
+  let sp := if ld(eng, 128) != 0 then (
     if chkMod(H, 256) != 0 || chkMod(I, 64) != 0 then die(Store.lit("--sparse-mlp requires H%256==0 and I%64==0")) else
     let nL := ld(cfg, 2);
     let nTiles := chkDiv(H, 256);
@@ -280,6 +332,14 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
     let w133 := st(eng, 133, mAlloc(ctx, chkMulStrict(I, 4)));
     let w134 := st(eng, 134, mAlloc(ctx, 16));
     st(eng, 135, mAlloc(ctx, chkMulStrict(32, chkMulStrict(H, 4))))
+  ) else 0;
+  if ld(eng, 140) = 3 then (
+    if chkMod(H, 64) != 0 || chkMod(I, 64) != 0 then die(Store.lit("--ffn-bits 3 requires H%64==0 and I%64==0")) else
+    let nL := ld(cfg, 2);
+    let ql := computeQ3LayerLayout(H, I);
+    let w150 := st(eng, 150, ql);
+    let w142 := st(eng, 142, zalloc(chkMulStrict(nL, 8)));
+    allocQ3Loop(eng, 0, nL, ld(eng, 141), ld(ql, 9))
   ) else 0
 
 partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
@@ -320,6 +380,32 @@ partial def repackDownTLoop(eng: u64, i: u64, nL: u64) : u64 uses [Console.Write
   let d0 := mDisp2(ctx, ld(eng, 136), chkMul(nTiles, 4), chkDiv(I, 64), 128, 1);
   repackDownTLoop(eng, chkAdd(i, 1), nL)
 
+partial def repackQ3Mat(eng: u64, lay: u64, wIdx: u64, q3Buf: u64, offIdx: u64, N: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let offs := ld(eng, 150);
+  let b0 := mSetTR(ctx, 0, ld(lay, wIdx));
+  let b1 := mSetTR(ctx, 1, ld(lay, chkAdd(wIdx, 1)));
+  let b2 := mSetTR(ctx, 2, ld(lay, chkAdd(wIdx, 2)));
+  let b3 := mSetBuf(ctx, 3, q3Buf, ld(offs, offIdx));
+  let b4 := mSetBuf(ctx, 4, q3Buf, ld(offs, chkAdd(offIdx, 3)));
+  let b5 := mSetBuf(ctx, 5, q3Buf, ld(offs, chkAdd(offIdx, 6)));
+  let p0 := mSetP3(ctx, N, K, 0);
+  mDisp1(ctx, ld(eng, 143), ceilDiv(chkMul(N, chkDiv(K, 64)), 256), 256)
+
+partial def repackQ3Loop(eng: u64, i: u64, nL: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nL then mBarrier(ld(eng, 0)) else
+  let q3Buf := ld(ld(eng, 142), i);
+  let r := if q3Buf != 0 then (
+    let cfg := ld(eng, 1);
+    let H := ld(cfg, 0);
+    let I := ld(cfg, 1);
+    let lay := ld(ld(eng, 4), i);
+    let r0 := repackQ3Mat(eng, lay, 19, q3Buf, 0, I, H);
+    let r1 := repackQ3Mat(eng, lay, 22, q3Buf, 1, I, H);
+    repackQ3Mat(eng, lay, 25, q3Buf, 2, H, I)
+  ) else 0;
+  repackQ3Loop(eng, chkAdd(i, 1), nL)
+
 partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax: u64, maxB: u64, mb: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
@@ -327,7 +413,7 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let budGib := ld(opts, 18);
   let provOnly := ld(opts, 19);
   let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
-  let eng := zalloc(1152);
+  let eng := zalloc(1280);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w3 := st(eng, 3, tok);
@@ -355,9 +441,12 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w127 := st(eng, 127, 0);
   let w128 := st(eng, 128, ld(opts, 32));
   let w129 := st(eng, 129, ld(opts, 33));
+  let w140 := st(eng, 140, ld(opts, 34));
+  let w141 := st(eng, 141, ld(opts, 35));
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);
   let ab := allocGlimmerBuffers(eng, dumpLogits);
   let rp := if ld(eng, 128) != 0 then repackDownTLoop(eng, 0, ld(cfg, 2)) else 0;
+  let rq := if ld(eng, 140) = 3 then repackQ3Loop(eng, 0, ld(cfg, 2)) else 0;
   eng

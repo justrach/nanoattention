@@ -3240,3 +3240,251 @@ kernel void gl_q4_down_t_reduce(
     for (uint sp = 0u; sp < S_k; ++sp) s += partials[ulong(sp) * H + gid];
     out[gid] = s;
 }
+
+// ---- T6: Uniform Q3 g=64 affine FFN (3.50 b/w active, packed 24-bit per 8 weights, 6 uints / 64w) ----
+
+inline float gl_q3_dot8(uint v24, float4 x0, float4 x1) {
+    float4 w0 = float4(float(v24 & 7u), float((v24 >> 3u) & 7u), float((v24 >> 6u) & 7u), float((v24 >> 9u) & 7u));
+    float4 w1 = float4(float((v24 >> 12u) & 7u), float((v24 >> 15u) & 7u), float((v24 >> 18u) & 7u), float((v24 >> 21u) & 7u));
+    return dot(w0, x0) + dot(w1, x1);
+}
+
+inline uint gl_q3_pack8(const thread uint *q) {
+    return q[0] | (q[1] << 3u) | (q[2] << 6u) | (q[3] << 9u) |
+           (q[4] << 12u) | (q[5] << 15u) | (q[6] << 18u) | (q[7] << 21u);
+}
+
+// Repack one Q4 g=64 matrix [N, K] into packed Q3 g=64 affine (6 uints + half scale + half bias per group).
+// buf0: wq4, buf1: sq4, buf2: bq4, buf3: wq3(uint*), buf4: sq3(half*), buf5: bq3(half*)
+// u0=N, u1=K; Dispatch: ceilDiv(N * (K/64), 256) TGs of 256 threads.
+kernel void gl_q3_repack_from_q4(
+    const device uchar *wq4 [[buffer(0)]],
+    const device uchar *sq4 [[buffer(1)]],
+    const device uchar *bq4 [[buffer(2)]],
+    device uint *wq3 [[buffer(3)]],
+    device half *sq3 [[buffer(4)]],
+    device half *bq3 [[buffer(5)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint N = p.u[0], K = p.u[1];
+    uint ng = K >> 6u;
+    ulong total = ulong(N) * ulong(ng);
+    if (ulong(gid) >= total) return;
+    uint row = uint(ulong(gid) / ulong(ng));
+    uint g = uint(ulong(gid) - ulong(row) * ulong(ng));
+    bool al4 = (((ulong)wq4 & 3ul) == 0ul) && (((ulong)sq4 & 1ul) == 0ul) && (((ulong)bq4 & 1ul) == 0ul);
+    ulong rb = ulong(K >> 1u);
+    ulong sb_off = (ulong(row) * ulong(ng) + ulong(g)) * 2ul;
+    float sw = al4 ? gl_ld_bf16_al2(sq4, sb_off) : gl_ld_bf16_u(sq4, sb_off);
+    float bw = al4 ? gl_ld_bf16_al2(bq4, sb_off) : gl_ld_bf16_u(bq4, sb_off);
+    const device uchar *wp = wq4 + ulong(row) * rb + ulong(g) * 32ul;
+
+    float w[64];
+    float mn = FLT_MAX, mx = -FLT_MAX;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) {
+        uint vw = al4 ? *reinterpret_cast<const device uint *>(wp + ulong(i) * 4ul)
+                      : gl_ld_u32_u(wp, ulong(i) * 4ul);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            float v = fma(float((vw >> (j * 4u)) & 0xfu), sw, bw);
+            w[i * 8u + j] = v;
+            mn = min(mn, v);
+            mx = max(mx, v);
+        }
+    }
+    half h_sc = (mx > mn) ? half((mx - mn) * (1.0f / 7.0f)) : half(1.0f);
+    half h_mn = half(mn);
+    float f_sc = float(h_sc);
+    float inv_sc = (f_sc > 0.0f) ? (1.0f / f_sc) : 0.0f;
+    float f_mn = float(h_mn);
+
+    uint v[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) {
+        uint q[8];
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            q[j] = uint(clamp(rint((w[i * 8u + j] - f_mn) * inv_sc), 0.0f, 7.0f));
+        }
+        v[i] = gl_q3_pack8(q);
+    }
+    ulong gi = ulong(row) * ulong(ng) + ulong(g);
+    device uint *dst = wq3 + gi * 6ul;
+    dst[0] = v[0] | (v[1] << 24u);
+    dst[1] = (v[1] >> 8u) | (v[2] << 16u);
+    dst[2] = (v[2] >> 16u) | (v[3] << 8u);
+    dst[3] = v[4] | (v[5] << 24u);
+    dst[4] = (v[5] >> 8u) | (v[6] << 16u);
+    dst[5] = (v[6] >> 16u) | (v[7] << 8u);
+    sq3[gi] = h_sc;
+    bq3[gi] = h_mn;
+}
+
+// Fused gate + up + SiLU(gate)*up Q3 g=64 decode GEMV (T=1, 1 gate + 1 up / SG).
+// buf0: x[K], buf1: gw, buf2: gs(half), buf3: gb(half), buf4: uw, buf5: us(half), buf6: ub(half), buf7: y[M]
+// u0=M, u1=K; Dispatch: ceilDiv(M, 4) TGs of 128 threads.
+kernel void gl_q3_gate_up_swiglu_r1(
+    const device float *x [[buffer(0)]],
+    const device uchar *gw [[buffer(1)]],
+    const device half *gs [[buffer(2)]],
+    const device half *gb [[buffer(3)]],
+    const device uchar *uw [[buffer(4)]],
+    const device half *us [[buffer(5)]],
+    const device half *ub [[buffer(6)]],
+    device float *y [[buffer(7)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint M = p.u[0], K = p.u[1];
+    uint col = gid >> 5u;
+    if (col >= M) return;
+    uint ng = K >> 6u;
+    ulong rb = ulong(ng) * 24ul;
+    const device uchar *gwr = gw + ulong(col) * rb;
+    const device half *gsr = gs + ulong(col) * ulong(ng);
+    const device half *gbr = gb + ulong(col) * ulong(ng);
+    const device uchar *uwr = uw + ulong(col) * rb;
+    const device half *usr = us + ulong(col) * ulong(ng);
+    const device half *ubr = ub + ulong(col) * ulong(ng);
+    float gacc = 0.0f, uacc = 0.0f;
+    const device float4 *x4 = reinterpret_cast<const device float4 *>(x);
+    for (uint k0 = lane * 32u; k0 < K; k0 += 1024u) {
+        uint q4 = k0 >> 2u;
+        float4 v0 = x4[q4 + 0u], v1 = x4[q4 + 1u], v2 = x4[q4 + 2u], v3 = x4[q4 + 3u];
+        float4 v4 = x4[q4 + 4u], v5 = x4[q4 + 5u], v6 = x4[q4 + 6u], v7 = x4[q4 + 7u];
+        float4 xs = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7);
+        float xsum = (xs.x + xs.y) + (xs.z + xs.w);
+        uint g = k0 >> 6u, sub = (k0 >> 5u) & 1u;
+        ulong bo = ulong(g) * 24ul + ulong(sub) * 12ul;
+        const device uint *gp = reinterpret_cast<const device uint *>(gwr + bo);
+        uint w0 = gp[0], w1 = gp[1], w2 = gp[2];
+        float gd = (gl_q3_dot8(w0 & 0xffffffu, v0, v1)
+                 +  gl_q3_dot8((w0 >> 24u) | ((w1 & 0xffffu) << 8u), v2, v3))
+                 + (gl_q3_dot8((w1 >> 16u) | ((w2 & 0xffu) << 16u), v4, v5)
+                 +  gl_q3_dot8(w2 >> 8u, v6, v7));
+        gacc = fma(float(gsr[g]), gd, fma(float(gbr[g]), xsum, gacc));
+        const device uint *up = reinterpret_cast<const device uint *>(uwr + bo);
+        w0 = up[0]; w1 = up[1]; w2 = up[2];
+        float ud = (gl_q3_dot8(w0 & 0xffffffu, v0, v1)
+                 +  gl_q3_dot8((w0 >> 24u) | ((w1 & 0xffffu) << 8u), v2, v3))
+                 + (gl_q3_dot8((w1 >> 16u) | ((w2 & 0xffu) << 16u), v4, v5)
+                 +  gl_q3_dot8(w2 >> 8u, v6, v7));
+        uacc = fma(float(usr[g]), ud, fma(float(ubr[g]), xsum, uacc));
+    }
+    float gtot = simd_sum(gacc);
+    float utot = simd_sum(uacc);
+    if (lane == 0u) y[col] = gl_silu(gtot) * utot;
+}
+
+// Q3 g=64 affine decode GEMV (T=1, 2 output rows / SG).
+// buf0: x[K], buf1: wb, buf2: sb(half), buf3: bb(half), buf4: y[N]
+// u0=N, u1=K; Dispatch: ceilDiv(N, 8) TGs of 128 threads.
+kernel void gl_q3_gemv_r2(
+    const device float *x [[buffer(0)]],
+    const device uchar *wb [[buffer(1)]],
+    const device half *sb [[buffer(2)]],
+    const device half *bb [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint N = p.u[0], K = p.u[1], col0 = (gid >> 5u) * 2u;
+    if (col0 >= N) return;
+    uint ng = K >> 6u;
+    ulong rb = ulong(ng) * 24ul;
+    float a0 = 0.0f, a1 = 0.0f;
+    const device float4 *x4 = reinterpret_cast<const device float4 *>(x);
+    for (uint k0 = lane * 32u; k0 < K; k0 += 1024u) {
+        uint q4 = k0 >> 2u;
+        float4 v0 = x4[q4 + 0u], v1 = x4[q4 + 1u], v2 = x4[q4 + 2u], v3 = x4[q4 + 3u];
+        float4 v4 = x4[q4 + 4u], v5 = x4[q4 + 5u], v6 = x4[q4 + 6u], v7 = x4[q4 + 7u];
+        float4 xs = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7);
+        float xsum = (xs.x + xs.y) + (xs.z + xs.w);
+        uint g = k0 >> 6u, sub = (k0 >> 5u) & 1u;
+        ulong bo = ulong(g) * 24ul + ulong(sub) * 12ul;
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            uint c = col0 + r;
+            if (c < N) {
+                const device uint *wp = reinterpret_cast<const device uint *>(wb + ulong(c) * rb + bo);
+                uint w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                float d = (gl_q3_dot8(w0 & 0xffffffu, v0, v1)
+                        +  gl_q3_dot8((w0 >> 24u) | ((w1 & 0xffffu) << 8u), v2, v3))
+                        + (gl_q3_dot8((w1 >> 16u) | ((w2 & 0xffu) << 16u), v4, v5)
+                        +  gl_q3_dot8(w2 >> 8u, v6, v7));
+                float sw = float(sb[ulong(c) * ulong(ng) + g]);
+                float bw = float(bb[ulong(c) * ulong(ng) + g]);
+                if (r == 0u) a0 = fma(sw, d, fma(bw, xsum, a0));
+                else         a1 = fma(sw, d, fma(bw, xsum, a1));
+            }
+        }
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1);
+    if (lane == 0u) {
+        y[col0] = t0;
+        if (col0 + 1u < N) y[col0 + 1u] = t1;
+    }
+}
+
+// Pure MSL 3.2 multi-row Q3 g=64 affine GEMM fallback (--force-m3).
+// buf0: x[T, K], buf1: wb, buf2: sb(half), buf3: bb(half), buf4: y[T, M]
+// u0=T, u1=M, u2=K, u3=row0; Dispatch: (ceilDiv(M, 4), ceilDiv(T, 8)) of 128 threads.
+kernel void gl_q3_gemm_m3(
+    const device float *x [[buffer(0)]],
+    const device uchar *wb [[buffer(1)]],
+    const device half *sb [[buffer(2)]],
+    const device half *bb [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint T = p.u[0], M = p.u[1], K = p.u[2], row0_base = p.u[3];
+    uint col = tgid.x * 4u + simd;
+    uint r0 = row0_base + tgid.y * 8u;
+    if (col >= M || r0 >= T) return;
+    uint cr = min(8u, T - r0);
+
+    uint ng = K >> 6u;
+    ulong rb = ulong(ng) * 24ul;
+    const device uchar *wrow = wb + ulong(col) * rb;
+    const device half *srow = sb + ulong(col) * ulong(ng);
+    const device half *brow = bb + ulong(col) * ulong(ng);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (uint g = lane; g < ng; g += 32u) {
+        float sw = float(srow[g]);
+        float bw = float(brow[g]);
+        const device uint *wp = reinterpret_cast<const device uint *>(wrow + ulong(g) * 24ul);
+        uint u0 = wp[0], u1 = wp[1], u2 = wp[2], u3 = wp[3], u4 = wp[4], u5 = wp[5];
+        uint v[8] = {
+            u0 & 0xffffffu,
+            (u0 >> 24u) | ((u1 & 0xffffu) << 8u),
+            (u1 >> 16u) | ((u2 & 0xffu) << 16u),
+            u2 >> 8u,
+            u3 & 0xffffffu,
+            (u3 >> 24u) | ((u4 & 0xffffu) << 8u),
+            (u4 >> 16u) | ((u5 & 0xffu) << 16u),
+            u5 >> 8u
+        };
+        uint kbase = g << 6u;
+        for (uint r = 0u; r < cr; ++r) {
+            const device float4 *x4 = reinterpret_cast<const device float4 *>(x + ulong(r0 + r) * K + kbase);
+            float d = 0.0f;
+            float xsum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) {
+                float4 a = x4[i * 2u + 0u];
+                float4 b = x4[i * 2u + 1u];
+                d += gl_q3_dot8(v[i], a, b);
+                xsum += (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+            }
+            acc[r] = fma(sw, d, fma(bw, xsum, acc[r]));
+        }
+    }
+    for (uint r = 0u; r < cr; ++r) {
+        float tot = simd_sum(acc[r]);
+        if (lane == 0u) y[ulong(r0 + r) * M + col] = tot;
+    }
+}

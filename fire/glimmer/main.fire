@@ -102,6 +102,14 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
   else if strEq(arg, Store.lit("--sparse-skip-layers")) && i1 < argc then
     let w := st(opts, 33, parseU64Strict(Cli.argStore(i1)));
     parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--ffn-bits")) && i1 < argc then
+    let fb := parseU64Strict(Cli.argStore(i1));
+    if fb != 3 && fb != 4 then die(Store.lit("--ffn-bits must be 3 or 4")) else
+    let w := st(opts, 34, fb);
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--ffn-skip-layers")) && i1 < argc then
+    let w := st(opts, 35, parseU64Strict(Cli.argStore(i1)));
+    parseArgs(argc, i2, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
@@ -423,7 +431,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w28 := st(opts, 28, 0);
   let w32 := st(opts, 32, 0);
   let w33 := st(opts, 33, 2);
+  let w34 := st(opts, 34, 4);
+  let w35 := st(opts, 35, 4);
   let pa := parseArgs(Cli.argc(), 1, opts);
+  if ld(opts, 34) = 3 && ld(opts, 32) != 0 then die(Store.lit("--ffn-bits 3 cannot be combined with --sparse-mlp")) else
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
   let tokCheck := ld(opts, 15);
