@@ -33,6 +33,7 @@ pub const Config = struct {
     layer_norm_eps: f32 = 1e-5,
     rms_norm_eps: f32 = 1e-5,
     rope_theta: f32 = 10000.0,
+    use_ij_pos_encoding: bool = false,
     layer_types: []const LayerType,
 
     pub fn headDim(self: Config) u32 {
@@ -116,6 +117,12 @@ pub fn parseConfig(a: Allocator, config_bytes: []const u8) !Config {
         }
     }
 
+    const use_ij = if (vc.get("use_ij_pos_encoding")) |uv| switch (uv) {
+        .bool => |b| b,
+        .null => false,
+        else => return error.InvalidVisionConfig,
+    } else false;
+
     if (depth == 0 or hidden == 0 or heads == 0 or hidden % heads != 0 or
         (hidden / heads) % 4 != 0 or (hidden / heads) > 128 or
         patch == 0 or merge == 0 or temp == 0 or pe_h != pe_w or pe_h == 0 or
@@ -139,6 +146,7 @@ pub fn parseConfig(a: Allocator, config_bytes: []const u8) !Config {
         .layer_norm_eps = ln_eps,
         .rms_norm_eps = rms_eps,
         .rope_theta = theta,
+        .use_ij_pos_encoding = use_ij,
         .layer_types = lt,
     };
 }
@@ -465,7 +473,7 @@ pub const VisionEncoder = struct {
                                 const img_idx = ((gy * ps + py) * dims.resized_w + (gx * ps + px)) * 3 + ch;
                                 const val: f32 = (@as(f32, @floatFromInt(resized[img_idx])) / 255.0 - 0.5) / 0.5;
                                 for (0..temp) |t| {
-                                    dst[row + (((ch * temp + t) * ps + py) * ps + px)] = val;
+                                    dst[row + (((t * 3 + ch) * ps + py) * ps + px)] = val;
                                 }
                             }
                         }
@@ -565,6 +573,7 @@ pub const VisionEncoder = struct {
             .heads = dims.grid_h,
             .kv_heads = dims.grid_w,
             .m = c.pos_emb_height,
+            .kind = if (c.use_ij_pos_encoding) 1 else 0,
         };
         try gpu.dispatch(self.ctx, "mk_glv_add_pos", &.{ h_a, self.pos_emb.buffer }, &pos_p, @as(usize, S) * D, 256);
 
@@ -715,4 +724,28 @@ test "Muse Glimmer vision smartResize keeps aspect and stays within max_tokens" 
     try std.testing.expectEqual(@as(u32, 16), d.grid_h);
     try std.testing.expectEqual(@as(u32, 24), d.grid_w);
     try std.testing.expectEqual(@as(u32, 96), d.visual_tokens);
+    try std.testing.expect(!cfg.use_ij_pos_encoding);
+
+    const cfg_ij = try parseConfig(arena.allocator(),
+        \\{
+        \\  "image_token_id": 200092,
+        \\  "out_hidden_size": 6144,
+        \\  "projector_hidden_size": 4096,
+        \\  "text_config": { "hidden_size": 6656, "rms_norm_eps": 1e-5 },
+        \\  "vision_config": {
+        \\    "model_type": "muse_glimmer_vision",
+        \\    "hidden_size": 1536,
+        \\    "intermediate_size": 8960,
+        \\    "num_attention_heads": 16,
+        \\    "num_hidden_layers": 4,
+        \\    "patch_size": 14,
+        \\    "patch_temporal": 2,
+        \\    "merge_size": 2,
+        \\    "pos_emb_height": 32,
+        \\    "pos_emb_width": 32,
+        \\    "use_ij_pos_encoding": true
+        \\  }
+        \\}
+    );
+    try std.testing.expect(cfg_ij.use_ij_pos_encoding);
 }

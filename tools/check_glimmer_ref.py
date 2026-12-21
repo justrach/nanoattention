@@ -159,6 +159,51 @@ def _install_vendor_package() -> tuple[types.ModuleType, types.ModuleType, types
     lang_mod = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
     vis_mod = importlib.import_module("mlx_vlm.models.muse_glimmer.vision")
     mg_mod = importlib.import_module("mlx_vlm.models.muse_glimmer.muse_glimmer")
+
+    # Apply Muse Glimmer 1.5 use_ij_pos_encoding patch in memory without mutating third_party/.
+    def _patch_pos_embeddings(self, grid):
+        side = self.num_grid_per_side
+        use_ij = bool(getattr(self, "use_ij_pos_encoding", False))
+        all_indices = [[] for _ in range(4)]
+        all_weights = [[] for _ in range(4)]
+        for temporal, height, width in grid:
+            temporal, height, width = int(temporal), int(height), int(width)
+            if not use_ij:
+                height, width = width, height
+            h_grid = (np.arange(height, dtype=np.float32) + 0.5) * (side / height) - 0.5
+            w_grid = (np.arange(width, dtype=np.float32) + 0.5) * (side / width) - 0.5
+            h0, w0 = np.floor(h_grid).astype(np.int32), np.floor(w_grid).astype(np.int32)
+            h1, w1 = h0 + 1, w0 + 1
+            dh, dw = h_grid - h0, w_grid - w0
+            vh0, vh1 = (h0 >= 0) & (h0 < side), (h1 >= 0) & (h1 < side)
+            vw0, vw1 = (w0 >= 0) & (w0 < side), (w1 >= 0) & (w1 < side)
+            h0, h1 = np.clip(h0, 0, side - 1), np.clip(h1, 0, side - 1)
+            w0, w1 = np.clip(w0, 0, side - 1), np.clip(w1, 0, side - 1)
+            indices = [
+                (h0[:, None] * side + w0[None, :]).reshape(-1),
+                (h0[:, None] * side + w1[None, :]).reshape(-1),
+                (h1[:, None] * side + w0[None, :]).reshape(-1),
+                (h1[:, None] * side + w1[None, :]).reshape(-1),
+            ]
+            weights = [
+                ((1.0 - dh)[:, None] * (1.0 - dw)[None, :] * (vh0[:, None] & vw0[None, :])).reshape(-1),
+                ((1.0 - dh)[:, None] * dw[None, :] * (vh0[:, None] & vw1[None, :])).reshape(-1),
+                (dh[:, None] * (1.0 - dw)[None, :] * (vh1[:, None] & vw0[None, :])).reshape(-1),
+                (dh[:, None] * dw[None, :] * (vh1[:, None] & vw1[None, :])).reshape(-1),
+            ]
+            for _ in range(temporal):
+                for i in range(4):
+                    all_indices[i].append(indices[i])
+                    all_weights[i].append(weights[i])
+        out = None
+        for i in range(4):
+            idx = mx.array(np.concatenate(all_indices[i], axis=0))
+            w = mx.array(np.concatenate(all_weights[i], axis=0).astype(np.float32))[..., None]
+            term = self.position_embedding_table(idx) * w.astype(self.position_embedding_table.weight.dtype)
+            out = term if out is None else out + term
+        return out
+
+    vis_mod.PatchEmbedder._position_embeddings = _patch_pos_embeddings
     return cfg_mod, lang_mod, vis_mod, mg_mod
 
 
@@ -168,6 +213,15 @@ def load_model(model_dir: Path):
         raw_cfg = json.load(f)
     cfg = cfg_mod.ModelConfig.from_dict(raw_cfg)
     model = mg_mod.Model(cfg)
+    use_ij = bool(raw_cfg.get("vision_config", {}).get("use_ij_pos_encoding", False))
+    if hasattr(model, "vision_tower") and hasattr(model.vision_tower, "patch_embedder"):
+        model.vision_tower.patch_embedder.use_ij_pos_encoding = use_ij
+        print(f"Configured vision_tower.patch_embedder.use_ij_pos_encoding={use_ij}")
+    elif hasattr(model, "vision_model") and hasattr(model.vision_model, "patch_embedder"):
+        model.vision_model.patch_embedder.use_ij_pos_encoding = use_ij
+        print(f"Configured vision_model.patch_embedder.use_ij_pos_encoding={use_ij}")
+    else:
+        raise RuntimeError("Could not find patch_embedder on vision_tower or vision_model")
 
     quant = raw_cfg.get("quantization") or raw_cfg.get("quantization_config")
     if quant:
@@ -360,7 +414,13 @@ def run_vision_golden(model, raw_cfg, tok, img_path: Path, out_path: Path):
     prompt = "<|start|>system<|message|>Reasoning strength: low<|eot|><|start|>user<|message|><|image_start|>" + ("<|patch|>" * n_vis) + "<|image_end|>Describe the shapes and colors.<|eot|><|start|>assistant"
     ids = tok.encode(prompt, add_special_tokens=False)
     cache = model.make_cache()
-    out = model(mx.array([ids], dtype=mx.int32), cache=cache, cached_image_features=feats)
+    out = model(
+        mx.array([ids], dtype=mx.int32),
+        pixel_values=pv,
+        image_grid_thw=grid,
+        cache=cache,
+        cached_image_features=feats,
+    )
     logits = out.logits[0, -1]
     mx.eval(logits)
     top10 = top_k_list(logits, 10)

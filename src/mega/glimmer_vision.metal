@@ -129,7 +129,7 @@ kernel void mk_glv_linear_f32_32x32(device const float *x_buf [[buffer(0)]],
     }
 }
 
-// Add bilinear 32x32 pos_embed using Muse Glimmer's xy-swapped meshgrid order.
+// Add bilinear 32x32 pos_embed (p.kind != 0: 1.5+ row-major ij; p.kind == 0: 1.0 xy swap).
 // Grid: S * D threads.
 kernel void mk_glv_add_pos(device float *h_buf [[buffer(0)]],
                            device const uchar *pos_buf [[buffer(1)]],
@@ -144,12 +144,15 @@ kernel void mk_glv_add_pos(device float *h_buf [[buffer(0)]],
     uint gh = p.heads;
     uint gw = p.kv_heads;
     uint side = p.m;
-    uint py = r / gw;
-    uint px = r % gw;
-
-    // Matches vision.py: height_arg = gw, width_arg = gh, meshgrid(indexing='xy').
-    float h_grid = (float(px) + 0.5f) * (float(side) / float(gw)) - 0.5f;
-    float w_grid = (float(py) + 0.5f) * (float(side) / float(gh)) - 0.5f;
+    // p.kind != 0: row-major ij order (Muse Glimmer 1.5+); else xy-swapped order (1.0).
+    uint h_idx = (p.kind != 0u) ? (r / gw) : (r / gh);
+    uint w_idx = (p.kind != 0u) ? (r % gw) : (r % gh);
+    float h_grid = (p.kind != 0u)
+        ? (float(h_idx) + 0.5f) * (float(side) / float(gh)) - 0.5f
+        : (float(h_idx) + 0.5f) * (float(side) / float(gw)) - 0.5f;
+    float w_grid = (p.kind != 0u)
+        ? (float(w_idx) + 0.5f) * (float(side) / float(gw)) - 0.5f
+        : (float(w_idx) + 0.5f) * (float(side) / float(gh)) - 0.5f;
     int h0 = int(floor(h_grid));
     int w0 = int(floor(w_grid));
     int h1 = h0 + 1;
