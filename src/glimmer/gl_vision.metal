@@ -42,6 +42,7 @@ kernel void glv_linear_f32_32x32(
     uint lid [[thread_position_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]) {
     uint R = p.u[0], M = p.u[1], N = p.u[2], kind = p.u[3];
+    if (R == 0u || M == 0u || N == 0u) return;
     bool has_bias = (p.u[4] != 0u);
     uint tiles_m = (M + 31u) / 32u;
     uint tm = tgid % tiles_m;
@@ -68,7 +69,7 @@ kernel void glv_linear_f32_32x32(
 
     for (uint k0 = 0u; k0 < N; k0 += 32u) {
         uint gk = k0 + lk;
-        if (r_ok && gk + 7u < N) {
+        if (r_ok && gk + 7u < N && ((N & 3u) == 0u) && (((ulong)x_buf & 15ul) == 0ul)) {
             const device float *xp = x_buf + ulong(gr) * N + gk;
             *(threadgroup float4 *)(&As[lr][lk + 0u]) = *(const device float4 *)(xp);
             *(threadgroup float4 *)(&As[lr][lk + 4u]) = *(const device float4 *)(xp + 4u);
@@ -272,7 +273,7 @@ kernel void glv_attention(
     float scale = as_type<float>(p.u[3]);
     uint r = tgid / H;
     uint h = tgid % H;
-    if (r >= S) return;
+    if (r >= S || S == 0u || H == 0u || hd == 0u || hd > 128u) return;
     uint lo = seg_bounds[r * 2u + 0u];
     uint hi = seg_bounds[r * 2u + 1u];
     uint E = (hd + 31u) / 32u;

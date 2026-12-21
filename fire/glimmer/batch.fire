@@ -407,11 +407,11 @@ partial def dfCopyDraftRings(ctx: u64, copyPso: u64, kRing: u64, vRing: u64, slo
   let k0 := mSetBuf(ctx, 0, kRing, 0);
   let k1 := mSetBuf(ctx, 1, kRing, off);
   let kp := mSetP3(ctx, slotB % 4294967296, slotB / 4294967296, 0);
-  let kd := mDisp1(ctx, copyPso, ceilDiv(slotB, 16), 256);
+  let kd := mDisp1(ctx, copyPso, ceilDiv(ceilDiv(slotB, 16), 256), 256);
   let v0 := mSetBuf(ctx, 0, vRing, 0);
   let v1 := mSetBuf(ctx, 1, vRing, off);
   let vp := mSetP3(ctx, slotB % 4294967296, slotB / 4294967296, 0);
-  let vd := mDisp1(ctx, copyPso, ceilDiv(slotB, 16), 256);
+  let vd := mDisp1(ctx, copyPso, ceilDiv(ceilDiv(slotB, 16), 256), 256);
   dfCopyDraftRings(ctx, copyPso, kRing, vRing, slotB, chkAdd(b, 1), B)
 
 partial def dfBatchedCloneSlot0(eng: u64, df: u64, B: u64, promptLen: u64) : u64 uses [Console.Write, Metal, Store] :=

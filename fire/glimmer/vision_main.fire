@@ -14,9 +14,11 @@ partial def ppmSkipWsComments(buf: u64, end: u64, p: u64, inComment: bool) : u64
 partial def ppmReadInt(buf: u64, end: u64, p: u64, acc: u64) : u64 uses [Console.Write, Store] :=
   if p >= end then chkAdd(chkMul(acc, 4294967296), p) else
   let c := ld8(buf, p);
-  if c >= 48 && c <= 57 then
-    ppmReadInt(buf, end, chkAdd(p, 1), chkAdd(chkMul(acc, 10), chkSub(c, 48)))
-  else chkAdd(chkMul(acc, 4294967296), p)
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 429496729 || (acc = 429496729 && d > 5) then die(Store.lit("PPM integer overflow")) else
+    ppmReadInt(buf, end, chkAdd(p, 1), chkAdd(chkMul(acc, 10), d))
+  ) else chkAdd(chkMul(acc, 4294967296), p)
 
 partial def loadPpmP6(path: u64) : u64 uses [Console.Write, Files.Read, Store] :=
   let raw := Files.readStore(path, 0, Store.len(path));
@@ -466,22 +468,28 @@ partial def visLoadCfg(modelDir: u64) : u64 uses [Console.Write, Files.Read, Sto
   let root := jsonSkipWs(raw, rlen, 0);
   let vc := jsonFindKey(raw, rlen, root, Store.lit("vision_config"));
   let tc := jsonFindKey(raw, rlen, root, Store.lit("text_config"));
+  if vc >= rlen || tc >= rlen then die(Store.lit("missing vision_config or text_config")) else
   let D := jsonU64(raw, rlen, vc, Store.lit("hidden_size"), 1536);
   let ps := jsonU64(raw, rlen, vc, Store.lit("patch_size"), 14);
   let nH := jsonU64(raw, rlen, vc, Store.lit("num_attention_heads"), 16);
+  let M := jsonU64(raw, rlen, vc, Store.lit("intermediate_size"), 8960);
+  let mg := jsonU64(raw, rlen, vc, Store.lit("merge_size"), 2);
+  let side := jsonU64(raw, rlen, vc, Store.lit("pos_emb_height"), 32);
+  let outH := jsonU64(raw, rlen, root, Store.lit("out_hidden_size"), chkMulStrict(D, 4));
+  if D = 0 || M = 0 || nH = 0 || ps = 0 || side = 0 || mg != 2 || chkMod(D, nH) != 0 || chkMod(chkDiv(D, nH), 4) != 0 || outH != chkMulStrict(D, 4) then die(Store.lit("unsupported vision_config dims")) else
   let rp := jsonFindKey(raw, rlen, vc, Store.lit("rope_parameters"));
   let cfg := zalloc(128);
   let c0 := st(cfg, 0, jsonU64(raw, rlen, vc, Store.lit("num_hidden_layers"), 50));
   let c1 := st(cfg, 1, D);
-  let c2 := st(cfg, 2, jsonU64(raw, rlen, vc, Store.lit("intermediate_size"), 8960));
+  let c2 := st(cfg, 2, M);
   let c3 := st(cfg, 3, nH);
   let c4 := st(cfg, 4, ps);
-  let c5 := st(cfg, 5, jsonU64(raw, rlen, vc, Store.lit("merge_size"), 2));
-  let c6 := st(cfg, 6, jsonU64(raw, rlen, vc, Store.lit("pos_emb_height"), 32));
+  let c5 := st(cfg, 5, mg);
+  let c6 := st(cfg, 6, side);
   let c7 := st(cfg, 7, jsonBool(raw, rlen, vc, Store.lit("use_ij_pos_encoding"), 0));
   let c8 := st(cfg, 8, jsonF32Bits(raw, rlen, vc, Store.lit("layer_norm_eps"), 925353388));
   let c9 := st(cfg, 9, jsonF32Bits(raw, rlen, tc, Store.lit("rms_norm_eps"), 925353388));
-  let c10 := st(cfg, 10, jsonU64(raw, rlen, root, Store.lit("out_hidden_size"), chkMul(D, 4)));
+  let c10 := st(cfg, 10, outH);
   let c11 := st(cfg, 11, jsonU64(raw, rlen, root, Store.lit("projector_hidden_size"), 4096));
   let c12 := st(cfg, 12, jsonU64(raw, rlen, tc, Store.lit("hidden_size"), 6656));
   let c13 := st(cfg, 13, if rp < rlen then jsonF32Bits(raw, rlen, rp, Store.lit("rope_theta"), 1176256512) else 1176256512);

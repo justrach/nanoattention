@@ -760,6 +760,7 @@ partial def dfTreeVerifyAndCompact(eng: u64, df: u64, curPos: u64, Kstep: u64, m
     let vp6 := mSetP(ctx, 6, rng % 4294967296);
     let vp7 := mSetP(ctx, 7, rng / 4294967296);
     let vp8 := mSetP(ctx, 8, ld(df, 13));
+    let vp9 := mSetP(ctx, 9, chkSub(ld(df, 10), 1));
     mDisp1(ctx, ld(df, 111), 1, 256)
   ) else (
     let v0 := mSetBuf(ctx, 0, ld(eng, 43), 0);

@@ -30,7 +30,7 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let w1 := st(pair, 1, got);
   pair
 
--- opts (32 * 8 = 256 bytes):
+-- opts (40 * 8 = 320 bytes):
 --  0: modelDir, 1: draftDir, 2: prompt, 3: promptCsv, 4: promptFile, 5: promptsFile,
 --  6: maxTok(64), 7: maxCtx(4096), 8: reasoning("low"), 9: raw(0), 10: bench(0),
 -- 11: profile(0), 12: forceM3(0), 13: ignoreEos(0), 14: shadersDir("src/glimmer"),
@@ -367,7 +367,7 @@ partial def runBatchMode(eng: u64, pCtx: u64, promptH: u64, promptLen: u64, opts
   let cl := Metal.close(ld(eng, 0));
   Console.exit(0)
 
-partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: u64, imgNVis: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: u64, imgNVis: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   let maxTok := ld(opts, 6);
   let eos0 := if ld(opts, 13) != 0 then u64Max() else 200001;
   let eos1 := if ld(opts, 13) != 0 then u64Max() else 200008;
@@ -375,6 +375,18 @@ partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: 
   let tp0 := Clock.ns();
   let firstTok := glPrefillSlot(eng, 0, promptH, promptLen, if imgNVis > 0 then 1 else 0, df);
   let tPrefillNs := chkSub(Clock.ns(), tp0);
+  let dl := if ld(opts, 21) != 0 then (
+    let outP := ld(opts, 21);
+    let nb := chkMulStrict(ld(ld(eng, 1), 12), 4);
+    let lb := zalloc(nb);
+    let dr := mDownload(ld(eng, 0), lb, 0, ld(eng, 49), 0, nb);
+    let fd := Disk.openWrite(outP, 0, Store.len(outP));
+    if fd = 0 then die(Store.lit("cannot open --dump-logits")) else
+    let wr := Disk.writeStore(fd, lb, 0, nb);
+    let cl := Disk.closeWrite(fd);
+    let flb := Store.free(lb);
+    if wr != nb then die(Store.lit("short write to --dump-logits")) else 0
+  ) else 0;
   let outArr := zalloc(chkMulStrict(u64Max2(maxTok, 1), 4));
   let wF := if maxTok > 0 then st32(outArr, 0, firstTok) else 0;
   let eosCtx := zalloc(32);
@@ -412,6 +424,7 @@ partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: 
 partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console.Write, Files.Read, Store] :=
   if ld(opts, 3) != 0 then parsePromptCsv(ld(opts, 3)) else
   let filePrompt := if ld(opts, 4) != 0 then Files.readStore(ld(opts, 4), 0, Store.len(ld(opts, 4))) else 0;
+  if ld(opts, 4) != 0 && filePrompt = 0 then die(Store.lit("failed to read --prompt-file")) else
   let prompt := if filePrompt != 0 then filePrompt else if ld(opts, 2) != 0 then ld(opts, 2) else Store.lit("The capital of France is");
   let ids := zalloc(chkMulStrict(chkAdd(chkAdd(chkMul(Store.len(prompt), 2), imgNVis), 512), 4));
   let n := if ld(opts, 9) != 0 then o200kEncodeRaw(tok, prompt, 0, Store.len(prompt), ids, 0)
@@ -420,6 +433,25 @@ partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console
   let p0 := st(pair, 0, ids);
   let p1 := st(pair, 1, n);
   pair
+
+partial def validateOpts(opts: u64) : u64 uses [Console.Write, Store] :=
+  let spZero := ld(opts, 32) = 0 || ld(opts, 32) = 2147483648;
+  let w32z := if spZero then st(opts, 32, 0) else 0;
+  let spB := ld(opts, 32);
+  if spB != 0 && (spB >= 2147483648 || ((spB / 8388608) % 256) = 255) then die(Store.lit("--sparse-mlp must be finite >= 0")) else
+  if ld(opts, 34) = 3 && spB != 0 then die(Store.lit("--ffn-bits 3 cannot be combined with --sparse-mlp")) else
+  let tempZero := ld(opts, 36) = 0 || ld(opts, 36) = 2147483648;
+  let w36z := if tempZero then st(opts, 36, 0) else 0;
+  let tB := ld(opts, 36);
+  if tB != 0 && (tB >= 2147483648 || ((tB / 8388608) % 256) = 255 || tB < 897988541) then die(Store.lit("--temperature must be 0 or finite >= 1e-6")) else
+  let tpB := ld(opts, 37);
+  if tpB = 0 || tpB >= 2147483648 || ((tpB / 8388608) % 256) = 255 || tpB > 1065353216 then die(Store.lit("--top-p must be in (0, 1]")) else
+  let ttB := ld(opts, 23);
+  if ttB = 0 || ttB >= 2147483648 || ((ttB / 8388608) % 256) = 255 then die(Store.lit("--tree-temp must be finite > 0")) else
+  if tB != 0 && (ld(opts, 17) > 1 || ld(opts, 25) != 0) then die(Store.lit("--temperature > 0 requires --batch 1 and --draft-vocab 0")) else
+  if tB != 0 && ld(opts, 1) != 0 && ld(opts, 22) = 0 then die(Store.lit("--temperature > 0 requires --tree-k >= 2 with --draft-model")) else
+  if ld(opts, 21) != 0 && (ld(opts, 17) > 1 || tB != 0) then die(Store.lit("--dump-logits requires --batch 1 and --temperature 0")) else
+  0
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let opts := zalloc(320);
@@ -441,11 +473,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w37 := st(opts, 37, 1065353216);
   let w38 := st(opts, 38, 42);
   let pa := parseArgs(Cli.argc(), 1, opts);
-  if ld(opts, 34) = 3 && ld(opts, 32) != 0 then die(Store.lit("--ffn-bits 3 cannot be combined with --sparse-mlp")) else
-  if ld(opts, 36) != 0 && (ld(opts, 17) > 1 || ld(opts, 25) != 0) then die(Store.lit("--temperature > 0 requires --batch 1 and --draft-vocab 0")) else
-  let tempZero := ld(opts, 36) = 0 || ld(opts, 36) = 2147483648;
-  if !tempZero && ld(opts, 36) > 2147483648 then die(Store.lit("--temperature must be >= 0")) else
-  let w36z := if tempZero then st(opts, 36, 0) else 0;
+  let vo := validateOpts(opts);
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
   let tokCheck := ld(opts, 15);
@@ -494,10 +522,11 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   ) else 0;
   let pCtx := if pfPath != 0 then loadPromptsFile(tok, pfPath, opts) else 0;
   let promptPair := if pCtx != 0 then 0 else runLoadPrompt(tok, opts, imgNVis);
-  let promptH := if pCtx != 0 then 0 else ld(promptPair, 0);
+  let promptH := if pCtx != 0 then (if batchB = 1 then ld(ld(pCtx, 0), 0) else 0) else ld(promptPair, 0);
   let promptLen := if pCtx != 0 then pfMaxLen(pCtx, batchB, 0, 0) else ld(promptPair, 1);
+  if promptLen = 0 then die(Store.lit("empty prompt")) else
   let w29 := st(opts, 29, promptLen);
-  let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
+  let kvMax := u64Max2(ld(opts, 7), chkAddStrict(chkAddStrict(promptLen, maxTok), 64));
   let maxChunk := 512;
   let treeMinMb := if draftDir != 0 && batchB > 1 then u64Max2(chkMul(batchB, 16), 64)
                    else if draftDir != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;

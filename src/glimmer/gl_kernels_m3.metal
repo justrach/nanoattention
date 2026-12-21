@@ -1196,6 +1196,7 @@ kernel void gl_df_grouped_dyn_conv(
     uint T = p.u[0], H = p.u[1], groups = p.u[2], gsz = p.u[3], taps = p.u[4], stage = p.u[5];
     uint blk = p.u[6];
     if (blk == 0u) blk = T;
+    if (blk == 0u) return;
     uint total = T * H;
     if (gid >= total) return;
     uint r = gid / H;
@@ -1805,10 +1806,12 @@ kernel void gl_df_ddtree_build(
     constant GLParams &p [[buffer(11)]],
     uint tid [[thread_position_in_threadgroup]]) {
     uint P = p.u[0], top_k = p.u[1], anchor = p.u[2], K = p.u[3];
+    if (K == 0u || top_k == 0u || top_k > 16u) return;
     float temp = as_type<float>(p.u[4]);
     if (temp <= 0.0f) temp = 1.0f;
     float inv_t = 1.0f / temp;
     bool graft_en = (p.u[5] != 0u);
+    if (P == 0u || P > 15u || top_k == 0u || top_k > 16u || K == 0u || K > 64u) return;
     uint total_rows = 1u + (P - 1u) * top_k;
 
     threadgroup float lp[225][16];
@@ -1894,8 +1897,8 @@ kernel void gl_df_ddtree_build(
             r0.pos = 0u; r0.prev_k = 0u; r0.ridx = 0u; r0.parent = 0u; r0.is_sam = 0u;
             push_pq(r0);
         }
-        uint sam_len = sam_buf[0];
-        uint sam_match = sam_buf[1];
+        uint sam_len = graft_en ? sam_buf[0] : 0u;
+        uint sam_match = graft_en ? sam_buf[1] : 0u;
         const float sam_lpd = log(0.95f);
         if (graft_en && sam_len > 0u && sam_match >= 8u) {
             DDFNode rs{};
@@ -3055,7 +3058,8 @@ kernel void gl_kv_clone_slot0(
     uint lid = lid2.x;
     uint li = tgid.x, dst_b = tgid.y + 1u;
     uint nLayers = p.u[0], B = p.u[1], len = p.u[2], cap = p.u[3], row_bytes = p.u[4];
-    if (li >= nLayers || dst_b >= B) return;
+    if (li >= nLayers || dst_b >= B || (row_bytes & 15u) != 0u) return;
+    len = min(len, cap);
     ulong lay_bytes = ulong(p.u[5]) | (ulong(p.u[6]) << 32u);
     ulong slot_bytes = ulong(cap) * row_bytes;
     ulong total_chunks = (ulong(len) * row_bytes) >> 4u;
@@ -3094,7 +3098,7 @@ kernel void gl_q4_repack_down_t(
     if (tile >= nTiles || i_base >= I || o_base + 63u >= H) return;
 
     uint lid = lid2.x;
-    bool al4 = (((ulong)dw & 3ul) == 0ul) && (((ulong)ds & 1ul) == 0ul) && (((ulong)db & 1ul) == 0ul);
+    bool al8 = (((ulong)dw & 7ul) == 0ul) && (((ulong)ds & 1ul) == 0ul) && (((ulong)db & 1ul) == 0ul);
     ulong rb = ulong(I >> 1u);
     ulong ng = ulong(I >> 6u);
     ulong grp = ulong(i_base >> 6u);
@@ -3105,10 +3109,10 @@ kernel void gl_q4_repack_down_t(
     uint half_c = lid & 1u;
     uint row_idx = o_base + r;
     ulong s_off = ulong(row_idx) * ng * 2ul + grp * 2ul;
-    float sw = al4 ? gl_ld_bf16_al2(ds, s_off) : gl_ld_bf16_u(ds, s_off);
-    float bw = al4 ? gl_ld_bf16_al2(db, s_off) : gl_ld_bf16_u(db, s_off);
+    float sw = al8 ? gl_ld_bf16_al2(ds, s_off) : gl_ld_bf16_u(ds, s_off);
+    float bw = al8 ? gl_ld_bf16_al2(db, s_off) : gl_ld_bf16_u(db, s_off);
     ulong w_off = ulong(row_idx) * rb + ulong(i_base >> 1u) + ulong(half_c) * 16ul;
-    uint4 pk = al4 ? uint4(*reinterpret_cast<const device uint2 *>(dw + w_off),
+    uint4 pk = al8 ? uint4(*reinterpret_cast<const device uint2 *>(dw + w_off),
                            *reinterpret_cast<const device uint2 *>(dw + w_off + 8ul))
                    : gl_ld_u4_u(dw, w_off);
     uint c0 = half_c * 32u;
@@ -3537,9 +3541,10 @@ kernel void gl_q4_multi4_gemv_r2(
     const device uchar *wb = shard + off_tab[base + 0ul];
     const device uchar *sb = shard + off_tab[base + 1ul];
     const device uchar *bb = shard + off_tab[base + 2ul];
+    const bool ptr_al8 = (((ulong)wb & 7ul) == 0ul) && (((ulong)sb & 1ul) == 0ul) && (((ulong)bb & 1ul) == 0ul);
     float out_vals[2];
-    if (al8) gl_q4_gemv_core<2u, true>(wb, sb, bb, x, K, M, col0, lane, out_vals);
-    else     gl_q4_gemv_core<2u, false>(wb, sb, bb, x, K, M, col0, lane, out_vals);
+    if (al8 && ptr_al8) gl_q4_gemv_core<2u, true>(wb, sb, bb, x, K, M, col0, lane, out_vals);
+    else                gl_q4_gemv_core<2u, false>(wb, sb, bb, x, K, M, col0, lane, out_vals);
     if (lane == 0u) {
         y[col0] = out_vals[0];
         if (col0 + 1u < M) y[col0 + 1u] = out_vals[1];
@@ -3646,6 +3651,7 @@ kernel void gl_df_norm_proposals_batched(
     uint lane [[thread_index_in_simdgroup]],
     uint lid [[thread_position_in_threadgroup]]) {
     uint B = p.u[0], blk = p.u[1], H = p.u[2];
+    if (blk <= 1u) return;
     uint P = blk - 1u;
     if (tgid >= B * P) return;
     uint ab = tgid / P, pr = tgid % P;
@@ -3834,7 +3840,7 @@ kernel void gl_df_ddtree_build_batched(
     uint ab [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]) {
     uint P = p.u[0], top_k = p.u[1], K = p.u[2], B = p.u[4];
-    if (ab >= B) return;
+    if (ab >= B || P == 0u || P > 15u || top_k == 0u || top_k > 16u || K == 0u || K > 64u) return;
     (void)sam_unused;
     uint anchor = anchors[ab];
     float temp = as_type<float>(p.u[3]);
@@ -4126,36 +4132,44 @@ inline uint gl_row_sample_cdf(
     }
     float target = u01 * z;
     float run = 0.0f;
-    if (lid == 0u) tg_tok[0] = 0xffffffffu;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint n_chunks = (V + 255u) >> 8u;
     uint last_pos = 0u;
+    bool has_pos = false;
     for (uint ch = 0u; ch < n_chunks; ++ch) {
         uint idx = ch * 256u + lid;
         float w = (idx < V) ? prob_fn(idx) : 0.0f;
+        if (idx < V && w > 0.0f) { last_pos = idx; has_pos = true; }
         float c_inc = simd_prefix_inclusive_sum(w);
         float s_tot = simd_shuffle(c_inc, 31u);
         if (lane == 0u) sm[simd] = s_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sg_off = 0.0f;
         for (uint s = 0u; s < simd; ++s) sg_off += sm[s];
-        float ch_tot = sg_off;
-        for (uint s = simd; s < 8u; ++s) ch_tot += sm[s];
-        if (run + ch_tot >= target || ch + 1u == n_chunks) {
-            float c_exc = run + sg_off + (c_inc - w);
-            float c_end = run + sg_off + c_inc;
-            if (idx < V && w > 0.0f && c_exc <= target && target < c_end) tg_tok[0] = idx;
+        const float ch_tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        if (run + ch_tot > target) {
+            uint cand = (idx < V && w > 0.0f && (run + sg_off + c_inc) > target) ? idx : 0xffffffffu;
+            cand = simd_min(cand);
+            if (lane == 0u) tg_tok[simd] = cand;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd == 0u) {
+                uint best = (lane < 8u) ? tg_tok[lane] : 0xffffffffu;
+                best = simd_min(best);
+                if (lane == 0u) tg_tok[0] = best;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tg_tok[0] != 0xffffffffu) return tg_tok[0];
-            if (idx < V && w > 0.0f) last_pos = idx;
         }
         run += ch_tot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint lp = last_pos;
-    if (lid == 0u) tg_tok[0] = 0u;
+    uint lp = simd_max(has_pos ? last_pos : 0u);
+    if (lane == 0u) tg_tok[simd] = lp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lp > 0u) tg_tok[0] = lp;
+    if (simd == 0u) {
+        uint best = (lane < 8u) ? tg_tok[lane] : 0u;
+        best = simd_max(best);
+        if (lane == 0u) tg_tok[0] = best;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return tg_tok[0];
 }
@@ -4176,7 +4190,7 @@ kernel void gl_ar_sample_logits(
     float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
     ulong seed = ulong(p.u[6]) | (ulong(p.u[7]) << 32u);
     threadgroup float sm[8];
-    threadgroup uint tg_tok[1];
+    threadgroup uint tg_tok[8];
     float mx, inv_se, tau, knorm;
     const device float *row = logits + ulong(row_i) * V;
     gl_row_dist_stats(row, V, mult, cap, inv_temp, top_p, lid, simd, lane, sm, mx, inv_se, tau, knorm);
@@ -4203,6 +4217,7 @@ kernel void gl_df_select_chain_sample(
     uint tid [[thread_position_in_threadgroup]]) {
     if (tid != 0u) return;
     uint P = p.u[0], top_k = p.u[1], anchor = p.u[2], K = p.u[3];
+    if (K == 0u || top_k == 0u || top_k > 16u) return;
     float temp = as_type<float>(p.u[4]);
     float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
     ulong seed = ulong(p.u[5]) | (ulong(p.u[6]) << 32u);
@@ -4255,21 +4270,24 @@ kernel void gl_df_spec_verify_sample(
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     uint K = p.u[0], V = p.u[1], top_k = p.u[8];
+    uint P = p.u[9];
+    if (K == 0u || V == 0u || top_k == 0u || top_k > 16u) return;
+    uint n_valid = (P > 0u) ? min(K, P + 1u) : K;
     float mult = as_type<float>(p.u[2]), cap = as_type<float>(p.u[3]);
     float temp = as_type<float>(p.u[4]), top_p = as_type<float>(p.u[5]);
     float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
     ulong seed = ulong(p.u[6]) | (ulong(p.u[7]) << 32u);
     threadgroup float sm[8];
-    threadgroup uint tg_tok[1];
+    threadgroup uint tg_tok[8];
     threadgroup uint tg_acc;
     if (lid == 0u) { out_acc_nodes[0] = 0u; tg_acc = 0u; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = 0u; i < K; ++i) {
+    for (uint i = 0u; i < n_valid; ++i) {
         const device float *row = tgt_logits + ulong(i) * V;
         float mx, inv_se, tau, knorm;
         gl_row_dist_stats(row, V, mult, cap, inv_temp, top_p, lid, simd, lane, sm, mx, inv_se, tau, knorm);
-        bool is_last = (i + 1u >= K);
+        bool is_last = (i + 1u >= n_valid);
         if (!is_last) {
             uint d = tree_toks[i + 1u];
             float p_raw = metal::precise::exp(gl_apply_softcap_temp(row[d], mult, cap, inv_temp) - mx) * inv_se;
@@ -4279,7 +4297,7 @@ kernel void gl_df_spec_verify_sample(
             const device float *qp = q_probs + ulong(i) * top_k;
             for (uint k = 0u; k < top_k; ++k) if (ti[k] == d) { q_d = qp[k]; break; }
             float u_acc = gl_u01_splitmix(seed, ulong(i) * 2ul + 1001ul);
-            if (q_d > 0.0f && u_acc * q_d <= p_d) {
+            if (q_d > 0.0f && u_acc * q_d < p_d) {
                 if (lid == 0u) {
                     out_meta_toks[1u + i] = d;
                     out_acc_nodes[i + 1u] = i + 1u;

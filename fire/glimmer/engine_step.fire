@@ -843,7 +843,8 @@ partial def glForwardHead(eng: u64, xFinal: u64, outRows: u64) : u64 uses [Conso
         let sp7 := mSetP(ctx, 7, rng / 4294967296);
         let sd := mDisp1(ctx, ld(eng, 163), 1, 256);
         mBarrier(ctx)
-      ) else 0
+      ) else if ld(eng, 94) != 0 then 0
+      else die(Store.lit("sampled head requires outRows=1"))
     ) else if doDump = 0 then (
       let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
       let a1 := mSetBuf(ctx, 1, ld(eng, 161), 0);
@@ -907,7 +908,7 @@ partial def glForward(eng: u64, tokHost: u64, T: u64, pos0: u64, slotIdx: u64, o
       let c1 := mSetBuf(ctx, 1, ld(eng, 38), 0);
       let bLen := chkMul(outRows, chkMul(H, 4));
       let cp := mSetP3(ctx, bLen % 4294967296, bLen / 4294967296, 0);
-      let cd := mDisp1(ctx, ld(eng, 50), ceilDiv(bLen, 16), 256);
+      let cd := mDisp1(ctx, ld(eng, 50), ceilDiv(ceilDiv(bLen, 16), 256), 256);
       let cb := mBarrier(ctx);
       ld(eng, 38)
     ) else ld(eng, 30);

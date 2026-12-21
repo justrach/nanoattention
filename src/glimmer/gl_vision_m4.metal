@@ -265,7 +265,7 @@ kernel void glv_m4_layernorm_bf16(
         return;
     }
 
-    const bool hd_al4 = ((hd & 3u) == 0u);
+    const bool hd_al4 = ((hd & 3u) == 0u) && (((ulong)q_buf & 15ul) == 0ul) && (((ulong)k_buf & 15ul) == 0ul) && (((ulong)v_buf & 15ul) == 0ul);
     // Load Q[64, 128] into TG BF16, zero-padding d >= hd.
     for (uint i = lid; i < 64u * 32u; i += 128u) {
         const uint r = i >> 5u;
