@@ -731,18 +731,81 @@ All numbers below are pulled verbatim from `climb7_ane_offload` in [`benchmarks/
 
 ---
 
+## Climb 9: >20K Long-Context (`16K / 24K / 32K`) Page-Parallel Prefill, Metal 4 MPP `2×64` Split-K Decode, Auto-`maxCtx` & `FIRE_ANE_MAX_JOBS=4096` vs Official Splash `1.9.0` (`5ec5eb7`, `--max-context 36864`)
+
+- **Build**: Pure checked Firelang (`246,190 B < 524,288 B`, NO `--system`) + Metal 3.2/4.0 (`-O2 -Wall -Werror`, 0 warnings) + 100% public Apple frameworks (`CoreML`, `CoreVideo`, `IOSurface`, `Metal`, `Foundation`, `CoreFoundation`, `libSystem`, `libobjc`; verified via `otool -L` and `nm -u`; `nano-nemochonk` `201,756 B` verified zero CoreML/CoreVideo/IOSurface linkage).
+- **Upstream Firelang Runtime (`justrach/firelang#111` @ `58600f4`)**: Raised `FIRE_ANE_MAX_JOBS` from `256 -> 4096` (heap `calloc`, ~2.26 MiB, `0` extra bytes in `bootstrap/*.fire`, staying `523,127 B < 524,288 B`; `stage2 == stage3` byte-identical; `34/34` `check_audit_policy.py --skip-gates` PASS; `tests/metal_ane.fire` `testAne() = 42`) and guarded ring-wrap eviction in `fire_sys_metal_ane_submit` to drain and surface `!job->ok` errors before advancing `st->job_seq` (covering up to ~78K tokens of Hybrid2 2-half ANE chunks without silent wrap drops).
+- **Raw Artifact**: All Climb 9 numbers below are recorded verbatim under `climb9_longctx_vs_splash190` in [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (every single timed run `contended: false`, serialized under atomic `/tmp/nano_glimmer_gpu.lockdir` with `IOAccelerator` `Device/Renderer/Tiler Utilization % <= 15%`).
+
+### 9.1 Key Engineering Upgrades (Climb 8 → Climb 9)
+
+1. **Long-Context Prefill & Infrastructure (`fire/glimmer/main.fire`, `prefix_cache.fire`, `engine_load.fire`, `engine_step.fire`, `mg_kernels_m4.metal`)**:
+   - **Auto-`maxCtx` (`loadPromptAndBumpCtx`)**: Hoisted tokenizer load and prompt parsing/encoding before `engineLoad`, automatically bumping `maxCtx = max(opts.maxCtx, nPrompt + maxTok + 64)` so `16K / 24K / 32K / 64K` prompts run out-of-the-box without `--max-ctx` and allocate exact per-context KV capacity.
+   - **4-SG Page-Parallel Zero-`sS` MPP FlashAttention (`cand_m4_attn_pf_gqa16_pp_k128`, `cand_m4_attn_pf_gqa16_pp_k256`)**: Replaced `q16_k64_dev` for `nTok >= 128` (`pp_k256` on global layers with `kvLen >= 4096`, `pp_k128` on sliding / `< 4K`; `8.96 KB / 13.05 KB` TG SRAM, 2 barriers/step, pure in-register `execution_simdgroup` softmax; global `kvCap` tail slack raised `maxCtx + 64 -> maxCtx + 256`). Apple9 shootout showed `BQ=64` register-spilled (`39.86–41.10 ms/layer` @ 32K vs `q16_k64` `33.85 ms`), whereas `pp_k256` hit **`31.28 ms/layer` @ 32K = 17.84 TFLOPS (94.9% of Apple9 peak, +8.2% vs `q16_k64`; +10.3% at 16K)**.
+   - **Non-blocking inter-chunk ANE prefill (`aneSafeJobWindow() = 3968`)**: Replaced per-chunk host `mSync` drain in `prefillChunks` with GPU-side `mBarrier(ctx)` + `mAneWait(..., 1)` paired with `FIRE_ANE_MAX_JOBS = 4096` (`3968 + 104 = 4072 <= 4096`), moving `eng[174]/eng[173]` reset from `targetForward` to `prefillWithCache` so every chunk's ANE errors are checked at completion.
+   - **16 MiB Streaming Prefix Cache (`pcStageCap()` `4 MiB -> 16 MiB`)**: Cuts `mSync` staging roundtrips 4× for 16K/24K/32K global KV layers while streaming arbitrarily large caches cleanly in chunks.
+2. **Long-Context Decode Attention (`src/glimmer/mg_kernels_m3.metal`, `mg_kernels_m4.metal`, `engine_load.fire`, `engine_step.fire`)**:
+   - **Metal 4 MPP `2×64` Split-K Tree-Verify Decode (`cand_m4_attn_m4_16q_mpp_sk`)**: Zero-copy `device bfloat` `Q_pk` (`eng[187]` packed & pre-scaled by `scale_log2` inside `mg_qk_norm_rope_kv` `buffer(6)` with `m == M - 1u` tail zero-padding) × `K`/`V`, `BK=64`, 2 barriers/block, ping-pong skip-rescale, vectorized `float4`/`bfloat4` TG softmax, coalesced `float4` `PartO` staging, unified 64-aligned prefix + `tree_msk` tail (`24.75 KB` TG SRAM). Beat `1×128 BK=32` by `-2.0 ms/step` at 32K via 2× occupancy, SLC KV reuse, and half the `PartO` traffic.
+   - **Arbitrary `nSp <= 128` Split-K Scaling**: Enlarged private `PartO` (`eng[66]`: `4 -> 16 MiB`) and `PartML` (`eng[67]`: `64 -> 256 KiB`) for `M <= 8, nSp <= 128`; replaced hard-capped `float m_arr[64], l_arr[64]` in `cand_attn_m1_16q_4sg_sal` with 0-spill 2-pass L1 `PartML` reduce; scaled `M=1` `nSp -> 128` at `>=16K` and `M=2..8` `nSp = 16/32/64/128` across sliding / `4K–16K` / `20K–48K` / `>=48K`.
+3. **13-Layer NoPE Symmetric `INT8` Global KV A/B Decision — Reverted (Pure BF16 Kept)**:
+   - Evaluated symmetric per-(head, token) `INT8` global KV (`128` elems/scale) on the 13 full-attention layers only. **Reverted cleanly** because it failed strict parity gates (`ref_logits` dropped `0.999998 -> 0.999995 < 0.99999`; INT8 vs BF16 `cos = 0.999786` @ `4K` / `0.999803` @ `16K < 0.99995`, `top5 = 4/5`; `math` `gs64` `mean_acc` degraded `5.72 -> 5.25`), while pure BF16 `2×64` MPP Split-K was faster and 100% lossless.
+
+### 9.2 Verification & Parity Gates (Merged Climb 9 Binary `99da138`, Auto-`maxCtx`)
+
+| Gate | Scope | Metric | Result |
+|---|---|---|---|
+| **Binary Linkage (`otool -L` + `nm -u`)** | `nano-glimmer` / `nano-nemochonk` | Public Apple frameworks only; zero private SPIs; zero CoreML/CoreVideo/IOSurface on `nano-nemochonk` | **`PASS`** |
+| **CPU NumPy Reference Logits** | `ref_logits.npy` (`202,048` vocab) | `cos=0.999998`, `max_abs=0.04063`, `rms=0.00886`, `KL=0.000013`, `top1=13796`, `top5=5/5` | **`PASS`** |
+| **Lossless DFlash2 + Draft-Tree** | `coding`, `json`, `math`, `prose` (64t, `INT4` & `gs64`) | **`16/16` exact** (`64/64` tokens exact vs AR `--no-draft`) | **`PASS`** |
+| **`--force-m3` Smoke** | `math_128t` (`32t`) | `exact_32tok=True`, `m4_dispatches=0` | **`PASS`** |
+| **ANE vs GPU Logits (`F=6144, S=1024`)** | `512 / 1K / 4K / 16K / 24K` (no `--max-ctx`) | `cos = 1.000000 / 0.999971 / 0.999963 / 0.999934 / 0.999944`, `top1` & `top5=5/5` exact on all 5 (`512t` lazy-skips ANE) | **`PASS`** |
+| **Long-Context 64t Greedy Decode Parity** | `16,384t` & `24,576t` (`AR` vs `gs64` & `INT4`) | `16,384t`: `AR==gs64=True`, `AR==INT4=True`; `24,576t`: `AR==gs64=True`, `AR==INT4=True` | **`PASS`** |
+| **Warm `24,576t` `--prefix-cache`** | `INT4` + ANE ON (`64t`, 3 warm repeats) | `cold=82477.61 ms`, **`warm_med=77.64 ms`** (`min=71.86 ms`, **`316,537.9 tok/s`**), `exact_all=True`, ANE skipped (`0 ms`), `430.09 MiB`, `contended=False` | **`PASS`** |
+
+### 9.3 Back-to-Back Long-Context (`8K / 16K / 24K / 32K`) Scoreboard vs Official Splash `1.9.0` (`5ec5eb7`, `--max-context 36864`, All `contended: false`)
+
+| Context (`P → G`) | Climb 9 `nano gs64` (`pf` / `dec` / `ms/st` / `fp` / `rss`) | Climb 9 `nano INT4` (`pf` / `dec` / `ms/st` / `fp` / `rss`) | Climb 9 `nano AR` (`pf` / `dec` / `ms/st`) | Live Splash `1.9.0` Default (`pf` / `dec` / `ms/st` / `fp` / `rss`) | Decode & Footprint Highlights vs Splash `1.9.0` |
+|---|---:|---:|---:|---:|---|
+| **`8,192t → 128t`** | `416.71` / **`75.53`** (`43.109 ms`, `16.16G`, `49M`) | `445.47` / **`73.96`** (`42.924 ms`, `16.05G`, `49M`) | `447.39` (1t) | `481.43` / `59.85` (`51.990 ms`, `20.81G`, `3.02G`) | **`+26.2%` decode** (`-9.07 ms/st`), **`-4.76 GiB` fp**, **`63×` lower RSS** |
+| **`16,384t → 128t`** | `405.35` / **`61.29`** (`45.046 ms`, `16.26G`, `49M`) | `329.40` / **`60.12`** (`54.246 ms`, `16.15G`, `49M`) | `347.22` / `35.03` (`28.547 ms`) | `438.62` / `57.49` (`52.599 ms`, `21.38G`, `3.10G`) | **`+6.6%` decode** (`-7.55 ms/st` `gs64`), **`-5.23 GiB` fp**, **`65×` lower RSS** |
+| **`24,576t → 128t`** | `327.21` / **`84.70`** (`53.544 ms`, `16.36G`, `49M`) | `334.15` / **`87.18`** (`53.967 ms`, `16.25G`, `49M`) | `324.85` / `33.70` (`29.689 ms`) | `478.27` / `54.00` (`48.493 ms`, `19.05G`, `2.45G`) | **`+61.4%` decode** (`INT4` `acc=4.70` vs `2.62`), **`-2.80 GiB` fp**, **`51×` lower RSS** |
+| **`32,768t → 128t`** | `309.94` / `52.34` (`57.856 ms`, `16.46G`, `50M`) | `332.71` / `54.70` (**`54.005 ms`**, `16.35G`, `49M`) | `311.88` / `31.34` (`31.973 ms`) | `445.97` / **`71.83`** (`56.592 ms`, `19.96G`, `2.55G`) | **`-2.59 ms/st` faster verify step** (`INT4` flat `54.0 ms/st` `16K→32K`), **`-3.61 GiB` fp**, **`53×` lower RSS** |
+
+### 9.4 Pure-GPU (`--disable-ane`) Long-Context Prefill & Warm `24K` Prefix Cache vs Official Splash `1.9.0` (`--max-context 36864`, All `contended: false`)
+
+| Workload / Mode | Climb 9 `nano-glimmer` (`tok/s` / TTFT / `fp` / `rss`) | Live Splash `1.9.0` (`tok/s` / TTFT / `fp` / `rss`) | Delta vs Splash `1.9.0` |
+|---|---:|---:|---|
+| **Pure-GPU `16,384t` (`--disable-ane`)** | `263.83 tok/s` (`62,124.57 ms`, `14.28G`, `38M`) | `338.31 tok/s` (`48,431.31 ms`, `19.00G`, `2.11G`) | `-4.72 GiB` fp, `56×` lower RSS |
+| **Pure-GPU `24,576t` (`--disable-ane`)** | `267.71 tok/s` (`91,802.30 ms`, `14.40G`, `45M`) | `292.48 tok/s` (`84,128.43 ms`, `19.71G`, `2.14G`) | `-5.30 GiB` fp, `49×` lower RSS |
+| **Pure-GPU `32,768t` (`--disable-ane`)** | **`269.60 tok/s`** (**`121,555.34 ms`**, `14.49G`, `52M`) | `208.94 tok/s` (`157,449.90 ms`, `20.59G`, `2.20G`) | **`+29.0%` faster (`+60.66 tok/s`, `-35.9 s`!)**, **`-6.10 GiB` fp**, **`44×` lower RSS** |
+| **Warm `24,576t` Prefix Cache (Same Prompt)** | **`77.64 ms`** med (`71.86 ms` min, **`316,537.9 tok/s`**, disk `430.09 MiB`, exact) | `154.52 ms` med (`154.14 ms` best, `159,047.4 tok/s`, RAM cache) | **`1.99×` faster** from disk than Splash RAM cache (Splash follow-up `+9t`: `98.11 ms`) |
+
+### 9.5 Regression Check (`1K / 4K / 8K` Prefill & Short Decode vs Live Splash `1.9.0`, All `contended: false`)
+
+| Workload | Climb 9 `nano` (`gs64` / `INT4` / `AR`) | Live Splash `1.9.0` (`--max-context 36864`) | Status |
+|---|---:|---:|---|
+| `1,024t` Prefill (ANE ON / `--disable-ane`) | `406.27` (`2,520.44 ms`) / `297.39` (`3,443.24 ms`) | `426.08` (`2,403.82 ms`) / `359.89` (`2,845.44 ms`) | ANE beats Climb 8 (`403.66`) |
+| `4,096t` Prefill (ANE ON / `--disable-ane`) | **`458.69`** (`8,929.77 ms`) / `351.82` (`11,642.25 ms`) | `466.06` (`8,793.67 ms`) / `363.56` (`11,266.97 ms`) | Matches Climb 8 (`459.10` / `353.29`) |
+| `8,192t` Prefill (ANE ON / `--disable-ane`) | **`447.39`** (`18,310.42 ms`) / `285.06` (`28,737.78 ms`) | `481.43` (`17,016.63 ms`) / `351.75` (`23,289.92 ms`) | ANE within 1% of Climb 8 (`452.26`) |
+| `math_128t` (`29 → 128`) | `gs64` **`152.99 tok/s`** (`39.528 ms/st`) / `INT4` `113.74` (`50.750 ms/st`) | `119.04 tok/s` (`44.470 ms/st`) | `gs64` **`+28.5%`** vs Splash (`-4.94 ms/st`) |
+| `code_gen` (`109 → 256`) | `gs64` **`99.40 tok/s`** (`40.081 ms/st`) / `INT4` **`95.89`** (`39.688 ms/st`) | `70.11 tok/s` (`53.491 ms/st`) | **`+41.8%`** vs Splash (`-13.4 ms/st`) |
+| `bst_coding_512t` (`190 → 512`) | `gs64` **`122.89 tok/s`** (`40.370 ms/st`) / `INT4` **`118.40`** (`40.334 ms/st`) | `92.87 tok/s` (`55.022 ms/st`) | **`+32.3%`** vs Splash (`-14.7 ms/st`) |
+
+---
+
 ## Provenance, Reproducibility & Upstream PRs
 
-- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`).
+- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`; Climb 9 long-context `16K/24K/32K` + regression vs Official Splash `1.9.0 --max-context 36864` under `climb9_longctx_vs_splash190`).
 - **Upstream Firelang Runtime (`v0.0.3.10+`) & PRs**:
   - [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) — **merged to `main` at `eba781f`** (`v0.0.3.8` checked Metal/LLM runtime primitives, `mmapBuf` residency registration, `bufGpuAddr`, and Metal 4.0 support).
   - `firelang v0.0.3.10` (`32f5138`) — `origin/main` opcodes `303..306` (`allocPrivate`, `copyBuf`, `dispatchIndirect`, `setParams`) and `MTL4CounterHeap` timestamps.
   - [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) — **`feat/metal4-graph-icb` at `d52e911` (`MERGEABLE`, `CLEAN`)**, cleanly rebased on `v0.0.3.10` (`32f5138`), adding opcodes `307` (`Metal.allocFast`) and `308` (multi-op `Metal.execBatch` command tapes).
-  - [`justrach/firelang#111`](https://github.com/justrach/firelang/pull/111) — **`feat/metal-ane-offload` at `51692bd` (stacked on `#107` `d52e911`)**, adding checked `Metal.aneLoad` (including `FIRE_FANE_FLAG_PRELOAD_BATCH` parallel 8-worker warm `.mlmodelc` loading with `0` extra bootstrap bytes), `Metal.aneAllocBuf`, `Metal.aneSubmit`, `Metal.aneWait`, and `Metal.aneFree` (opcodes `309..313`) using exclusively public `CoreML` + `CoreVideo` + `IOSurface` + `Metal` frameworks.
+  - [`justrach/firelang#111`](https://github.com/justrach/firelang/pull/111) — **`feat/metal-ane-offload` at `58600f4` (stacked on `#107` `d52e911`)**, adding checked `Metal.aneLoad` (including `FIRE_FANE_FLAG_PRELOAD_BATCH` parallel 8-worker warm `.mlmodelc` loading with `0` extra bootstrap bytes), `Metal.aneAllocBuf`, `Metal.aneSubmit`, `Metal.aneWait`, and `Metal.aneFree` (opcodes `309..313`), plus `FIRE_ANE_MAX_JOBS = 4096` and wrap-eviction error guarding for >20K non-blocking chunked ANE prefill using exclusively public `CoreML` + `CoreVideo` + `IOSurface` + `Metal` frameworks.
 
 ### Source JSON Timestamps & Schema Notes
 
 - **Merged dataset** combines:
+  - `climb9_longctx_vs_splash190` (Climb 9 merged `nano-glimmer` `99da138` vs live back-to-back Official Splash `1.9.0` `5ec5eb7 --max-context 36864`: `otool -L` + `nm -u`, 6/6 parity gates including auto-`maxCtx` `16K/24K` ANE vs GPU & 64t greedy decode, warm `24,576t` `--prefix-cache` vs Splash RAM cache, `16K/24K/32K` long-context prefill+decode for `gs64`/`INT4`/`AR`/pure-GPU, and `1K/4K/8K` + `math_128t`/`code_gen`/`bst_coding_512t` regression checks; all rows `contended: false`).
   - `climb8_vs_splash190` (Climb 8 merged `nano-glimmer` vs live back-to-back Official Splash `1.9.0` `5ec5eb7`: `otool -L`, 5/5 parity gates, warm 52L `PRELOAD_BATCH` latency, 512–8192 prefill suite ANE ON & `--disable-ane`, full 9-prompt decode suite for `gs64` & `INT4`, warm `3,919t` `--prefix-cache`, and same-session Splash `1.9.0` default & `--disable-ane`; all rows `contended: false`).
   - `climb7_ane_offload` (`2026-12-20T19:12:48Z`; `(F_ane, S)` sweep, `1K/3.9K/4K` logit parity, head-to-head prefill suite, and short/long decode verification at Climb 7 default `F_ane=5120, S=1024`; all `contended: false`).
   - `live_back_to_back_recheck` (`2026-12-20T16:39:55Z`; same-session Climb 6 vs Splash `1.9.0` default / `--verify-rows all` / `--disable-ane`, all `contended: false`).
