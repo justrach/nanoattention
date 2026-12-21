@@ -268,10 +268,8 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
     const branch_norm = try b.state(.{ .name = "branch_norm", .kind = .scratch, .width = h });
 
     const q_raw = try b.state(.{ .name = "q_raw", .kind = .scratch, .width = q_dim });
-    const q_normed = try b.state(.{ .name = "q", .kind = .scratch, .width = q_dim });
     const q_gate = try b.state(.{ .name = "q_gate", .kind = .scratch, .width = q_dim });
     const k_buf = try b.state(.{ .name = "k", .kind = .scratch, .width = kv_dim });
-    const k_normed = try b.state(.{ .name = "k_normed", .kind = .scratch, .width = kv_dim });
     const v_buf = try b.state(.{ .name = "v", .kind = .scratch, .width = kv_dim });
     const att_out = try b.state(.{ .name = "att", .kind = .scratch, .width = q_dim });
     const att_gated = try b.state(.{ .name = "att_gated", .kind = .scratch, .width = q_dim });
@@ -295,8 +293,8 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
     // Matches oMLX/Transformers: vision embeddings replace the post-embed_norm hidden tensor.
     try b.setEmbedHook(b.view(x));
 
-    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
-    const q_scaled: bool = c.qk_scale_factor != 1.0;
+    // RoPE is linear, so folding qk_scale_factor into attn_scale is exact and eliminates 52 launch ops.
+    const attn_scale: f32 = c.qk_scale_factor / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
 
     for (c.layers, layer_tables, 0..) |layer_type, rope_table, idx| {
         const layer: u32 = @intCast(idx);
@@ -313,17 +311,13 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
         try b.op(.{ .linear = .{ .w = w_v, .x = b.view(x_norm), .out = b.view(v_buf) } });
         try b.op(.{ .linear = .{ .w = w_g, .x = b.view(x_norm), .out = b.view(q_gate) } });
 
-        // Scale-free QK RMSNorm + FP32 qk_scale_factor (matches language.py).
-        try b.op(.{ .rmsnorm = .{ .x = b.view(q_raw), .weight = null, .out = b.view(q_normed), .group = c.head_dim, .eps = c.rms_norm_eps } });
-        if (q_scaled) {
-            try b.op(.{ .activate = .{ .kind = .identity, .x = b.view(q_normed), .out = b.view(q_raw), .scale = c.qk_scale_factor } });
-        }
-        const q_pre_rope = if (q_scaled) q_raw else q_normed;
-        try b.op(.{ .rmsnorm = .{ .x = b.view(k_buf), .weight = null, .out = b.view(k_normed), .group = c.head_dim, .eps = c.rms_norm_eps } });
+        // Scale-free in-place QK RMSNorm (qk_scale_factor folded into attn_scale).
+        try b.op(.{ .rmsnorm = .{ .x = b.view(q_raw), .weight = null, .out = b.view(q_raw), .group = c.head_dim, .eps = c.rms_norm_eps } });
+        try b.op(.{ .rmsnorm = .{ .x = b.view(k_buf), .weight = null, .out = b.view(k_buf), .group = c.head_dim, .eps = c.rms_norm_eps } });
 
         if (rope_table) |tid| {
-            try b.op(.{ .rope = .{ .x = b.view(q_pre_rope), .heads = c.heads, .dim = c.head_dim, .rot = c.head_dim, .freqs = tid } });
-            try b.op(.{ .rope = .{ .x = b.view(k_normed), .heads = c.kv_heads, .dim = c.head_dim, .rot = c.head_dim, .freqs = tid } });
+            try b.op(.{ .rope = .{ .x = b.view(q_raw), .heads = c.heads, .dim = c.head_dim, .rot = c.head_dim, .freqs = tid } });
+            try b.op(.{ .rope = .{ .x = b.view(k_buf), .heads = c.kv_heads, .dim = c.head_dim, .rot = c.head_dim, .freqs = tid } });
         }
 
         // Sliding layers use a ring with +32 slack so DFlash2 verify rollback cannot clobber visible slots.
@@ -336,10 +330,10 @@ pub fn build(gpa: Allocator, config_bytes: []const u8, checkpoint: Checkpoint) !
         else
             try b.state(.{ .name = try b.print("v{d}", .{layer}), .kind = .sequence, .width = kv_dim });
 
-        try b.op(.{ .store = .{ .src = b.view(k_normed), .dst = k_cache } });
+        try b.op(.{ .store = .{ .src = b.view(k_buf), .dst = k_cache } });
         try b.op(.{ .store = .{ .src = b.view(v_buf), .dst = v_cache } });
         try b.op(.{ .attention = .{
-            .q = b.view(q_pre_rope),
+            .q = b.view(q_raw),
             .keys = k_cache,
             .values = v_cache,
             .out = b.view(att_out),

@@ -71,10 +71,12 @@ pub const Step = union(enum) {
     hyper_up_mix: u32,
     hyper_combine_norm: u32,
     shared_combine_norm: u32,
+    attn_prep_noscale: u32,
+    attn_prep_noscale_norope: u32,
 
     pub fn first(self: Step) u32 {
         return switch (self) {
-            .op, .glu, .norms, .conv, .gate, .attn_prep, .attn_prep_nonorm, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
+            .op, .glu, .norms, .conv, .gate, .attn_prep, .attn_prep_nonorm, .attn_prep_noscale, .attn_prep_noscale_norope, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
             .add_norm => |m| m.first,
             .projections => |m| m.first,
             .bf16_projections => |m| m.first,
@@ -90,8 +92,8 @@ pub const Step = union(enum) {
             .head_softcap_loopcd => 7,
             .conv, .relative_gate, .shared_combine_norm, .gdn_conv_delta => 4,
             .gate, .bf16_cast, .inkling_conv, .router_topk, .sh_scalar_route_softmax, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm => 2,
-            .attn_prep => 6,
-            .attn_prep_nonorm => 4,
+            .attn_prep, .attn_prep_noscale => 6,
+            .attn_prep_nonorm, .attn_prep_noscale_norope => 4,
             .add_norm => |m| m.ops_len,
             .bf16_projections => |m| m.ops_len,
             .controller_depth_norms => 5,
@@ -710,7 +712,7 @@ fn matchAddNorm(p: *const ir.Program, i: u32) ?@FieldType(Step, "add_norm") {
         else => return null,
     };
     const w = norm.group;
-    if (w == 0 or norm.add_one or norm.per_group_weight or norm.per_channel or (w != 2048 and (w % 4 != 0 or w > 4096)) or !sameView(norm.x, add.out)) return null;
+    if (w == 0 or norm.per_group_weight or norm.per_channel or (w != 2048 and w % 4 != 0) or !sameView(norm.x, add.out)) return null;
     if (norm.weight == null and w == 2048) return null;
     if (add.a.width != w or add.b.width != w or add.out.width != w) return null;
     if (overlaps(add.a, add.out) and !sameView(add.a, add.out)) return null;
@@ -893,7 +895,8 @@ fn matchGate(p: *const ir.Program, i: u32) bool {
         .binary => |b| b,
         else => return false,
     };
-    if (b.kind != .mul or b.a_act != .identity or !sameView(b.a, a.out) or b.b_every != a.dim or b.b.width != a.heads) return false;
+    if (b.kind != .mul or b.a_act != .identity or !sameView(b.a, a.out) or
+        !((b.b_every == a.dim and b.b.width == a.heads) or (b.b_every == 1 and b.b.width == a.out.width))) return false;
     if (overlaps(b.out, a.q) or overlaps(b.b, a.out)) return false;
     return deadAfter(p, a.out, i + 1);
 }
@@ -1057,6 +1060,73 @@ fn matchAttnPrepNoNorm(p: *const ir.Program, i: u32) bool {
     const k2 = p.states[s2.dst];
     if (k1.kind != k2.kind or k1.horizon != k2.horizon or k1.width != s1.src.width or k2.width != s2.src.width) return false;
     return !overlaps(r1.x, r2.x) and !overlaps(s2.src, r1.x) and !overlaps(s2.src, r2.x);
+}
+
+fn matchAttnPrepNoScale(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 6) or hasTraceBetween(p, i, i + 5)) return false;
+    const n1 = switch (p.ops[i]) {
+        .rmsnorm => |n| n,
+        else => return false,
+    };
+    const n2 = switch (p.ops[i + 1]) {
+        .rmsnorm => |n| n,
+        else => return false,
+    };
+    const r1 = switch (p.ops[i + 2]) {
+        .rope => |r| r,
+        else => return false,
+    };
+    const r2 = switch (p.ops[i + 3]) {
+        .rope => |r| r,
+        else => return false,
+    };
+    const s1 = switch (p.ops[i + 4]) {
+        .store => |st| st,
+        else => return false,
+    };
+    const s2 = switch (p.ops[i + 5]) {
+        .store => |st| st,
+        else => return false,
+    };
+    if (n1.weight != null or n2.weight != null or n1.add_one or n2.add_one or n1.per_group_weight or n2.per_group_weight or n1.per_channel or n2.per_channel) return false;
+    if (n1.round_normalized != .none or n2.round_normalized != .none or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
+    if (n1.eps != n2.eps or n1.group != 128 or n2.group != 128 or r1.dim != 128 or r2.dim != 128 or r1.rot != 128 or r2.rot != 128) return false;
+    if (!sameView(r1.x, n1.x) or !sameView(r2.x, n2.x) or r2.freqs != r1.freqs or r2.fast_trig != r1.fast_trig) return false;
+    if (r1.x.width != r1.heads * 128 or r2.x.width != r2.heads * 128) return false;
+    if (!sameView(s1.src, r2.x) or s2.src.width != s1.src.width or s1.dst == s2.dst) return false;
+    const k1 = p.states[s1.dst];
+    const k2 = p.states[s2.dst];
+    if (k1.kind != k2.kind or k1.horizon != k2.horizon or k1.width != s1.src.width or k2.width != s2.src.width) return false;
+    return !overlaps(n1.x, n2.x) and !overlaps(s2.src, n1.x) and !overlaps(s2.src, n2.x);
+}
+
+fn matchAttnPrepNoScaleNoRope(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 4) or hasTraceBetween(p, i, i + 3)) return false;
+    const n1 = switch (p.ops[i]) {
+        .rmsnorm => |n| n,
+        else => return false,
+    };
+    const n2 = switch (p.ops[i + 1]) {
+        .rmsnorm => |n| n,
+        else => return false,
+    };
+    const s1 = switch (p.ops[i + 2]) {
+        .store => |st| st,
+        else => return false,
+    };
+    const s2 = switch (p.ops[i + 3]) {
+        .store => |st| st,
+        else => return false,
+    };
+    if (n1.weight != null or n2.weight != null or n1.add_one or n2.add_one or n1.per_group_weight or n2.per_group_weight or n1.per_channel or n2.per_channel) return false;
+    if (n1.round_normalized != .none or n2.round_normalized != .none or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
+    if (n1.eps != n2.eps or n1.group != 128 or n2.group != 128) return false;
+    if (n1.x.width % 128 != 0 or n2.x.width % 128 != 0) return false;
+    if (!sameView(s1.src, n2.x) or s2.src.width != s1.src.width or s1.dst == s2.dst) return false;
+    const k1 = p.states[s1.dst];
+    const k2 = p.states[s2.dst];
+    if (k1.kind != k2.kind or k1.horizon != k2.horizon or k1.width != s1.src.width or k2.width != s2.src.width) return false;
+    return !overlaps(n1.x, n2.x) and !overlaps(s2.src, n1.x) and !overlaps(s2.src, n2.x);
 }
 
 /// The schedule for a fusion selection. Steps cover every op exactly once, in order.
@@ -1507,6 +1577,8 @@ pub fn build(a: std.mem.Allocator, p: *const ir.Program, fusion: Fusion, info: [
             }
             if (fusion.attn_prep and matchAttnPrep(p, i)) break :blk .{ .attn_prep = i };
             if (fusion.attn_prep and matchAttnPrepNoNorm(p, i)) break :blk .{ .attn_prep_nonorm = i };
+            if (fusion.attn_prep and matchAttnPrepNoScale(p, i)) break :blk .{ .attn_prep_noscale = i };
+            if (fusion.attn_prep and matchAttnPrepNoScaleNoRope(p, i)) break :blk .{ .attn_prep_noscale_norope = i };
             if (fusion.projections) {
                 if (matchShScalarRouteSoftmax(p, info, i)) break :blk .{ .sh_scalar_route_softmax = i };
                 if (matchRouterTopk(p, info, i)) break :blk .{ .router_topk = i };

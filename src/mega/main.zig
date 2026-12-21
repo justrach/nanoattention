@@ -591,5 +591,6 @@ test {
 }
 test { _ = @import("plan.zig"); }
 test { _ = @import("decode2_tests.zig"); } // decode climb 2
+test { _ = @import("glimmer_kernel_tests.zig"); }
 // ---- cli ----
 test { _ = @import("cli.zig"); _ = @import("tokenizer.zig"); _ = @import("sample.zig"); _ = @import("chat.zig"); }

@@ -108,6 +108,7 @@ pub const SerializedCartridge = struct {
 /// Serialize all persistent `.sequence`, `.ring`, and `.recurrent` states from `engine` into a
 /// contiguous RAM buffer (Metal-safe on the inference thread) suitable for async background writes.
 pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType, meta_json: []const u8) !SerializedCartridge {
+    if (!metal.is_cuda and engine.kv_dtype != 0) return error.UnsupportedKvDType;
     try engine.d2Settle();
     if (engine.gdn_tape_active) try engine.flushGdnTape();
     const pos = engine.position;
@@ -627,6 +628,7 @@ pub fn load(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8) !LoadS
 
 /// Load a validated `NANOKV01` cartridge image directly from an in-memory byte slice.
 pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8) !LoadSummary {
+    if (!metal.is_cuda and engine.kv_dtype != 0) return error.UnsupportedKvDType;
     try engine.d2Settle();
     if (raw.len < header_bytes) return error.TruncatedCartridge;
     if (!std.mem.eql(u8, raw[0..8], magic)) return error.InvalidCartridgeMagic;

@@ -1,9 +1,23 @@
 {
- "batch": 256,
+ "batch": 2048,
+ "kv_dtype": 1,
  "scratch_reuse": true,
  "head_trim": true,
  "decode_argmax": 1,
+ "decode_attention": 3,
+ "rmsnorm_fast": true,
+ "fuse_add_norm": true,
+ "fuse_attn_prep": true,
+ "fuse_projections": true,
+ "fuse_glu": true,
+ "fuse_gate": true,
+ "q4_verify_mma": true,
  "mlx_linear": true,
+ "mlx_attention": true,
  "mlx_multi": true,
- "mlx_qmm2": true
+ "mlx_qmm2": true,
+ "d2_gate": false,
+ "d2_spin": true,
+ "dflash_dcut": true,
+ "dflash_history_copy": true
 }

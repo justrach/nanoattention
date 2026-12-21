@@ -1452,7 +1452,9 @@ kernel void mk_rmsnorm_vec(device const uchar *w [[buffer(0)]], device float *ar
     if (p.flags & MK_ROUND_BF16) {
         for (uint j = 0u; j < 4u; ++j) v[j] = mk_bf16(v[j]);
     }
-    float4 res = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) * v : v;
+    float4 wv = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) : float4(0.0f);
+    if (p.flags & MK_ADD_ONE) wv += float4(1.0f);
+    float4 res = (p.flags & MK_HAS_WEIGHT) ? wv * v : v;
     if (p.flags & MK_ROUND_OUT) {
         for (uint j = 0u; j < 4u; ++j) res[j] = mk_bf16(res[j]);
     }
@@ -1493,7 +1495,9 @@ kernel void mk_add_norm_vec(device const uchar *w [[buffer(0)]], device float *a
     if (p.flags & MK_ROUND_BF16) {
         for (uint j = 0u; j < 4u; ++j) v[j] = mk_bf16(v[j]);
     }
-    float4 res = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) * v : v;
+    float4 wv = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) : float4(0.0f);
+    if (p.flags & MK_ADD_ONE) wv += float4(1.0f);
+    float4 res = (p.flags & MK_HAS_WEIGHT) ? wv * v : v;
     if (p.flags & MK_ROUND_OUT) {
         for (uint j = 0u; j < 4u; ++j) res[j] = mk_bf16(res[j]);
     }
@@ -5819,7 +5823,9 @@ kernel void mk_inkling_merge_norm_vec(device const uchar *w [[buffer(0)]], devic
     if (p.flags & MK_ROUND_BF16) {
         for (uint j = 0u; j < 4u; ++j) v[j] = mk_bf16(v[j]);
     }
-    float4 res = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) * v : v;
+    float4 wv = (p.flags & MK_HAS_WEIGHT) ? mk_fast_load4(w, p.w, p.dtype, lid) : float4(0.0f);
+    if (p.flags & MK_ADD_ONE) wv += float4(1.0f);
+    float4 res = (p.flags & MK_HAS_WEIGHT) ? wv * v : v;
     if (p.flags & MK_ROUND_OUT) {
         for (uint j = 0u; j < 4u; ++j) res[j] = mk_bf16(res[j]);
     }

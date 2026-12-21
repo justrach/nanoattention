@@ -1385,6 +1385,19 @@ size_t fm_d2_pending_count(void *opaque) {
 // Spin until the word at `watch` leaves `sentinel` or pending buffer `index`
 // (0 = oldest) reaches a final status; 0 if that buffer failed.
 int fm_d2_spin(void *opaque, size_t index, const volatile uint32_t *watch, uint32_t sentinel) {
+    FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+            FMM4State *m = m4_state(c);
+            if (index >= m->pending_count) { fail(@"fm_d2_spin: no such pending buffer"); return 0; }
+            uint64_t sig = m->slots[m->pending_slots[index]].pending_sig;
+            while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && m->event.signaledValue < sig) {}
+            return 1;
+        }
+    }
+#endif
+    (void)c;
     if (fm_d2_pending.owner != opaque || index >= fm_d2_pending.count) { fail(@"fm_d2_spin: no such pending buffer"); return 0; }
     id<MTLCommandBuffer> b = fm_d2_pending.commands[index];
     while (__atomic_load_n(watch, __ATOMIC_ACQUIRE) == sentinel && b.status < MTLCommandBufferStatusCompleted) {}
@@ -1399,6 +1412,31 @@ int fm_d2_spin(void *opaque, size_t index, const volatile uint32_t *watch, uint3
 // Release the leading pending buffers that have finished; 0 if any failed.
 int fm_d2_reap(void *opaque) {
     FMContext *c = opaque;
+#if FM_HAS_METAL4
+    if (c && c->m4 && !c->profile && !c->replay) {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+            @autoreleasepool {
+                FMM4State *m = m4_state(c);
+                uint64_t done_sig = m->event.signaledValue;
+                size_t done = 0;
+                while (done < m->pending_count) {
+                    FMM4Slot *s = &m->slots[m->pending_slots[done]];
+                    if (s->pending_sig > done_sig) break;
+                    [s->allocator reset];
+                    s->pending_sig = 0;
+                    s->params_off = 0;
+                    ++done;
+                }
+                if (done > 0) {
+                    memmove(m->pending_slots, m->pending_slots + done,
+                            (m->pending_count - done) * sizeof(int));
+                    m->pending_count -= done;
+                }
+                return 1;
+            }
+        }
+    }
+#endif
     if (fm_d2_pending.owner != opaque) return 1;
     @autoreleasepool {
         int ok = 1;
@@ -1509,7 +1547,7 @@ int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first
 }
 int fm_d2_can_spin_async(void *opaque) {
     FMContext *c = opaque;
-    return (c && !c->profile && !c->replay) ? 1 : 0;
+    return (c && !c->m4 && !c->profile && !c->replay) ? 1 : 0;
 }
 int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t target_val,
                           size_t *out_count, double *out_wake_s) {

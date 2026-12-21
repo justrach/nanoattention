@@ -713,6 +713,7 @@ pub const Draft = struct {
     // Active vocab subset for DFlash2 lm_head ([0..vsplit) || [vtail_start..valid_vocab))
     // with auto-widening when >= 3 out-of-band tokens appear. Adapted from zouyee/dmlx (MIT).
     active_vocab_enabled: bool = false,
+    is_glimmer: bool = false,
     vsplit: u32 = 0,
     vtail_start: u32 = 0,
     oob_hits: u32 = 0,
@@ -1237,6 +1238,7 @@ pub const Draft = struct {
             .history = history,
             .history_copy = history_copy,
             .active_vocab_enabled = active_vocab_enabled,
+            .is_glimmer = is_glimmer,
             .vsplit = vsplit,
             .vtail_start = vtail_start,
         };
@@ -1459,6 +1461,22 @@ pub const Draft = struct {
                 p.bdtype = q.bias_dtype;
                 p.bits = q.bits;
                 p.group = q.group_size;
+                if (self.is_glimmer and gpu.hasMpp(ctx) and q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and rows >= 2 and n > 0 and m > 0 and
+                    (if (std.c.getenv("NANO_GL_NAX")) |v| v[0] != '0' else true))
+                {
+                    var r0: u32 = 0;
+                    const use_sk8 = m <= 6656;
+                    const kn: [:0]const u8 = if (use_sk8) "mk_gl_q4_bf16_nax_16x16_sk8_f32" else "mk_gl_q4_bf16_nax_16x16_sk4_f32";
+                    const grp: usize = if (use_sk8) 256 else 128;
+                    while (r0 < rows) : (r0 += 16) {
+                        const cr: u32 = @min(@as(u32, 16), rows - r0);
+                        p.row0 = r0;
+                        p.rows = cr;
+                        const tgs = ((@as(usize, cr) + 15) / 16) * ((@as(usize, m) + 15) / 16);
+                        try gpu.dispatch(first_ctx, kn, &.{ src_buf, w.buffer, q.scales, q.biases, dst_buf }, &p, tgs * grp, grp);
+                    }
+                    return;
+                }
                 if (q.scale_dtype == 2 and q.bias_dtype == 2 and !round_in and !round_out and n % 128 == 0) {
                     const al16 = w.tensor.offset % 16 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0;
                     if (rows > 16) {
