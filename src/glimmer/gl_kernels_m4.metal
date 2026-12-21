@@ -2589,3 +2589,421 @@ kernel void gl_m4_q3_bf16_nax_16x16_sk4_f32(
     if (x_al16) gl_m4_q3_bf16_nax_16x16_sk4_impl<true>(src, W, S, B, dst, p, tgid, sg, lane, red);
     else        gl_m4_q3_bf16_nax_16x16_sk4_impl<false>(src, W, S, B, dst, p, tgid, sg, lane, red);
 }
+
+// ---- T9: Lossless fused verify kernels (gate+up+SwiGLU sk4, 4-way QKV+G sk4, lm_head+argmax) ----
+
+inline float gl_m4_silu_exact(float x) {
+    return x / (1.0f + metal::precise::exp(-x));
+}
+
+template <bool W_AL4, bool X_AL16>
+inline void gl_m4_q4_gate_up_swiglu_sk4_impl(
+    const device float *src,
+    const device uchar *gW, const device uchar *gS, const device uchar *gB,
+    const device uchar *uW, const device uchar *uS, const device uchar *uB,
+    device float *dst,
+    constant GLParams &p,
+    uint tgid, uint sg, uint lane,
+    threadgroup float *red) {
+    const uint M = p.u[0], N = p.u[1], K = p.u[2];
+    if (M == 0u || N == 0u || K == 0u || (K & 63u) != 0u) return;
+    const uint n_tiles = (N + 15u) >> 4u;
+    const uint tm = tgid / n_tiles, tn = tgid % n_tiles;
+    const uint t_sg = tm * 16u, n_sg = tn * 16u;
+    if (t_sg >= M || n_sg >= N) return;
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_wg = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_wu = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_x  = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto cg = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_wg)>, metal::remove_addrspace_t<decltype(ct_x)>, float>();
+    auto cu = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_wu)>, metal::remove_addrspace_t<decltype(ct_x)>, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cg.get_capacity(); ++i) { cg[i] = 0.0f; cu[i] = 0.0f; }
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint fcol = ((lane & 1u) << 3u) | ((qid & 2u) << 3u);
+    const uint groups = K >> 6u;
+    const ulong rb = ulong(K >> 1u);
+    const device uchar *gw_row[2], *uw_row[2];
+    ulong s_base[2];
+    const device float *xf_row[2];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint ni = min(n_sg + r * 8u + fm, N - 1u);
+        gw_row[r] = gW + ulong(ni) * rb + ulong(fcol >> 1u);
+        uw_row[r] = uW + ulong(ni) * rb + ulong(fcol >> 1u);
+        s_base[r] = ulong(ni) * ulong(groups) * 2ul;
+        xf_row[r] = src + ulong(min(t_sg + r * 8u + fm, M - 1u)) * K + ulong(fcol);
+    }
+
+    for (uint g = sg; g < groups; g += 4u) {
+        const ulong goff = ulong(g) * 2ul;
+        const float gsw0 = W_AL4 ? gl_m4_ld_bf16_al2(gS, s_base[0]+goff) : gl_m4_ld_bf16_u(gS, s_base[0]+goff);
+        const float gbw0 = W_AL4 ? gl_m4_ld_bf16_al2(gB, s_base[0]+goff) : gl_m4_ld_bf16_u(gB, s_base[0]+goff);
+        const float gsw1 = W_AL4 ? gl_m4_ld_bf16_al2(gS, s_base[1]+goff) : gl_m4_ld_bf16_u(gS, s_base[1]+goff);
+        const float gbw1 = W_AL4 ? gl_m4_ld_bf16_al2(gB, s_base[1]+goff) : gl_m4_ld_bf16_u(gB, s_base[1]+goff);
+        const float usw0 = W_AL4 ? gl_m4_ld_bf16_al2(uS, s_base[0]+goff) : gl_m4_ld_bf16_u(uS, s_base[0]+goff);
+        const float ubw0 = W_AL4 ? gl_m4_ld_bf16_al2(uB, s_base[0]+goff) : gl_m4_ld_bf16_u(uB, s_base[0]+goff);
+        const float usw1 = W_AL4 ? gl_m4_ld_bf16_al2(uS, s_base[1]+goff) : gl_m4_ld_bf16_u(uS, s_base[1]+goff);
+        const float ubw1 = W_AL4 ? gl_m4_ld_bf16_al2(uB, s_base[1]+goff) : gl_m4_ld_bf16_u(uB, s_base[1]+goff);
+        const ulong g_kb = ulong(g) << 5u;
+        #pragma clang loop unroll(full)
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            const ulong kb = g_kb + (ulong(sub) << 4u);
+            const uint k_off = (g << 6u) + (sub << 5u);
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                bfloat4 x0, x1;
+                if (X_AL16) {
+                    x0 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r] + k_off));
+                    x1 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r] + k_off + 4u));
+                } else {
+                    const device float *px = xf_row[r] + k_off;
+                    x0 = bfloat4(float4(px[0], px[1], px[2], px[3]));
+                    x1 = bfloat4(float4(px[4], px[5], px[6], px[7]));
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) { ct_x[r*4u+j] = x0[j]; ct_x[8u+r*4u+j] = x1[j]; }
+            }
+            const uint gv0 = W_AL4 ? *reinterpret_cast<const device uint *>(gw_row[0]+kb) : gl_m4_ld_u32(gw_row[0], kb);
+            const uint gv1 = W_AL4 ? *reinterpret_cast<const device uint *>(gw_row[1]+kb) : gl_m4_ld_u32(gw_row[1], kb);
+            bfloat4 a0l, a0h, a1l, a1h;
+            gl_m4_unpack8_exact(gv0, gsw0, gbw0, a0l, a0h);
+            gl_m4_unpack8_exact(gv1, gsw1, gbw1, a1l, a1h);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) { ct_wg[j]=a0l[j]; ct_wg[4u+j]=a1l[j]; ct_wg[8u+j]=a0h[j]; ct_wg[12u+j]=a1h[j]; }
+            op.run(ct_wg, ct_x, cg);
+            const uint uv0 = W_AL4 ? *reinterpret_cast<const device uint *>(uw_row[0]+kb) : gl_m4_ld_u32(uw_row[0], kb);
+            const uint uv1 = W_AL4 ? *reinterpret_cast<const device uint *>(uw_row[1]+kb) : gl_m4_ld_u32(uw_row[1], kb);
+            gl_m4_unpack8_exact(uv0, usw0, ubw0, a0l, a0h);
+            gl_m4_unpack8_exact(uv1, usw1, ubw1, a1l, a1h);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) { ct_wu[j]=a0l[j]; ct_wu[4u+j]=a1l[j]; ct_wu[8u+j]=a0h[j]; ct_wu[12u+j]=a1h[j]; }
+            op.run(ct_wu, ct_x, cu);
+        }
+    }
+    threadgroup float *mg = red + sg * 512u, *mu = mg + 256u;
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 2u; ++r)
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            mg[(fm+r*8u)*16u+fn+j] = cg[r*4u+j];
+            mu[(fm+r*8u)*16u+fn+j] = cu[r*4u+j];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint ni = n_sg + fm + r * 8u;
+            if (ni >= N) continue;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint ti = t_sg + fn + j;
+                if (ti < M) {
+                    const uint idx = (fm+r*8u)*16u+fn+j;
+                    float gv = (red[idx]+red[512u+idx])+(red[1024u+idx]+red[1536u+idx]);
+                    float uv = (red[256u+idx]+red[768u+idx])+(red[1280u+idx]+red[1792u+idx]);
+                    dst[ulong(ti)*N+ni] = gl_m4_silu_exact(gv)*uv;
+                }
+            }
+        }
+    }
+}
+
+kernel void gl_m4_q4_gate_up_swiglu_sk4_f32(
+    const device float *src [[buffer(0)]],
+    const device uchar *gW [[buffer(1)]], const device uchar *gS [[buffer(2)]], const device uchar *gB [[buffer(3)]],
+    const device uchar *uW [[buffer(4)]], const device uchar *uS [[buffer(5)]], const device uchar *uB [[buffer(6)]],
+    device float *dst [[buffer(7)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[4u * 2u * 256u];
+    const bool w_al4 = (((ulong)gW & 3ul) == 0ul) && (((ulong)uW & 3ul) == 0ul) &&
+                       (((ulong)gS & 1ul) == 0ul) && (((ulong)gB & 1ul) == 0ul) &&
+                       (((ulong)uS & 1ul) == 0ul) && (((ulong)uB & 1ul) == 0ul);
+    const bool x_al16 = (((ulong)src & 15ul) == 0ul) && ((p.u[2] & 3u) == 0u);
+    if (w_al4 && x_al16) gl_m4_q4_gate_up_swiglu_sk4_impl<true, true>(src,gW,gS,gB,uW,uS,uB,dst,p,tgid,sg,lane,red);
+    else if (x_al16)     gl_m4_q4_gate_up_swiglu_sk4_impl<false, true>(src,gW,gS,gB,uW,uS,uB,dst,p,tgid,sg,lane,red);
+    else                 gl_m4_q4_gate_up_swiglu_sk4_impl<false, false>(src,gW,gS,gB,uW,uS,uB,dst,p,tgid,sg,lane,red);
+}
+
+// 4-way fused Q+K+V+G projection (same shard buffer + u64 offset table[nL*12]).
+// buf0: X_f32[T, K], buf1: shard, buf2: yQ, buf3: yK, buf4: yV, buf5: yG, buf6: offTable
+// u0=T, u1=K, u2=qDim, u3=kvDim, u4=layerIdx, u5=w_al4(0/1)
+template <bool W_AL4, bool X_AL16>
+inline void gl_m4_q4_multi4_sk4_impl(
+    const device float *src,
+    const device uchar *shard,
+    device float *yQ, device float *yK, device float *yV, device float *yG,
+    const device ulong *off_tab,
+    constant GLParams &p,
+    uint tgid, uint sg, uint lane,
+    threadgroup float *red) {
+    const uint M = p.u[0], K = p.u[1], qDim = p.u[2], kvDim = p.u[3], li = p.u[4];
+    if (M == 0u || K == 0u || (K & 63u) != 0u) return;
+    const uint t0 = (qDim + 15u) >> 4u;
+    const uint t1 = t0 + ((kvDim + 15u) >> 4u);
+    const uint t2 = t1 + ((kvDim + 15u) >> 4u);
+    const uint t3 = t2 + ((qDim + 15u) >> 4u);
+    const uint tm = tgid / t3, tn_all = tgid % t3;
+    if (tm * 16u >= M) return;
+    uint which, tn, N;
+    device float *dst;
+    if (tn_all < t0)      { which = 0u; tn = tn_all;      N = qDim;  dst = yQ; }
+    else if (tn_all < t1) { which = 1u; tn = tn_all - t0; N = kvDim; dst = yK; }
+    else if (tn_all < t2) { which = 2u; tn = tn_all - t1; N = kvDim; dst = yV; }
+    else                  { which = 3u; tn = tn_all - t2; N = qDim;  dst = yG; }
+    const ulong base = ulong(li) * 12ul + ulong(which) * 3ul;
+    const device uchar *wb = shard + off_tab[base + 0ul];
+    const device uchar *sb = shard + off_tab[base + 1ul];
+    const device uchar *bb = shard + off_tab[base + 2ul];
+    const uint t_sg = tm * 16u, n_sg = tn * 16u;
+    if (n_sg >= N) return;
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint fcol = ((lane & 1u) << 3u) | ((qid & 2u) << 3u);
+    const uint groups = K >> 6u;
+    const ulong rb = ulong(K >> 1u);
+    const device uchar *w_row[2];
+    ulong s_base[2];
+    const device float *xf_row[2];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint ni = min(n_sg + r * 8u + fm, N - 1u);
+        w_row[r] = wb + ulong(ni) * rb + ulong(fcol >> 1u);
+        s_base[r] = ulong(ni) * ulong(groups) * 2ul;
+        xf_row[r] = src + ulong(min(t_sg + r * 8u + fm, M - 1u)) * K + ulong(fcol);
+    }
+
+    for (uint g = sg; g < groups; g += 4u) {
+        const ulong goff = ulong(g) * 2ul;
+        const float sw0 = W_AL4 ? gl_m4_ld_bf16_al2(sb, s_base[0]+goff) : gl_m4_ld_bf16_u(sb, s_base[0]+goff);
+        const float bw0 = W_AL4 ? gl_m4_ld_bf16_al2(bb, s_base[0]+goff) : gl_m4_ld_bf16_u(bb, s_base[0]+goff);
+        const float sw1 = W_AL4 ? gl_m4_ld_bf16_al2(sb, s_base[1]+goff) : gl_m4_ld_bf16_u(sb, s_base[1]+goff);
+        const float bw1 = W_AL4 ? gl_m4_ld_bf16_al2(bb, s_base[1]+goff) : gl_m4_ld_bf16_u(bb, s_base[1]+goff);
+        const ulong g_kb = ulong(g) << 5u;
+        #pragma clang loop unroll(full)
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            const ulong kb = g_kb + (ulong(sub) << 4u);
+            const uint k_off = (g << 6u) + (sub << 5u);
+            const uint vw0 = W_AL4 ? *reinterpret_cast<const device uint *>(w_row[0]+kb) : gl_m4_ld_u32(w_row[0], kb);
+            const uint vw1 = W_AL4 ? *reinterpret_cast<const device uint *>(w_row[1]+kb) : gl_m4_ld_u32(w_row[1], kb);
+            bfloat4 a0l, a0h, a1l, a1h;
+            gl_m4_unpack8_exact(vw0, sw0, bw0, a0l, a0h);
+            gl_m4_unpack8_exact(vw1, sw1, bw1, a1l, a1h);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) { ct_a[j]=a0l[j]; ct_a[4u+j]=a1l[j]; ct_a[8u+j]=a0h[j]; ct_a[12u+j]=a1h[j]; }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                bfloat4 x0, x1;
+                if (X_AL16) {
+                    x0 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r]+k_off));
+                    x1 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r]+k_off+4u));
+                } else {
+                    const device float *px = xf_row[r] + k_off;
+                    x0 = bfloat4(float4(px[0], px[1], px[2], px[3]));
+                    x1 = bfloat4(float4(px[4], px[5], px[6], px[7]));
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) { ct_b[r*4u+j]=x0[j]; ct_b[8u+r*4u+j]=x1[j]; }
+            }
+            op.run(ct_a, ct_b, ct_c);
+        }
+    }
+    threadgroup float *my_red = red + sg * 256u;
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 2u; ++r)
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) my_red[(fm+r*8u)*16u+fn+j] = ct_c[r*4u+j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint ni = n_sg + fm + r * 8u;
+            if (ni >= N) continue;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint ti = t_sg + fn + j;
+                if (ti < M) {
+                    const uint idx = (fm+r*8u)*16u+fn+j;
+                    dst[ulong(ti)*N+ni] = (red[idx]+red[256u+idx])+(red[512u+idx]+red[768u+idx]);
+                }
+            }
+        }
+    }
+}
+
+kernel void gl_m4_q4_multi4_sk4_f32(
+    const device float *src [[buffer(0)]],
+    const device uchar *shard [[buffer(1)]],
+    device float *yQ [[buffer(2)]], device float *yK [[buffer(3)]],
+    device float *yV [[buffer(4)]], device float *yG [[buffer(5)]],
+    const device ulong *off_tab [[buffer(6)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[4u * 256u];
+    const bool w_al4 = (p.u[5] != 0u) && (((ulong)shard & 3ul) == 0ul);
+    const bool x_al16 = (((ulong)src & 15ul) == 0ul) && ((p.u[1] & 3u) == 0u);
+    if (w_al4 && x_al16) gl_m4_q4_multi4_sk4_impl<true, true>(src,shard,yQ,yK,yV,yG,off_tab,p,tgid,sg,lane,red);
+    else if (x_al16)     gl_m4_q4_multi4_sk4_impl<false, true>(src,shard,yQ,yK,yV,yG,off_tab,p,tgid,sg,lane,red);
+    else                 gl_m4_q4_multi4_sk4_impl<false, false>(src,shard,yQ,yK,yV,yG,off_tab,p,tgid,sg,lane,red);
+}
+
+// Fused Q4 dir_16x64_f32 lm_head + softcap + per-TG argmax (zero logits materialization).
+// buf0: X_f32[T, K], buf1: W, buf2: S, buf3: B, buf4: part_val[T, nTiles], buf5: part_id[T, nTiles]
+// u0=T, u1=V, u2=K, u3=out_mult_bits, u4=softcap_bits
+template <bool W_AL4, bool X_AL16>
+inline void gl_m4_q4_lmhead_argmax_impl(
+    const device float *src,
+    const device uchar *W, const device uchar *S, const device uchar *B,
+    device float *part_val, device uint *part_id,
+    constant GLParams &p,
+    uint tgid, uint sg, uint lane,
+    threadgroup float *sv, threadgroup uint *si) {
+    const uint M = p.u[0], N = p.u[1], K = p.u[2];
+    const float mult = as_type<float>(p.u[3]);
+    const float cap = as_type<float>(p.u[4]);
+    if (M == 0u || N == 0u || K == 0u || (K & 63u) != 0u) return;
+    const uint n_tiles = (N + 63u) >> 6u;
+    const uint tm = tgid / n_tiles, tn = tgid % n_tiles;
+    const uint m0 = tm * 16u, n0 = tn * 64u + sg * 16u;
+    if (m0 >= M || n0 >= N) return;
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint fcol = ((lane & 1u) << 3u) | ((qid & 2u) << 3u);
+    const uint groups = K >> 6u;
+    const ulong rb = ulong(K >> 1u);
+    const device uchar *w_row[2];
+    ulong s_base[2];
+    const device float *xf_row[2];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint ni = min(n0 + fm + r * 8u, N - 1u);
+        w_row[r] = W + ulong(ni) * rb + ulong(fcol >> 1u);
+        s_base[r] = ulong(ni) * ulong(groups) * 2ul;
+        xf_row[r] = src + ulong(min(m0 + fm + r * 8u, M - 1u)) * K + ulong(fcol);
+    }
+
+    for (uint g = 0u; g < groups; ++g) {
+        const ulong goff = ulong(g) * 2ul;
+        const float sw0 = W_AL4 ? gl_m4_ld_bf16_al2(S, s_base[0]+goff) : gl_m4_ld_bf16_u(S, s_base[0]+goff);
+        const float bw0 = W_AL4 ? gl_m4_ld_bf16_al2(B, s_base[0]+goff) : gl_m4_ld_bf16_u(B, s_base[0]+goff);
+        const float sw1 = W_AL4 ? gl_m4_ld_bf16_al2(S, s_base[1]+goff) : gl_m4_ld_bf16_u(S, s_base[1]+goff);
+        const float bw1 = W_AL4 ? gl_m4_ld_bf16_al2(B, s_base[1]+goff) : gl_m4_ld_bf16_u(B, s_base[1]+goff);
+        const ulong g_kb = ulong(g) << 5u;
+        #pragma clang loop unroll(full)
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            const ulong kb = g_kb + (ulong(sub) << 4u);
+            const uint k_off = (g << 6u) + (sub << 5u);
+            const uint vw0 = W_AL4 ? *reinterpret_cast<const device uint *>(w_row[0]+kb) : gl_m4_ld_u32(w_row[0], kb);
+            const uint vw1 = W_AL4 ? *reinterpret_cast<const device uint *>(w_row[1]+kb) : gl_m4_ld_u32(w_row[1], kb);
+            bfloat4 a0l, a0h, a1l, a1h;
+            gl_m4_unpack8_exact(vw0, sw0, bw0, a0l, a0h);
+            gl_m4_unpack8_exact(vw1, sw1, bw1, a1l, a1h);
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) { ct_a[j]=a0l[j]; ct_a[4u+j]=a1l[j]; ct_a[8u+j]=a0h[j]; ct_a[12u+j]=a1h[j]; }
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                bfloat4 x0, x1;
+                if (X_AL16) {
+                    x0 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r]+k_off));
+                    x1 = bfloat4(*reinterpret_cast<const device float4 *>(xf_row[r]+k_off+4u));
+                } else {
+                    const device float *px = xf_row[r] + k_off;
+                    x0 = bfloat4(float4(px[0], px[1], px[2], px[3]));
+                    x1 = bfloat4(float4(px[4], px[5], px[6], px[7]));
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) { ct_b[r*4u+j]=x0[j]; ct_b[8u+r*4u+j]=x1[j]; }
+            }
+            op.run(ct_a, ct_b, ct_c);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint ti = m0 + fn + j;
+        float bv = -INFINITY;
+        uint bi = 0xffffffffu;
+        if (ti < M) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 2u; ++r) {
+                const uint ni = n0 + fm + r * 8u;
+                if (ni < N) {
+                    float v = ct_c[r*4u+j] * mult;
+                    if (cap > 0.0f) {
+                        float s = v / cap;
+                        float av = fabs(s);
+                        v = (av > 18.0f ? copysign(1.0f, s) : tanh(s)) * cap;
+                    }
+                    if (v > bv || (v == bv && ni < bi)) { bv = v; bi = ni; }
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint off : {2u, 4u, 16u}) {
+            float ov = simd_shuffle_xor(bv, ushort(off));
+            uint  oi = simd_shuffle_xor(bi, ushort(off));
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (fm == 0u) {
+            sv[sg * 16u + fn + j] = bv;
+            si[sg * 16u + fn + j] = bi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u && m0 + lane < M) {
+        float bv = sv[lane]; uint bi = si[lane];
+        for (uint s = 1u; s < 4u; ++s) {
+            float ov = sv[s*16u+lane]; uint oi = si[s*16u+lane];
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        part_val[ulong(m0 + lane) * n_tiles + tn] = bv;
+        part_id[ulong(m0 + lane) * n_tiles + tn] = bi;
+    }
+}
+
+kernel void gl_m4_q4_lmhead_argmax_dir_16x64_f32(
+    const device float *src [[buffer(0)]],
+    const device uchar *W [[buffer(1)]], const device uchar *S [[buffer(2)]], const device uchar *B [[buffer(3)]],
+    device float *part_val [[buffer(4)]], device uint *part_id [[buffer(5)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sv[4u * 16u];
+    threadgroup uint  si[4u * 16u];
+    const bool w_al4 = (((ulong)W & 3ul) == 0ul) && (((ulong)S & 1ul) == 0ul) && (((ulong)B & 1ul) == 0ul);
+    const bool x_al16 = (((ulong)src & 15ul) == 0ul) && ((p.u[2] & 3u) == 0u);
+    if (w_al4 && x_al16) gl_m4_q4_lmhead_argmax_impl<true, true>(src,W,S,B,part_val,part_id,p,tgid,sg,lane,sv,si);
+    else if (x_al16)     gl_m4_q4_lmhead_argmax_impl<false, true>(src,W,S,B,part_val,part_id,p,tgid,sg,lane,sv,si);
+    else                 gl_m4_q4_lmhead_argmax_impl<false, false>(src,W,S,B,part_val,part_id,p,tgid,sg,lane,sv,si);
+}

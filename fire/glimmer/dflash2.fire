@@ -359,16 +359,30 @@ partial def dfRunLayer(eng: u64, df: u64, li: u64, B: u64, ctxPos: u64) : u64 us
   let cp2 := glQ4Linear(eng, ld(df, 39), lay, 9, ld(df, 41), B, convProj, H);
   let b7 := mBarrier(ctx);
   let mc0 := dfDynConv(df, ld(df, 39), ld(lay, 3), ld(df, 38), ld(df, 40), B, 0);
-  let pk1 := glPackX(eng, ld(df, 40), B, H);
-  let lg := glQ4LinearPrepacked(eng, ld(df, 40), lay, 24, ld(df, 47), B, I, H);
-  let lu := glQ4LinearPrepacked(eng, ld(df, 40), lay, 27, ld(df, 48), B, I, H);
-  let b8 := mBarrier(ctx);
-  let sw0 := mSetBuf(ctx, 0, ld(df, 47), 0);
-  let sw1 := mSetBuf(ctx, 1, ld(df, 48), 0);
-  let sw2 := mSetBuf(ctx, 2, ld(df, 47), 0);
-  let swp := mSetP3(ctx, chkMul(B, I), 0, 0);
-  let swd := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(B, I), 256), 256);
-  let b9 := mBarrier(ctx);
+  let ffn := if ld(eng, 19) != 0 && B >= 2 && B <= 16 then (
+    let g0 := mSetBuf(ctx, 0, ld(df, 40), 0);
+    let g1 := mSetTR(ctx, 1, ld(lay, 24));
+    let g2 := mSetTR(ctx, 2, ld(lay, 25));
+    let g3 := mSetTR(ctx, 3, ld(lay, 26));
+    let g4 := mSetTR(ctx, 4, ld(lay, 27));
+    let g5 := mSetTR(ctx, 5, ld(lay, 28));
+    let g6 := mSetTR(ctx, 6, ld(lay, 29));
+    let g7 := mSetBuf(ctx, 7, ld(df, 47), 0);
+    let gp := mSetP3(ctx, B, I, H);
+    let gd := mDisp1(ctx, ld(eng, 154), chkMul(ceilDiv(B, 16), ceilDiv(I, 16)), 128);
+    mBarrier(ctx)
+  ) else (
+    let pk1 := glPackX(eng, ld(df, 40), B, H);
+    let lg := glQ4LinearPrepacked(eng, ld(df, 40), lay, 24, ld(df, 47), B, I, H);
+    let lu := glQ4LinearPrepacked(eng, ld(df, 40), lay, 27, ld(df, 48), B, I, H);
+    let b8 := mBarrier(ctx);
+    let sw0 := mSetBuf(ctx, 0, ld(df, 47), 0);
+    let sw1 := mSetBuf(ctx, 1, ld(df, 48), 0);
+    let sw2 := mSetBuf(ctx, 2, ld(df, 47), 0);
+    let swp := mSetP3(ctx, chkMul(B, I), 0, 0);
+    let swd := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(B, I), 256), 256);
+    mBarrier(ctx)
+  );
   let ldn := glQ4Linear(eng, ld(df, 47), lay, 30, ld(df, 46), B, H, I);
   let b10 := mBarrier(ctx);
   dfDynConv(df, ld(df, 46), ld(lay, 3), ld(df, 38), ld(df, 38), B, 1)

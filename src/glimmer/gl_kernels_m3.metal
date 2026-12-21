@@ -3488,3 +3488,127 @@ kernel void gl_q3_gemm_m3(
         if (lane == 0u) y[ulong(r0 + r) * M + col] = tot;
     }
 }
+
+// ---- T9: 4-way fused Q+K+V+G T=1 GEMV & 64-way parallel argmax ----
+
+kernel void gl_q4_multi4_gemv_r2(
+    const device float *x [[buffer(0)]],
+    const device uchar *shard [[buffer(1)]],
+    device float *yQ [[buffer(2)]], device float *yK [[buffer(3)]],
+    device float *yV [[buffer(4)]], device float *yG [[buffer(5)]],
+    const device ulong *off_tab [[buffer(6)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint K = p.u[0], qDim = p.u[1], kvDim = p.u[2], li = p.u[3];
+    const bool al8 = (p.u[4] != 0u) && (((ulong)shard & 7ul) == 0ul);
+    const uint g0 = (qDim + 1u) >> 1u;
+    const uint g1 = g0 + ((kvDim + 1u) >> 1u);
+    const uint g2 = g1 + ((kvDim + 1u) >> 1u);
+    const uint g3 = g2 + ((qDim + 1u) >> 1u);
+    const uint sg_idx = gid >> 5u;
+    if (sg_idx >= g3) return;
+    uint which, col0, M;
+    device float *y;
+    if (sg_idx < g0)      { which = 0u; col0 = sg_idx * 2u;       M = qDim;  y = yQ; }
+    else if (sg_idx < g1) { which = 1u; col0 = (sg_idx - g0) * 2u; M = kvDim; y = yK; }
+    else if (sg_idx < g2) { which = 2u; col0 = (sg_idx - g1) * 2u; M = kvDim; y = yV; }
+    else                  { which = 3u; col0 = (sg_idx - g2) * 2u; M = qDim;  y = yG; }
+    const ulong base = ulong(li) * 12ul + ulong(which) * 3ul;
+    const device uchar *wb = shard + off_tab[base + 0ul];
+    const device uchar *sb = shard + off_tab[base + 1ul];
+    const device uchar *bb = shard + off_tab[base + 2ul];
+    float out_vals[2];
+    if (al8) gl_q4_gemv_core<2u, true>(wb, sb, bb, x, K, M, col0, lane, out_vals);
+    else     gl_q4_gemv_core<2u, false>(wb, sb, bb, x, K, M, col0, lane, out_vals);
+    if (lane == 0u) {
+        y[col0] = out_vals[0];
+        if (col0 + 1u < M) y[col0 + 1u] = out_vals[1];
+    }
+}
+
+kernel void gl_logit_argmax_part(
+    const device float *raw [[buffer(0)]],
+    device float *part_val [[buffer(1)]],
+    device uint *part_id [[buffer(2)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid_v [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint lid = lid_v.x;
+    const uint T = p.u[0], V = p.u[1], n_part = p.u[4];
+    const float mult = as_type<float>(p.u[2]);
+    const float cap = as_type<float>(p.u[3]);
+    const uint part = tgid.x, r = tgid.y;
+    if (r >= T || part >= n_part) return;
+    const uint chunk = (V + n_part - 1u) / n_part;
+    const uint i0 = part * chunk;
+    const uint i1 = min(V, i0 + chunk);
+    const device float *row = raw + ulong(r) * V;
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    for (uint i = i0 + lid; i < i1; i += 256u) {
+        float v = row[i] * mult;
+        if (cap > 0.0f) {
+            float s = v / cap;
+            float av = fabs(s);
+            v = (av > 18.0f ? copysign(1.0f, s) : tanh(s)) * cap;
+        }
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    if (lane == 0u) { tg_v[simd] = best_v; tg_i[simd] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float gv = tg_v[0]; uint gi = tg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (tg_v[s] > gv || (tg_v[s] == gv && tg_i[s] < gi)) { gv = tg_v[s]; gi = tg_i[s]; }
+        }
+        part_val[ulong(r) * n_part + part] = gv;
+        part_id[ulong(r) * n_part + part] = gi;
+    }
+}
+
+kernel void gl_logit_argmax_merge(
+    const device float *part_val [[buffer(0)]],
+    const device uint *part_id [[buffer(1)]],
+    device uint *out_tok [[buffer(2)]],
+    constant GLParams &p [[buffer(11)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint T = p.u[0], n_part = p.u[1];
+    if (r >= T) return;
+    const ulong base = ulong(r) * n_part;
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    for (uint i = lid; i < n_part; i += 256u) {
+        float v = part_val[base + i];
+        uint id = part_id[base + i];
+        if (v > best_v || (v == best_v && id < best_i)) { best_v = v; best_i = id; }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(best_v, off);
+        uint oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    if (lane == 0u) { tg_v[simd] = best_v; tg_i[simd] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        float gv = tg_v[0]; uint gi = tg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (tg_v[s] > gv || (tg_v[s] == gv && tg_i[s] < gi)) { gv = tg_v[s]; gi = tg_i[s]; }
+        }
+        out_tok[r] = gi;
+    }
+}

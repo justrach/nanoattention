@@ -116,11 +116,7 @@ partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Me
   let doWht := if isQ4 then ld(eng, 96) else 0;
   let useCas := ld(eng, 97) != 0;
 
-  let pk0 := glPackX(eng, ld(eng, 31), B, H);
-  let lq := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 4, ld(eng, 33), B, qDim, H);
-  let lk := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 7, ld(eng, 34), B, kvDim, H);
-  let lv := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 10, ld(eng, 35), B, kvDim, H);
-  let lg := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 13, ld(eng, 36), B, qDim, H);
+  let qkvg := glQ4Multi4(eng, ld(eng, 31), lay, i, B, qDim, kvDim, H);
   let b1 := mBarrier(ctx);
 
   let a0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
@@ -146,7 +142,20 @@ partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Me
   let b5 := mBarrier(ctx);
 
   let q3Buf := if ld(eng, 142) != 0 then ld(ld(eng, 142), i) else 0;
-  let mOut := if q3Buf != 0 then glRunMlpQ3(eng, q3Buf, B) else (
+  let mOut := if q3Buf != 0 then glRunMlpQ3(eng, q3Buf, B) else if ld(eng, 19) != 0 && B >= 2 && B <= 16 then (
+    let g0 := mSetBuf(ctx, 0, ld(eng, 31), 0);
+    let g1 := mSetTR(ctx, 1, ld(lay, 19));
+    let g2 := mSetTR(ctx, 2, ld(lay, 20));
+    let g3 := mSetTR(ctx, 3, ld(lay, 21));
+    let g4 := mSetTR(ctx, 4, ld(lay, 22));
+    let g5 := mSetTR(ctx, 5, ld(lay, 23));
+    let g6 := mSetTR(ctx, 6, ld(lay, 24));
+    let g7 := mSetBuf(ctx, 7, ld(eng, 41), 0);
+    let gp := mSetP3(ctx, B, I, H);
+    let gd := mDisp1(ctx, ld(eng, 154), chkMul(ceilDiv(B, 16), ceilDiv(I, 16)), 128);
+    let bm2 := mBarrier(ctx);
+    glQ4Linear(eng, ld(eng, 41), lay, 25, ld(eng, 38), B, H, I)
+  ) else (
     let pk1 := glPackX(eng, ld(eng, 31), B, H);
     let lg1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 19, ld(eng, 39), B, I, H);
     let lu1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 22, ld(eng, 40), B, I, H);

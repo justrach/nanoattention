@@ -45,7 +45,7 @@ partial def loadLayersLoop(eng: u64, pfx: u64, i: u64, nLayers: u64) : u64 uses 
   let qDim := chkMulStrict(ld(cfg, 3), ld(cfg, 5));
   let kvDim := chkMulStrict(ld(cfg, 4), ld(cfg, 5));
   let hBytes := chkMulStrict(H, 2);
-  let lay := zalloc(256);
+  let lay := zalloc(272);
 
   let n0 := reqLayerName(pfx, i, Store.lit(".input_layernorm.weight"));
   let w0 := st(lay, 0, stReqSzDt(store, n0, hBytes, 1));
@@ -66,10 +66,40 @@ partial def loadLayersLoop(eng: u64, pfx: u64, i: u64, nLayers: u64) : u64 uses 
   let a7 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".mlp.down_proj")), H, I, lay, 25);
 
   let fl := chkAdd(a0, chkAdd(a1, chkAdd(a2, chkAdd(a3, chkAdd(a4, chkAdd(a5, chkAdd(a6, a7)))))));
+  let sb0 := trBuf(ld(lay, 4));
+  let sameSh := sb0 = trBuf(ld(lay, 5)) && sb0 = trBuf(ld(lay, 6)) &&
+                sb0 = trBuf(ld(lay, 7)) && sb0 = trBuf(ld(lay, 8)) && sb0 = trBuf(ld(lay, 9)) &&
+                sb0 = trBuf(ld(lay, 10)) && sb0 = trBuf(ld(lay, 11)) && sb0 = trBuf(ld(lay, 12)) &&
+                sb0 = trBuf(ld(lay, 13)) && sb0 = trBuf(ld(lay, 14)) && sb0 = trBuf(ld(lay, 15));
+  let qkvgH := ld(eng, 153);
+  let ob := chkMul(i, 12);
+  let qkFill := if sameSh then (
+    let o0 := st(qkvgH, chkAdd(ob, 0), trOff(ld(lay, 4)));
+    let o1 := st(qkvgH, chkAdd(ob, 1), trOff(ld(lay, 5)));
+    let o2 := st(qkvgH, chkAdd(ob, 2), trOff(ld(lay, 6)));
+    let o3 := st(qkvgH, chkAdd(ob, 3), trOff(ld(lay, 7)));
+    let o4 := st(qkvgH, chkAdd(ob, 4), trOff(ld(lay, 8)));
+    let o5 := st(qkvgH, chkAdd(ob, 5), trOff(ld(lay, 9)));
+    let o6 := st(qkvgH, chkAdd(ob, 6), trOff(ld(lay, 10)));
+    let o7 := st(qkvgH, chkAdd(ob, 7), trOff(ld(lay, 11)));
+    let o8 := st(qkvgH, chkAdd(ob, 8), trOff(ld(lay, 12)));
+    let o9 := st(qkvgH, chkAdd(ob, 9), trOff(ld(lay, 13)));
+    let o10 := st(qkvgH, chkAdd(ob, 10), trOff(ld(lay, 14)));
+    st(qkvgH, chkAdd(ob, 11), trOff(ld(lay, 15)))
+  ) else 0;
+  let al8Ok := chkAdd(a0, chkAdd(a1, chkAdd(a2, a3))) = 4;
+  let al4Ok := chkMod(trOff(ld(lay, 4)), 4) = 0 && chkMod(trOff(ld(lay, 7)), 4) = 0 &&
+               chkMod(trOff(ld(lay, 10)), 4) = 0 && chkMod(trOff(ld(lay, 13)), 4) = 0 &&
+               chkMod(trOff(ld(lay, 5)), 2) = 0 && chkMod(trOff(ld(lay, 6)), 2) = 0 &&
+               chkMod(trOff(ld(lay, 8)), 2) = 0 && chkMod(trOff(ld(lay, 9)), 2) = 0 &&
+               chkMod(trOff(ld(lay, 11)), 2) = 0 && chkMod(trOff(ld(lay, 12)), 2) = 0 &&
+               chkMod(trOff(ld(lay, 14)), 2) = 0 && chkMod(trOff(ld(lay, 15)), 2) = 0;
   let s28 := st(lay, 28, ld(ld(cfg, 18), i));
   let s29 := st(lay, 29, ld(ld(cfg, 19), i));
   let s30 := st(lay, 30, ld(ld(cfg, 20), i));
   let s31 := st(lay, 31, if fl = 8 then 1 else 0);
+  let s32 := st(lay, 32, if sameSh then sb0 else 0);
+  let s33 := st(lay, 33, if sameSh && al8Ok then 1 else if sameSh && al4Ok then 2 else 0);
   let sl := st(ld(eng, 4), i, lay);
   loadLayersLoop(eng, pfx, chkAdd(i, 1), nLayers)
 
@@ -122,6 +152,9 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s144 := st(eng, 144, loadPso(ctx, l3, Store.lit("gl_q3_gate_up_swiglu_r1")));
   let s145 := st(eng, 145, loadPso(ctx, l3, Store.lit("gl_q3_gemv_r2")));
   let s146 := st(eng, 146, loadPso(ctx, l3, Store.lit("gl_q3_gemm_m3")));
+  let s158 := st(eng, 158, loadPso(ctx, l3, Store.lit("gl_logit_argmax_part")));
+  let s159 := st(eng, 159, loadPso(ctx, l3, Store.lit("gl_logit_argmax_merge")));
+  let s160 := st(eng, 160, loadPso(ctx, l3, Store.lit("gl_q4_multi4_gemv_r2")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -155,6 +188,9 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s149 := st(eng, 149, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_tg_128x64")));
     let s151 := st(eng, 151, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_16x16_sk4_f32")));
     let s152 := st(eng, 152, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_dir_16x64_f32")));
+    let s154 := st(eng, 154, loadPso(ctx, l4, Store.lit("gl_m4_q4_gate_up_swiglu_sk4_f32")));
+    let s156 := st(eng, 156, loadPso(ctx, l4, Store.lit("gl_m4_q4_multi4_sk4_f32")));
+    let s157 := st(eng, 157, loadPso(ctx, l4, Store.lit("gl_m4_q4_lmhead_argmax_dir_16x64_f32")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 
@@ -321,6 +357,9 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w84 := st(eng, 84, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, chkMulStrict(128, 4))))));
   let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, 8)))));
   let w87 := st(eng, 87, mAlloc(ctx, chkMulStrict(maxB, 4)));
+  let argBytes := chkMulStrict(64, chkMulStrict(ceilDiv(V, 64), 4));
+  let w161 := st(eng, 161, mAlloc(ctx, argBytes));
+  let w162 := st(eng, 162, mAlloc(ctx, argBytes));
   let w49 := st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16));
   let sp := if ld(eng, 128) != 0 then (
     if chkMod(H, 256) != 0 || chkMod(I, 64) != 0 then die(Store.lit("--sparse-mlp requires H%256==0 and I%64==0")) else
@@ -363,7 +402,14 @@ partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 u
     st(eng, 11, ld(eng, 7))
   ) else reqQ4Triplet(store, Store.lit("language_model.lm_head"), V, H, eng, 9);
   let w4 := st(eng, 4, zalloc(chkMulStrict(nLayers, 8)));
-  loadLayersLoop(eng, pfx, 0, nLayers)
+  let qkvgBytes := chkMulStrict(nLayers, 96);
+  let qkvgH := zalloc(qkvgBytes);
+  let w153h := st(eng, 153, qkvgH);
+  let ll := loadLayersLoop(eng, pfx, 0, nLayers);
+  let qkvgB := mAlloc(ld(eng, 0), qkvgBytes);
+  let qu := mUpload(ld(eng, 0), qkvgB, 0, qkvgH, 0, qkvgBytes);
+  let fq := Store.free(qkvgH);
+  st(eng, 153, qkvgB)
 
 partial def repackDownTLoop(eng: u64, i: u64, nL: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= nL then mBarrier(ld(eng, 0)) else
@@ -415,7 +461,7 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let budGib := ld(opts, 18);
   let provOnly := ld(opts, 19);
   let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
-  let eng := zalloc(1280);
+  let eng := zalloc(1536);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w3 := st(eng, 3, tok);
