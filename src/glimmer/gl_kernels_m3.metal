@@ -635,7 +635,7 @@ kernel void gl_q4_gemm_m3(
 // Single-stream (u6=0) or batched multi-slot (u6=1, reads slot_ids[buf5], slot_pos[buf6]).
 // buf0: q[T, Hq*128], buf1: k[T, Hkv*128], buf2: v[T, Hkv*128], buf3: k_slab (bf16), buf4: v_slab (bf16),
 // buf5: rope_inv[64] (f32), buf6: slot_ids[T] (u32), buf7: slot_pos[T] (u32)
-// u0=T, u1=Hq, u2=Hkv, u3=pos, u4=cap, u5=eps_bits, u6=flags(bit0=do_rope, bit1=batched),
+// u0=T, u1=Hq, u2=Hkv, u3=pos, u4=cap, u5=eps_bits, u6=flags(bit0=do_rope, bit1=batched, bit2=tree_mode),
 // u7=layer_off_lo, u8=layer_off_hi (in bfloat elements into k_slab/v_slab)
 // Dispatch: (T * (Hq + 2*Hkv) + 3) / 4 TGs of 128 threads (1 SG per (row, head_unit)).
 kernel void gl_attn_prep_noscale(
@@ -659,6 +659,7 @@ kernel void gl_attn_prep_noscale(
     uint flags = p.u[6];
     bool do_rope = (flags & 1u) != 0u;
     bool batched = (flags & 2u) != 0u;
+    bool tree_mode = (flags & 4u) != 0u;
     ulong layer_off = ulong(p.u[7]) | (ulong(p.u[8]) << 32u);
 
     uint units = Hq + 2u * Hkv;
@@ -669,9 +670,10 @@ kernel void gl_attn_prep_noscale(
 
     uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
     uint slot_idx = batched ? slot_ids[r] : 0u;
-    uint rpos = batched ? slot_pos[r] : (pos0 + r);
+    uint kv_pos = batched ? slot_pos[r] : (pos0 + r);
+    uint rpos = batched ? slot_pos[r] : (tree_mode ? (pos0 + slot_pos[r]) : (pos0 + r));
     ulong kv_stride = ulong(Hkv) * 128ul;
-    ulong slot_base = layer_off + (ulong(slot_idx) * ulong(cap) + ulong(rpos % cap)) * kv_stride;
+    ulong slot_base = layer_off + (ulong(slot_idx) * ulong(cap) + ulong(kv_pos % cap)) * kv_stride;
 
     if (u < Hq) {
         device float *qp = q_buf + ulong(r) * ulong(Hq) * 128ul + ulong(u) * 128ul;
@@ -1615,5 +1617,511 @@ kernel void gl_df_select_path_fast(
             out_tokens[1u + pos] = best_c;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---- T3: MSL 3.2 tree-mask attention, Pairwise-DDTree, Graft/SAM, verify, KV/cap compact, VocabTrim ----
+
+// Pure MSL 3.2 tree-mask fused-sigmoid-gate BF16 KV attention (d=128).
+// buf0: q[T, Hq*128], buf1: gate[T, Hq*128], buf2: k_slab, buf3: v_slab, buf4: out[T, Hq*128],
+// buf5: tree_mask[T] (uint64_t), buf6: tree_depth[T] (uint)
+// u0=T, u1=Hq, u2=Hkv, u3=pos0, u4=window, u5=cap, u6=scale_bits, u7=layer_off_lo, u8=layer_off_hi, u9=slot_idx
+// Dispatch: (T, Hq) TGs of 128 threads.
+kernel void gl_attention_bf16_tree_m3(
+    const device float *q_buf [[buffer(0)]],
+    const device float *g_buf [[buffer(1)]],
+    const device ushort *k_slab [[buffer(2)]],
+    const device ushort *v_slab [[buffer(3)]],
+    device float *out_buf [[buffer(4)]],
+    const device ulong *tree_mask [[buffer(5)]],
+    const device uint *tree_depth [[buffer(6)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint T = p.u[0], Hq = p.u[1], Hkv = p.u[2], pos0 = p.u[3], window = p.u[4], cap = p.u[5];
+    float scale = as_type<float>(p.u[6]);
+    ulong layer_off = ulong(p.u[7]) | (ulong(p.u[8]) << 32u);
+    uint slot_idx = p.u[9];
+    uint r = tgid.x;
+    uint h = tgid.y;
+    if (r >= T || h >= Hq) return;
+    uint kvh = h / (Hq / Hkv);
+    uint rpos = pos0 + tree_depth[r];
+    ulong rmask = tree_mask[r];
+    uint start = (window != 0u && rpos + 1u > window) ? (rpos + 1u - window) : 0u;
+    ulong kv_stride = ulong(Hkv) * 128ul;
+    ulong sbase = layer_off + ulong(slot_idx) * ulong(cap) * kv_stride;
+    const device ushort *Kb = k_slab + sbase;
+    const device ushort *Vb = v_slab + sbase;
+
+    uint d0 = lane * 4u;
+    ulong qoff = ulong(r) * ulong(Hq) * 128ul + ulong(h) * 128ul;
+    float4 qv = *reinterpret_cast<const device float4 *>(q_buf + qoff + d0) * scale;
+    float4 o = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+
+    uint end_pos = pos0 + T;
+    for (uint t = start + simd; t < end_pos; t += 4u) {
+        if (t >= pos0) {
+            uint c = t - pos0;
+            if (((rmask >> c) & 1ul) == 0ul) continue;
+        }
+        ulong base = ulong(t % cap) * kv_stride + ulong(kvh) * 128ul + d0;
+        float4 kv = float4(
+            gl_bf16_bits_to_f32(Kb[base + 0u]), gl_bf16_bits_to_f32(Kb[base + 1u]),
+            gl_bf16_bits_to_f32(Kb[base + 2u]), gl_bf16_bits_to_f32(Kb[base + 3u]));
+        float4 vv = float4(
+            gl_bf16_bits_to_f32(Vb[base + 0u]), gl_bf16_bits_to_f32(Vb[base + 1u]),
+            gl_bf16_bits_to_f32(Vb[base + 2u]), gl_bf16_bits_to_f32(Vb[base + 3u]));
+        float s = simd_sum(dot(qv, kv));
+        float nm = max(m, s);
+        float f = (m == -INFINITY) ? 0.0f : metal::precise::exp(m - nm);
+        float e = metal::precise::exp(s - nm);
+        m = nm; l = l * f + e; o = o * f + e * vv;
+    }
+
+    threadgroup float maxes[4], sums[4];
+    threadgroup float4 outs[4][32];
+    if (lane == 0u) { maxes[simd] = m; sums[simd] = l; }
+    outs[simd][lane] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float gm = max(max(maxes[0], maxes[1]), max(maxes[2], maxes[3]));
+        float w0 = (maxes[0] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[0] - gm);
+        float w1 = (maxes[1] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[1] - gm);
+        float w2 = (maxes[2] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[2] - gm);
+        float w3 = (maxes[3] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[3] - gm);
+        float gs = w0 * sums[0] + w1 * sums[1] + w2 * sums[2] + w3 * sums[3];
+        float inv = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+        float4 y = (w0 * outs[0][lane] + w1 * outs[1][lane] + w2 * outs[2][lane] + w3 * outs[3][lane]) * inv;
+        float4 g = *reinterpret_cast<const device float4 *>(g_buf + qoff + d0);
+        #pragma clang loop unroll(full)
+        for (uint c = 0u; c < 4u; ++c) y[c] *= gl_sigmoid(g[c]);
+        *reinterpret_cast<device float4 *>(out_buf + qoff + d0) = y;
+    }
+}
+
+// Compute all pairwise Markov scores s0[topK] and s_pair[(P-1)*topK*topK] using DFlash2 rank-256 codebooks.
+// buf0: h_sel[P, 256], buf1: scratch (uint4[rows, 32]), buf2: top_vals[P, topK], buf3: s0[topK], buf4: s_pair
+// u0=P(15), u1=topK(16); Dispatch: 1 + (P - 1) * topK (= 225) TGs of 512 threads (16 SGs).
+kernel void gl_df_pairwise_scores(
+    const device float *h_sel [[buffer(0)]],
+    const device uint4 *scratch [[buffer(1)]],
+    const device float *top_vals [[buffer(2)]],
+    device float *s0 [[buffer(3)]],
+    device float *s_pair [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint P = p.u[0], top_k = p.u[1];
+    uint total_rows = 1u + (P - 1u) * top_k;
+    if (tgid >= total_rows || simd >= top_k) return;
+    uint n_pred = total_rows;
+    const device uint4 *pred_base = scratch;
+    const device uint4 *succ_base = scratch + ulong(n_pred) * 32ul;
+
+    uint pos = (tgid == 0u) ? 0u : (1u + (tgid - 1u) / top_k);
+    uint prev_slot = tgid;
+    uint4 pr_u = pred_base[ulong(prev_slot) * 32ul + lane];
+    uint4 sc_u = succ_base[ulong(pos * top_k + simd) * 32ul + lane];
+    const device float4 *hs4 = reinterpret_cast<const device float4 *>(h_sel + ulong(pos) * 256ul);
+    float4 hs0 = hs4[lane * 2u];
+    float4 hs1 = hs4[lane * 2u + 1u];
+    float4 pr0 = as_type<float4>(uint4(as_type<ushort4>(pr_u.xy)) << 16u);
+    float4 pr1 = as_type<float4>(uint4(as_type<ushort4>(pr_u.zw)) << 16u);
+    float4 sc0 = as_type<float4>(uint4(as_type<ushort4>(sc_u.xy)) << 16u);
+    float4 sc1 = as_type<float4>(uint4(as_type<ushort4>(sc_u.zw)) << 16u);
+    float edge = simd_sum(dot(pr0 * hs0, sc0) + dot(pr1 * hs1, sc1));
+    if (lane == 0u) {
+        float val = top_vals[ulong(pos) * top_k + simd] + edge;
+        if (tgid == 0u) s0[simd] = val;
+        else s_pair[ulong(tgid - 1u) * top_k + simd] = val;
+    }
+}
+
+struct DDFNode {
+    float jlp;
+    float par_jlp;
+    uchar pos;
+    uchar prev_k;
+    uchar ridx;
+    uchar parent;
+    uchar is_sam;
+    uchar active;
+    ushort pad;
+};
+
+// Build optimal Pairwise-DDTree (with optional Graft/SAM spine) directly on GPU.
+// buf0: s0[16], buf1: s_pair[14*16*16], buf2: top_ids[15*16], buf3: sam_buf[66],
+// buf4: out_toks[K], buf5: out_parent[K], buf6: out_depth[K], buf7: out_mask[K] (ulong)
+// u0=P(15), u1=topK(16), u2=anchor, u3=K(<=64), u4=temp_bits, u5=graft_en
+// Dispatch: 1 TG of 256 threads.
+kernel void gl_df_ddtree_build(
+    const device float *s0 [[buffer(0)]],
+    const device float *s_pair [[buffer(1)]],
+    const device uint *top_ids [[buffer(2)]],
+    const device uint *sam_buf [[buffer(3)]],
+    device uint *out_toks [[buffer(4)]],
+    device uint *out_parent [[buffer(5)]],
+    device uint *out_depth [[buffer(6)]],
+    device ulong *out_mask [[buffer(7)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    uint P = p.u[0], top_k = p.u[1], anchor = p.u[2], K = p.u[3];
+    float temp = as_type<float>(p.u[4]);
+    if (temp <= 0.0f) temp = 1.0f;
+    float inv_t = 1.0f / temp;
+    bool graft_en = (p.u[5] != 0u);
+    uint total_rows = 1u + (P - 1u) * top_k;
+
+    threadgroup float lp[225][16];
+    threadgroup uchar ord[225][16];
+    threadgroup DDFNode pq[128];
+
+    if (tid < total_rows) {
+        const device float *row = (tid == 0u) ? s0 : (s_pair + ulong(tid - 1u) * top_k);
+        float z[16];
+        float mx = -INFINITY;
+        for (uint k = 0u; k < top_k; ++k) {
+            float v = row[k] * inv_t;
+            z[k] = v;
+            mx = max(mx, v);
+        }
+        float sm = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            float e = metal::precise::exp(z[k] - mx);
+            z[k] = e;
+            sm += e;
+        }
+        float lse = log(max(sm, 1e-30f));
+        for (uint k = 0u; k < top_k; ++k) {
+            lp[tid][k] = (row[k] * inv_t - mx) - lse;
+            ord[tid][k] = uchar(k);
+        }
+        // Insertion sort descending on top_k <= 16
+        for (uint i = 1u; i < top_k; ++i) {
+            uchar key = ord[tid][i];
+            float kv = lp[tid][key];
+            int j = int(i) - 1;
+            while (j >= 0 && (lp[tid][ord[tid][j]] < kv || (lp[tid][ord[tid][j]] == kv && ord[tid][j] > key))) {
+                ord[tid][j + 1] = ord[tid][j];
+                j--;
+            }
+            ord[tid][j + 1] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        out_toks[0] = anchor;
+        out_parent[0] = 0u;
+        out_depth[0] = 0u;
+        out_mask[0] = 1ul;
+        uint n_nodes = 1u;
+
+        // 1-indexed binary max-heap in threadgroup SRAM (zero thread-stack spill, O(K log K)).
+        uint hsz = 0u;
+        auto push_pq = [&](DDFNode nd) {
+            if (hsz >= 127u) return;
+            uint idx = ++hsz;
+            while (idx > 1u) {
+                uint par = idx >> 1u;
+                if (pq[par].jlp >= nd.jlp) break;
+                pq[idx] = pq[par];
+                idx = par;
+            }
+            pq[idx] = nd;
+        };
+        auto pop_pq = [&]() {
+            DDFNode top = pq[1];
+            DDFNode last = pq[hsz--];
+            if (hsz > 0u) {
+                uint idx = 1u;
+                while ((idx << 1u) <= hsz) {
+                    uint ch = idx << 1u;
+                    if (ch < hsz && pq[ch + 1u].jlp > pq[ch].jlp) ch++;
+                    if (last.jlp >= pq[ch].jlp) break;
+                    pq[idx] = pq[ch];
+                    idx = ch;
+                }
+                pq[idx] = last;
+            }
+            return top;
+        };
+
+        {
+            DDFNode r0{};
+            uchar ck = ord[0][0];
+            r0.jlp = lp[0][ck];
+            r0.par_jlp = 0.0f;
+            r0.pos = 0u; r0.prev_k = 0u; r0.ridx = 0u; r0.parent = 0u; r0.is_sam = 0u;
+            push_pq(r0);
+        }
+        uint sam_len = sam_buf[0];
+        uint sam_match = sam_buf[1];
+        const float sam_lpd = log(0.95f);
+        if (graft_en && sam_len > 0u && sam_match >= 8u) {
+            DDFNode rs{};
+            rs.jlp = log(0.25f);
+            rs.par_jlp = 0.0f;
+            rs.pos = 0u; rs.prev_k = 0u; rs.ridx = 0u; rs.parent = 0u; rs.is_sam = 1u;
+            push_pq(rs);
+        }
+
+        uint guard = 0u;
+        while (n_nodes < K && hsz > 0u && guard < 256u) {
+            guard++;
+            DDFNode cur = pop_pq();
+
+            if (cur.is_sam != 0u) {
+                uint step = cur.pos;
+                uint tok = sam_buf[2u + step];
+                uint par = cur.parent;
+                uint my = 0u;
+                for (uint c = par + 1u; c < n_nodes; ++c) {
+                    if (out_parent[c] == par && out_toks[c] == tok) { my = c; break; }
+                }
+                if (my == 0u) {
+                    my = n_nodes++;
+                    out_toks[my] = tok;
+                    out_parent[my] = par;
+                    out_depth[my] = out_depth[par] + 1u;
+                    out_mask[my] = out_mask[par] | (1ul << my);
+                }
+                if (step + 1u < sam_len && n_nodes < K) {
+                    DDFNode nx{};
+                    nx.jlp = cur.jlp + sam_lpd;
+                    nx.par_jlp = cur.jlp;
+                    nx.pos = uchar(step + 1u); nx.parent = uchar(my); nx.is_sam = 1u;
+                    push_pq(nx);
+                }
+            } else {
+                uint pos = cur.pos;
+                uint prev_k = cur.prev_k;
+                uint ridx = cur.ridx;
+                uint par = cur.parent;
+                uint row_i = (pos == 0u) ? 0u : (1u + (pos - 1u) * top_k + prev_k);
+                uchar ck = ord[row_i][ridx];
+                if (ridx + 1u < top_k) {
+                    uchar nk = ord[row_i][ridx + 1u];
+                    DDFNode sib{};
+                    sib.jlp = cur.par_jlp + lp[row_i][nk];
+                    sib.par_jlp = cur.par_jlp;
+                    sib.pos = uchar(pos); sib.prev_k = uchar(prev_k); sib.ridx = uchar(ridx + 1u);
+                    sib.parent = uchar(par); sib.is_sam = 0u;
+                    push_pq(sib);
+                }
+                uint tok = top_ids[pos * top_k + ck];
+                uint my = 0u;
+                for (uint c = par + 1u; c < n_nodes; ++c) {
+                    if (out_parent[c] == par && out_toks[c] == tok) { my = c; break; }
+                }
+                if (my == 0u) {
+                    my = n_nodes++;
+                    out_toks[my] = tok;
+                    out_parent[my] = par;
+                    out_depth[my] = out_depth[par] + 1u;
+                    out_mask[my] = out_mask[par] | (1ul << my);
+                }
+                if (pos + 1u < P && n_nodes < K) {
+                    uint nrow = 1u + pos * top_k + ck;
+                    uchar nck = ord[nrow][0];
+                    DDFNode ch{};
+                    ch.jlp = cur.jlp + lp[nrow][nck];
+                    ch.par_jlp = cur.jlp;
+                    ch.pos = uchar(pos + 1u); ch.prev_k = ck; ch.ridx = 0u;
+                    ch.parent = uchar(my); ch.is_sam = 0u;
+                    push_pq(ch);
+                }
+            }
+        }
+        // Pad any unfilled slots with unreachable parent so verify never accepts them.
+        for (uint i = n_nodes; i < K; ++i) {
+            out_toks[i] = anchor;
+            out_parent[i] = 0xffffffffu;
+            out_depth[i] = 0u;
+            out_mask[i] = 1ul | (1ul << i);
+        }
+    }
+}
+
+// Verify greedy acceptance path along Pairwise-DDTree directly on GPU.
+// buf0: tgt_argmax[K], buf1: tree_toks[K], buf2: tree_parent[K],
+// buf3: out_acc_nodes[K], buf4: out_meta_toks[K+1] ([0]=acc, [1..1+acc]=emitted incl bonus)
+// u0=K; Dispatch: 1 TG of 32 threads.
+kernel void gl_df_tree_verify(
+    const device uint *tgt_argmax [[buffer(0)]],
+    const device uint *tree_toks [[buffer(1)]],
+    const device uint *tree_parent [[buffer(2)]],
+    device uint *out_acc_nodes [[buffer(3)]],
+    device uint *out_meta_toks [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (lane != 0u) return;
+    uint K = p.u[0];
+    uint cur = 0u;
+    uint acc = 0u;
+    out_acc_nodes[0] = 0u;
+    while (acc < K) {
+        uint want = tgt_argmax[cur];
+        out_meta_toks[1u + acc] = want;
+        uint found = 0u;
+        for (uint c = cur + 1u; c < K; ++c) {
+            if (tree_parent[c] == cur && tree_toks[c] == want) {
+                found = c;
+                break;
+            }
+        }
+        if (found != 0u && acc + 1u < K) {
+            acc++;
+            cur = found;
+            out_acc_nodes[acc] = cur;
+        } else {
+            break;
+        }
+    }
+    out_meta_toks[0] = acc;
+}
+
+// Compact accepted tree KV rows into contiguous positions [pos0 .. pos0 + acc] in-place.
+// Safe because topological tree guarantees acc_nodes[j] >= j for all j >= 1 and cap > K.
+// buf0: k_slab (ushort), buf1: v_slab (ushort), buf2: acc_nodes[K], buf3: meta_toks[K+1]
+// u0=nLayers, u1=kvDim, u2=pos0, u3=cap, u4=layStrLo, u5=layStrHi
+// Dispatch: nLayers TGs of 256 threads.
+kernel void gl_kv_compact_tree(
+    device ushort *k_slab [[buffer(0)]],
+    device ushort *v_slab [[buffer(1)]],
+    const device uint *acc_nodes [[buffer(2)]],
+    const device uint *meta_toks [[buffer(3)]],
+    constant GLParams &p [[buffer(11)]],
+    uint li [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]) {
+    uint nLayers = p.u[0], kvDim = p.u[1], pos0 = p.u[2], cap = p.u[3];
+    if (li >= nLayers) return;
+    uint acc = meta_toks[0];
+    if (acc == 0u) return;
+    ulong lay_str = ulong(p.u[4]) | (ulong(p.u[5]) << 32u);
+    device ushort *Kb = k_slab + ulong(li) * lay_str;
+    device ushort *Vb = v_slab + ulong(li) * lay_str;
+    for (uint j = 1u; j <= acc; ++j) {
+        uint src_r = acc_nodes[j];
+        if (src_r == j) continue;
+        ulong soff = ulong((pos0 + src_r) % cap) * kvDim;
+        ulong doff = ulong((pos0 + j) % cap) * kvDim;
+        for (uint d = lid; d < kvDim; d += 256u) {
+            Kb[doff + d] = Kb[soff + d];
+            Vb[doff + d] = Vb[soff + d];
+        }
+    }
+}
+
+// Compact accepted tree rows of DFlash2 captured hidden states df[36] in-place.
+// buf0: cap_buf (float), buf1: acc_nodes[K], buf2: meta_toks[K+1]
+// u0=row_floats; Dispatch: ceilDiv(row_floats, 256) TGs of 256 threads.
+kernel void gl_cap_compact_tree(
+    device float *cap_buf [[buffer(0)]],
+    const device uint *acc_nodes [[buffer(1)]],
+    const device uint *meta_toks [[buffer(2)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint row_floats = p.u[0];
+    if (gid >= row_floats) return;
+    uint acc = meta_toks[0];
+    for (uint j = 1u; j <= acc; ++j) {
+        uint src_r = acc_nodes[j];
+        if (src_r == j) continue;
+        cap_buf[ulong(j) * row_floats + gid] = cap_buf[ulong(src_r) * row_floats + gid];
+    }
+}
+
+// Stage 1 of exact GPU top-k (k <= 16) over trimmed vocab [0..cut) U [spec_start..spec_start+spec_len).
+// buf0: logits_main[P, cut], buf1: logits_spec[P, spec_len], buf2: part_vals[P, shards, k], buf3: part_ids[P, shards, k]
+// u0=P, u1=cut, u2=shards(128), u3=top_k(16), u4=spec_start(200000), u5=spec_len
+// Dispatch: P * shards TGs of 256 threads.
+kernel void gl_df_top16_part_trim(
+    const device float *logits_main [[buffer(0)]],
+    const device float *logits_spec [[buffer(1)]],
+    device float *part_vals [[buffer(2)]],
+    device uint *part_ids [[buffer(3)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint P = p.u[0], cut = p.u[1], shards = p.u[2], top_k = p.u[3];
+    uint spec_start = p.u[4], spec_len = p.u[5];
+    uint r = tgid / shards;
+    uint s = tgid % shards;
+    if (r >= P) return;
+    uint Vtot = cut + spec_len;
+    uint chunk = (Vtot + shards - 1u) / shards;
+    uint lo = s * chunk;
+    uint hi = min(Vtot, lo + chunk);
+    const device float *row_m = logits_main + ulong(r) * cut;
+    const device float *row_s = logits_spec + ulong(r) * spec_len;
+
+    float lv[8];
+    uint li[8];
+    uint alive = 0u;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+        uint idx = lo + tid + j * 256u;
+        bool ok = idx < hi;
+        if (ok) {
+            if (idx < cut) {
+                lv[j] = row_m[idx];
+                li[j] = idx;
+            } else {
+                uint si = idx - cut;
+                lv[j] = row_s[si];
+                li[j] = spec_start + si;
+            }
+            alive |= (1u << j);
+        } else {
+            lv[j] = -INFINITY;
+            li[j] = 0xffffffffu;
+        }
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup uint tg_i[8];
+    threadgroup uint chosen_i;
+    ulong out_base = (ulong(r) * shards + s) * top_k;
+
+    for (uint k = 0u; k < top_k; ++k) {
+        float bv = -INFINITY;
+        uint bi = 0xffffffffu;
+        uint bj = 0xffffffffu;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            if ((alive & (1u << j)) != 0u) {
+                if (lv[j] > bv || (lv[j] == bv && li[j] < bi)) {
+                    bv = lv[j]; bi = li[j]; bj = j;
+                }
+            }
+        }
+        float sbv = bv; uint sbi = bi;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(sbv, off);
+            uint oi = simd_shuffle_down(sbi, off);
+            if (ov > sbv || (ov == sbv && oi < sbi)) { sbv = ov; sbi = oi; }
+        }
+        if (lane == 0u) { tg_v[simd] = sbv; tg_i[simd] = sbi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float gv = tg_v[0]; uint gi = tg_i[0];
+            for (uint w = 1u; w < 8u; ++w) {
+                if (tg_v[w] > gv || (tg_v[w] == gv && tg_i[w] < gi)) { gv = tg_v[w]; gi = tg_i[w]; }
+            }
+            part_vals[out_base + k] = gv;
+            part_ids[out_base + k] = gi;
+            chosen_i = gi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (bj != 0xffffffffu && li[bj] == chosen_i) {
+            alive &= ~(1u << bj);
+        }
     }
 }

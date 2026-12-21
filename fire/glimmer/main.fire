@@ -30,12 +30,13 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let w1 := st(pair, 1, got);
   pair
 
--- opts (22 * 8 = 176 bytes):
+-- opts (26 * 8 = 208 -> 224 bytes):
 --  0: modelDir, 1: draftDir, 2: prompt, 3: promptCsv, 4: promptFile, 5: promptsFile,
 --  6: maxTok(64), 7: maxCtx(4096), 8: reasoning("low"), 9: raw(0), 10: bench(0),
 -- 11: profile(0), 12: forceM3(0), 13: ignoreEos(0), 14: shadersDir("src/glimmer"),
 -- 15: tokenize(0), 16: warmup(0), 17: batchB(1), 18: vramBudGib(0),
--- 19: provOnly(0), 20: imageFeatsPath(0), 21: dumpLogitsPath(0)
+-- 19: provOnly(0), 20: imageFeatsPath(0), 21: dumpLogitsPath(0),
+-- 22: treeK(16), 23: treeTempBits(1.4f=1068708659), 24: noGraft(0), 25: draftVocab(0)
 partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -68,6 +69,22 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
   else if strEq(arg, Store.lit("--provision-check")) then let w := st(opts, 19, 1); parseArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--image-feats")) && i1 < argc then let w := st(opts, 20, Cli.argStore(i1)); parseArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--dump-logits")) && i1 < argc then let w := st(opts, 21, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--tree-k")) && i1 < argc then
+    let tk := parseU64Strict(Cli.argStore(i1));
+    if tk != 0 && (tk < 2 || tk > 64) then die(Store.lit("--tree-k must be 0 or in 2..64")) else
+    let w := st(opts, 22, tk);
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--tree-temp")) && i1 < argc then
+    let ts := Cli.argStore(i1);
+    let w := st(opts, 23, F32.parseStoreBits(ts, 0, Store.len(ts)));
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--graft")) then let w := st(opts, 24, 0); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--no-graft")) then let w := st(opts, 24, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--draft-vocab")) && i1 < argc then
+    let dv := parseU64Strict(Cli.argStore(i1));
+    if dv > 200000 then die(Store.lit("--draft-vocab must be <= 200000")) else
+    let w := st(opts, 25, dv);
+    parseArgs(argc, i2, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
@@ -214,13 +231,22 @@ partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: 
   ) else 0;
   let outArr := zalloc(chkMulStrict(u64Max2(maxTok, 1), 4));
   let wF := if maxTok > 0 then st32(outArr, 0, firstTok) else 0;
-  let eosCtx := zalloc(24);
+  let eosCtx := zalloc(32);
   let ec0 := st(eosCtx, 0, eos0);
   let ec1 := st(eosCtx, 1, eos1);
   let ec2 := st(eosCtx, 2, dfStats);
   let td0 := Clock.ns();
   let genCnt := if maxTok <= 1 || firstTok = eos0 || firstTok = eos1 then (if maxTok > 0 then 1 else 0)
-                else if df != 0 then dfDecodeLoop(eng, df, firstTok, eosCtx, outArr, 1, maxTok, promptLen)
+                else if df != 0 && ld(df, 80) > 0 then (
+                  let sam := if ld(df, 82) != 0 then (
+                    let s := samNew(ld(eng, 12));
+                    let p0 := samPushArr(s, promptH, 0, promptLen);
+                    let p1 := samPushTok(s, firstTok);
+                    s
+                  ) else 0;
+                  let ec3 := st(eosCtx, 3, sam);
+                  dfTreeDecodeLoop(eng, df, firstTok, eosCtx, outArr, 1, maxTok, promptLen)
+                ) else if df != 0 then dfDecodeLoop(eng, df, firstTok, eosCtx, outArr, 1, maxTok, promptLen)
                 else arDecodeLoop(eng, firstTok, eos0, eos1, outArr, 1, maxTok, promptLen);
   let tDecodeNs := chkSub(Clock.ns(), td0);
   let sb := sbNew(1024);
@@ -250,12 +276,15 @@ partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console
   pair
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(176);
+  let opts := zalloc(224);
   let w6 := st(opts, 6, 64);
   let w7 := st(opts, 7, 4096);
   let w8 := st(opts, 8, Store.lit("low"));
   let w14 := st(opts, 14, Store.lit("src/glimmer"));
   let w17 := st(opts, 17, 1);
+  let w22 := st(opts, 22, 16);
+  let w23 := st(opts, 23, 1068708659);
+  let w24 := st(opts, 24, 1);
   let pa := parseArgs(Cli.argc(), 1, opts);
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
@@ -300,11 +329,19 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let promptLen := ld(promptPair, 1);
   let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
   let maxChunk := if batchB > 1 then 512 else 2048;
-  let mb := u64Max2(if imgNVis > 0 then promptLen else 16, u64Max2(batchB, u64Min(promptLen, maxChunk)));
+  let treeMinMb := if ld(opts, 1) != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;
+  let mb := u64Max2(if imgNVis > 0 then promptLen else treeMinMb, u64Max2(batchB, u64Min(promptLen, maxChunk)));
   let eng := createGlimmerEngine(modelDir, ld(opts, 14), tok, kvMax, batchB, mb, opts);
   let li := if imgPath != 0 then loadImageFeats(eng, imgPath) else 0;
   let draftDir := ld(opts, 1);
-  let df := if draftDir != 0 && batchB = 1 then loadDflash2(eng, draftDir, u64Max2(2048, mb)) else 0;
+  let df := if draftDir != 0 && batchB = 1 then (
+    let d := loadDflash2(eng, draftDir, u64Max2(2048, mb));
+    let u80 := st(d, 80, ld(opts, 22));
+    let u81 := st(d, 81, ld(opts, 23));
+    let u82 := st(d, 82, if ld(opts, 24) != 0 then 0 else 1);
+    let u83 := st(d, 83, ld(opts, 25));
+    d
+  ) else 0;
   let tLoadNs := chkSub(Clock.ns(), t0);
   if batchB > 1 then runBatchMode(eng, promptH, promptLen, opts, tLoadNs)
   else runSingleMode(eng, df, tok, promptH, promptLen, imgNVis, opts, tLoadNs)
