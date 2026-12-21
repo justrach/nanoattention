@@ -179,6 +179,8 @@ partial def printBenchSummary(eng: u64, nPrompt: u64, nGen: u64, tLoadNs: u64, t
   let a19 := sbU64(sb, Metal.stat(ctx, 2));
   let a20 := sbStr(sb, Store.lit(" vram_mib="));
   let a21 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let af0 := sbStr(sb, Store.lit(" fp4="));
+  let af1 := sbU64(sb, if ld(eng, 80) = 0 then ld(eng, 199) else 0);
   let stSteps := ld(mtpStats, 0);
   let am := if stSteps > 0 then (
     let m0 := sbStr(sb, Store.lit(" mtp_steps="));
@@ -429,6 +431,8 @@ partial def printBatchSummary(eng: u64, batchB: u64, nPrompt: u64, nGen: u64, tL
   let a19 := sbU64(sb, Metal.stat(ctx, 2));
   let a20 := sbStr(sb, Store.lit(" vram_mib="));
   let a21 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let af0 := sbStr(sb, Store.lit(" fp4="));
+  let af1 := sbU64(sb, if ld(eng, 80) = 0 then ld(eng, 199) else 0);
   let stSteps := ld(mtpStats, 0);
   let am := if stSteps > 0 then (
     let m0 := sbStr(sb, Store.lit(" mtp_steps="));
