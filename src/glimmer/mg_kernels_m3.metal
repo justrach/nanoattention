@@ -1432,6 +1432,7 @@ kernel void mg_qk_norm_rope_kv(
     device bfloat       *K_cache [[buffer(3)]],
     device bfloat       *V_cache [[buffer(4)]],
     device const uint   *pos_buf [[buffer(5)]],
+    device bfloat       *Q_pk    [[buffer(6)]],
     constant MGParams   &p       [[buffer(11)]],
     uint2 gid                    [[threadgroup_position_in_grid]],
     uint simd_lane               [[thread_index_in_simdgroup]])
@@ -1443,14 +1444,32 @@ kernel void mg_qk_norm_rope_kv(
     const float q_scale = as_type<float>(p.u[5]);
     const float theta = as_type<float>(p.u[6]);
     const uint use_pos_buf = p.u[7];
+    const uint pack_q = p.u[8];
+    const uint M_pad = (M + 3u) & ~3u;
 
     const uint pair_id = gid.x;
     const uint m = gid.y;
-    if (m >= M || pair_id >= 17u) return;
-
-    const uint pos = (use_pos_buf != 0u) ? pos_buf[m] : (base_pos + m);
+    if (pair_id >= 17u) return;
     const uint d0 = simd_lane;
     const uint d1 = simd_lane + 32u;
+
+    if (m >= M) {
+        if (pack_q != 0u && m < M_pad && pair_id < 16u) {
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint hid = (pair_id << 1) + sub;
+                const uint kvh = hid >> 4;
+                const uint ql  = hid & 15u;
+                const uint64_t pk_off = ((uint64_t(kvh) * uint64_t(M_pad) + uint64_t(m)) * 16ull + uint64_t(ql)) * 128ull;
+                Q_pk[pk_off + d0]       = bfloat(0.0f);
+                Q_pk[pk_off + d0 + 64u] = bfloat(0.0f);
+                Q_pk[pk_off + d1]       = bfloat(0.0f);
+                Q_pk[pk_off + d1 + 64u] = bfloat(0.0f);
+            }
+        }
+        return;
+    }
+
+    const uint pos = (use_pos_buf != 0u) ? pos_buf[m] : (base_pos + m);
 
     float cs0 = 1.0f, sn0 = 0.0f, cs1 = 1.0f, sn1 = 0.0f;
     if (is_sliding != 0u) {
@@ -1461,6 +1480,7 @@ kernel void mg_qk_norm_rope_kv(
     }
 
     if (pair_id < 16u) {
+        constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
         for (uint sub = 0u; sub < 2u; ++sub) {
             const uint hid = (pair_id << 1) + sub;
             const uint64_t qoff = uint64_t(m) * 4096u + uint64_t(hid) * 128u;
@@ -1482,10 +1502,20 @@ kernel void mg_qk_norm_rope_kv(
                 a0 = na0; b0 = nb0;
                 a1 = na1; b1 = nb1;
             }
-            Q[qoff + d0] = a0;
-            Q[qoff + d0 + 64u] = b0;
-            Q[qoff + d1] = a1;
-            Q[qoff + d1 + 64u] = b1;
+            if (pack_q != 0u) {
+                const uint kvh = hid >> 4;
+                const uint ql  = hid & 15u;
+                const uint64_t pk_off = ((uint64_t(kvh) * uint64_t(M_pad) + uint64_t(m)) * 16ull + uint64_t(ql)) * 128ull;
+                Q_pk[pk_off + d0]       = bfloat(a0 * scale_log2);
+                Q_pk[pk_off + d0 + 64u] = bfloat(b0 * scale_log2);
+                Q_pk[pk_off + d1]       = bfloat(a1 * scale_log2);
+                Q_pk[pk_off + d1 + 64u] = bfloat(b1 * scale_log2);
+            } else {
+                Q[qoff + d0] = a0;
+                Q[qoff + d0 + 64u] = b0;
+                Q[qoff + d1] = a1;
+                Q[qoff + d1 + 64u] = b1;
+            }
         }
     } else {
         const uint slot = (is_sliding != 0u) ? ((base_pos + m) & 4095u) : (base_pos + m);

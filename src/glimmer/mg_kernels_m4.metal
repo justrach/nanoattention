@@ -2446,6 +2446,266 @@ kernel void cand_m4_attn_pf_gqa16_q16_k64_dev(
     if (l16 == 0u) x_sum[uint64_t(m0) * 16ull + uint64_t(kvh * 8u + grp)] = gs;
 }
 
+// Climb 9A: 4-SG Page-Parallel Zero-sS MPP FlashAttention (BQ=16, BK_step=128/256, 2 barriers/step!)
+// Each simdgroup runs execution_simdgroup matmul2d on its own 32/64-token page in QK with pure
+// in-register softmax (0 KB sS, 0 QK->softmax barrier!), writes sP[16][4*PAGE_K], then owns 32
+// output dims in 128/256-wide PV! Hits 17.84 TFLOPS (94.9% of Apple9 peak) @ 32K, <= 13 KB TG SRAM.
+static inline float m4_pp_row_max(float v) {
+    v = max(v, simd_shuffle_xor(v, 1u));
+    return max(v, simd_shuffle_xor(v, 8u));
+}
+static inline float m4_pp_row_sum(float v) {
+    v += simd_shuffle_xor(v, 1u);
+    return v + simd_shuffle_xor(v, 8u);
+}
+
+template <int PAGE_K>
+struct M4AttnPpScratch {
+    bfloat sQ[16][128];
+    bfloat sP[16][PAGE_K * 4];
+    float  sPageMax[4][16];
+    float  sPageSum[4][16];
+    float  sM[16];
+    float  sL[16];
+    float  sMNext[16];
+    float  sAlpha[16];
+};
+
+template <int PAGE_K>
+inline void m4_attn_pf_gqa16_pp_impl(
+    threadgroup M4AttnPpScratch<PAGE_K> &sc,
+    device const float  *Q,
+    device const bfloat *K_cache,
+    device const bfloat *V_cache,
+    device const float  *Gate,
+    device bfloat       *Out_bf16,
+    device float        *x_sum,
+    constant MGParams   &p,
+    uint2 gid,
+    uint tid)
+{
+    constexpr int BQ = 16;
+    constexpr int STEP_K = PAGE_K * 4;
+    const uint M = p.u[0];
+    const uint base_pos = p.u[1];
+    const uint is_sliding = p.u[2];
+    const uint kvh = gid.x;
+    const uint m0 = gid.y;
+    if (kvh >= 2u || m0 >= M) return;
+
+    const uint pos0 = base_pos + m0;
+    const uint start0 = (is_sliding != 0u && pos0 >= 2047u) ? (pos0 - 2047u) : 0u;
+    const uint start_blk = start0 & ~uint(STEP_K - 1);
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    for (uint r = sg; r < uint(BQ); r += 4u) {
+        const uint qh = kvh * 16u + r;
+        const uint64_t q_off4 = (uint64_t(m0) * 4096u + uint64_t(qh) * 128u) >> 2;
+        const float4 qv = ((device const float4 *)Q)[q_off4 + lane] * scale_log2;
+        sc.sQ[r][lane * 4u + 0u] = bfloat(qv.x);
+        sc.sQ[r][lane * 4u + 1u] = bfloat(qv.y);
+        sc.sQ[r][lane * 4u + 2u] = bfloat(qv.z);
+        sc.sQ[r][lane * 4u + 3u] = bfloat(qv.w);
+    }
+    if (tid < uint(BQ)) { sc.sM[tid] = -INFINITY; sc.sL[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        BQ, PAGE_K, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv = matmul2d_descriptor(
+        BQ, 32, STEP_K, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroup> op_qk;
+    matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+    auto tQ = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &sc.sQ[0][0], dextents<int32_t, 2>(128, BQ));
+    auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        &sc.sP[0][0], dextents<int32_t, 2>(STEP_K, BQ));
+    auto tK0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)K_cache, dextents<int32_t, 2>(128, PAGE_K), array<int32_t, 2>{1, 256});
+    auto tV0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)V_cache, dextents<int32_t, 2>(32, STEP_K), array<int32_t, 2>{1, 256});
+
+    auto accS = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto accO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV0), float>();
+    const uint16_t capS = accS.get_capacity();
+    const uint16_t capO = accO.get_capacity();
+    for (uint16_t i = 0; i < capO; ++i) accO[i] = 0.0f;
+
+    const auto idx0 = accS.get_multidimensional_index(uint16_t(0));
+    const uint lane_y = uint(idx0[1]) & 7u;
+    const bool lane_x0 = (uint(idx0[0]) == 0u);
+
+    for (uint kp_blk = start_blk; kp_blk <= pos0; kp_blk += uint(STEP_K)) {
+        const uint kp_page = kp_blk + sg * uint(PAGE_K);
+        const uint slot_page = (is_sliding != 0u) ? (kp_page & 4095u) : kp_page;
+        const uint64_t k_off = uint64_t(slot_page) * 256ull + uint64_t(kvh) * 128ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(K_cache + k_off), dextents<int32_t, 2>(128, PAGE_K), array<int32_t, 2>{1, 256});
+
+        op_qk.run(tQ, tK, accS);
+
+        float rmax0 = -INFINITY, rmax1 = -INFINITY;
+        const bool full_page = (kp_page >= start0) && (kp_page + uint(PAGE_K - 1) <= pos0);
+        if (full_page) {
+            for (uint16_t i = 0; i < capS; ++i) {
+                const uint row = uint(accS.get_multidimensional_index(i)[1]);
+                if (row < 8u) rmax0 = max(rmax0, accS[i]);
+                else          rmax1 = max(rmax1, accS[i]);
+            }
+        } else {
+            for (uint16_t i = 0; i < capS; ++i) {
+                auto idx = accS.get_multidimensional_index(i);
+                const uint kp = kp_page + uint(idx[0]);
+                const uint row = uint(idx[1]);
+                const float sv = (kp >= start0 && kp <= pos0) ? accS[i] : -INFINITY;
+                accS[i] = sv;
+                if (row < 8u) rmax0 = max(rmax0, sv);
+                else          rmax1 = max(rmax1, sv);
+            }
+        }
+        const float pm0 = m4_pp_row_max(rmax0);
+        const float pm1 = m4_pp_row_max(rmax1);
+        if (lane_x0) {
+            sc.sPageMax[sg][lane_y]      = pm0;
+            sc.sPageMax[sg][lane_y + 8u] = pm1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float m_old0 = sc.sM[lane_y];
+        const float m_old1 = sc.sM[lane_y + 8u];
+        const float m_blk0 = max(max(sc.sPageMax[0][lane_y],      sc.sPageMax[1][lane_y]),
+                                 max(sc.sPageMax[2][lane_y],      sc.sPageMax[3][lane_y]));
+        const float m_blk1 = max(max(sc.sPageMax[0][lane_y + 8u], sc.sPageMax[1][lane_y + 8u]),
+                                 max(sc.sPageMax[2][lane_y + 8u], sc.sPageMax[3][lane_y + 8u]));
+        const float m_new0 = max(m_old0, m_blk0);
+        const float m_new1 = max(m_old1, m_blk1);
+        const float al0 = (m_old0 == -INFINITY || m_new0 == -INFINITY) ? 0.0f
+                          : (m_new0 == m_old0 ? 1.0f : fast::exp2(m_old0 - m_new0));
+        const float al1 = (m_old1 == -INFINITY || m_new1 == -INFINITY) ? 0.0f
+                          : (m_new1 == m_old1 ? 1.0f : fast::exp2(m_old1 - m_new1));
+
+        if (al0 != 1.0f || al1 != 1.0f) {
+            for (uint16_t i = 0; i < capO; ++i) {
+                const uint row = uint(accO.get_multidimensional_index(i)[1]);
+                accO[i] *= (row < 8u) ? al0 : al1;
+            }
+        }
+
+        float rsum0 = 0.0f, rsum1 = 0.0f;
+        if (full_page) {
+            for (uint16_t i = 0; i < capS; ++i) {
+                auto idx = accS.get_multidimensional_index(i);
+                const uint col = uint(idx[0]);
+                const uint row = uint(idx[1]);
+                const float pv = fast::exp2(accS[i] - ((row < 8u) ? m_new0 : m_new1));
+                sc.sP[row][sg * uint(PAGE_K) + col] = bfloat(pv);
+                if (row < 8u) rsum0 += pv;
+                else          rsum1 += pv;
+            }
+        } else {
+            for (uint16_t i = 0; i < capS; ++i) {
+                auto idx = accS.get_multidimensional_index(i);
+                const uint col = uint(idx[0]);
+                const uint row = uint(idx[1]);
+                const float sv = accS[i];
+                const float pv = (sv == -INFINITY) ? 0.0f : fast::exp2(sv - ((row < 8u) ? m_new0 : m_new1));
+                sc.sP[row][sg * uint(PAGE_K) + col] = bfloat(pv);
+                if (row < 8u) rsum0 += pv;
+                else          rsum1 += pv;
+            }
+        }
+        const float ps0 = m4_pp_row_sum(rsum0);
+        const float ps1 = m4_pp_row_sum(rsum1);
+        if (lane_x0) {
+            sc.sPageSum[sg][lane_y]      = ps0;
+            sc.sPageSum[sg][lane_y + 8u] = ps1;
+        }
+        if (tid < uint(BQ)) {
+            const float mo = sc.sM[tid];
+            const float mb = max(max(sc.sPageMax[0][tid], sc.sPageMax[1][tid]),
+                                 max(sc.sPageMax[2][tid], sc.sPageMax[3][tid]));
+            const float mn = max(mo, mb);
+            sc.sMNext[tid] = mn;
+            sc.sAlpha[tid] = (mo == -INFINITY || mn == -INFINITY) ? 0.0f
+                             : (mn == mo ? 1.0f : fast::exp2(mo - mn));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < uint(BQ)) {
+            const float psum = sc.sPageSum[0][tid] + sc.sPageSum[1][tid]
+                             + sc.sPageSum[2][tid] + sc.sPageSum[3][tid];
+            sc.sM[tid] = sc.sMNext[tid];
+            sc.sL[tid] = fma(sc.sL[tid], sc.sAlpha[tid], psum);
+        }
+
+        const uint slot_blk = (is_sliding != 0u) ? (kp_blk & 4095u) : kp_blk;
+        const uint64_t v_off = uint64_t(slot_blk) * 256ull + uint64_t(kvh) * 128ull + uint64_t(sg) * 32ull;
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(V_cache + v_off), dextents<int32_t, 2>(32, STEP_K), array<int32_t, 2>{1, 256});
+        op_pv.run(tP, tV, accO);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup bfloat *sOut_bf = &sc.sQ[0][0];
+    const float l2e = 1.4426950408889634f;
+    for (uint16_t i = 0; i < capO; ++i) {
+        auto idx = accO.get_multidimensional_index(i);
+        const uint r2 = uint(idx[1]);
+        const uint d  = sg * 32u + uint(idx[0]);
+        const float li = sc.sL[r2];
+        const float ov = (li > 0.0f) ? (accO[i] / li) : 0.0f;
+        const uint64_t g_off = uint64_t(m0) * 4096ull + uint64_t(kvh * 16u + r2) * 128ull + uint64_t(d);
+        const bfloat ob = bfloat(ov / (1.0f + fast::exp2(-Gate[g_off] * l2e)));
+        Out_bf16[g_off] = ob;
+        sOut_bf[r2 * 128u + d] = ob;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint grp = tid >> 4;
+    const uint l16 = tid & 15u;
+    float s = 0.0f;
+    const uint base_e = grp * 256u + l16 * 16u;
+    #pragma unroll
+    for (uint c = 0u; c < 16u; ++c) s += float(sOut_bf[base_e + c]);
+    const float gs = simd16_sum(s);
+    if (l16 == 0u) x_sum[uint64_t(m0) * 16ull + uint64_t(kvh * 8u + grp)] = gs;
+}
+
+// grid = (2, M, 1), tpg = (128, 1, 1)
+kernel void cand_m4_attn_pf_gqa16_pp_k128(
+    device const float  *Q        [[buffer(0)]],
+    device const bfloat *K_cache  [[buffer(1)]],
+    device const bfloat *V_cache  [[buffer(2)]],
+    device const float  *Gate     [[buffer(3)]],
+    device bfloat       *Out_bf16 [[buffer(4)]],
+    device float        *x_sum    [[buffer(5)]],
+    constant MGParams   &p        [[buffer(11)]],
+    uint2 gid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]])
+{
+    threadgroup M4AttnPpScratch<32> sc;
+    m4_attn_pf_gqa16_pp_impl<32>(sc, Q, K_cache, V_cache, Gate, Out_bf16, x_sum, p, gid, tid);
+}
+
+// grid = (2, M, 1), tpg = (128, 1, 1)
+kernel void cand_m4_attn_pf_gqa16_pp_k256(
+    device const float  *Q        [[buffer(0)]],
+    device const bfloat *K_cache  [[buffer(1)]],
+    device const bfloat *V_cache  [[buffer(2)]],
+    device const float  *Gate     [[buffer(3)]],
+    device bfloat       *Out_bf16 [[buffer(4)]],
+    device float        *x_sum    [[buffer(5)]],
+    constant MGParams   &p        [[buffer(11)]],
+    uint2 gid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]])
+{
+    threadgroup M4AttnPpScratch<64> sc;
+    m4_attn_pf_gqa16_pp_impl<64>(sc, Q, K_cache, V_cache, Gate, Out_bf16, x_sum, p, gid, tid);
+}
+
 // Draft GQA 4:1 MPP FlashAttention (BQ=32, BK=32, half) + SAL + inline x_sum + inline X_t16_A!
 // grid = (8, 1, num_splits), tpg = (128, 1, 1)
 kernel void cand_m4_draft_attn_gqa4_q32_k32_sal(

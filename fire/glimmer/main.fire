@@ -185,8 +185,12 @@ partial def isEosTok(cfg: u64, tokId: u64, ignoreEos: u64) : u64 uses [Store] :=
   else if tokId = ld(cfg, 9) || tokId = ld(cfg, 10) then 1
   else 0
 
+-- Safe un-drained ANE job window before ring wrap (< FIRE_ANE_MAX_JOBS - 104).
+-- 3968 covers up to 38 Hybrid2 chunks (~78K tokens) with zero inter-chunk mSync under FIRE_ANE_MAX_JOBS=4096.
+def aneSafeJobWindow() : u64 := 3968
+
 -- Prefill prompt tokens in chunks of chunkSz. Commits traces to draft only for the last 2048 tokens (exact!).
--- Uses single upfront token upload + offset-indexed eng[68] + mBarrier (zero inter-chunk mSync drain!).
+-- Uses single upfront token upload + offset-indexed eng[68] + mBarrier (non-blocking across chunks!).
 partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64, chunkSz: u64, dumpPath: u64, dumpPos: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   if startIdx >= nPrompt then 0
   else
@@ -236,7 +240,10 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         dispArgmax(eng, 1)
       else 0
     else if isLast = 0 then
-      if ld(eng, 174) != 0 || useOffset = 0 then
+      let fj := ld(eng, 174);
+      let lj := ld(eng, 173);
+      let nPend := if fj != 0 && lj >= fj then chkAdd(chkSub(lj, fj), 1) else 0;
+      if useOffset = 0 || nPend >= aneSafeJobWindow() then
         let sy := mSync(ctx);
         aneCheckChunkJobs(eng)
       else
@@ -532,6 +539,8 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let remToks := chkSub(nPrompt, startIdx);
   let aneInitNs := if startIdx < nPrompt && chunkSz >= chkDiv(ld(eng, 160), 2) then aneEnsureInit(eng, remToks) else 0;
   let uPre := if startIdx < nPrompt then
+    let zFj := st(eng, 174, 0);
+    let zLj := st(eng, 173, 0);
     let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
     let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
     let up := prefillChunks(eng, promptIds, nPrompt, startIdx, chunkSz, dumpPath, dumpPos);
@@ -792,6 +801,44 @@ partial def applyAutoTreeCal(eng: u64, opts: u64) : u64 uses [Store] :=
   let u2 := if ld(opts, 27) = u64Max() then st(opts, 27, autoT) else 0;
   0
 
+-- Load tokenizer (if needed), parse/tokenize prompt before engineLoad, and auto-bump maxCtx to prevent OOB.
+-- out3: [0]=tok, [1]=pBox, [2]=tokLoadNs
+partial def loadPromptAndBumpCtx(modelDir: u64, opts: u64, out3: u64) : u64 uses [Clock, Console.Write, Files.Read, Store] :=
+  let t0 := Clock.ns();
+  let needTok := if ld(opts, 5) = 0 || ld(opts, 10) = 0 then 1 else 0;
+  let tok := if needTok = 1 then
+    let tmpCfg := cfgLoadTarget(modelDir);
+    let tk := tokLoad(modelDir, tmpCfg);
+    let fc := Store.free(tmpCfg);
+    tk
+  else 0;
+  let tokNs := chkSub(Clock.ns(), t0);
+
+  let addBos := if ld(opts, 20) = 1 then 0 else 1;
+  let pBox := if ld(opts, 5) != 0 then
+    parseCsvTokens(ld(opts, 5))
+  else if ld(opts, 4) != 0 then
+    let fPath := ld(opts, 4);
+    let fTxt := Files.readStore(fPath, 0, Store.len(fPath));
+    if fTxt = 0 then die2(Store.lit("Failed reading prompt-file: "), fPath)
+    else
+      let pb := tokEncode(tok, fTxt, addBos);
+      let ff := Store.free(fTxt);
+      pb
+  else
+    let pTxt := if ld(opts, 3) != 0 then ld(opts, 3) else Store.lit("Hello");
+    tokEncode(tok, pTxt, addBos);
+
+  let nPrompt := ld(pBox, 1);
+  if nPrompt = 0 then die(Store.lit("Empty prompt"))
+  else
+    let needCtx := chkAdd(chkAdd(nPrompt, ld(opts, 6)), 64);
+    let effMaxCtx := u64Max2(ld(opts, 7), needCtx);
+    let wCtx := st(opts, 7, effMaxCtx);
+    let w0 := st(out3, 0, tok);
+    let w1 := st(out3, 1, pBox);
+    st(out3, 2, tokNs)
+
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let opts := zalloc(256);
   let d2 := st(opts, 2, 0);
@@ -841,6 +888,15 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let fl := sbFlushFd(1, sb);
     Console.exit(0)
   else
+    let pOut3 := zalloc(24);
+    let uPrep := loadPromptAndBumpCtx(modelDir, opts, pOut3);
+    let tok := ld(pOut3, 0);
+    let pBox := ld(pOut3, 1);
+    let tokLoadNs := ld(pOut3, 2);
+    let fPout := Store.free(pOut3);
+    let promptIds := ld(pBox, 0);
+    let nPrompt := ld(pBox, 1);
+
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
@@ -848,28 +904,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let uAneCfg := aneConfigure(eng, opts, modelDir);
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir) else 0;
     let uCal := applyAutoTreeCal(eng, opts);
-    let needTok := if ld(opts, 5) = 0 || ld(opts, 10) = 0 then 1 else 0;
-    let tok := if needTok = 1 then tokLoad(modelDir, ld(eng, 1)) else 0;
     let tLoad1 := Clock.ns();
-    let baseLoadNs := chkSub(tLoad1, tLoad0);
+    let baseLoadNs := chkAdd(chkSub(tLoad1, tLoad0), tokLoadNs);
 
-    let addBos := if ld(opts, 20) = 1 then 0 else 1;
-    let pBox := if ld(opts, 5) != 0 then
-      parseCsvTokens(ld(opts, 5))
-    else if ld(opts, 4) != 0 then
-      let fPath := ld(opts, 4);
-      let fTxt := Files.readStore(fPath, 0, Store.len(fPath));
-      if fTxt = 0 then die2(Store.lit("Failed reading prompt-file: "), fPath)
-      else tokEncode(tok, fTxt, addBos)
-    else
-      let pTxt := if ld(opts, 3) != 0 then ld(opts, 3) else Store.lit("Hello");
-      tokEncode(tok, pTxt, addBos);
-
-    let promptIds := ld(pBox, 0);
-    let nPrompt := ld(pBox, 1);
-    if nPrompt = 0 then die(Store.lit("Empty prompt"))
-    else
-      let metrics := zalloc(64);
+    let metrics := zalloc(64);
       let uWarm := if ld(opts, 9) = 1 then
         let saveDump := ld(opts, 13);
         let zDump := st(opts, 13, 0);
