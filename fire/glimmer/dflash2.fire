@@ -1,0 +1,446 @@
+-- DFlash2 block-16 draft engine for Muse-Glimmer-1.5-30B in pure checked FireLang.
+
+partial def parseU32JsonArr(raw: u64, end: u64, p: u64, outArr: u64, cnt: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then cnt else
+  if ld8(raw, s) < 48 || ld8(raw, s) > 57 then die(Store.lit("invalid target_layer_ids entry")) else
+  let v := jsonDigitsU64(raw, end, s, 0);
+  let w := st(outArr, cnt, v);
+  let nxt := jsonSkipWs(raw, end, jsonSkipPrim(raw, end, s));
+  if nxt < end && ld8(raw, nxt) = 44 then parseU32JsonArr(raw, end, chkAdd(nxt, 1), outArr, chkAdd(cnt, 1))
+  else chkAdd(cnt, 1)
+
+partial def loadDfLayersLoop(df: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Store] :=
+  if i >= nLayers then 0 else
+  let store := ld(df, 1);
+  let H := ld(df, 2);
+  let I := ld(df, 3);
+  let qDim := chkMulStrict(ld(df, 5), ld(df, 7));
+  let kvDim := chkMulStrict(ld(df, 6), ld(df, 7));
+  let convProj := chkMulStrict(2, chkMulStrict(ld(df, 14), chkDiv(H, ld(df, 15))));
+  let lay := zalloc(264);
+
+  let w0 := st(lay, 0, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".input_layernorm.weight")), chkMulStrict(H, 2), 1));
+  let w1 := st(lay, 1, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".post_attention_layernorm.weight")), chkMulStrict(H, 2), 1));
+  let w2 := st(lay, 2, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".attention_conv.base_kernel")), chkMulStrict(4, chkMulStrict(H, 2)), 1));
+  let w3 := st(lay, 3, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".mlp_conv.base_kernel")), chkMulStrict(4, chkMulStrict(H, 2)), 1));
+  let w4 := st(lay, 4, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.q_norm.weight")), chkMulStrict(ld(df, 7), 2), 1));
+  let w5 := st(lay, 5, stReqSzDt(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.k_norm.weight")), chkMulStrict(ld(df, 7), 2), 1));
+
+  let a0 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".attention_conv.kernel_projection")), convProj, H, lay, 6);
+  let a1 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".mlp_conv.kernel_projection")), convProj, H, lay, 9);
+  let a2 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.q_proj")), qDim, H, lay, 12);
+  let a3 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.k_proj")), kvDim, H, lay, 15);
+  let a4 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.v_proj")), kvDim, H, lay, 18);
+  let a5 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".self_attn.o_proj")), H, qDim, lay, 21);
+  let a6 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".mlp.gate_proj")), I, H, lay, 24);
+  let a7 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".mlp.up_proj")), I, H, lay, 27);
+  let a8 := reqQ4Triplet(store, reqLayerName(Store.lit(""), i, Store.lit(".mlp.down_proj")), H, I, lay, 30);
+
+  let sl := st(ld(df, 23), i, lay);
+  loadDfLayersLoop(df, chkAdd(i, 1), nLayers)
+
+partial def loadDfCfg(df: u64, draftDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cp := joinPath(draftDir, Store.lit("config.json"));
+  let raw := Files.readStore(cp, 0, Store.len(cp));
+  let fc0 := Store.free(cp);
+  if raw = 0 then die(Store.lit("failed to read DFlash2 config.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let dc := jsonFindKey(raw, rlen, root, Store.lit("dflash_config"));
+  if dc >= rlen then die(Store.lit("missing dflash_config")) else
+  let vq := validateQuantObj(raw, rlen, root);
+  let H := jsonU64(raw, rlen, root, Store.lit("hidden_size"), 0);
+  let I := jsonU64(raw, rlen, root, Store.lit("intermediate_size"), 0);
+  let L := jsonU64(raw, rlen, root, Store.lit("num_hidden_layers"), 0);
+  let nH := jsonU64(raw, rlen, root, Store.lit("num_attention_heads"), 0);
+  let nKv := jsonU64(raw, rlen, root, Store.lit("num_key_value_heads"), 0);
+  let hd := jsonU64(raw, rlen, root, Store.lit("head_dim"), 128);
+  let win := jsonU64(raw, rlen, root, Store.lit("sliding_window"), 2048);
+  let blk := jsonU64(raw, rlen, dc, Store.lit("block_size"), 16);
+  let rank := jsonU64(raw, rlen, dc, Store.lit("selector_rank"), 256);
+  let topK := jsonU64(raw, rlen, dc, Store.lit("selector_top_k"), 16);
+  let convK := jsonU64(raw, rlen, dc, Store.lit("conv_kernel_size"), 2);
+  let rp := jsonFindKey(raw, rlen, root, Store.lit("rope_parameters"));
+  if hd != 128 || blk != 16 || rank != 256 || topK > 16 || convK != 2 then die(Store.lit("unsupported DFlash2 geometry")) else
+  if chkMod(nH, nKv) != 0 || chkDiv(nH, nKv) != 4 then die(Store.lit("expect DFlash2 GQA-4")) else
+  let capIds := zalloc(128);
+  let tli := jsonFindKey(raw, rlen, dc, Store.lit("target_layer_ids"));
+  if tli >= rlen || ld8(raw, tli) != 91 then die(Store.lit("missing target_layer_ids")) else
+  let nCap := parseU32JsonArr(raw, rlen, chkAdd(tli, 1), capIds, 0);
+  let s2 := st(df, 2, H);
+  let s3 := st(df, 3, I);
+  let s4 := st(df, 4, L);
+  let s5 := st(df, 5, nH);
+  let s6 := st(df, 6, nKv);
+  let s7 := st(df, 7, hd);
+  let s8 := st(df, 8, win);
+  let s9 := st(df, 9, chkAddStrict(win, 64));
+  let s10 := st(df, 10, blk);
+  let s11 := st(df, 11, jsonU64(raw, rlen, dc, Store.lit("mask_token_id"), 201818));
+  let s12 := st(df, 12, rank);
+  let s13 := st(df, 13, topK);
+  let s14 := st(df, 14, convK);
+  let s15 := st(df, 15, jsonU64(raw, rlen, dc, Store.lit("conv_group_size"), 16));
+  let s16 := st(df, 16, jsonF32Bits(raw, rlen, root, Store.lit("rms_norm_eps"), 925353388));
+  let s17 := st(df, 17, if rp < rlen then jsonF32Bits(raw, rlen, rp, Store.lit("rope_theta"), 1223959552) else 1223959552);
+  let s18 := st(df, 18, F32.rsqrtU32Bits(hd));
+  let s19 := st(df, 19, 0);
+  let s20 := st(df, 20, jsonU64(raw, rlen, root, Store.lit("vocab_size"), 0));
+  let s21 := st(df, 21, nCap);
+  let s22 := st(df, 22, capIds);
+  let s23 := st(df, 23, zalloc(chkMulStrict(L, 8)));
+  Store.free(raw)
+
+partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, capRows: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let H := ld(df, 2);
+  let I := ld(df, 3);
+  let L := ld(df, 4);
+  let hd := ld(df, 7);
+  let blk := ld(df, 10);
+  let rank := ld(df, 12);
+  let topK := ld(df, 13);
+  let vocab := ld(df, 20);
+  let nCap := ld(df, 21);
+  let qDim := chkMulStrict(ld(df, 5), hd);
+  let kvDim := chkMulStrict(ld(df, 6), hd);
+  let layStr := chkMulStrict(ld(df, 9), kvDim);
+  let s34 := st(df, 34, layStr);
+  let ringBytes := chkMulStrict(L, chkMulStrict(layStr, 2));
+  let s32 := st(df, 32, mAlloc(ctx, ringBytes));
+  let s33 := st(df, 33, mAlloc(ctx, ringBytes));
+  let rHost := zalloc(chkMulStrict(chkDiv(hd, 2), 4));
+  let frp := fillRopeInv(rHost, hd, ld(df, 17), 0);
+  let rBuf := mAlloc(ctx, chkMulStrict(chkDiv(hd, 2), 4));
+  let ru := mUpload(ctx, rBuf, 0, rHost, 0, chkMulStrict(chkDiv(hd, 2), 4));
+  let frh := Store.free(rHost);
+  let s35 := st(df, 35, rBuf);
+  let P := chkSub(blk, 1);
+  let convProj := chkMulStrict(2, chkMulStrict(ld(df, 14), chkDiv(H, ld(df, 15))));
+  let maxCapR := u64Max2(capRows, 32);
+  let s36 := st(df, 36, mAlloc(ctx, chkMulStrict(maxCapR, chkMulStrict(chkMulStrict(nCap, H), 4))));
+  let s37 := st(df, 37, mAlloc(ctx, chkMulStrict(maxCapR, chkMulStrict(H, 4))));
+  let s38 := st(df, 38, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(H, 4))));
+  let s39 := st(df, 39, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(H, 4))));
+  let s40 := st(df, 40, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(H, 4))));
+  let s41 := st(df, 41, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(convProj, 4))));
+  let s42 := st(df, 42, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(qDim, 4))));
+  let s43 := st(df, 43, mAlloc(ctx, chkMulStrict(maxCapR, chkMulStrict(kvDim, 4))));
+  let s44 := st(df, 44, mAlloc(ctx, chkMulStrict(maxCapR, chkMulStrict(kvDim, 4))));
+  let s45 := st(df, 45, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(qDim, 4))));
+  let s46 := st(df, 46, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(H, 4))));
+  let s47 := st(df, 47, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(I, 4))));
+  let s48 := st(df, 48, mAlloc(ctx, chkMulStrict(blk, chkMulStrict(I, 4))));
+  let s49 := st(df, 49, mAlloc(ctx, chkMulStrict(P, chkMulStrict(rank, 4))));
+  let selRows := chkAdd(1, chkMul(chkSub(chkMul(2, P), 1), topK));
+  let s50 := st(df, 50, mAlloc(ctx, chkMulStrict(selRows, chkMulStrict(rank, 2))));
+  let s51 := st(df, 51, mAlloc(ctx, chkMulStrict(P, chkMulStrict(128, chkMulStrict(topK, 4)))));
+  let s52 := st(df, 52, mAlloc(ctx, chkMulStrict(P, chkMulStrict(128, chkMulStrict(topK, 4)))));
+  let s53 := st(df, 53, mAlloc(ctx, chkMulStrict(P, chkMulStrict(topK, 4))));
+  let s54 := st(df, 54, mAlloc(ctx, chkMulStrict(P, chkMulStrict(topK, 4))));
+  let s55 := st(df, 55, mAlloc(ctx, chkMulStrict(blk, 4)));
+  let s56 := st(df, 56, mAlloc(ctx, chkMulStrict(blk, 4)));
+  let s57 := st(df, 57, mAlloc(ctx, chkMulStrict(P, chkMulStrict(vocab, 4))));
+  let s58 := st(df, 58, loadPso(ctx, l3, Store.lit("gl_df_grouped_dyn_conv")));
+  let s59 := st(df, 59, loadPso(ctx, l3, Store.lit("gl_df_rmsnorm_rope")));
+  let s60 := st(df, 60, loadPso(ctx, l3, Store.lit("gl_df_kv_prep_ring_store")));
+  let s61 := st(df, 61, loadPso(ctx, l3, Store.lit("gl_df_attention_gqa4")));
+  let s62 := st(df, 62, loadPso(ctx, l3, Store.lit("gl_df_bf16_linear")));
+  let s63 := st(df, 63, loadPso(ctx, l3, Store.lit("gl_df_top16_part")));
+  let s64 := st(df, 64, loadPso(ctx, l3, Store.lit("gl_df_top16_merge")));
+  let s65 := st(df, 65, loadPso(ctx, l3, Store.lit("gl_df_select_path_prep")));
+  st(df, 66, loadPso(ctx, l3, Store.lit("gl_df_select_path_fast")))
+
+partial def loadDflash2(eng: u64, draftDir: u64, capRows: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let df := zalloc(544);
+  let s0 := st(df, 0, ctx);
+  let lc := loadDfCfg(df, draftDir);
+  let store := openTensorStore(ctx, draftDir, 1);
+  let s1 := st(df, 1, store);
+  let H := ld(df, 2);
+  let nCap := ld(df, 21);
+  let rank := ld(df, 12);
+  let vocab := ld(df, 20);
+  let tCfg := ld(eng, 1);
+  if H != ld(tCfg, 0) || vocab != ld(tCfg, 12) then die(Store.lit("DFlash2 hidden_size/vocab_size mismatch vs target")) else
+  let fcW := reqQ4Triplet(store, Store.lit("fc"), H, chkMulStrict(nCap, H), df, 24);
+  let s27 := st(df, 27, stReqSzDt(store, Store.lit("hidden_norm.weight"), chkMulStrict(H, 2), 1));
+  let s28 := st(df, 28, stReqSzDt(store, Store.lit("norm.weight"), chkMulStrict(H, 2), 1));
+  let s29 := st(df, 29, stReqSzDt(store, Store.lit("candidate_selector.hidden_projection.weight"), chkMulStrict(rank, chkMulStrict(H, 2)), 1));
+  let s30 := st(df, 30, stReqSzDt(store, Store.lit("candidate_selector.predecessor_codebook"), chkMulStrict(vocab, chkMulStrict(rank, 2)), 1));
+  let s31 := st(df, 31, stReqSzDt(store, Store.lit("candidate_selector.successor_codebook"), chkMulStrict(vocab, chkMulStrict(rank, 2)), 1));
+  let ll := loadDfLayersLoop(df, 0, ld(df, 4));
+  let ap := allocDfScratchPsos(ctx, df, ld(eng, 73), capRows);
+  df
+
+partial def dfCommitLayer(eng: u64, df: u64, li: u64, chunk: u64, pos0: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let lay := ld(ld(df, 23), li);
+  let H := ld(df, 2);
+  let nKv := ld(df, 6);
+  let hd := ld(df, 7);
+  let kvDim := chkMul(nKv, hd);
+  let lOff := chkMul(li, ld(df, 34));
+  let lk := glQ4Linear(eng, ld(df, 37), lay, 15, ld(df, 43), chunk, kvDim, H);
+  let lv := glQ4Linear(eng, ld(df, 37), lay, 18, ld(df, 44), chunk, kvDim, H);
+  let b0 := mBarrier(ctx);
+  let c0 := mSetBuf(ctx, 0, ld(df, 43), 0);
+  let c1 := mSetBuf(ctx, 1, ld(df, 44), 0);
+  let c2 := mSetTR(ctx, 2, ld(lay, 5));
+  let c3 := mSetBuf(ctx, 3, ld(df, 35), 0);
+  let c4 := mSetBuf(ctx, 4, ld(df, 32), 0);
+  let c5 := mSetBuf(ctx, 5, ld(df, 33), 0);
+  let cp0 := mSetP6(ctx, chunk, nKv, pos0, ld(df, 9), ld(df, 16), lOff % 4294967296);
+  let cp1 := mSetP(ctx, 6, lOff / 4294967296);
+  let cd := mDisp1(ctx, ld(df, 60), ceilDiv(chkMul(chunk, nKv), 4), 128);
+  mBarrier(ctx)
+
+partial def dfCommitLayersLoop(eng: u64, df: u64, li: u64, nL: u64, chunk: u64, pos0: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if li >= nL then 0 else
+  let r := dfCommitLayer(eng, df, li, chunk, pos0);
+  dfCommitLayersLoop(eng, df, chkAdd(li, 1), nL, chunk, pos0)
+
+partial def dfCommitContextAt(eng: u64, df: u64, basePos: u64, rows: u64, offRows: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if offRows >= rows then 0 else
+  let ctx := ld(df, 0);
+  let H := ld(df, 2);
+  let inW := chkMul(ld(df, 21), H);
+  let chunk := u64Min(chkSub(rows, offRows), 16);
+  let b0 := mSetBuf(ctx, 0, ld(df, 36), chkMul(offRows, chkMul(inW, 4)));
+  let b1 := mSetTR(ctx, 1, ld(df, 24));
+  let b2 := mSetTR(ctx, 2, ld(df, 25));
+  let b3 := mSetTR(ctx, 3, ld(df, 26));
+  let b4 := mSetBuf(ctx, 4, ld(df, 37), 0);
+  let p0 := mSetP6(ctx, chunk, H, inW, 0, 0, 0);
+  let d0 := if ld(eng, 19) != 0 then mDisp1(ctx, ld(eng, 70), chkMul(ceilDiv(chunk, 16), ceilDiv(H, 16)), 256)
+            else mDisp2(ctx, ld(eng, 61), ceilDiv(H, 4), ceilDiv(chunk, 8), 128, 1);
+  let bar0 := mBarrier(ctx);
+  let rn := glRmsNorm(eng, ld(df, 37), ld(df, 27), ld(df, 37), chunk, H, ld(df, 16), 1);
+  let bar1 := mBarrier(ctx);
+  let cl := dfCommitLayersLoop(eng, df, 0, ld(df, 4), chunk, chkAdd(basePos, offRows));
+  let s19 := st(df, 19, chkAdd(basePos, chkAdd(offRows, chunk)));
+  dfCommitContextAt(eng, df, basePos, rows, chkAdd(offRows, chunk))
+
+partial def dfDynConv(df: u64, xBuf: u64, baseWTr: u64, resBuf: u64, yBuf: u64, B: u64, stage: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let H := ld(df, 2);
+  let convG := ld(df, 15);
+  let convK := ld(df, 14);
+  let groups := chkDiv(H, convG);
+  let c0 := mSetBuf(ctx, 0, xBuf, 0);
+  let c1 := mSetBuf(ctx, 1, ld(df, 41), 0);
+  let c2 := mSetTR(ctx, 2, baseWTr);
+  let c3 := mSetBuf(ctx, 3, resBuf, 0);
+  let c4 := mSetBuf(ctx, 4, yBuf, 0);
+  let cp := mSetP6(ctx, B, H, groups, convG, convK, stage);
+  let cd := mDisp1(ctx, ld(df, 58), ceilDiv(chkMul(B, H), 256), 256);
+  mBarrier(ctx)
+
+partial def dfRunLayer(eng: u64, df: u64, li: u64, B: u64, ctxPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let lay := ld(ld(df, 23), li);
+  let H := ld(df, 2);
+  let I := ld(df, 3);
+  let nH := ld(df, 5);
+  let nKv := ld(df, 6);
+  let hd := ld(df, 7);
+  let qDim := chkMul(nH, hd);
+  let kvDim := chkMul(nKv, hd);
+  let convProj := chkMul(2, chkMul(ld(df, 14), chkDiv(H, ld(df, 15))));
+  let eps := ld(df, 16);
+  let lOff := chkMul(li, ld(df, 34));
+
+  -- Attention block
+  let n1 := glRmsNorm(eng, ld(df, 38), ld(lay, 0), ld(df, 39), B, H, eps, 1);
+  let b0 := mBarrier(ctx);
+  let cp1 := glQ4Linear(eng, ld(df, 39), lay, 6, ld(df, 41), B, convProj, H);
+  let b1 := mBarrier(ctx);
+  let dc0 := dfDynConv(df, ld(df, 39), ld(lay, 2), ld(df, 38), ld(df, 40), B, 0);
+  let lq := glQ4Linear(eng, ld(df, 40), lay, 12, ld(df, 42), B, qDim, H);
+  let lk := glQ4Linear(eng, ld(df, 40), lay, 15, ld(df, 43), B, kvDim, H);
+  let lv := glQ4Linear(eng, ld(df, 40), lay, 18, ld(df, 44), B, kvDim, H);
+  let b2 := mBarrier(ctx);
+
+  let rq0 := mSetBuf(ctx, 0, ld(df, 42), 0);
+  let rq1 := mSetTR(ctx, 1, ld(lay, 4));
+  let rq2 := mSetBuf(ctx, 2, ld(df, 35), 0);
+  let rqp := mSetP6(ctx, B, nH, ctxPos, eps, 0, 0);
+  let rqd := mDisp1(ctx, ld(df, 59), ceilDiv(chkMul(B, nH), 4), 128);
+  let rk0 := mSetBuf(ctx, 0, ld(df, 43), 0);
+  let rk1 := mSetTR(ctx, 1, ld(lay, 5));
+  let rk2 := mSetBuf(ctx, 2, ld(df, 35), 0);
+  let rkp := mSetP6(ctx, B, nKv, ctxPos, eps, 0, 0);
+  let rkd := mDisp1(ctx, ld(df, 59), ceilDiv(chkMul(B, nKv), 4), 128);
+  let b3 := mBarrier(ctx);
+
+  let a0 := mSetBuf(ctx, 0, ld(df, 42), 0);
+  let a1 := mSetBuf(ctx, 1, ld(df, 43), 0);
+  let a2 := mSetBuf(ctx, 2, ld(df, 44), 0);
+  let a3 := mSetBuf(ctx, 3, ld(df, 32), 0);
+  let a4 := mSetBuf(ctx, 4, ld(df, 33), 0);
+  let a5 := mSetBuf(ctx, 5, ld(df, 45), 0);
+  let ap0 := mSetP6(ctx, B, nH, nKv, ctxPos, ld(df, 8), ld(df, 9));
+  let ap1 := mSetP(ctx, 6, ld(df, 18));
+  let ap2 := mSetP(ctx, 7, lOff % 4294967296);
+  let ap3 := mSetP(ctx, 8, lOff / 4294967296);
+  let ad := mDisp2(ctx, ld(df, 61), B, nH, 128, 1);
+  let b4 := mBarrier(ctx);
+
+  let lo := glQ4Linear(eng, ld(df, 45), lay, 21, ld(df, 46), B, H, qDim);
+  let b5 := mBarrier(ctx);
+  let dc1 := dfDynConv(df, ld(df, 46), ld(lay, 2), ld(df, 38), ld(df, 38), B, 1);
+
+  -- MLP block
+  let n2 := glRmsNorm(eng, ld(df, 38), ld(lay, 1), ld(df, 39), B, H, eps, 1);
+  let b6 := mBarrier(ctx);
+  let cp2 := glQ4Linear(eng, ld(df, 39), lay, 9, ld(df, 41), B, convProj, H);
+  let b7 := mBarrier(ctx);
+  let mc0 := dfDynConv(df, ld(df, 39), ld(lay, 3), ld(df, 38), ld(df, 40), B, 0);
+  let lg := glQ4Linear(eng, ld(df, 40), lay, 24, ld(df, 47), B, I, H);
+  let lu := glQ4Linear(eng, ld(df, 40), lay, 27, ld(df, 48), B, I, H);
+  let b8 := mBarrier(ctx);
+  let sw0 := mSetBuf(ctx, 0, ld(df, 47), 0);
+  let sw1 := mSetBuf(ctx, 1, ld(df, 48), 0);
+  let sw2 := mSetBuf(ctx, 2, ld(df, 47), 0);
+  let swp := mSetP3(ctx, chkMul(B, I), 0, 0);
+  let swd := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(B, I), 256), 256);
+  let b9 := mBarrier(ctx);
+  let ldn := glQ4Linear(eng, ld(df, 47), lay, 30, ld(df, 46), B, H, I);
+  let b10 := mBarrier(ctx);
+  dfDynConv(df, ld(df, 46), ld(lay, 3), ld(df, 38), ld(df, 38), B, 1)
+
+partial def dfRunLayersLoop(eng: u64, df: u64, li: u64, nL: u64, B: u64, ctxPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if li >= nL then 0 else
+  let r := dfRunLayer(eng, df, li, B, ctxPos);
+  dfRunLayersLoop(eng, df, chkAdd(li, 1), nL, B, ctxPos)
+
+partial def fillMaskBlock(arr: u64, anchor: u64, maskTok: u64, i: u64, B: u64) : u64 uses [Store] :=
+  if i >= B then 0 else
+  let w := st32(arr, i, if i = 0 then anchor else maskTok);
+  fillMaskBlock(arr, anchor, maskTok, chkAdd(i, 1), B)
+
+partial def dfPropose(eng: u64, df: u64, anchor: u64, B: u64, outBlkHost: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(df, 0);
+  let H := ld(df, 2);
+  let V := ld(df, 20);
+  let P := chkSub(B, 1);
+  let rank := ld(df, 12);
+  let topK := ld(df, 13);
+  let ctxPos := ld(df, 19);
+
+  let hostIn := zalloc(chkMul(B, 4));
+  let fm := fillMaskBlock(hostIn, anchor, ld(df, 11), 0, B);
+  let up := mUpload(ctx, ld(df, 56), 0, hostIn, 0, chkMul(B, 4));
+  let fh := Store.free(hostIn);
+
+  -- Target embed (raw, do_norm = 0)
+  let e0 := mSetBuf(ctx, 0, ld(df, 56), 0);
+  let e1 := mSetTR(ctx, 1, ld(eng, 5));
+  let e2 := mSetTR(ctx, 2, ld(eng, 6));
+  let e3 := mSetTR(ctx, 3, ld(eng, 7));
+  let e4 := mSetBuf(ctx, 4, ld(df, 38), 0);
+  let ep := mSetP6(ctx, B, H, ld(df, 16), 0, V, 0);
+  let ed := mDisp1(ctx, ld(eng, 53), B, 256);
+  let eb := mBarrier(ctx);
+
+  let rl := dfRunLayersLoop(eng, df, 0, ld(df, 4), B, ctxPos);
+
+  -- Norm proposal rows [1..B-1] into normBuf
+  let b0 := mSetBuf(ctx, 0, ld(df, 38), chkMul(H, 4));
+  let b1 := mSetTR(ctx, 1, ld(df, 28));
+  let b2 := mSetBuf(ctx, 2, ld(df, 39), 0);
+  let np := mSetP6(ctx, P, H, ld(df, 16), 1, 0, 0);
+  let nd := mDisp1(ctx, ld(eng, 55), P, 1024);
+  let nb := mBarrier(ctx);
+
+  -- Target lm_head on proposal rows + selector hidden projection
+  let lh := glQ4Linear(eng, ld(df, 39), eng, 9, ld(df, 57), P, V, H);
+  let s0 := mSetBuf(ctx, 0, ld(df, 39), 0);
+  let s1 := mSetTR(ctx, 1, ld(df, 29));
+  let s2 := mSetBuf(ctx, 2, ld(df, 49), 0);
+  let sp := mSetP3(ctx, P, rank, H);
+  let sd := mDisp2(ctx, ld(df, 62), ceilDiv(rank, 4), P, 128, 1);
+  let sb := mBarrier(ctx);
+
+  -- Exact top-16 + Viterbi/Markov candidate selector
+  let t10 := mSetBuf(ctx, 0, ld(df, 57), 0);
+  let t11 := mSetBuf(ctx, 1, ld(df, 51), 0);
+  let t12 := mSetBuf(ctx, 2, ld(df, 52), 0);
+  let t1p := mSetP6(ctx, P, V, 128, topK, 0, 0);
+  let t1d := mDisp1(ctx, ld(df, 63), chkMul(P, 128), 256);
+  let tb1 := mBarrier(ctx);
+
+  let t20 := mSetBuf(ctx, 0, ld(df, 51), 0);
+  let t21 := mSetBuf(ctx, 1, ld(df, 52), 0);
+  let t22 := mSetBuf(ctx, 2, ld(df, 53), 0);
+  let t23 := mSetBuf(ctx, 3, ld(df, 54), 0);
+  let t2p := mSetP3(ctx, P, 128, topK);
+  let t2d := mDisp1(ctx, ld(df, 64), P, 256);
+  let tb2 := mBarrier(ctx);
+
+  let selRows := chkAdd(1, chkMul(chkSub(chkMul(2, P), 1), topK));
+  let sp0 := mSetTR(ctx, 0, ld(df, 30));
+  let sp1 := mSetTR(ctx, 1, ld(df, 31));
+  let sp2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+  let sp3 := mSetBuf(ctx, 3, ld(df, 50), 0);
+  let spp := mSetP3(ctx, P, topK, anchor);
+  let spd := mDisp1(ctx, ld(df, 65), selRows, 32);
+  let sb1 := mBarrier(ctx);
+
+  let sf0 := mSetBuf(ctx, 0, ld(df, 49), 0);
+  let sf1 := mSetBuf(ctx, 1, ld(df, 50), 0);
+  let sf2 := mSetBuf(ctx, 2, ld(df, 53), 0);
+  let sf3 := mSetBuf(ctx, 3, ld(df, 54), 0);
+  let sf4 := mSetBuf(ctx, 4, ld(df, 55), 0);
+  let sfp := mSetP3(ctx, P, topK, anchor);
+  let sfd := mDisp1(ctx, ld(df, 66), 1, 512);
+  mDownload(ctx, outBlkHost, 0, ld(df, 55), 0, chkMul(B, 4))
+
+partial def dfCountAccept(blkH: u64, tgtH: u64, B: u64, i: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= B then i else
+  if ld32(blkH, chkAdd(i, 1)) = ld32(tgtH, i) then dfCountAccept(blkH, tgtH, B, chkAdd(i, 1)) else i
+
+partial def dfEmitAccepted(outArr: u64, gPos: u64, maxTok: u64, tgtH: u64, eos0: u64, eos1: u64, acc: u64, i: u64) : u64 uses [Store] :=
+  if i > acc || gPos >= maxTok then chkAdd(chkMul(gPos, 4294967296), 0) else
+  let tok := ld32(tgtH, i);
+  let w := st32(outArr, gPos, tok);
+  if tok = eos0 || tok = eos1 then chkAdd(chkMul(chkAdd(gPos, 1), 4294967296), 1) else
+  dfEmitAccepted(outArr, chkAdd(gPos, 1), maxTok, tgtH, eos0, eos1, acc, chkAdd(i, 1))
+
+partial def dfDecodeLoop(eng: u64, df: u64, anchor: u64, eosCtx: u64, outArr: u64, gPos: u64, maxTok: u64, curPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let eos0 := ld(eosCtx, 0);
+  let eos1 := ld(eosCtx, 1);
+  let stats := ld(eosCtx, 2);
+  if gPos >= maxTok then gPos else
+  if anchor = eos0 || anchor = eos1 then gPos else
+  let rem := chkSub(maxTok, gPos);
+  let B := u64Min(ld(df, 10), chkAdd(rem, 1));
+  if B < 2 then gPos else
+  let blkH := zalloc(chkMul(B, 4));
+  let tgtH := zalloc(chkMul(B, 4));
+  let pr := dfPropose(eng, df, anchor, B, blkH);
+  let cd := zalloc(48);
+  let c0 := st(cd, 0, ld(df, 36));
+  let c1 := st(cd, 1, ld(df, 21));
+  let c2 := st(cd, 2, ld(df, 22));
+  let c3 := st(cd, 3, 0);
+  let c4 := st(cd, 4, B);
+  let c5 := st(cd, 5, 0);
+  let fw := glForward(eng, blkH, B, curPos, 0, B, 0, cd);
+  let fc := Store.free(cd);
+  let rd := glReadToks(eng, tgtH, B);
+  let acc := dfCountAccept(blkH, tgtH, B, 0);
+  let kept := chkAdd(acc, 1);
+  let bonus := ld32(tgtH, acc);
+  let em := dfEmitAccepted(outArr, gPos, maxTok, tgtH, eos0, eos1, acc, 0);
+  let ngPos := em / 4294967296;
+  let hitEos := em % 4294967296;
+  let f0 := Store.free(blkH);
+  let f1 := Store.free(tgtH);
+  let s0 := st(stats, 0, chkAdd(ld(stats, 0), 1));
+  let s1 := st(stats, 1, chkAdd(ld(stats, 1), acc));
+  let s2 := st(stats, 2, chkAdd(ld(stats, 2), chkSub(B, 1)));
+  if hitEos != 0 || ngPos >= maxTok then ngPos else
+  let cc := dfCommitContextAt(eng, df, curPos, kept, 0);
+  dfDecodeLoop(eng, df, bonus, eosCtx, outArr, ngPos, maxTok, chkAdd(curPos, kept))

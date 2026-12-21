@@ -1,0 +1,98 @@
+-- Linear Store-based JSON scanner for Glimmer config.json, safetensors headers, and tokenizer.json.
+
+partial def jsonIsWs(c: u64) : bool := c = 32 || c = 9 || c = 10 || c = 13
+
+partial def jsonSkipWs(buf: u64, end: u64, p: u64) : u64 uses [Store] :=
+  if p < end && jsonIsWs(ld8(buf, p)) then jsonSkipWs(buf, end, chkAdd(p, 1)) else p
+
+partial def jsonSkipStrBody(buf: u64, end: u64, p: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then die(Store.lit("unterminated JSON string")) else
+  let c := ld8(buf, p);
+  if c = 34 then chkAdd(p, 1) else
+  if c = 92 then (
+    if chkAdd(p, 1) >= end then die(Store.lit("truncated JSON escape")) else
+    jsonSkipStrBody(buf, end, chkAdd(p, 2))
+  ) else jsonSkipStrBody(buf, end, chkAdd(p, 1))
+
+partial def jsonSkipStr(buf: u64, end: u64, p: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end || ld8(buf, p) != 34 then die(Store.lit("expected JSON string")) else
+  jsonSkipStrBody(buf, end, chkAdd(p, 1))
+
+partial def jsonSkipContainer(buf: u64, end: u64, p: u64, depth: u64) : u64 uses [Console.Write, Store] :=
+  if depth = 0 then p else
+  if p >= end then die(Store.lit("unterminated JSON container")) else
+  let c := ld8(buf, p);
+  if c = 34 then jsonSkipContainer(buf, end, jsonSkipStrBody(buf, end, chkAdd(p, 1)), depth) else
+  let d := if c = 123 || c = 91 then chkAdd(depth, 1) else if c = 125 || c = 93 then chkSub(depth, 1) else depth;
+  jsonSkipContainer(buf, end, chkAdd(p, 1), d)
+
+partial def jsonIsPrimChar(c: u64) : bool :=
+  c > 32 && c != 44 && c != 125 && c != 93 && c != 58
+
+partial def jsonSkipPrim(buf: u64, end: u64, p: u64) : u64 uses [Store] :=
+  if p < end && jsonIsPrimChar(ld8(buf, p)) then jsonSkipPrim(buf, end, chkAdd(p, 1)) else p
+
+partial def jsonSkipVal(buf: u64, end: u64, p: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(buf, end, p);
+  if s >= end then die(Store.lit("unexpected EOF in JSON value")) else
+  let c := ld8(buf, s);
+  if c = 34 then jsonSkipStrBody(buf, end, chkAdd(s, 1)) else
+  if c = 123 || c = 91 then jsonSkipContainer(buf, end, chkAdd(s, 1), 1) else
+  jsonSkipPrim(buf, end, s)
+
+partial def jsonFindKeyLoop(buf: u64, end: u64, p: u64, keyH: u64, keyLen: u64) : u64 uses [Console.Write, Store] :=
+  let k0 := jsonSkipWs(buf, end, p);
+  if k0 >= end || ld8(buf, k0) = 125 then u64Max() else
+  let kStart := chkAdd(k0, 1);
+  let afterK := jsonSkipStr(buf, end, k0);
+  let kLen := chkSub(chkSub(afterK, 1), kStart);
+  let colon := jsonSkipWs(buf, end, afterK);
+  if colon >= end || ld8(buf, colon) != 58 then die(Store.lit("expected ':' in JSON object")) else
+  let valPos := jsonSkipWs(buf, end, chkAdd(colon, 1));
+  if kLen = keyLen && Store.cmp(buf, kStart, keyH, 0, keyLen) = 0 then valPos else
+  let nextP := jsonSkipWs(buf, end, jsonSkipVal(buf, end, valPos));
+  if nextP < end && ld8(buf, nextP) = 44 then jsonFindKeyLoop(buf, end, chkAdd(nextP, 1), keyH, keyLen)
+  else if nextP < end && ld8(buf, nextP) = 125 then u64Max()
+  else die(Store.lit("expected ',' or '}' in JSON object"))
+
+partial def jsonFindKey(buf: u64, end: u64, objPos: u64, keyH: u64) : u64 uses [Console.Write, Store] :=
+  if objPos >= end then u64Max() else
+  let s := jsonSkipWs(buf, end, objPos);
+  if s >= end || ld8(buf, s) != 123 then u64Max() else
+  jsonFindKeyLoop(buf, end, chkAdd(s, 1), keyH, Store.len(keyH))
+
+partial def jsonDigitsU64(buf: u64, end: u64, p: u64, acc: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then acc else
+  let c := ld8(buf, p);
+  if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 1844674407370955161 || (acc = 1844674407370955161 && d > 5) then die(Store.lit("JSON integer u64 overflow")) else
+    jsonDigitsU64(buf, end, chkAdd(p, 1), chkAdd(chkMul(acc, 10), d))
+  ) else acc
+
+partial def jsonU64(buf: u64, end: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(buf, end, objPos, keyH);
+  if vp >= end || ld8(buf, vp) < 48 || ld8(buf, vp) > 57 then defVal else
+  jsonDigitsU64(buf, end, vp, 0)
+
+partial def jsonBool(buf: u64, end: u64, objPos: u64, keyH: u64, defVal: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(buf, end, objPos, keyH);
+  if vp >= end then defVal else
+  let c := ld8(buf, vp);
+  if c = 116 then 1 else if c = 102 then 0 else defVal
+
+partial def jsonF32Bits(buf: u64, end: u64, objPos: u64, keyH: u64, defF32Bits: u64) : u64 uses [Console.Write, Store] :=
+  let vp := jsonFindKey(buf, end, objPos, keyH);
+  if vp >= end then defF32Bits else
+  let pe := jsonSkipPrim(buf, end, vp);
+  if pe <= vp then defF32Bits else
+  let c := ld8(buf, vp);
+  if c = 110 then defF32Bits else
+  F32.parseStoreBits(buf, vp, chkSub(pe, vp))
+
+partial def jsonStrEq(buf: u64, end: u64, objPos: u64, keyH: u64, targetH: u64) : bool uses [Console.Write, Store] :=
+  let vp := jsonFindKey(buf, end, objPos, keyH);
+  if vp >= end || ld8(buf, vp) != 34 then false else
+  let ae := jsonSkipStr(buf, end, vp);
+  let sStart := chkAdd(vp, 1);
+  strEqSlice(buf, sStart, chkSub(chkSub(ae, 1), sStart), targetH)

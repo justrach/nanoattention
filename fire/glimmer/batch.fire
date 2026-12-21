@@ -1,0 +1,151 @@
+-- Multi-agent batched decode (B=1..2048) with single-slab BF16 KV and NAX GEMMs.
+
+partial def glBatchLayer(eng: u64, i: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let lay := ld(ld(eng, 4), i);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let hd := ld(cfg, 5);
+  let qDim := chkMul(nH, hd);
+  let kvDim := chkMul(nKv, hd);
+  let rmsEps := ld(cfg, 7);
+  let postEps := ld(cfg, 8);
+  let attnScale := ld(cfg, 24);
+  let isFull := ld(lay, 28);
+  let hasRope := ld(lay, 30);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let lOff := glLayerKvOff(eng, lay);
+  let lLo := lOff % 4294967296;
+  let lHi := lOff / 4294967296;
+
+  let pk0 := glPackX(eng, ld(eng, 31), B, H);
+  let lq := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 4, ld(eng, 33), B, qDim, H);
+  let lk := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 7, ld(eng, 34), B, kvDim, H);
+  let lv := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 10, ld(eng, 35), B, kvDim, H);
+  let lg := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 13, ld(eng, 36), B, qDim, H);
+  let b1 := mBarrier(ctx);
+
+  let a0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+  let a1 := mSetBuf(ctx, 1, ld(eng, 34), 0);
+  let a2 := mSetBuf(ctx, 2, ld(eng, 35), 0);
+  let a3 := mSetBuf(ctx, 3, kSlab, 0);
+  let a4 := mSetBuf(ctx, 4, vSlab, 0);
+  let a5 := mSetBuf(ctx, 5, ld(eng, 22), 0);
+  let a6 := mSetBuf(ctx, 6, ld(eng, 45), 0);
+  let a7 := mSetBuf(ctx, 7, ld(eng, 46), 0);
+  let ap0 := mSetP6(ctx, B, nH, nKv, 0, cap, rmsEps);
+  let ap1 := mSetP(ctx, 6, chkAdd(hasRope, 2));
+  let ap2 := mSetP(ctx, 7, lLo);
+  let ap3 := mSetP(ctx, 8, lHi);
+  let ad := mDisp1(ctx, ld(eng, 62), ceilDiv(chkMul(B, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
+  let b2 := mBarrier(ctx);
+
+  let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+  let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+  let t2 := mSetBuf(ctx, 2, kSlab, 0);
+  let t3 := mSetBuf(ctx, 3, vSlab, 0);
+  let t4 := mSetBuf(ctx, 4, ld(eng, 45), 0);
+  let t5 := mSetBuf(ctx, 5, ld(eng, 46), 0);
+  let t6 := mSetBuf(ctx, 6, ld(eng, 37), 0);
+  let tp0 := mSetP6(ctx, B, nH, nKv, win, cap, attnScale);
+  let tp1 := mSetP(ctx, 6, lLo);
+  let tp2 := mSetP(ctx, 7, lHi);
+  let td := mDisp2(ctx, ld(eng, 65), nKv, B, 256, 1);
+  let b3 := mBarrier(ctx);
+
+  let lo := glQ4Linear(eng, ld(eng, 37), lay, 16, ld(eng, 38), B, H, qDim);
+  let b4 := mBarrier(ctx);
+  let pn1 := glPostAddPreNorm(eng, ld(eng, 30), ld(eng, 38), ld(lay, 1), ld(lay, 2), ld(eng, 31), B, 3);
+  let b5 := mBarrier(ctx);
+
+  let pk1 := glPackX(eng, ld(eng, 31), B, H);
+  let lg1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 19, ld(eng, 39), B, I, H);
+  let lu1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 22, ld(eng, 40), B, I, H);
+  let bm1 := mBarrier(ctx);
+  let m0 := mSetBuf(ctx, 0, ld(eng, 39), 0);
+  let m1 := mSetBuf(ctx, 1, ld(eng, 40), 0);
+  let m2 := mSetBuf(ctx, 2, ld(eng, 41), 0);
+  let mp := mSetP3(ctx, chkMul(B, I), 0, 0);
+  let md := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(B, I), 256), 256);
+  let bm2 := mBarrier(ctx);
+
+  let ldn := glQ4Linear(eng, ld(eng, 41), lay, 25, ld(eng, 38), B, H, I);
+  let b6 := mBarrier(ctx);
+  let hasNext := chkAdd(i, 1) < ld(cfg, 2);
+  let nextW := if hasNext then ld(ld(ld(eng, 4), chkAdd(i, 1)), 0) else ld(eng, 8);
+  let nFlags := if hasNext then 3 else 1;
+  let pn2 := glPostAddPreNorm(eng, ld(eng, 30), ld(eng, 38), ld(lay, 3), nextW, ld(eng, 31), B, nFlags);
+  mBarrier(ctx)
+
+partial def glBatchLayersLoop(eng: u64, i: u64, nL: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nL then 0 else
+  let r := glBatchLayer(eng, i, B);
+  glBatchLayersLoop(eng, chkAdd(i, 1), nL, B)
+
+partial def glBatchDecodeStep(eng: u64, tokHost: u64, slotIdsHost: u64, slotPosHost: u64, outTokHost: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let V := ld(cfg, 12);
+  let rmsEps := ld(cfg, 7);
+
+  let u0 := mUpload(ctx, ld(eng, 29), 0, tokHost, 0, chkMul(B, 4));
+  let u1 := mUpload(ctx, ld(eng, 45), 0, slotIdsHost, 0, chkMul(B, 4));
+  let u2 := mUpload(ctx, ld(eng, 46), 0, slotPosHost, 0, chkMul(B, 4));
+
+  let e0 := mSetBuf(ctx, 0, ld(eng, 29), 0);
+  let e1 := mSetTR(ctx, 1, ld(eng, 5));
+  let e2 := mSetTR(ctx, 2, ld(eng, 6));
+  let e3 := mSetTR(ctx, 3, ld(eng, 7));
+  let e4 := mSetBuf(ctx, 4, ld(eng, 30), 0);
+  let ep := mSetP6(ctx, B, H, rmsEps, 1, V, 0);
+  let ed := mDisp1(ctx, ld(eng, 53), B, 256);
+  let eb := mBarrier(ctx);
+
+  let l0 := ld(ld(eng, 4), 0);
+  let n0 := glRmsNorm(eng, ld(eng, 30), ld(l0, 0), ld(eng, 31), B, H, rmsEps, 3);
+  let nb := mBarrier(ctx);
+  let rl := glBatchLayersLoop(eng, 0, ld(cfg, 2), B);
+  let hd := glQ4Linear(eng, ld(eng, 31), eng, 9, ld(eng, 42), B, V, H);
+  let hb := mBarrier(ctx);
+  let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+  let a1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
+  let a2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
+  let ap := mSetP6(ctx, B, V, ld(cfg, 10), ld(cfg, 11), 0, 0);
+  let ad := mDisp1(ctx, ld(eng, 67), B, 256);
+  mDownload(ctx, outTokHost, 0, ld(eng, 43), 0, chkMul(B, 4))
+
+-- bstate: [0]=curToks, [1]=slotIds, [2]=slotPos, [3]=genArr0
+partial def batchPrefillAll(eng: u64, promptH: u64, promptLen: u64, bstate: u64, b: u64, B: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= B then 0 else
+  let tok := glPrefillSlot(eng, b, promptH, promptLen, 0, 0);
+  let w0 := st32(ld(bstate, 0), b, tok);
+  let w1 := st32(ld(bstate, 1), b, b);
+  let w2 := st32(ld(bstate, 2), b, promptLen);
+  let w3 := st32(ld(bstate, 3), b, tok);
+  batchPrefillAll(eng, promptH, promptLen, bstate, chkAdd(b, 1), B)
+
+partial def batchIncPos(slotPos: u64, b: u64, B: u64) : u64 uses [Store] :=
+  if b >= B then 0 else
+  let w := st32(slotPos, b, chkAdd(ld32(slotPos, b), 1));
+  batchIncPos(slotPos, chkAdd(b, 1), B)
+
+partial def batchDecodeLoop(eng: u64, curToks: u64, slotIds: u64, slotPos: u64, outToks: u64, B: u64, step: u64, maxTok: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if step >= maxTok then 0 else
+  let st0 := glBatchDecodeStep(eng, curToks, slotIds, slotPos, curToks, B);
+  let ip := batchIncPos(slotPos, 0, B);
+  let cp := copySlice(outToks, chkMul(step, chkMul(B, 4)), curToks, 0, chkMul(B, 4));
+  batchDecodeLoop(eng, curToks, slotIds, slotPos, outToks, B, chkAdd(step, 1), maxTok)
+
+partial def batchCheckAllSame(outToks: u64, B: u64, maxTok: u64, step: u64, b: u64) : bool uses [Store] :=
+  if step >= maxTok then true else
+  if b >= B then batchCheckAllSame(outToks, B, maxTok, chkAdd(step, 1), 1) else
+  let base := chkMul(step, B);
+  if ld32(outToks, chkAdd(base, b)) != ld32(outToks, base) then false else
+  batchCheckAllSame(outToks, B, maxTok, step, chkAdd(b, 1))

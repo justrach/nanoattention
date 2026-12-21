@@ -1,0 +1,160 @@
+-- Muse Glimmer text + quantization + DFlash2 config parser and validator.
+
+-- cfg layout (28 * 8 = 224 bytes):
+--  0: hidden, 1: inter, 2: nLayers, 3: nH, 4: nKv, 5: hDim,
+--  6: slidingWin, 7: rmsEpsBits, 8: postEpsBits, 9: qkScaleBits,
+-- 10: outMultBits, 11: softcapBits, 12: vocab, 13: maxCtx,
+-- 14: ropeThetaBits, 15: imgTokId, 16: nSlide, 17: nFull,
+-- 18: layerTypesArr (u64/layer: 0=sliding, 1=full),
+-- 19: layerSubArr (u64/layer: sub-index into slide/full KV slab),
+-- 20: layerRopeArr (u64/layer: 1=rope, 0=nope),
+-- 21: eos0 (200001), 22: eos1 (200008), 23: bos (200000),
+-- 24: attnScaleBits (qk_scale / sqrt(head_dim)),
+-- 25: tieEmb, 26: bits, 27: groupSize
+
+partial def parseLayerTypesArr(raw: u64, end: u64, p: u64, nLayers: u64, i: u64, out: u64) : u64 uses [Console.Write, Store] :=
+  if i >= nLayers then 0 else
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) != 34 then die(Store.lit("invalid layer_types entry")) else
+  let ae := jsonSkipStr(raw, end, s);
+  let ss := chkAdd(s, 1);
+  let slen := chkSub(chkSub(ae, 1), ss);
+  let isFull := if strEqSlice(raw, ss, slen, Store.lit("full_attention")) then 1
+                else if strEqSlice(raw, ss, slen, Store.lit("sliding_attention")) then 0
+                else die(Store.lit("unknown layer_types value"));
+  let ltArr := ld(out, 0);
+  let subArr := ld(out, 1);
+  let ropeArr := ld(out, 2);
+  let cnts := ld(out, 3);
+  let w0 := st(ltArr, i, isFull);
+  let sc := ld(cnts, isFull);
+  let w1 := st(subArr, i, sc);
+  let w2 := st(cnts, isFull, chkAdd(sc, 1));
+  let wr := st(ropeArr, i, if isFull = 0 then 1 else 0);
+  let nxt := jsonSkipWs(raw, end, ae);
+  let np := if chkAdd(i, 1) < nLayers then (if nxt >= end || ld8(raw, nxt) != 44 then die(Store.lit("expected ',' in layer_types")) else chkAdd(nxt, 1)) else nxt;
+  parseLayerTypesArr(raw, end, np, nLayers, chkAdd(i, 1), out)
+
+partial def parseLayerRopeArr(raw: u64, end: u64, p: u64, nLayers: u64, i: u64, ropeArr: u64) : u64 uses [Console.Write, Store] :=
+  if i >= nLayers then 0 else
+  let s := jsonSkipWs(raw, end, p);
+  let pe := jsonSkipPrim(raw, end, s);
+  if pe <= s then die(Store.lit("invalid layer_rope_theta entry")) else
+  let bits := F32.parseStoreBits(raw, s, chkSub(pe, s));
+  let hasR := if F32.lt(0, bits) != 0 then 1 else 0;
+  let w := st(ropeArr, i, hasR);
+  let nxt := jsonSkipWs(raw, end, pe);
+  let np := if chkAdd(i, 1) < nLayers then (if nxt >= end || ld8(raw, nxt) != 44 then die(Store.lit("expected ',' in layer_rope_theta")) else chkAdd(nxt, 1)) else nxt;
+  parseLayerRopeArr(raw, end, np, nLayers, chkAdd(i, 1), ropeArr)
+
+partial def fillDefaultLayers(ltArr: u64, subArr: u64, ropeArr: u64, cnts: u64, i: u64, nLayers: u64) : u64 uses [Store] :=
+  if i >= nLayers then 0 else
+  let isFull := if chkMod(chkAdd(i, 1), 4) = 0 then 1 else 0;
+  let w0 := st(ltArr, i, isFull);
+  let sc := ld(cnts, isFull);
+  let w1 := st(subArr, i, sc);
+  let w2 := st(cnts, isFull, chkAdd(sc, 1));
+  let w3 := st(ropeArr, i, if isFull = 0 then 1 else 0);
+  fillDefaultLayers(ltArr, subArr, ropeArr, cnts, chkAdd(i, 1), nLayers)
+
+partial def validateQuantObj(raw: u64, rlen: u64, root: u64) : u64 uses [Console.Write, Store] :=
+  let q := jsonFindKey(raw, rlen, root, Store.lit("quantization"));
+  let qv := if q < rlen then q else jsonFindKey(raw, rlen, root, Store.lit("quantization_config"));
+  if qv >= rlen then die(Store.lit("missing quantization config (expect 4-bit g=64 affine)")) else
+  let bits := jsonU64(raw, rlen, qv, Store.lit("bits"), 0);
+  let gs := jsonU64(raw, rlen, qv, Store.lit("group_size"), 0);
+  if bits != 4 || gs != 64 then die(Store.lit("unsupported quantization (expect bits=4, group_size=64)")) else
+  if !jsonStrEq(raw, rlen, qv, Store.lit("mode"), Store.lit("affine")) then die(Store.lit("unsupported quantization mode (expect affine)")) else 0
+
+partial def loadGlimmerConfig(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cp := joinPath(modelDir, Store.lit("config.json"));
+  let raw := Files.readStore(cp, 0, Store.len(cp));
+  let f0 := Store.free(cp);
+  if raw = 0 then die(Store.lit("failed to read config.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  if ld8(raw, root) != 123 then die(Store.lit("invalid config.json")) else
+  let vq := validateQuantObj(raw, rlen, root);
+  let tc := jsonFindKey(raw, rlen, root, Store.lit("text_config"));
+  let obj := if tc < rlen && ld8(raw, tc) = 123 then tc else root;
+
+  let cfg := zalloc(224);
+  let H := jsonU64(raw, rlen, obj, Store.lit("hidden_size"), 0);
+  let I := jsonU64(raw, rlen, obj, Store.lit("intermediate_size"), 0);
+  let L := jsonU64(raw, rlen, obj, Store.lit("num_hidden_layers"), 0);
+  let nH := jsonU64(raw, rlen, obj, Store.lit("num_attention_heads"), 0);
+  let nKv := jsonU64(raw, rlen, obj, Store.lit("num_key_value_heads"), 0);
+  let hd := jsonU64(raw, rlen, obj, Store.lit("head_dim"), 128);
+  let sw := jsonU64(raw, rlen, obj, Store.lit("sliding_window"), 2048);
+  let vocab := jsonU64(raw, rlen, obj, Store.lit("vocab_size"), 0);
+  let maxC := jsonU64(raw, rlen, obj, Store.lit("max_position_embeddings"), 131072);
+  if H = 0 || H > 8192 || chkMod(H, 64) != 0 then die(Store.lit("hidden_size must be multiple of 64 in 64..8192")) else
+  if I = 0 || chkMod(I, 64) != 0 then die(Store.lit("intermediate_size must be non-zero multiple of 64")) else
+  if L = 0 || L > 256 then die(Store.lit("invalid num_hidden_layers")) else
+  if nH = 0 || nKv = 0 || chkMod(nH, nKv) != 0 || chkDiv(nH, nKv) != 16 then die(Store.lit("expect GQA-16 (nH / nKv == 16)")) else
+  if hd != 128 then die(Store.lit("expect head_dim == 128")) else
+  if sw < 2 || vocab = 0 || maxC = 0 then die(Store.lit("invalid sliding_window/vocab/max_context")) else
+
+  let rmsBits := jsonF32Bits(raw, rlen, obj, Store.lit("rms_norm_eps"), 925353388);
+  let postBits := jsonF32Bits(raw, rlen, obj, Store.lit("post_norm_eps"), rmsBits);
+  let qkBits := jsonF32Bits(raw, rlen, obj, Store.lit("qk_scale_factor"), 1065353216);
+  let multBits := jsonF32Bits(raw, rlen, obj, Store.lit("output_multiplier"), 1065353216);
+  let capBits := jsonF32Bits(raw, rlen, obj, Store.lit("final_logit_softcapping"), 0);
+  let rp := jsonFindKey(raw, rlen, obj, Store.lit("rope_parameters"));
+  let thetaBits := if rp < rlen && ld8(raw, rp) = 123
+    then jsonF32Bits(raw, rlen, rp, Store.lit("rope_theta"), 1223959552)
+    else jsonF32Bits(raw, rlen, obj, Store.lit("rope_theta"), 1223959552);
+  let imgTok := jsonU64(raw, rlen, root, Store.lit("image_token_id"), 200092);
+  let tieEmb := jsonBool(raw, rlen, obj, Store.lit("tie_word_embeddings"), 0);
+  let attnScale := F32.mul(qkBits, F32.rsqrtU32Bits(hd));
+
+  let ltArr := zalloc(chkMulStrict(L, 8));
+  let subArr := zalloc(chkMulStrict(L, 8));
+  let ropeArr := zalloc(chkMulStrict(L, 8));
+  let cnts := zalloc(16);
+  let ltPos := jsonFindKey(raw, rlen, obj, Store.lit("layer_types"));
+  let outArrs := zalloc(32);
+  let oa0 := st(outArrs, 0, ltArr);
+  let oa1 := st(outArrs, 1, subArr);
+  let oa2 := st(outArrs, 2, ropeArr);
+  let oa3 := st(outArrs, 3, cnts);
+  let pl := if ltPos < rlen && ld8(raw, ltPos) = 91
+    then parseLayerTypesArr(raw, rlen, chkAdd(ltPos, 1), L, 0, outArrs)
+    else fillDefaultLayers(ltArr, subArr, ropeArr, cnts, 0, L);
+  let foa := Store.free(outArrs);
+  let lrPos := jsonFindKey(raw, rlen, obj, Store.lit("layer_rope_theta"));
+  let pr := if lrPos < rlen && ld8(raw, lrPos) = 91
+    then parseLayerRopeArr(raw, rlen, chkAdd(lrPos, 1), L, 0, ropeArr)
+    else 0;
+
+  let w0 := st(cfg, 0, H);
+  let w1 := st(cfg, 1, I);
+  let w2 := st(cfg, 2, L);
+  let w3 := st(cfg, 3, nH);
+  let w4 := st(cfg, 4, nKv);
+  let w5 := st(cfg, 5, hd);
+  let w6 := st(cfg, 6, sw);
+  let w7 := st(cfg, 7, rmsBits);
+  let w8 := st(cfg, 8, postBits);
+  let w9 := st(cfg, 9, qkBits);
+  let w10 := st(cfg, 10, multBits);
+  let w11 := st(cfg, 11, capBits);
+  let w12 := st(cfg, 12, vocab);
+  let w13 := st(cfg, 13, maxC);
+  let w14 := st(cfg, 14, thetaBits);
+  let w15 := st(cfg, 15, imgTok);
+  let w16 := st(cfg, 16, ld(cnts, 0));
+  let w17 := st(cfg, 17, ld(cnts, 1));
+  let w18 := st(cfg, 18, ltArr);
+  let w19 := st(cfg, 19, subArr);
+  let w20 := st(cfg, 20, ropeArr);
+  let w21 := st(cfg, 21, 200001);
+  let w22 := st(cfg, 22, 200008);
+  let w23 := st(cfg, 23, 200000);
+  let w24 := st(cfg, 24, attnScale);
+  let w25 := st(cfg, 25, tieEmb);
+  let w26 := st(cfg, 26, 4);
+  let w27 := st(cfg, 27, 64);
+  let fr0 := Store.free(cnts);
+  let fr1 := Store.free(raw);
+  cfg

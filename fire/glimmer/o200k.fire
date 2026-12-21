@@ -1,0 +1,516 @@
+-- Native checked FireLang HuggingFace o200k_base BPE tokenizer (tokenizer.json).
+-- Supports model.vocab [0..199999], added_tokens [200000..202047], model.merges, ignore_merges,
+-- exact o200k pre-tokenizer regex, special tokens, and Muse Glimmer chat template.
+
+partial def hfByteLevelUnmap(cp: u64) : u64 uses [Console.Write, Store] :=
+  if cp >= 256 && cp <= 288 then cp - 256
+  else if cp >= 289 && cp <= 322 then cp - 162
+  else if cp = 323 then 173
+  else if cp < 256 then cp
+  else die(Store.lit("unsupported HF vocab codepoint"))
+
+partial def hexVal(c: u64) : u64 :=
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 65 && c <= 70 then chkAdd(c - 65, 10)
+  else if c >= 97 && c <= 102 then chkAdd(c - 97, 10)
+  else 99
+
+partial def hfDecodeJsonStr(raw: u64, end: u64, p: u64, dst: u64, tok: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then die(Store.lit("unterminated HF vocab string")) else
+  let b0 := ld8(raw, p);
+  if b0 = 34 then chkAdd(p, 1) else
+  let out := ld(tok, 3);
+  if out >= Store.len(dst) then die(Store.lit("o200k arena overflow")) else
+  if b0 = 92 then (
+    if chkAdd(p, 1) >= end then die(Store.lit("truncated escape in tokenizer.json")) else
+    let e := ld8(raw, chkAdd(p, 1));
+    if e = 117 then (
+      if chkAdd(p, 5) >= end then die(Store.lit("truncated unicode escape in tokenizer.json")) else
+      let h0 := hexVal(ld8(raw, chkAdd(p, 2)));
+      let h1 := hexVal(ld8(raw, chkAdd(p, 3)));
+      let h2 := hexVal(ld8(raw, chkAdd(p, 4)));
+      let h3 := hexVal(ld8(raw, chkAdd(p, 5)));
+      if h0 > 15 || h1 > 15 || h2 > 15 || h3 > 15 then die(Store.lit("invalid hex in tokenizer.json")) else
+      let cp := chkAdd(chkAdd(chkMul(h0, 4096), chkMul(h1, 256)), chkAdd(chkMul(h2, 16), h3));
+      if cp >= 55296 && cp <= 57343 then die(Store.lit("unsupported surrogate in tokenizer.json")) else
+      let w := st8(dst, out, hfByteLevelUnmap(cp));
+      let s := st(tok, 3, chkAdd(out, 1));
+      hfDecodeJsonStr(raw, end, chkAdd(p, 6), dst, tok)
+    ) else (
+      let ch := if e = 34 || e = 92 || e = 47 then e
+                else if e = 110 then 10 else if e = 114 then 13
+                else if e = 116 then 9 else if e = 98 then 8 else if e = 102 then 12
+                else die(Store.lit("invalid JSON escape in tokenizer.json"));
+      let w := st8(dst, out, ch);
+      let s := st(tok, 3, chkAdd(out, 1));
+      hfDecodeJsonStr(raw, end, chkAdd(p, 2), dst, tok)
+    )
+  ) else if b0 >= 194 && b0 < 224 then (
+    if chkAdd(p, 1) >= end then die(Store.lit("truncated UTF-8 in tokenizer.json")) else
+    let b1 := ld8(raw, chkAdd(p, 1));
+    if b1 < 128 || b1 >= 192 then die(Store.lit("invalid UTF-8 in tokenizer.json")) else
+    let cp := chkAdd(chkMul(chkSub(b0, 192), 64), chkSub(b1, 128));
+    let w := st8(dst, out, hfByteLevelUnmap(cp));
+    let s := st(tok, 3, chkAdd(out, 1));
+    hfDecodeJsonStr(raw, end, chkAdd(p, 2), dst, tok)
+  ) else if b0 >= 128 then (
+    die(Store.lit("unsupported/overlong UTF-8 byte in tokenizer.json"))
+  ) else (
+    let w := st8(dst, out, hfByteLevelUnmap(b0));
+    let s := st(tok, 3, chkAdd(out, 1));
+    hfDecodeJsonStr(raw, end, chkAdd(p, 1), dst, tok)
+  )
+
+-- tok layout (12 * 8 = 96 bytes):
+-- 0: nVocab(200000), 1: nAdded(2048), 2: arenaH, 3: arenaPos,
+-- 4: tokMetaH (u64: len*pow40 + off), 5: encHt,
+-- 6: addedStrsH (2048), 7: addedSpecH (2048),
+-- 8: mergeKeysH (1048576), 9: mergeValsH (1048576),
+-- 10: ignoreMerges, 11: addBos
+partial def mergeHash(key: u64) : u64 :=
+  let hi := key / 4294967296;
+  let lo := key % 4294967296;
+  chkAdd(chkAdd(chkMul(hi % 1048576, 40503), chkMul(lo % 1048576, 2654435761)), chkMul(hi % 65536, lo % 65536)) % 1048576
+
+partial def mergeFindSlot(keys: u64, idx: u64, key: u64) : u64 uses [Store] :=
+  let s := idx % 1048576;
+  let k := ld(keys, s);
+  if k = 0 || k = chkAdd(key, 1) then s else mergeFindSlot(keys, chkAdd(s, 1), key)
+
+partial def mergePut(tok: u64, lId: u64, rId: u64, rank: u64, outId: u64) : u64 uses [Store] :=
+  let key := chkAdd(chkMul(lId, 4294967296), rId);
+  let keys := ld(tok, 8);
+  let vals := ld(tok, 9);
+  let sl := mergeFindSlot(keys, mergeHash(key), key);
+  let w0 := st(keys, sl, chkAdd(key, 1));
+  st(vals, sl, chkAdd(chkMul(rank, 4294967296), chkAdd(outId, 1)))
+
+partial def mergeGet(tok: u64, lId: u64, rId: u64) : u64 uses [Store] :=
+  let key := chkAdd(chkMul(lId, 4294967296), rId);
+  let keys := ld(tok, 8);
+  let sl := mergeFindSlot(keys, mergeHash(key), key);
+  if ld(keys, sl) = 0 then 0 else ld(ld(tok, 9), sl)
+
+partial def parseO200kAddedLoop(raw: u64, end: u64, p: u64, tok: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then 0 else
+  let idV := jsonFindKey(raw, end, s, Store.lit("id"));
+  let cV := jsonFindKey(raw, end, s, Store.lit("content"));
+  let id := if idV < end then jsonDigitsU64(raw, end, idV, 0) else 0;
+  let ctrl := jsonBool(raw, end, s, Store.lit("special"), 1);
+  let base := ld(tok, 0);
+  let w := if id >= base && id < chkAdd(base, ld(tok, 1)) && cV < end && ld8(raw, cV) = 34 then (
+    let sStart := chkAdd(cV, 1);
+    let sEnd := chkSub(jsonSkipStr(raw, end, cV), 1);
+    let off := chkSub(id, base);
+    let w0 := st(ld(tok, 6), off, sliceDup(raw, sStart, chkSub(sEnd, sStart)));
+    st(ld(tok, 7), off, ctrl)
+  ) else 0;
+  let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, s));
+  if nxt < end && ld8(raw, nxt) = 44 then parseO200kAddedLoop(raw, end, chkAdd(nxt, 1), tok) else 0
+
+partial def parseO200kVocabLoop(raw: u64, end: u64, p: u64, tok: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 125 then 0 else
+  if ld8(raw, s) != 34 then die(Store.lit("expected string key in o200k vocab")) else
+  let arena := ld(tok, 2);
+  let aPos := ld(tok, 3);
+  let afterK := hfDecodeJsonStr(raw, end, chkAdd(s, 1), arena, tok);
+  let decLen := chkSub(ld(tok, 3), aPos);
+  let colon := jsonSkipWs(raw, end, afterK);
+  if colon >= end || ld8(raw, colon) != 58 then die(Store.lit("expected ':' in o200k vocab")) else
+  let valP := jsonSkipWs(raw, end, chkAdd(colon, 1));
+  let id := jsonDigitsU64(raw, end, valP, 0);
+  let ins := if id < ld(tok, 0) then (
+    let wm := st(ld(tok, 4), id, trMake(decLen, aPos));
+    let ht := ld(tok, 5);
+    let cap := chkAdd(ld(ht, 4), 1);
+    htPutUnique(ht, chkMod(djb2(arena, aPos, decLen, 0, 5381), cap), arena, aPos, decLen, chkAdd(id, 1))
+  ) else st(tok, 3, aPos);
+  let nxt := jsonSkipWs(raw, end, jsonSkipVal(raw, end, valP));
+  if nxt < end && ld8(raw, nxt) = 44 then parseO200kVocabLoop(raw, end, chkAdd(nxt, 1), tok) else 0
+
+partial def parseO200kMergesLoop(raw: u64, end: u64, p: u64, tok: u64, rank: u64, tmp: u64) : u64 uses [Console.Write, Store] :=
+  let s := jsonSkipWs(raw, end, p);
+  if s >= end || ld8(raw, s) = 93 then 0 else
+  if ld8(raw, s) != 91 then die(Store.lit("expected pair array in o200k merges")) else
+  let p0 := jsonSkipWs(raw, end, chkAdd(s, 1));
+  if ld8(raw, p0) != 34 then die(Store.lit("expected merge left string")) else
+  let svPos := ld(tok, 3);
+  let a0 := hfDecodeJsonStr(raw, end, chkAdd(p0, 1), ld(tok, 2), tok);
+  let l0 := chkSub(ld(tok, 3), svPos);
+  let c0 := copySlice(tmp, 0, ld(tok, 2), svPos, l0);
+  let r0 := st(tok, 3, svPos);
+  let cm := jsonSkipWs(raw, end, a0);
+  if ld8(raw, cm) != 44 then die(Store.lit("expected ',' in merge pair")) else
+  let p1 := jsonSkipWs(raw, end, chkAdd(cm, 1));
+  if ld8(raw, p1) != 34 then die(Store.lit("expected merge right string")) else
+  let a1 := hfDecodeJsonStr(raw, end, chkAdd(p1, 1), ld(tok, 2), tok);
+  let l1 := chkSub(ld(tok, 3), svPos);
+  let c1 := copySlice(tmp, l0, ld(tok, 2), svPos, l1);
+  let r1 := st(tok, 3, svPos);
+  let lId := htGet(ld(tok, 5), tmp, 0, l0);
+  let rId := htGet(ld(tok, 5), tmp, l0, l1);
+  let oId := htGet(ld(tok, 5), tmp, 0, chkAdd(l0, l1));
+  let pm := if lId != 0 && rId != 0 && oId != 0 then
+    mergePut(tok, chkSub(lId, 1), chkSub(rId, 1), rank, chkSub(oId, 1))
+  else 0;
+  let cl := jsonSkipWs(raw, end, a1);
+  if ld8(raw, cl) != 93 then die(Store.lit("expected ']' in merge pair")) else
+  let nxt := jsonSkipWs(raw, end, chkAdd(cl, 1));
+  if nxt < end && ld8(raw, nxt) = 44 then parseO200kMergesLoop(raw, end, chkAdd(nxt, 1), tok, chkAdd(rank, 1), tmp) else 0
+
+partial def loadO200k(modelDir: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let path := joinPath(modelDir, Store.lit("tokenizer.json"));
+  let raw := Files.readStore(path, 0, Store.len(path));
+  let f0 := Store.free(path);
+  if raw = 0 then die(Store.lit("failed to read tokenizer.json")) else
+  let rlen := Store.len(raw);
+  let root := jsonSkipWs(raw, rlen, 0);
+  let nVoc := 200000;
+  let nAdd := 2048;
+  let tok := zalloc(96);
+  let s0 := st(tok, 0, nVoc);
+  let s1 := st(tok, 1, nAdd);
+  let s2 := st(tok, 2, zalloc(16777216));
+  let s3 := st(tok, 3, 0);
+  let s4 := st(tok, 4, zalloc(chkMulStrict(nVoc, 8)));
+  let s5 := st(tok, 5, htNew(524288));
+  let s6 := st(tok, 6, zalloc(chkMulStrict(nAdd, 8)));
+  let s7 := st(tok, 7, zalloc(chkMulStrict(nAdd, 8)));
+  let s8 := st(tok, 8, zalloc(chkMulStrict(1048576, 8)));
+  let s9 := st(tok, 9, zalloc(chkMulStrict(1048576, 8)));
+  let ad := jsonFindKey(raw, rlen, root, Store.lit("added_tokens"));
+  let pa := if ad < rlen && ld8(raw, ad) = 91 then parseO200kAddedLoop(raw, rlen, chkAdd(ad, 1), tok) else 0;
+  let md := jsonFindKey(raw, rlen, root, Store.lit("model"));
+  let ign := if md < rlen then jsonBool(raw, rlen, md, Store.lit("ignore_merges"), 0) else 0;
+  let s10 := st(tok, 10, ign);
+  let s11 := st(tok, 11, 1);
+  let vb := if md < rlen then jsonFindKey(raw, rlen, md, Store.lit("vocab")) else rlen;
+  if vb >= rlen || ld8(raw, vb) != 123 then die(Store.lit("missing model.vocab in tokenizer.json")) else
+  let pv := parseO200kVocabLoop(raw, rlen, chkAdd(vb, 1), tok);
+  let mg := if md < rlen then jsonFindKey(raw, rlen, md, Store.lit("merges")) else rlen;
+  let tmp := zalloc(4096);
+  let pm := if mg < rlen && ld8(raw, mg) = 91 then parseO200kMergesLoop(raw, rlen, chkAdd(mg, 1), tok, 0, tmp) else 0;
+  let ft := Store.free(tmp);
+  let fr := Store.free(raw);
+  tok
+
+partial def o200kDecodeTok(tok: u64, tokId: u64, sb: u64) : u64 uses [Store] :=
+  let nVoc := ld(tok, 0);
+  if tokId < nVoc then
+    let meta := ld(ld(tok, 4), tokId);
+    sbSlice(sb, ld(tok, 2), trOff(meta), trBuf(meta))
+  else
+    let off := chkSub(tokId, nVoc);
+    if off < ld(tok, 1) && ld(ld(tok, 7), off) = 0 then sbStr(sb, ld(ld(tok, 6), off)) else 0
+
+partial def utf8Decode(s: u64, i: u64, end: u64) : u64 uses [Store] :=
+  let b0 := ld8(s, i);
+  if b0 < 128 then chkAdd(chkMul(b0, 4294967296), 1)
+  else if b0 >= 194 && b0 < 224 && chkAdd(i, 1) < end then (
+    let b1 := ld8(s, chkAdd(i, 1));
+    if b1 >= 128 && b1 < 192 then
+      chkAdd(chkMul(chkAdd(chkMul(chkSub(b0, 192), 64), chkSub(b1, 128)), 4294967296), 2)
+    else chkAdd(chkMul(b0, 4294967296), 1)
+  ) else if b0 >= 224 && b0 < 240 && chkAdd(i, 2) < end then (
+    let b1 := ld8(s, chkAdd(i, 1));
+    let b2 := ld8(s, chkAdd(i, 2));
+    if b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 then (
+      let cp := chkAdd(chkAdd(chkMul(chkSub(b0, 224), 4096), chkMul(chkSub(b1, 128), 64)), chkSub(b2, 128));
+      if cp >= 2048 && (cp < 55296 || cp > 57343) then chkAdd(chkMul(cp, 4294967296), 3)
+      else chkAdd(chkMul(b0, 4294967296), 1)
+    ) else chkAdd(chkMul(b0, 4294967296), 1)
+  ) else if b0 >= 240 && b0 < 245 && chkAdd(i, 3) < end then (
+    let b1 := ld8(s, chkAdd(i, 1));
+    let b2 := ld8(s, chkAdd(i, 2));
+    let b3 := ld8(s, chkAdd(i, 3));
+    if b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 && b3 >= 128 && b3 < 192 then (
+      let cp := chkAdd(chkAdd(chkMul(chkSub(b0, 240), 262144), chkMul(chkSub(b1, 128), 4096)), chkAdd(chkMul(chkSub(b2, 128), 64), chkSub(b3, 128)));
+      if cp >= 65536 && cp <= 1114111 then chkAdd(chkMul(cp, 4294967296), 4)
+      else chkAdd(chkMul(b0, 4294967296), 1)
+    ) else chkAdd(chkMul(b0, 4294967296), 1)
+  ) else chkAdd(chkMul(b0, 4294967296), 1)
+
+-- Unicode o200k class: 0=other, 1=space, 2=number, 3=upper, 4=lower, 5=other_letter, 6=mark
+partial def cpClassHi(cp: u64) : u64 :=
+  if (cp >= 768 && cp <= 879) || (cp >= 8400 && cp <= 8447) || (cp >= 65024 && cp <= 65039) then 6
+  else if cp = 133 || cp = 160 || cp = 5760 || (cp >= 8192 && cp <= 8202) || cp = 8232 || cp = 8233 || cp = 8239 || cp = 8287 || cp = 12288 then 1
+  else if (cp >= 1632 && cp <= 1641) || (cp >= 1776 && cp <= 1785) || (cp >= 2406 && cp <= 2415) || (cp >= 65296 && cp <= 65305) then 2
+  else if (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 222) || (cp >= 913 && cp <= 939) || (cp >= 1024 && cp <= 1071) then 3
+  else if cp = 170 || cp = 181 || cp = 186 || (cp >= 223 && cp <= 246) || (cp >= 248 && cp <= 255) || (cp >= 940 && cp <= 974) || (cp >= 1072 && cp <= 1119) then 4
+  else if cp >= 256 && cp <= 383 then (if chkMod(cp, 2) = 0 then 3 else 4)
+  else if (cp >= 1424 && cp <= 1631) || (cp >= 1648 && cp <= 1775) || (cp >= 2304 && cp <= 2405) || (cp >= 2416 && cp <= 4255) then 5
+  else if (cp >= 12352 && cp <= 12543) || (cp >= 13312 && cp <= 19903) || (cp >= 19968 && cp <= 40959) || (cp >= 44032 && cp <= 55203) || (cp >= 131072 && cp <= 195103) then 5
+  else 0
+
+partial def cpClass(cp: u64) : u64 :=
+  if cp < 128 then (
+    if cp = 32 || (cp >= 9 && cp <= 13) then 1
+    else if cp >= 48 && cp <= 57 then 2
+    else if cp >= 65 && cp <= 90 then 3
+    else if cp >= 97 && cp <= 122 then 4
+    else 0
+  ) else cpClassHi(cp)
+
+partial def isO200kLet(k: u64) : bool := k = 3 || k = 4 || k = 5
+partial def isO200kA(k: u64) : bool := k = 3 || k = 5 || k = 6
+partial def isO200kB(k: u64) : bool := k = 4 || k = 5 || k = 6
+partial def isO200kPfx(cp: u64, k: u64) : bool := cp != 10 && cp != 13 && !isO200kLet(k) && k != 2
+partial def isO200kOther(k: u64) : bool := k = 0 || k = 6
+
+partial def matchContraction(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p >= end || ld8(s, p) != 39 then p else
+  let j1 := chkAdd(p, 1);
+  if j1 >= end then p else
+  let c1 := ld8(s, j1);
+  let lc1 := if c1 >= 65 && c1 <= 90 then chkAdd(c1, 32) else c1;
+  if lc1 = 115 || lc1 = 116 || lc1 = 109 || lc1 = 100 then chkAdd(j1, 1) else
+  let j2 := chkAdd(j1, 1);
+  if j2 >= end then p else
+  let c2 := ld8(s, j2);
+  let lc2 := if c2 >= 65 && c2 <= 90 then chkAdd(c2, 32) else c2;
+  if (lc1 = 114 && lc2 = 101) || (lc1 = 118 && lc2 = 101) || (lc1 = 108 && lc2 = 108) then chkAdd(j2, 1) else p
+
+partial def scanB(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p >= end then p else
+  let d := utf8Decode(s, p, end);
+  if isO200kB(cpClass(d / 4294967296)) then scanB(s, chkAdd(p, d % 4294967296), end) else p
+
+partial def matchABPlus(s: u64, p: u64, end: u64, lastB: u64) : u64 uses [Store] :=
+  if p >= end then lastB else
+  let d := utf8Decode(s, p, end);
+  let k := cpClass(d / 4294967296);
+  let np := chkAdd(p, d % 4294967296);
+  if isO200kA(k) then matchABPlus(s, np, end, if isO200kB(k) then np else lastB)
+  else if isO200kB(k) then scanB(s, np, end)
+  else lastB
+
+partial def scanA(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p >= end then p else
+  let d := utf8Decode(s, p, end);
+  if isO200kA(cpClass(d / 4294967296)) then scanA(s, chkAdd(p, d % 4294967296), end) else p
+
+partial def matchAPlusBStar(s: u64, start: u64, end: u64) : u64 uses [Store] :=
+  let aEnd := scanA(s, start, end);
+  if aEnd > start then scanB(s, aEnd, end) else 0
+
+partial def scanNum3(s: u64, p: u64, end: u64, cnt: u64) : u64 uses [Store] :=
+  if cnt >= 3 || p >= end then p else
+  let d := utf8Decode(s, p, end);
+  if cpClass(d / 4294967296) = 2 then scanNum3(s, chkAdd(p, d % 4294967296), end, chkAdd(cnt, 1)) else p
+
+partial def scanOther(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p >= end then p else
+  let d := utf8Decode(s, p, end);
+  if isO200kOther(cpClass(d / 4294967296)) then scanOther(s, chkAdd(p, d % 4294967296), end) else p
+
+partial def scanTailNl(s: u64, p: u64, end: u64) : u64 uses [Store] :=
+  if p < end && (ld8(s, p) = 13 || ld8(s, p) = 10 || ld8(s, p) = 47) then scanTailNl(s, chkAdd(p, 1), end) else p
+
+partial def scanWsLoop(s: u64, p: u64, end: u64, last: u64, nlEnd: u64) : u64 uses [Store] :=
+  if p >= end then (if nlEnd != 0 then nlEnd else p) else
+  let d := utf8Decode(s, p, end);
+  let cp := d / 4294967296;
+  let np := chkAdd(p, d % 4294967296);
+  if cpClass(cp) = 1 then
+    scanWsLoop(s, np, end, p, if cp = 10 || cp = 13 then np else nlEnd)
+  else if nlEnd != 0 then nlEnd
+  else if last > 0 then last
+  else p
+
+partial def o200kPieceEnd(s: u64, i: u64, end: u64) : u64 uses [Store] :=
+  let d0 := utf8Decode(s, i, end);
+  let c0 := d0 / 4294967296;
+  let k0 := cpClass(c0);
+  let j1 := chkAdd(i, d0 % 4294967296);
+  let ab0 := if isO200kPfx(c0, k0) && j1 < end then matchABPlus(s, j1, end, 0) else 0;
+  if ab0 > 0 then matchContraction(s, ab0, end) else
+  let ab1 := matchABPlus(s, i, end, 0);
+  if ab1 > 0 then matchContraction(s, ab1, end) else
+  let aps0 := if isO200kPfx(c0, k0) && j1 < end then matchAPlusBStar(s, j1, end) else 0;
+  if aps0 > 0 then matchContraction(s, aps0, end) else
+  let aps1 := matchAPlusBStar(s, i, end);
+  if aps1 > 0 then matchContraction(s, aps1, end) else
+  if k0 = 2 then scanNum3(s, j1, end, 1) else
+  if isO200kOther(k0) then scanTailNl(s, scanOther(s, j1, end), end) else
+  let spOth := if c0 = 32 && j1 < end then (
+    let d1 := utf8Decode(s, j1, end);
+    if isO200kOther(cpClass(d1 / 4294967296)) then chkAdd(j1, d1 % 4294967296) else 0
+  ) else 0;
+  if spOth > 0 then scanTailNl(s, scanOther(s, spOth, end), end) else
+  let initNl := if c0 = 10 || c0 = 13 then j1 else 0;
+  let nxt := scanWsLoop(s, j1, end, if j1 < end && cpClass(utf8Decode(s, j1, end) / 4294967296) = 1 then i else 0, initNl);
+  if nxt > i then nxt else j1
+
+partial def bpeInitLoop(tok: u64, s: u64, p: u64, end: u64, syms: u64, n: u64) : u64 uses [Console.Write, Store] :=
+  if p >= end then n else
+  let id := htGet(ld(tok, 5), s, p, 1);
+  if id = 0 then die(Store.lit("missing single-byte token in o200k vocab")) else
+  let w := st32(syms, n, chkSub(id, 1));
+  bpeInitLoop(tok, s, chkAdd(p, 1), end, syms, chkAdd(n, 1))
+
+partial def bpeFindBest(tok: u64, syms: u64, n: u64, i: u64, bestPos: u64, bestRank: u64, bestOut: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= n then chkAdd(chkMul(bestPos, 4294967296), bestOut) else
+  let mv := mergeGet(tok, ld32(syms, i), ld32(syms, chkAdd(i, 1)));
+  if mv != 0 then (
+    let rnk := mv / 4294967296;
+    let oid := mv % 4294967296;
+    if rnk < bestRank then bpeFindBest(tok, syms, n, chkAdd(i, 1), i, rnk, oid)
+    else bpeFindBest(tok, syms, n, chkAdd(i, 1), bestPos, bestRank, bestOut)
+  ) else bpeFindBest(tok, syms, n, chkAdd(i, 1), bestPos, bestRank, bestOut)
+
+partial def bpeShift(syms: u64, n: u64, i: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= n then 0 else
+  let w := st32(syms, i, ld32(syms, chkAdd(i, 1)));
+  bpeShift(syms, n, chkAdd(i, 1))
+
+partial def bpeMergeLoop(tok: u64, syms: u64, n: u64) : u64 uses [Store] :=
+  if n <= 1 then n else
+  let res := bpeFindBest(tok, syms, n, 0, 0, u64Max(), 0);
+  let outP := res % 4294967296;
+  if outP = 0 then n else
+  let pos := res / 4294967296;
+  let w := st32(syms, pos, chkSub(outP, 1));
+  let sh := bpeShift(syms, n, chkAdd(pos, 1));
+  bpeMergeLoop(tok, syms, chkSub(n, 1))
+
+partial def bpeEmit(syms: u64, n: u64, i: u64, out: u64, oPos: u64) : u64 uses [Store] :=
+  if i >= n then oPos else
+  let w := st32(out, oPos, ld32(syms, i));
+  bpeEmit(syms, n, chkAdd(i, 1), out, chkAdd(oPos, 1))
+
+partial def o200kEncodeRawLoop(tok: u64, s: u64, i: u64, end: u64, out: u64, oPos: u64, syms: u64) : u64 uses [Console.Write, Store] :=
+  if i >= end then oPos else
+  let pe := o200kPieceEnd(s, i, end);
+  let plen := chkSub(pe, i);
+  let whole := if ld(tok, 10) != 0 then htGet(ld(tok, 5), s, i, plen) else 0;
+  let noPos := if whole != 0 then (
+    let w := st32(out, oPos, chkSub(whole, 1));
+    chkAdd(oPos, 1)
+  ) else (
+    let n0 := bpeInitLoop(tok, s, i, pe, syms, 0);
+    let n1 := bpeMergeLoop(tok, syms, n0);
+    bpeEmit(syms, n1, 0, out, oPos)
+  );
+  o200kEncodeRawLoop(tok, s, pe, end, out, noPos, syms)
+
+partial def o200kEncodeRaw(tok: u64, s: u64, off: u64, len: u64, out: u64, oPos: u64) : u64 uses [Console.Write, Store] :=
+  let syms := zalloc(chkMulStrict(u64Max2(len, 16), 4));
+  let res := o200kEncodeRawLoop(tok, s, off, chkAdd(off, len), out, oPos, syms);
+  let fr := Store.free(syms);
+  res
+
+partial def o200kPush(out: u64, oPos: u64, id: u64) : u64 uses [Store] :=
+  let w := st32(out, oPos, id);
+  chkAdd(oPos, 1)
+
+-- Muse Glimmer chat template with optional image <|patch|> tokens:
+-- <|start|>system<|message|>Reasoning strength: {effort}<|eot|><|start|>user<|message|>[<|image_start|><|patch|>*nVis<|image_end|>]{prompt}<|eot|><|start|>assistant
+partial def o200kEmitPatches(out: u64, oPos: u64, rem: u64, imgTokId: u64) : u64 uses [Store] :=
+  if rem = 0 then oPos else
+  o200kEmitPatches(out, o200kPush(out, oPos, imgTokId), chkSub(rem, 1), imgTokId)
+
+-- Escape "<|" -> "< |", "<image>" -> "< image>", "<video>" -> "< video>" per chat_template.jinja.
+partial def o200kEscapeLoop(s: u64, slen: u64, i: u64, sb: u64) : u64 uses [Store] :=
+  if i >= slen then 0 else
+  if chkAdd(i, 2) <= slen && Store.cmp(s, i, Store.lit("<|"), 0, 2) = 0 then (
+    let w := sbStr(sb, Store.lit("< |"));
+    o200kEscapeLoop(s, slen, chkAdd(i, 2), sb)
+  ) else if chkAdd(i, 7) <= slen && Store.cmp(s, i, Store.lit("<image>"), 0, 7) = 0 then (
+    let w := sbStr(sb, Store.lit("< image>"));
+    o200kEscapeLoop(s, slen, chkAdd(i, 7), sb)
+  ) else if chkAdd(i, 7) <= slen && Store.cmp(s, i, Store.lit("<video>"), 0, 7) = 0 then (
+    let w := sbStr(sb, Store.lit("< video>"));
+    o200kEscapeLoop(s, slen, chkAdd(i, 7), sb)
+  ) else (
+    let w := sbByte(sb, ld8(s, i));
+    o200kEscapeLoop(s, slen, chkAdd(i, 1), sb)
+  )
+
+partial def o200kEffortNum(effort: u64) : u64 uses [Console.Write, Store] :=
+  if strEq(effort, Store.lit("low")) then Store.lit("8")
+  else if strEq(effort, Store.lit("medium")) then Store.lit("32")
+  else if strEq(effort, Store.lit("high")) then Store.lit("256")
+  else if strEq(effort, Store.lit("xhigh")) then Store.lit("512")
+  else die(Store.lit("unsupported --reasoning (expect low|medium|high|xhigh)"))
+
+partial def o200kEncodeStr(tok: u64, s: u64, out: u64, oPos: u64) : u64 uses [Console.Write, Store] :=
+  o200kEncodeRaw(tok, s, 0, Store.len(s), out, oPos)
+
+partial def o200kEncodeSys(tok: u64, effNum: u64, out: u64, oPos: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(1024);
+  let a0 := sbStr(sb, Store.lit("You are an open source large language model trained by Meta Superintelligence Labs"));
+  let a1 := sbByte(sb, 10);
+  let a2 := sbByte(sb, 10);
+  let a3 := sbStr(sb, Store.lit("Knowledge cutoff: 2026-02-28."));
+  let a4 := sbByte(sb, 10);
+  let a5 := sbByte(sb, 10);
+  let a6 := sbStr(sb, Store.lit("Reasoning strength: "));
+  let a7 := sbStr(sb, effNum);
+  let a8 := sbStr(sb, Store.lit("."));
+  let a9 := sbByte(sb, 10);
+  let a10 := sbByte(sb, 10);
+  let a11 := sbStr(sb, Store.lit("Use the appropriate recipient for each message:"));
+  let a12 := sbByte(sb, 10);
+  let a13 := sbByte(sb, 10);
+  let a14 := sbStr(sb, Store.lit("- "));
+  let q0 := sbByte(sb, 34);
+  let a14b := sbStr(sb, Store.lit("self"));
+  let q1 := sbByte(sb, 34);
+  let a14c := sbStr(sb, Store.lit(": private reasoning and tool planning."));
+  let a15 := sbByte(sb, 10);
+  let a16 := sbStr(sb, Store.lit("- "));
+  let q2 := sbByte(sb, 34);
+  let a16b := sbStr(sb, Store.lit("commentary"));
+  let q3 := sbByte(sb, 34);
+  let a16c := sbStr(sb, Store.lit(": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls."));
+  let a17 := sbByte(sb, 10);
+  let a18 := sbStr(sb, Store.lit("- "));
+  let q4 := sbByte(sb, 34);
+  let a18b := sbStr(sb, Store.lit("user"));
+  let q5 := sbByte(sb, 34);
+  let a18c := sbStr(sb, Store.lit(": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses."));
+  let a19 := sbByte(sb, 10);
+  let a20 := sbByte(sb, 10);
+  let a21 := sbStr(sb, Store.lit("# Valid recipients: "));
+  let q6 := sbByte(sb, 34);
+  let a21b := sbStr(sb, Store.lit("self"));
+  let q7 := sbByte(sb, 34);
+  let a21c := sbStr(sb, Store.lit(", "));
+  let q8 := sbByte(sb, 34);
+  let a21d := sbStr(sb, Store.lit("commentary"));
+  let q9 := sbByte(sb, 34);
+  let a21e := sbStr(sb, Store.lit(", "));
+  let q10 := sbByte(sb, 34);
+  let a21f := sbStr(sb, Store.lit("user"));
+  let q11 := sbByte(sb, 34);
+  let a21g := sbStr(sb, Store.lit("."));
+  let r := o200kEncodeRaw(tok, ld(sb, 0), 0, ld(sb, 1), out, oPos);
+  let f := sbFree(sb);
+  r
+
+-- Muse Glimmer chat_template.jinja (current_date=None) with optional image <|patch|> tokens.
+partial def o200kEncodeChat(tok: u64, prompt: u64, effort: u64, nVis: u64, imgTokId: u64, out: u64) : u64 uses [Console.Write, Store] :=
+  let effNum := o200kEffortNum(effort);
+  let p0 := o200kPush(out, 0, 200000);
+  let p1 := o200kPush(out, p0, 200022);
+  let p2 := o200kEncodeStr(tok, Store.lit("system"), out, p1);
+  let p3 := o200kPush(out, p2, 200023);
+  let p4 := o200kEncodeSys(tok, effNum, out, p3);
+  let p5 := o200kPush(out, p4, 200008);
+  let p6 := o200kPush(out, p5, 200022);
+  let p7 := o200kEncodeStr(tok, Store.lit("user"), out, p6);
+  let p8 := o200kPush(out, p7, 200023);
+  let p9 := if nVis > 0 then (
+    let a := o200kPush(out, p8, 200080);
+    let b := o200kEmitPatches(out, a, nVis, imgTokId);
+    o200kPush(out, b, 200081)
+  ) else p8;
+  let sb := sbNew(chkAdd(Store.len(prompt), 16));
+  let esc := o200kEscapeLoop(prompt, Store.len(prompt), 0, sb);
+  let p10 := o200kEncodeRaw(tok, ld(sb, 0), 0, ld(sb, 1), out, p9);
+  let fsb := sbFree(sb);
+  let p11 := o200kPush(out, p10, 200008);
+  let p12 := o200kPush(out, p11, 200022);
+  o200kEncodeStr(tok, Store.lit("assistant"), out, p12)

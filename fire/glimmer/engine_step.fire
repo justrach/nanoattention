@@ -1,0 +1,364 @@
+-- Muse Glimmer 52-layer forward pass (prefill, AR decode, DFlash2 verify).
+
+partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let wTr := ld(wArr, wIdx);
+  let sTr := ld(wArr, chkAdd(wIdx, 1));
+  let bTr := ld(wArr, chkAdd(wIdx, 2));
+  let useM4 := ld(eng, 19) != 0;
+  let al8 := chkMod(trOff(wTr), 8) = 0 && chkMod(trOff(sTr), 2) = 0 && chkMod(trOff(bTr), 2) = 0;
+  if T = 1 then (
+    let b0 := mSetBuf(ctx, 0, xBuf, 0);
+    let b1 := mSetTR(ctx, 1, wTr);
+    let b2 := mSetTR(ctx, 2, sTr);
+    let b3 := mSetTR(ctx, 3, bTr);
+    let b4 := mSetBuf(ctx, 4, yBuf, 0);
+    let p0 := mSetP3(ctx, M, K, 0);
+    mDisp1(ctx, if al8 then ld(eng, 58) else ld(eng, 59), ceilDiv(M, 8), 128)
+  ) else if useM4 && T >= 64 then (
+    let f0 := mSetBuf(ctx, 0, xBuf, 0);
+    let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
+    let fp := mSetP3(ctx, chkMul(T, K), 0, 0);
+    let fd := mDisp1(ctx, ld(eng, 51), ceilDiv(chkMul(T, K), 1024), 256);
+    let bar := mBarrier(ctx);
+    let b0 := mSetBuf(ctx, 0, ld(eng, 32), 0);
+    let b1 := mSetTR(ctx, 1, wTr);
+    let b2 := mSetTR(ctx, 2, sTr);
+    let b3 := mSetTR(ctx, 3, bTr);
+    let b4 := mSetBuf(ctx, 4, yBuf, 0);
+    let p0 := mSetP3(ctx, T, M, K);
+    if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
+    else mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+  ) else if useM4 then (
+    let b0 := mSetBuf(ctx, 0, xBuf, 0);
+    let b1 := mSetTR(ctx, 1, wTr);
+    let b2 := mSetTR(ctx, 2, sTr);
+    let b3 := mSetTR(ctx, 3, bTr);
+    let b4 := mSetBuf(ctx, 4, yBuf, 0);
+    let p0 := mSetP3(ctx, T, M, K);
+    if M <= 6656 then mDisp1(ctx, ld(eng, 70), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 256)
+    else mDisp1(ctx, ld(eng, 71), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 128)
+  ) else (
+    let b0 := mSetBuf(ctx, 0, xBuf, 0);
+    let b1 := mSetTR(ctx, 1, wTr);
+    let b2 := mSetTR(ctx, 2, sTr);
+    let b3 := mSetTR(ctx, 3, bTr);
+    let b4 := mSetBuf(ctx, 4, yBuf, 0);
+    let p0 := mSetP6(ctx, T, M, K, 0, 0, 0);
+    mDisp2(ctx, ld(eng, 61), ceilDiv(M, 4), ceilDiv(T, 8), 128, 1)
+  )
+
+partial def glQ4LinearPrepacked(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  if ld(eng, 19) != 0 && T >= 64 then (
+    let wTr := ld(wArr, wIdx);
+    let sTr := ld(wArr, chkAdd(wIdx, 1));
+    let bTr := ld(wArr, chkAdd(wIdx, 2));
+    let b0 := mSetBuf(ctx, 0, ld(eng, 32), 0);
+    let b1 := mSetTR(ctx, 1, wTr);
+    let b2 := mSetTR(ctx, 2, sTr);
+    let b3 := mSetTR(ctx, 3, bTr);
+    let b4 := mSetBuf(ctx, 4, yBuf, 0);
+    let p0 := mSetP3(ctx, T, M, K);
+    if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
+    else mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
+  ) else glQ4Linear(eng, xBuf, wArr, wIdx, yBuf, T, M, K)
+
+partial def glPackX(eng: u64, xBuf: u64, T: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 19) != 0 && T >= 64 then (
+    let ctx := ld(eng, 0);
+    let f0 := mSetBuf(ctx, 0, xBuf, 0);
+    let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
+    let fp := mSetP3(ctx, chkMul(T, K), 0, 0);
+    let fd := mDisp1(ctx, ld(eng, 51), ceilDiv(chkMul(T, K), 1024), 256);
+    mBarrier(ctx)
+  ) else 0
+
+partial def glRmsNorm(eng: u64, xBuf: u64, wTr: u64, yBuf: u64, T: u64, N: u64, epsBits: u64, flags: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := if wTr != 0 then mSetTR(ctx, 1, wTr) else mSetBuf(ctx, 1, xBuf, 0);
+  let b2 := mSetBuf(ctx, 2, yBuf, 0);
+  let p0 := mSetP6(ctx, T, N, epsBits, flags, 0, 0);
+  mDisp1(ctx, ld(eng, 55), T, 1024)
+
+partial def glPostAddPreNorm(eng: u64, xBuf: u64, brBuf: u64, postWTr: u64, nextWTr: u64, outBuf: u64, T: u64, nextFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetBuf(ctx, 1, brBuf, 0);
+  let b2 := mSetTR(ctx, 2, postWTr);
+  let b3 := if nextWTr != 0 then mSetTR(ctx, 3, nextWTr) else mSetTR(ctx, 3, postWTr);
+  let b4 := mSetBuf(ctx, 4, outBuf, 0);
+  let p0 := mSetP6(ctx, T, ld(cfg, 0), ld(cfg, 8), ld(cfg, 7), nextFlags, 0);
+  mDisp1(ctx, ld(eng, 56), T, 1024)
+
+partial def glLayerKvOff(eng: u64, lay: u64) : u64 uses [Store] :=
+  let isFull := ld(lay, 28);
+  let sub := ld(lay, 29);
+  chkMul(sub, if isFull != 0 then ld(eng, 28) else ld(eng, 27))
+
+partial def glMatchCapIdx(capIds: u64, capN: u64, layerIdx: u64, k: u64) : u64 uses [Store] :=
+  if k >= capN then capN else
+  if ld(capIds, k) = layerIdx then k else glMatchCapIdx(capIds, capN, layerIdx, chkAdd(k, 1))
+
+partial def glRunLayerAttn(eng: u64, lay: u64, T: u64, pos0: u64, slotIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let nH := ld(cfg, 3);
+  let nKv := ld(cfg, 4);
+  let hd := ld(cfg, 5);
+  let qDim := chkMul(nH, hd);
+  let kvDim := chkMul(nKv, hd);
+  let rmsEps := ld(cfg, 7);
+  let attnScale := ld(cfg, 24);
+  let isFull := ld(lay, 28);
+  let hasRope := ld(lay, 30);
+  let cap := if isFull != 0 then ld(eng, 12) else ld(eng, 13);
+  let win := if isFull != 0 then 0 else ld(cfg, 6);
+  let kSlab := if isFull != 0 then ld(eng, 25) else ld(eng, 23);
+  let vSlab := if isFull != 0 then ld(eng, 26) else ld(eng, 24);
+  let lOff := glLayerKvOff(eng, lay);
+  let lOffLo := lOff % 4294967296;
+  let lOffHi := lOff / 4294967296;
+
+  let pk0 := glPackX(eng, ld(eng, 31), T, H);
+  let lq := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 4, ld(eng, 33), T, qDim, H);
+  let lk := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 7, ld(eng, 34), T, kvDim, H);
+  let lv := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 10, ld(eng, 35), T, kvDim, H);
+  let lg := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 13, ld(eng, 36), T, qDim, H);
+  let b1 := mBarrier(ctx);
+
+  let sBase := chkAdd(lOff, chkMul(slotIdx, chkMul(cap, kvDim)));
+  let sLo := sBase % 4294967296;
+  let sHi := sBase / 4294967296;
+  let a0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+  let a1 := mSetBuf(ctx, 1, ld(eng, 34), 0);
+  let a2 := mSetBuf(ctx, 2, ld(eng, 35), 0);
+  let a3 := mSetBuf(ctx, 3, kSlab, 0);
+  let a4 := mSetBuf(ctx, 4, vSlab, 0);
+  let a5 := mSetBuf(ctx, 5, ld(eng, 22), 0);
+  let a6 := mSetBuf(ctx, 6, ld(eng, 45), 0);
+  let a7 := mSetBuf(ctx, 7, ld(eng, 46), 0);
+  let ap0 := mSetP6(ctx, T, nH, nKv, pos0, cap, rmsEps);
+  let p6 := mSetP(ctx, 6, hasRope);
+  let p7 := mSetP(ctx, 7, sLo);
+  let p8 := mSetP(ctx, 8, sHi);
+  let ad := mDisp1(ctx, ld(eng, 62), ceilDiv(chkMul(T, chkAdd(nH, chkMul(nKv, 2))), 4), 128);
+  let b2 := mBarrier(ctx);
+
+  let at := if T = 1 then (
+    let span := if win != 0 && chkAdd(pos0, 1) > win then win else chkAdd(pos0, 1);
+    let splits := if span >= 1024 then 16 else if span >= 512 then 8 else if span >= 256 then 4 else 1;
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 44), 0);
+    let t5 := mSetBuf(ctx, 5, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, nH, nKv, pos0, win, cap, attnScale);
+    let tp1 := mSetP(ctx, 6, splits);
+    let tp2 := mSetP(ctx, 7, sLo);
+    let tp3 := mSetP(ctx, 8, sHi);
+    let td0 := mDisp1(ctx, ld(eng, 63), chkMul(nKv, splits), 256);
+    let bm := mBarrier(ctx);
+    if splits > 1 then (
+      let r0 := mSetBuf(ctx, 0, ld(eng, 44), 0);
+      let r1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+      let r2 := mSetBuf(ctx, 2, ld(eng, 37), 0);
+      let rp := mSetP3(ctx, nH, splits, 0);
+      let rd := mDisp1(ctx, ld(eng, 64), nH, 32);
+      mBarrier(ctx)
+    ) else 0
+  ) else if ld(eng, 19) != 0 then (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, attnScale);
+    let tp2 := mSetP(ctx, 7, lOffLo);
+    let tp3 := mSetP(ctx, 8, lOffHi);
+    let tp4 := mSetP(ctx, 9, slotIdx);
+    let td := mDisp1(ctx, ld(eng, 72), chkMul(ceilDiv(T, 64), nH), 128);
+    mBarrier(ctx)
+  ) else (
+    let t0 := mSetBuf(ctx, 0, ld(eng, 33), 0);
+    let t1 := mSetBuf(ctx, 1, ld(eng, 36), 0);
+    let t2 := mSetBuf(ctx, 2, kSlab, 0);
+    let t3 := mSetBuf(ctx, 3, vSlab, 0);
+    let t4 := mSetBuf(ctx, 4, ld(eng, 37), 0);
+    let tp0 := mSetP6(ctx, T, nH, nKv, pos0, win, cap);
+    let tp1 := mSetP(ctx, 6, attnScale);
+    let tp2 := mSetP(ctx, 7, lOffLo);
+    let tp3 := mSetP(ctx, 8, lOffHi);
+    let tp4 := mSetP(ctx, 9, slotIdx);
+    let td := mDisp2(ctx, ld(eng, 66), T, nH, 128, 1);
+    mBarrier(ctx)
+  );
+  let lo := glQ4Linear(eng, ld(eng, 37), lay, 16, ld(eng, 38), T, H, qDim);
+  let b3 := mBarrier(ctx);
+  let pn1 := glPostAddPreNorm(eng, ld(eng, 30), ld(eng, 38), ld(lay, 1), ld(lay, 2), ld(eng, 31), T, 3);
+  mBarrier(ctx)
+
+partial def glRunLayerMlp(eng: u64, lay: u64, i: u64, T: u64, capDesc: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let ffn := if T = 1 && ld(lay, 31) != 0 then (
+    let g0 := mSetBuf(ctx, 0, ld(eng, 31), 0);
+    let g1 := mSetTR(ctx, 1, ld(lay, 19));
+    let g2 := mSetTR(ctx, 2, ld(lay, 20));
+    let g3 := mSetTR(ctx, 3, ld(lay, 21));
+    let g4 := mSetTR(ctx, 4, ld(lay, 22));
+    let g5 := mSetTR(ctx, 5, ld(lay, 23));
+    let g6 := mSetTR(ctx, 6, ld(lay, 24));
+    let g7 := mSetBuf(ctx, 7, ld(eng, 41), 0);
+    let gp := mSetP3(ctx, I, H, 0);
+    let gd := mDisp1(ctx, ld(eng, 60), ceilDiv(I, 4), 128);
+    mBarrier(ctx)
+  ) else (
+    let pk1 := glPackX(eng, ld(eng, 31), T, H);
+    let lg1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 19, ld(eng, 39), T, I, H);
+    let lu1 := glQ4LinearPrepacked(eng, ld(eng, 31), lay, 22, ld(eng, 40), T, I, H);
+    let bm1 := mBarrier(ctx);
+    let m0 := mSetBuf(ctx, 0, ld(eng, 39), 0);
+    let m1 := mSetBuf(ctx, 1, ld(eng, 40), 0);
+    let m2 := mSetBuf(ctx, 2, ld(eng, 41), 0);
+    let mp := mSetP3(ctx, chkMul(T, I), 0, 0);
+    let md := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(T, I), 256), 256);
+    mBarrier(ctx)
+  );
+  let ldn := glQ4Linear(eng, ld(eng, 41), lay, 25, ld(eng, 38), T, H, I);
+  let b5 := mBarrier(ctx);
+  let hasNext := chkAdd(i, 1) < ld(cfg, 2);
+  let nextW := if hasNext then ld(ld(ld(eng, 4), chkAdd(i, 1)), 0) else ld(eng, 8);
+  let nFlags := if hasNext then 3 else 1;
+  let pn2 := glPostAddPreNorm(eng, ld(eng, 30), ld(eng, 38), ld(lay, 3), nextW, ld(eng, 31), T, nFlags);
+  let b6 := mBarrier(ctx);
+  if capDesc != 0 then (
+    let capBuf := ld(capDesc, 0);
+    let capN := ld(capDesc, 1);
+    let cidx := glMatchCapIdx(ld(capDesc, 2), capN, i, 0);
+    if cidx < capN then (
+      let capRows := ld(capDesc, 4);
+      let c0 := mSetBuf(ctx, 0, ld(eng, 30), 0);
+      let c1 := mSetBuf(ctx, 1, capBuf, 0);
+      let cp := mSetP6(ctx, capRows, H, capN, cidx, ld(capDesc, 3), ld(capDesc, 5));
+      let cd := mDisp1(ctx, ld(eng, 52), ceilDiv(chkMul(capRows, chkDiv(H, 4)), 256), 256);
+      mBarrier(ctx)
+    ) else 0
+  ) else 0
+
+-- capDesc (48 bytes): [0]=capBuf, [1]=capN, [2]=capIds, [3]=row0, [4]=rows, [5]=dst0
+partial def glRunLayer(eng: u64, i: u64, T: u64, pos0: u64, slotIdx: u64, capDesc: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let lay := ld(ld(eng, 4), i);
+  let a := glRunLayerAttn(eng, lay, T, pos0, slotIdx);
+  glRunLayerMlp(eng, lay, i, T, capDesc)
+
+partial def glRunLayersLoop(eng: u64, i: u64, nLayers: u64, T: u64, pos0: u64, slotIdx: u64, capDesc: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nLayers then 0 else
+  let r := glRunLayer(eng, i, T, pos0, slotIdx, capDesc);
+  glRunLayersLoop(eng, chkAdd(i, 1), nLayers, T, pos0, slotIdx, capDesc)
+
+partial def glForward(eng: u64, tokHost: u64, T: u64, pos0: u64, slotIdx: u64, outRows: u64, useImg: u64, capDesc: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let V := ld(cfg, 12);
+  let rmsEps := ld(cfg, 7);
+
+  let up := mUpload(ctx, ld(eng, 29), 0, tokHost, 0, chkMul(T, 4));
+  let e0 := mSetBuf(ctx, 0, ld(eng, 29), 0);
+  let e1 := mSetTR(ctx, 1, ld(eng, 5));
+  let e2 := mSetTR(ctx, 2, ld(eng, 6));
+  let e3 := mSetTR(ctx, 3, ld(eng, 7));
+  let e4 := mSetBuf(ctx, 4, ld(eng, 30), 0);
+  let ep := mSetP6(ctx, T, H, rmsEps, 1, V, 0);
+  let ed := mDisp1(ctx, ld(eng, 53), T, 256);
+  let eb := mBarrier(ctx);
+
+  let sc := if useImg != 0 && ld(eng, 47) != 0 then (
+    let s0 := mSetBuf(ctx, 0, ld(eng, 29), 0);
+    let s1 := mSetBuf(ctx, 1, ld(eng, 47), 0);
+    let s2 := mSetBuf(ctx, 2, ld(eng, 30), 0);
+    let sp := mSetP6(ctx, T, H, ld(cfg, 15), ld(eng, 48), 0, 0);
+    let sd := mDisp1(ctx, ld(eng, 54), T, 256);
+    mBarrier(ctx)
+  ) else 0;
+
+  let l0 := ld(ld(eng, 4), 0);
+  let n0 := glRmsNorm(eng, ld(eng, 30), ld(l0, 0), ld(eng, 31), T, H, rmsEps, 3);
+  let nb := mBarrier(ctx);
+
+  let lr := glRunLayersLoop(eng, 0, ld(cfg, 2), T, pos0, slotIdx, capDesc);
+  if outRows = 0 then 0 else
+
+  let rOff := chkSub(T, outRows);
+  let hRowSrc := if rOff > 0 then (
+    let c0 := mSetBuf(ctx, 0, ld(eng, 30), chkMul(rOff, chkMul(H, 4)));
+    let c1 := mSetBuf(ctx, 1, ld(eng, 38), 0);
+    let bLen := chkMul(outRows, chkMul(H, 4));
+    let cp := mSetP3(ctx, bLen % 4294967296, bLen / 4294967296, 0);
+    let cd := mDisp1(ctx, ld(eng, 50), ceilDiv(bLen, 16), 256);
+    let cb := mBarrier(ctx);
+    ld(eng, 38)
+  ) else ld(eng, 30);
+
+  let fn := glRmsNorm(eng, hRowSrc, ld(eng, 8), ld(eng, 31), outRows, H, rmsEps, 1);
+  let fb := mBarrier(ctx);
+  let hd := glQ4Linear(eng, ld(eng, 31), eng, 9, ld(eng, 42), outRows, V, H);
+  let hb := mBarrier(ctx);
+
+  let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+  let a1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
+  let a2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
+  let doDump := if ld(eng, 76) != 0 && outRows = 1 then 1 else 0;
+  let ap := mSetP6(ctx, outRows, V, ld(cfg, 10), ld(cfg, 11), doDump, 0);
+  let ad := mDisp1(ctx, ld(eng, 67), outRows, 256);
+  mBarrier(ctx)
+
+partial def glReadToks(eng: u64, dstHost: u64, count: u64) : u64 uses [Console.Write, Metal, Store] :=
+  mDownload(ld(eng, 0), dstHost, 0, ld(eng, 43), 0, chkMul(count, 4))
+
+partial def glPrefillSlotLoop(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, pos: u64, useImg: u64, df: u64, winStart: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let mb := ld(eng, 15);
+  let rem := chkSub(promptLen, pos);
+  let n := u64Min(mb, rem);
+  let last := chkAdd(pos, n) >= promptLen;
+  let outRows := if last then 1 else 0;
+  let chunkH := zalloc(chkMul(n, 4));
+  let cp := copySlice(chunkH, 0, promptH, chkMul(pos, 4), chkMul(n, 4));
+  let needCap := df != 0 && chkAdd(pos, n) > winStart;
+  let capDesc := if needCap then (
+    let cStart := if pos < winStart then winStart else pos;
+    let cd := zalloc(48);
+    let w0 := st(cd, 0, ld(df, 36));
+    let w1 := st(cd, 1, ld(df, 21));
+    let w2 := st(cd, 2, ld(df, 22));
+    let w3 := st(cd, 3, chkSub(cStart, pos));
+    let w4 := st(cd, 4, chkSub(chkAdd(pos, n), cStart));
+    let w5 := st(cd, 5, if pos >= winStart then chkSub(pos, winStart) else 0);
+    cd
+  ) else 0;
+  let fw := glForward(eng, chunkH, n, pos, slotIdx, outRows, if pos = 0 then useImg else 0, capDesc);
+  let fcd := if capDesc != 0 then Store.free(capDesc) else 0;
+  let fr := Store.free(chunkH);
+  if last then (
+    let out1 := zalloc(8);
+    let rd := glReadToks(eng, out1, 1);
+    let tok := ld32(out1, 0);
+    let f1 := Store.free(out1);
+    tok
+  ) else (
+    let sy := mSync(ld(eng, 0));
+    glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, chkAdd(pos, n), useImg, df, winStart)
+  )
+
+partial def glPrefillSlot(eng: u64, slotIdx: u64, promptH: u64, promptLen: u64, useImg: u64, df: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let dfWin := if df != 0 then ld(df, 8) else 0;
+  let winStart := if dfWin != 0 && promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
+  glPrefillSlotLoop(eng, slotIdx, promptH, promptLen, 0, useImg, df, winStart)

@@ -1,0 +1,312 @@
+-- Checked pure FireLang CLI entry point for Muse-Glimmer-1.5-30B (AR, DFlash2, batched, vision feats).
+
+partial def parseCsvCount(s: u64, slen: u64, i: u64, inNum: bool, n: u64) : u64 uses [Store] :=
+  if i >= slen then (if inNum then chkAdd(n, 1) else n) else
+  let c := ld8(s, i);
+  let sep := c = 44 || c = 32;
+  parseCsvCount(s, slen, chkAdd(i, 1), !sep, if sep && inNum then chkAdd(n, 1) else n)
+
+partial def parseCsvFill(s: u64, slen: u64, i: u64, arr: u64, idx: u64, acc: u64, inNum: bool) : u64 uses [Console.Write, Store] :=
+  if i >= slen then (if inNum then (let w := st32(arr, idx, acc); chkAdd(idx, 1)) else idx) else
+  let c := ld8(s, i);
+  let sep := c = 44 || c = 32;
+  if sep then
+    let nidx := if inNum then (let w := st32(arr, idx, acc); chkAdd(idx, 1)) else idx;
+    parseCsvFill(s, slen, chkAdd(i, 1), arr, nidx, 0, false)
+  else if c >= 48 && c <= 57 then (
+    let d := chkSub(c, 48);
+    if acc > 429496729 || (acc = 429496729 && d > 5) then die(Store.lit("--prompt-tokens exceeds u32")) else
+    parseCsvFill(s, slen, chkAdd(i, 1), arr, idx, chkAdd(chkMul(acc, 10), d), true)
+  ) else die(Store.lit("invalid --prompt-tokens integer"))
+
+partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
+  let slen := Store.len(csv);
+  let n := parseCsvCount(csv, slen, 0, false, 0);
+  if n = 0 then die(Store.lit("empty --prompt-tokens")) else
+  let arr := zalloc(chkMulStrict(n, 4));
+  let got := parseCsvFill(csv, slen, 0, arr, 0, 0, false);
+  let pair := zalloc(16);
+  let w0 := st(pair, 0, arr);
+  let w1 := st(pair, 1, got);
+  pair
+
+-- opts (22 * 8 = 176 bytes):
+--  0: modelDir, 1: draftDir, 2: prompt, 3: promptCsv, 4: promptFile, 5: promptsFile,
+--  6: maxTok(64), 7: maxCtx(4096), 8: reasoning("low"), 9: raw(0), 10: bench(0),
+-- 11: profile(0), 12: forceM3(0), 13: ignoreEos(0), 14: shadersDir("src/glimmer"),
+-- 15: tokenize(0), 16: warmup(0), 17: batchB(1), 18: vramBudGib(0),
+-- 19: provOnly(0), 20: imageFeatsPath(0), 21: dumpLogitsPath(0)
+partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if i >= argc then 0 else
+  let arg := Cli.argStore(i);
+  let i1 := chkAdd(i, 1);
+  let i2 := chkAdd(i, 2);
+  if strEq(arg, Store.lit("--model")) && i1 < argc then let w := st(opts, 0, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--draft-model")) && i1 < argc then let w := st(opts, 1, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--no-dflash")) then let w := st(opts, 1, 0); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--prompt")) && i1 < argc then let w := st(opts, 2, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompt-tokens")) && i1 < argc then let w := st(opts, 3, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompt-file")) && i1 < argc then let w := st(opts, 4, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompts-file")) && i1 < argc then let w := st(opts, 5, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--max-tokens")) && i1 < argc then let w := st(opts, 6, parseU64Strict(Cli.argStore(i1))); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--max-ctx")) && i1 < argc then let w := st(opts, 7, parseU64Strict(Cli.argStore(i1))); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--reasoning")) && i1 < argc then let w := st(opts, 8, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--raw")) then let w := st(opts, 9, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--bench")) then let w := st(opts, 10, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--profile")) then let w := st(opts, 11, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--force-m3")) then let w := st(opts, 12, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--ignore-eos")) then let w := st(opts, 13, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--shaders")) && i1 < argc then let w := st(opts, 14, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--tokenize")) && i1 < argc then let w := st(opts, 15, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--warmup")) then let w := st(opts, 16, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--batch")) && i1 < argc then
+    let b := parseU64Strict(Cli.argStore(i1));
+    if b < 1 || b > 2048 then die(Store.lit("--batch must be in 1..2048")) else
+    let w := st(opts, 17, b);
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--vram-budget-gib")) && i1 < argc then let w := st(opts, 18, parseU64Strict(Cli.argStore(i1))); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--provision-check")) then let w := st(opts, 19, 1); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--image-feats")) && i1 < argc then let w := st(opts, 20, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--dump-logits")) && i1 < argc then let w := st(opts, 21, Cli.argStore(i1)); parseArgs(argc, i2, opts)
+  else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
+
+partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
+  if i >= n then 0 else
+  let sep := if i > 0 then sbByte(sb, 44) else 0;
+  let v := sbU64(sb, ld32(arr, i));
+  sbCsvU32(sb, arr, n, chkAdd(i, 1))
+
+partial def sbDecodeU32(tok: u64, arr: u64, i: u64, n: u64, sb: u64) : u64 uses [Store] :=
+  if i >= n then 0 else
+  let d := o200kDecodeTok(tok, ld32(arr, i), sb);
+  sbDecodeU32(tok, arr, chkAdd(i, 1), n, sb)
+
+partial def loadImageFeats(eng: u64, path: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("failed to read --image-feats")) else
+  let rlen := Store.len(raw);
+  if rlen < 24 then die(Store.lit("truncated GLVF0001 header")) else
+  if Store.cmp(raw, 0, Store.lit("GLVF0001"), 0, 8) != 0 then die(Store.lit("invalid --image-feats magic (expect GLVF0001)")) else
+  let nVis := Store.u32(raw, 8);
+  let width := Store.u32(raw, 12);
+  let H := ld(ld(eng, 1), 0);
+  if nVis = 0 || width != H then die(Store.lit("GLVF0001 width/count mismatch")) else
+  let fBytes := chkMulStrict(nVis, chkMulStrict(width, 4));
+  if rlen != chkAddStrict(24, fBytes) then die(Store.lit("GLVF0001 byte length mismatch")) else
+  let buf := mAlloc(ld(eng, 0), fBytes);
+  let up := mUpload(ld(eng, 0), buf, 0, raw, 24, fBytes);
+  let fr := Store.free(raw);
+  let w47 := st(eng, 47, buf);
+  let w48 := st(eng, 48, nVis);
+  nVis
+
+partial def arDecodeLoop(eng: u64, curTok: u64, eos0: u64, eos1: u64, outArr: u64, gPos: u64, maxTok: u64, curPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if gPos >= maxTok then gPos else
+  if curTok = eos0 || curTok = eos1 then gPos else
+  let t1 := zalloc(8);
+  let w0 := st32(t1, 0, curTok);
+  let fw := glForward(eng, t1, 1, curPos, 0, 1, 0, 0);
+  let rd := glReadToks(eng, t1, 1);
+  let nxt := ld32(t1, 0);
+  let fr := Store.free(t1);
+  let w1 := st32(outArr, gPos, nxt);
+  arDecodeLoop(eng, nxt, eos0, eos1, outArr, chkAdd(gPos, 1), maxTok, chkAdd(curPos, 1))
+
+partial def printStats(eng: u64, batchB: u64, nPrompt: u64, nGen: u64, tLoadNs: u64, tPrefillNs: u64, tDecodeNs: u64, dfStats: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let sb := sbNew(512);
+  let pTps10 := chkDiv(chkMul(nPrompt, 10000000000), u64Max2(tPrefillNs, 1));
+  let dTps10 := chkDiv(chkMul(nGen, 10000000000), u64Max2(tDecodeNs, 1));
+  let a0 := sbStr(sb, Store.lit("STATS batch="));
+  let a1 := sbU64(sb, batchB);
+  let a2 := sbStr(sb, Store.lit(" m4="));
+  let a3 := sbU64(sb, ld(eng, 19));
+  let a4 := sbStr(sb, Store.lit(" load_ms="));
+  let a5 := sbU64(sb, tLoadNs / 1000000);
+  let a6 := sbStr(sb, Store.lit(" prompt_tok="));
+  let a7 := sbU64(sb, nPrompt);
+  let a8 := sbStr(sb, Store.lit(" gen_tok="));
+  let a9 := sbU64(sb, nGen);
+  let a10 := sbStr(sb, Store.lit(" prefill_ms="));
+  let a11 := sbU64(sb, tPrefillNs / 1000000);
+  let a12 := sbStr(sb, Store.lit(" prefill_tok_s="));
+  let a13 := sbFixed1(sb, pTps10);
+  let a14 := sbStr(sb, Store.lit(" decode_ms="));
+  let a15 := sbU64(sb, tDecodeNs / 1000000);
+  let a16 := sbStr(sb, Store.lit(" decode_tok_s="));
+  let a17 := sbFixed1(sb, dTps10);
+  let a18 := sbStr(sb, Store.lit(" per_agent_tok_s="));
+  let a19 := sbFixed1(sb, chkDiv(dTps10, batchB));
+  let a20 := sbStr(sb, Store.lit(" m3_d="));
+  let a21 := sbU64(sb, Metal.stat(ctx, 0));
+  let a22 := sbStr(sb, Store.lit(" m4_d="));
+  let a23 := sbU64(sb, Metal.stat(ctx, 1));
+  let a24 := sbStr(sb, Store.lit(" vram_mib="));
+  let a25 := sbU64(sb, Metal.stat(ctx, 4) / 1048576);
+  let stSteps := if dfStats != 0 then ld(dfStats, 0) else 0;
+  let ad := if stSteps > 0 then (
+    let m0 := sbStr(sb, Store.lit(" df_steps="));
+    let m1 := sbU64(sb, stSteps);
+    let m2 := sbStr(sb, Store.lit(" df_acc="));
+    let m3 := sbU64(sb, ld(dfStats, 1));
+    let m4 := sbStr(sb, Store.lit(" df_draft="));
+    let m5 := sbU64(sb, ld(dfStats, 2));
+    let m6 := sbStr(sb, Store.lit(" mean_acc="));
+    sbFixed2(sb, chkDiv(chkMul(ld(dfStats, 1), 100), stSteps))
+  ) else 0;
+  let nl := sbNl(sb);
+  let fl := sbFlush(sb, 2);
+  sbFree(sb)
+
+partial def copySlot0(outToks: u64, dst: u64, B: u64, step: u64, maxTok: u64) : u64 uses [Store] :=
+  if step >= maxTok then 0 else
+  let w := st32(dst, step, ld32(outToks, chkMul(step, B)));
+  copySlot0(outToks, dst, B, chkAdd(step, 1), maxTok)
+
+partial def runBatchMode(eng: u64, promptH: u64, promptLen: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let batchB := ld(opts, 17);
+  let maxTok := ld(opts, 6);
+  let curToks := zalloc(chkMulStrict(batchB, 4));
+  let slotIds := zalloc(chkMulStrict(batchB, 4));
+  let slotPos := zalloc(chkMulStrict(batchB, 4));
+  let outToks := zalloc(chkMulStrict(chkMulStrict(maxTok, batchB), 4));
+  let bstate := zalloc(32);
+  let bs0 := st(bstate, 0, curToks);
+  let bs1 := st(bstate, 1, slotIds);
+  let bs2 := st(bstate, 2, slotPos);
+  let bs3 := st(bstate, 3, outToks);
+  let tp0 := Clock.ns();
+  let pf := batchPrefillAll(eng, promptH, promptLen, bstate, 0, batchB);
+  let fb := Store.free(bstate);
+  let tPrefillNs := chkSub(Clock.ns(), tp0);
+  let clr := Metal.stat(ld(eng, 0), 3);
+  let td0 := Clock.ns();
+  let dl := batchDecodeLoop(eng, curToks, slotIds, slotPos, outToks, batchB, 1, maxTok);
+  let tDecodeNs := chkSub(Clock.ns(), td0);
+  let same := batchCheckAllSame(outToks, batchB, maxTok, 0, 1);
+  let sb := sbNew(512);
+  let a0 := sbStr(sb, Store.lit("BATCH_ALL_SAME "));
+  let a1 := sbU64(sb, if same then 1 else 0);
+  let a2 := sbNl(sb);
+  let a3 := sbStr(sb, Store.lit("GEN_TOKENS_0 "));
+  let s0arr := zalloc(chkMulStrict(maxTok, 4));
+  let cs := copySlot0(outToks, s0arr, batchB, 0, maxTok);
+  let a4 := sbCsvU32(sb, s0arr, maxTok, 0);
+  let a5 := sbNl(sb);
+  let fl := sbFlush(sb, 1);
+  let ps := printStats(eng, batchB, chkMul(batchB, promptLen), chkMul(batchB, maxTok), tLoadNs, tPrefillNs, tDecodeNs, 0);
+  let cl := Metal.close(ld(eng, 0));
+  Console.exit(0)
+
+partial def runSingleMode(eng: u64, df: u64, tok: u64, promptH: u64, promptLen: u64, imgNVis: u64, opts: u64, tLoadNs: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let maxTok := ld(opts, 6);
+  let eos0 := if ld(opts, 13) != 0 then u64Max() else 200001;
+  let eos1 := if ld(opts, 13) != 0 then u64Max() else 200008;
+  let dfStats := zalloc(24);
+  let tp0 := Clock.ns();
+  let firstTok := glPrefillSlot(eng, 0, promptH, promptLen, if imgNVis > 0 then 1 else 0, df);
+  let tPrefillNs := chkSub(Clock.ns(), tp0);
+  let dfWin := if df != 0 then ld(df, 8) else 0;
+  let dfInit := if df != 0 then (
+    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
+    let cRows := chkSub(promptLen, wStart);
+    dfCommitContextAt(eng, df, wStart, cRows, 0)
+  ) else 0;
+  let outArr := zalloc(chkMulStrict(u64Max2(maxTok, 1), 4));
+  let wF := if maxTok > 0 then st32(outArr, 0, firstTok) else 0;
+  let eosCtx := zalloc(24);
+  let ec0 := st(eosCtx, 0, eos0);
+  let ec1 := st(eosCtx, 1, eos1);
+  let ec2 := st(eosCtx, 2, dfStats);
+  let td0 := Clock.ns();
+  let genCnt := if maxTok <= 1 || firstTok = eos0 || firstTok = eos1 then (if maxTok > 0 then 1 else 0)
+                else if df != 0 then dfDecodeLoop(eng, df, firstTok, eosCtx, outArr, 1, maxTok, promptLen)
+                else arDecodeLoop(eng, firstTok, eos0, eos1, outArr, 1, maxTok, promptLen);
+  let tDecodeNs := chkSub(Clock.ns(), td0);
+  let sb := sbNew(1024);
+  let po := if ld(opts, 3) != 0 || ld(opts, 10) != 0 || ld(opts, 9) != 0 then (
+    let a0 := sbStr(sb, Store.lit("GEN_TOKENS "));
+    let c0 := sbCsvU32(sb, outArr, genCnt, 0);
+    sbNl(sb)
+  ) else (
+    let d0 := sbDecodeU32(tok, outArr, 0, genCnt, sb);
+    sbNl(sb)
+  );
+  let fl := sbFlush(sb, 1);
+  let ps := printStats(eng, 1, promptLen, genCnt, tLoadNs, tPrefillNs, tDecodeNs, dfStats);
+  let cl := Metal.close(ld(eng, 0));
+  Console.exit(0)
+
+partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  if ld(opts, 3) != 0 then parsePromptCsv(ld(opts, 3)) else
+  let filePrompt := if ld(opts, 4) != 0 then Files.readStore(ld(opts, 4), 0, Store.len(ld(opts, 4))) else 0;
+  let prompt := if filePrompt != 0 then filePrompt else if ld(opts, 2) != 0 then ld(opts, 2) else Store.lit("The capital of France is");
+  let ids := zalloc(chkMulStrict(chkAdd(chkAdd(chkMul(Store.len(prompt), 2), imgNVis), 512), 4));
+  let n := if ld(opts, 9) != 0 then o200kEncodeRaw(tok, prompt, 0, Store.len(prompt), ids, 0)
+           else o200kEncodeChat(tok, prompt, ld(opts, 8), imgNVis, 200092, ids);
+  let pair := zalloc(16);
+  let p0 := st(pair, 0, ids);
+  let p1 := st(pair, 1, n);
+  pair
+
+partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let opts := zalloc(176);
+  let w6 := st(opts, 6, 64);
+  let w7 := st(opts, 7, 4096);
+  let w8 := st(opts, 8, Store.lit("low"));
+  let w14 := st(opts, 14, Store.lit("src/glimmer"));
+  let w17 := st(opts, 17, 1);
+  let pa := parseArgs(Cli.argc(), 1, opts);
+  let modelDir := ld(opts, 0);
+  if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
+  let tokCheck := ld(opts, 15);
+  if tokCheck != 0 then (
+    let tok := loadO200k(modelDir);
+    let ids := zalloc(chkMulStrict(chkAdd(chkMul(Store.len(tokCheck), 2), 512), 4));
+    let n := if ld(opts, 9) != 0 then o200kEncodeRaw(tok, tokCheck, 0, Store.len(tokCheck), ids, 0)
+             else o200kEncodeChat(tok, tokCheck, ld(opts, 8), 0, 200092, ids);
+    let sb := sbNew(512);
+    let a0 := sbStr(sb, Store.lit("TOKENS "));
+    let c0 := sbCsvU32(sb, ids, n, 0);
+    let nl := sbNl(sb);
+    let fl := sbFlush(sb, 1);
+    Console.exit(0)
+  ) else
+  let batchB := ld(opts, 17);
+  let maxTok := ld(opts, 6);
+  if ld(opts, 19) != 0 then (
+    let kvMax := u64Max2(ld(opts, 7), chkAdd(maxTok, 64));
+    let eng := createGlimmerEngine(modelDir, ld(opts, 14), 0, kvMax, batchB, u64Max2(batchB, 16), opts);
+    Console.exit(0)
+  ) else
+  let t0 := Clock.ns();
+  let tok := if ld(opts, 3) = 0 then loadO200k(modelDir) else 0;
+  let imgPath := ld(opts, 20);
+  if batchB > 1 && imgPath != 0 then die(Store.lit("--image-feats is unsupported with --batch > 1")) else
+  let imgNVis := if imgPath != 0 then (
+    let rawH := Files.readStore(imgPath, 0, Store.len(imgPath));
+    if rawH = 0 || Store.len(rawH) < 24 then die(Store.lit("invalid --image-feats")) else
+    if Store.cmp(rawH, 0, Store.lit("GLVF0001"), 0, 8) != 0 then die(Store.lit("invalid --image-feats magic (expect GLVF0001)")) else
+    let nv := Store.u32(rawH, 8);
+    let width := Store.u32(rawH, 12);
+    if nv = 0 || width = 0 then die(Store.lit("GLVF0001 zero count or width")) else
+    let fBytes := chkMulStrict(nv, chkMulStrict(width, 4));
+    if Store.len(rawH) != chkAddStrict(24, fBytes) then die(Store.lit("GLVF0001 byte length mismatch")) else
+    let fr := Store.free(rawH);
+    nv
+  ) else 0;
+  let promptPair := runLoadPrompt(tok, opts, imgNVis);
+  let promptH := ld(promptPair, 0);
+  let promptLen := ld(promptPair, 1);
+  let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
+  let maxChunk := if batchB > 1 then 512 else 2048;
+  let mb := u64Max2(if imgNVis > 0 then promptLen else 16, u64Max2(batchB, u64Min(promptLen, maxChunk)));
+  let eng := createGlimmerEngine(modelDir, ld(opts, 14), tok, kvMax, batchB, mb, opts);
+  let li := if imgPath != 0 then loadImageFeats(eng, imgPath) else 0;
+  let draftDir := ld(opts, 1);
+  let df := if draftDir != 0 && batchB = 1 then loadDflash2(eng, draftDir, u64Max2(2048, mb)) else 0;
+  let tLoadNs := chkSub(Clock.ns(), t0);
+  if batchB > 1 then runBatchMode(eng, promptH, promptLen, opts, tLoadNs)
+  else runSingleMode(eng, df, tok, promptH, promptLen, imgNVis, opts, tLoadNs)
+
+#eval run()

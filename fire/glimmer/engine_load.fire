@@ -1,0 +1,260 @@
+-- Engine init, strict Q4 g=64 validation, single-slab BF16 KV caches, Metal 3/4 PSOs, and provision check.
+
+partial def reqQ4Triplet(store: u64, nameBase: u64, outDim: u64, inDim: u64, outArr: u64, offIdx: u64) : u64 uses [Console.Write, Store] :=
+  let wElems := chkMulStrict(outDim, chkDiv(inDim, 2));
+  let sElems := chkMulStrict(chkMulStrict(outDim, chkDiv(inDim, 64)), 2);
+  let sb := sbNew(160);
+  let a := sbStr(sb, nameBase);
+  let bl := ld(sb, 1);
+  let c0 := sbStr(sb, Store.lit(".weight"));
+  let wName := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let wTr := stReqSzDt(store, wName, wElems, 0);
+  let fw := Store.free(wName);
+  let r0 := st(sb, 1, bl);
+  let c1 := sbStr(sb, Store.lit(".scales"));
+  let sName := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let sTr := stReqSzDt(store, sName, sElems, 1);
+  let fs := Store.free(sName);
+  let r1 := st(sb, 1, bl);
+  let c2 := sbStr(sb, Store.lit(".biases"));
+  let bName := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let bTr := stReqSzDt(store, bName, sElems, 1);
+  let fb := Store.free(bName);
+  let fr := sbFree(sb);
+  let w0 := st(outArr, offIdx, wTr);
+  let w1 := st(outArr, chkAdd(offIdx, 1), sTr);
+  let w2 := st(outArr, chkAdd(offIdx, 2), bTr);
+  if chkMod(trOff(wTr), 8) = 0 && chkMod(trOff(sTr), 2) = 0 && chkMod(trOff(bTr), 2) = 0 then 1 else 0
+
+partial def reqLayerName(pfx: u64, i: u64, sfx: u64) : u64 uses [Store] :=
+  let sb := sbNew(160);
+  let a := sbStr(sb, pfx);
+  let b := sbStr(sb, Store.lit("layers."));
+  let c := sbU64(sb, i);
+  let d := sbStr(sb, sfx);
+  let out := sliceDup(ld(sb, 0), 0, ld(sb, 1));
+  let fr := sbFree(sb);
+  out
+
+partial def loadLayersLoop(eng: u64, pfx: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Store] :=
+  if i >= nLayers then 0 else
+  let store := ld(eng, 2);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let qDim := chkMulStrict(ld(cfg, 3), ld(cfg, 5));
+  let kvDim := chkMulStrict(ld(cfg, 4), ld(cfg, 5));
+  let hBytes := chkMulStrict(H, 2);
+  let lay := zalloc(256);
+
+  let n0 := reqLayerName(pfx, i, Store.lit(".input_layernorm.weight"));
+  let w0 := st(lay, 0, stReqSzDt(store, n0, hBytes, 1));
+  let n1 := reqLayerName(pfx, i, Store.lit(".post_attention_layernorm.weight"));
+  let w1 := st(lay, 1, stReqSzDt(store, n1, hBytes, 1));
+  let n2 := reqLayerName(pfx, i, Store.lit(".pre_feedforward_layernorm.weight"));
+  let w2 := st(lay, 2, stReqSzDt(store, n2, hBytes, 1));
+  let n3 := reqLayerName(pfx, i, Store.lit(".post_feedforward_layernorm.weight"));
+  let w3 := st(lay, 3, stReqSzDt(store, n3, hBytes, 1));
+
+  let a0 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".self_attn.q_proj")), qDim, H, lay, 4);
+  let a1 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".self_attn.k_proj")), kvDim, H, lay, 7);
+  let a2 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".self_attn.v_proj")), kvDim, H, lay, 10);
+  let a3 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".self_attn.gate_proj")), qDim, H, lay, 13);
+  let a4 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".self_attn.o_proj")), H, qDim, lay, 16);
+  let a5 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".mlp.gate_proj")), I, H, lay, 19);
+  let a6 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".mlp.up_proj")), I, H, lay, 22);
+  let a7 := reqQ4Triplet(store, reqLayerName(pfx, i, Store.lit(".mlp.down_proj")), H, I, lay, 25);
+
+  let fl := chkAdd(a0, chkAdd(a1, chkAdd(a2, chkAdd(a3, chkAdd(a4, chkAdd(a5, chkAdd(a6, a7)))))));
+  let s28 := st(lay, 28, ld(ld(cfg, 18), i));
+  let s29 := st(lay, 29, ld(ld(cfg, 19), i));
+  let s30 := st(lay, 30, ld(ld(cfg, 20), i));
+  let s31 := st(lay, 31, if fl = 8 then 1 else 0);
+  let sl := st(ld(eng, 4), i, lay);
+  loadLayersLoop(eng, pfx, chkAdd(i, 1), nLayers)
+
+partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let p3 := joinPath(shadersDir, Store.lit("gl_kernels_m3.metal"));
+  let l3 := mLoadLib(ctx, p3, 3);
+  let f3 := Store.free(p3);
+  let s73 := st(eng, 73, l3);
+  let s50 := st(eng, 50, loadPso(ctx, l3, Store.lit("gl_copy_bytes")));
+  let s51 := st(eng, 51, loadPso(ctx, l3, Store.lit("gl_f32_to_bf16")));
+  let s52 := st(eng, 52, loadPso(ctx, l3, Store.lit("gl_capture_rows")));
+  let s53 := st(eng, 53, loadPso(ctx, l3, Store.lit("gl_embed_q4_norm")));
+  let s54 := st(eng, 54, loadPso(ctx, l3, Store.lit("gl_scatter_feats")));
+  let s55 := st(eng, 55, loadPso(ctx, l3, Store.lit("gl_rmsnorm_wide")));
+  let s56 := st(eng, 56, loadPso(ctx, l3, Store.lit("gl_post_norm_add_pre_norm_wide")));
+  let s57 := st(eng, 57, loadPso(ctx, l3, Store.lit("gl_swiglu_mul")));
+  let s58 := st(eng, 58, loadPso(ctx, l3, Store.lit("gl_q4_gemv_r2_al8")));
+  let s59 := st(eng, 59, loadPso(ctx, l3, Store.lit("gl_q4_gemv_r2_unaligned")));
+  let s60 := st(eng, 60, loadPso(ctx, l3, Store.lit("gl_q4_gate_up_swiglu_r1_al8")));
+  let s61 := st(eng, 61, loadPso(ctx, l3, Store.lit("gl_q4_gemm_m3")));
+  let s62 := st(eng, 62, loadPso(ctx, l3, Store.lit("gl_attn_prep_noscale")));
+  let s63 := st(eng, 63, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_part")));
+  let s64 := st(eng, 64, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_reduce")));
+  let s65 := st(eng, 65, loadPso(ctx, l3, Store.lit("gl_decode_attn_gqa16_batched")));
+  let s66 := st(eng, 66, loadPso(ctx, l3, Store.lit("gl_attention_bf16_gated_m3")));
+  let s67 := st(eng, 67, loadPso(ctx, l3, Store.lit("gl_logit_softcap_argmax")));
+
+  let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
+  let l4 := if tryM4 then (
+    let p4 := joinPath(shadersDir, Store.lit("gl_kernels_m4.metal"));
+    let lib := mTryLoadLib4(ctx, p4);
+    let f4 := Store.free(p4);
+    lib
+  ) else 0;
+  let s74 := st(eng, 74, l4);
+  if l4 != 0 then (
+    let u19 := st(eng, 19, 1);
+    let s68 := st(eng, 68, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_tg_128x64")));
+    let s69 := st(eng, 69, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_tg_64x64")));
+    let s70 := st(eng, 70, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_16x16_sk8_f32")));
+    let s71 := st(eng, 71, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_16x16_sk4_f32")));
+    st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
+  ) else st(eng, 19, 0)
+
+partial def fillRopeInv(bufH: u64, hd: u64, thetaBits: u64, i: u64) : u64 uses [Store] :=
+  let halfD := chkDiv(hd, 2);
+  if i >= halfD then 0 else
+  let exp := F32.div(F32.fromU64(chkMul(i, 2)), F32.fromU64(hd));
+  let inv := F32.div(1065353216, F32.pow(thetaBits, exp));
+  let w := st32(bufH, i, inv);
+  fillRopeInv(bufH, hd, thetaBits, chkAdd(i, 1))
+
+partial def computeKvBytes(eng: u64) : u64 uses [Console.Write, Store] :=
+  let cfg := ld(eng, 1);
+  let nSlide := ld(cfg, 16);
+  let nFull := ld(cfg, 17);
+  let kvDim := chkMulStrict(ld(cfg, 4), ld(cfg, 5));
+  let slideCap := ld(eng, 13);
+  let kvMax := ld(eng, 12);
+  let maxB := ld(eng, 14);
+  let sLay := chkMulStrict(maxB, chkMulStrict(slideCap, kvDim));
+  let fLay := if nFull > 0 then chkMulStrict(maxB, chkMulStrict(kvMax, kvDim)) else 0;
+  let w27 := st(eng, 27, sLay);
+  let w28 := st(eng, 28, fLay);
+  let sBytes := if nSlide > 0 then chkMulStrict(2, chkMulStrict(nSlide, chkMulStrict(sLay, 2))) else 0;
+  let fBytes := if nFull > 0 then chkMulStrict(2, chkMulStrict(nFull, chkMulStrict(fLay, 2))) else 0;
+  chkAddStrict(sBytes, fBytes)
+
+partial def checkProvision(eng: u64, kvBytes: u64, mb: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let ctx := ld(eng, 0);
+  let weightBytes := 19600000000;
+  let scrBytes := chkMulStrict(mb, chkMulStrict(ld(cfg, 1), 32));
+  let totalBytes := chkAddStrict(weightBytes, chkAddStrict(kvBytes, scrBytes));
+  let hwRec := Metal.info(ctx, 3);
+  let userBud := ld(eng, 77);
+  let budget := if userBud > 0 then userBud else hwRec;
+  let sb := sbNew(256);
+  let a0 := sbStr(sb, Store.lit("PROVISION batch="));
+  let a1 := sbU64(sb, ld(eng, 14));
+  let a2 := sbStr(sb, Store.lit(" kv_max="));
+  let a3 := sbU64(sb, ld(eng, 12));
+  let a4 := sbStr(sb, Store.lit(" kv_mib="));
+  let a5 := sbU64(sb, kvBytes / 1048576);
+  let a6 := sbStr(sb, Store.lit(" est_total_mib="));
+  let a7 := sbU64(sb, totalBytes / 1048576);
+  let a8 := sbStr(sb, Store.lit(" budget_mib="));
+  let a9 := sbU64(sb, budget / 1048576);
+  let nl := sbNl(sb);
+  let fl := sbFlush(sb, 2);
+  let fr := sbFree(sb);
+  if budget > 0 && totalBytes > budget then die(Store.lit("estimated VRAM exceeds budget")) else 0
+
+partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let hd := ld(cfg, 5);
+  let V := ld(cfg, 12);
+  let mb := ld(eng, 15);
+  let maxB := ld(eng, 14);
+  let qDim := chkMulStrict(ld(cfg, 3), hd);
+  let kvDim := chkMulStrict(ld(cfg, 4), hd);
+  let rHost := zalloc(chkMulStrict(chkDiv(hd, 2), 4));
+  let frp := fillRopeInv(rHost, hd, ld(cfg, 14), 0);
+  let rBuf := mAlloc(ctx, chkMulStrict(chkDiv(hd, 2), 4));
+  let ru := mUpload(ctx, rBuf, 0, rHost, 0, chkMulStrict(chkDiv(hd, 2), 4));
+  let fRh := Store.free(rHost);
+  let w22 := st(eng, 22, rBuf);
+  let nSlide := ld(cfg, 16);
+  let nFull := ld(cfg, 17);
+  let sBytes := if nSlide > 0 then chkMulStrict(nSlide, chkMulStrict(ld(eng, 27), 2)) else 16;
+  let fBytes := if nFull > 0 then chkMulStrict(nFull, chkMulStrict(ld(eng, 28), 2)) else 16;
+  let w23 := st(eng, 23, mAlloc(ctx, sBytes));
+  let w24 := st(eng, 24, mAlloc(ctx, sBytes));
+  let w25 := st(eng, 25, mAlloc(ctx, fBytes));
+  let w26 := st(eng, 26, mAlloc(ctx, fBytes));
+  let maxK := u64Max2(H, I);
+  let w29 := st(eng, 29, mAlloc(ctx, chkMulStrict(mb, 4)));
+  let w30 := st(eng, 30, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(H, 4))));
+  let w31 := st(eng, 31, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(H, 4))));
+  let w32 := st(eng, 32, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(maxK, 2))));
+  let w33 := st(eng, 33, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(qDim, 4))));
+  let w34 := st(eng, 34, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(kvDim, 4))));
+  let w35 := st(eng, 35, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(kvDim, 4))));
+  let w36 := st(eng, 36, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(qDim, 4))));
+  let w37 := st(eng, 37, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(qDim, 4))));
+  let w38 := st(eng, 38, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(H, 4))));
+  let w39 := st(eng, 39, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
+  let w40 := st(eng, 40, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
+  let w41 := st(eng, 41, mAlloc(ctx, chkMulStrict(mb, chkMulStrict(I, 4))));
+  let logitT := u64Max2(16, if maxB > 1 then maxB else u64Min(mb, 16));
+  let w42 := st(eng, 42, mAlloc(ctx, chkMulStrict(logitT, chkMulStrict(V, 4))));
+  let w43 := st(eng, 43, mAlloc(ctx, chkMulStrict(u64Max2(mb, maxB), 4)));
+  let w44 := st(eng, 44, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(16, chkMulStrict(132, 4)))));
+  let w45 := st(eng, 45, mAlloc(ctx, chkMulStrict(maxB, 4)));
+  let w46 := st(eng, 46, mAlloc(ctx, chkMulStrict(maxB, 4)));
+  st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16))
+
+partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let ps := loadGlimmerPsos(eng, shadersDir);
+  let store := openTensorStore(ld(eng, 0), modelDir, 1);
+  let w2 := st(eng, 2, store);
+  let pfx := if stTry(store, Store.lit("language_model.model.embed_tokens.weight")) != 0
+             then Store.lit("language_model.model.")
+             else Store.lit("model.language_model.");
+  let H := ld(cfg, 0);
+  let V := ld(cfg, 12);
+  let nLayers := ld(cfg, 2);
+  let eb := reqQ4Triplet(store, Store.lit("language_model.model.embed_tokens"), V, H, eng, 5);
+  let w8 := st(eng, 8, stReqSzDt(store, Store.lit("language_model.model.norm.weight"), chkMulStrict(H, 2), 1));
+  let lh := if ld(cfg, 25) != 0 then (
+    let l0 := st(eng, 9, ld(eng, 5));
+    let l1 := st(eng, 10, ld(eng, 6));
+    st(eng, 11, ld(eng, 7))
+  ) else reqQ4Triplet(store, Store.lit("language_model.lm_head"), V, H, eng, 9);
+  let w4 := st(eng, 4, zalloc(chkMulStrict(nLayers, 8)));
+  loadLayersLoop(eng, pfx, 0, nLayers)
+
+partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax: u64, maxB: u64, mb: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
+  let cfg := loadGlimmerConfig(modelDir);
+  let budGib := ld(opts, 18);
+  let provOnly := ld(opts, 19);
+  let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
+  let eng := zalloc(640);
+  let w0 := st(eng, 0, ctx);
+  let w1 := st(eng, 1, cfg);
+  let w3 := st(eng, 3, tok);
+  let w12 := st(eng, 12, kvMax);
+  let w13 := st(eng, 13, u64Min(kvMax, chkAddStrict(ld(cfg, 6), u64Max2(mb, 32))));
+  let w14 := st(eng, 14, maxB);
+  let w15 := st(eng, 15, mb);
+  let w16 := st(eng, 16, ld(opts, 12));
+  let w17 := st(eng, 17, ld(opts, 11));
+  let w76 := st(eng, 76, dumpLogits);
+  let w77 := st(eng, 77, if budGib > 0 then chkMulStrict(budGib, 1073741824) else 0);
+  let w78 := st(eng, 78, provOnly);
+  let w79 := st(eng, 79, zalloc(64));
+  let cp := checkProvision(eng, computeKvBytes(eng), mb);
+  if provOnly != 0 then eng else
+  let lw := loadGlimmerWeights(eng, modelDir, shadersDir);
+  let ab := allocGlimmerBuffers(eng, dumpLogits);
+  eng
