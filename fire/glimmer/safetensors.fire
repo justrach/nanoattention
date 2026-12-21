@@ -40,14 +40,17 @@ partial def parseStDataOffsets(buf: u64, end: u64, objPos: u64) : u64 uses [Cons
   let w1 := st(pair, 1, chkSub(o1, o0));
   pair
 
+partial def stIsVisionKey(h: u64, off: u64, n: u64) : bool uses [Store] :=
+  strStarts(h, off, n, Store.lit("vision_tower.")) ||
+  strStarts(h, off, n, Store.lit("vision_adapter.")) ||
+  strStarts(h, off, n, Store.lit("vision_projection."))
+
 partial def stShouldSkip(h: u64, off: u64, n: u64, skipVision: u64) : bool uses [Store] :=
   let meta := Store.lit("__metadata__");
   if n = 12 && Store.cmp(h, off, meta, 0, 12) = 0 then true else
-  if skipVision != 0 && (
-    strStarts(h, off, n, Store.lit("vision_tower.")) ||
-    strStarts(h, off, n, Store.lit("vision_adapter.")) ||
-    strStarts(h, off, n, Store.lit("vision_projection."))
-  ) then true else false
+  let isVis := stIsVisionKey(h, off, n);
+  if skipVision = 1 && isVis then true else
+  if skipVision = 2 && !isVis then true else false
 
 partial def scanShardLoop(buf: u64, end: u64, p: u64, ht: u64, mb: u64, dataBase: u64, fileLen: u64, skipVision: u64) : u64 uses [Console.Write, Store] :=
   let k0 := jsonSkipWs(buf, end, p);
@@ -76,10 +79,12 @@ partial def hasName(names: u64, cnt: u64, h: u64, off: u64, n: u64, i: u64) : bo
   let cur := ld(names, i);
   if strEqSlice(h, off, n, cur) then true else hasName(names, cnt, h, off, n, chkAdd(i, 1))
 
-partial def scanIndexShards(buf: u64, end: u64, p: u64, names: u64, cnt: u64) : u64 uses [Console.Write, Store] :=
+partial def scanIndexShards(buf: u64, end: u64, p: u64, names: u64, cnt: u64, skipVision: u64) : u64 uses [Console.Write, Store] :=
   let k0 := jsonSkipWs(buf, end, p);
   if k0 >= end || ld8(buf, k0) = 125 then cnt else
+  let kStart := chkAdd(k0, 1);
   let afterK := jsonSkipStr(buf, end, k0);
+  let kLen := chkSub(chkSub(afterK, 1), kStart);
   let colon := jsonSkipWs(buf, end, afterK);
   if colon >= end || ld8(buf, colon) != 58 then die(Store.lit("invalid index json")) else
   let valPos := jsonSkipWs(buf, end, chkAdd(colon, 1));
@@ -87,12 +92,13 @@ partial def scanIndexShards(buf: u64, end: u64, p: u64, names: u64, cnt: u64) : 
   let afterV := jsonSkipStr(buf, end, valPos);
   let vStart := chkAdd(valPos, 1);
   let vLen := chkSub(chkSub(afterV, 1), vStart);
-  let newCnt := if hasName(names, cnt, buf, vStart, vLen, 0) then cnt else (
+  let want := if skipVision = 2 then stIsVisionKey(buf, kStart, kLen) else true;
+  let newCnt := if !want || hasName(names, cnt, buf, vStart, vLen, 0) then cnt else (
     if cnt >= 64 then die(Store.lit("too many shards (max 64)")) else
     let w := st(names, cnt, sliceDup(buf, vStart, vLen));
     chkAdd(cnt, 1));
   let nxt := jsonSkipWs(buf, end, afterV);
-  if nxt < end && ld8(buf, nxt) = 44 then scanIndexShards(buf, end, chkAdd(nxt, 1), names, newCnt) else newCnt
+  if nxt < end && ld8(buf, nxt) = 44 then scanIndexShards(buf, end, chkAdd(nxt, 1), names, newCnt, skipVision) else newCnt
 
 partial def sortStringsPass(names: u64, cnt: u64, i: u64) : u64 uses [Store] :=
   if chkAdd(i, 1) >= cnt then 0 else
@@ -145,7 +151,7 @@ partial def openTensorStore(ctx: u64, modelDir: u64, skipVision: u64) : u64 uses
     let root := jsonSkipWs(idxRaw, ilen, 0);
     let wm := jsonFindKey(idxRaw, ilen, root, Store.lit("weight_map"));
     if wm >= ilen || ld8(idxRaw, wm) != 123 then die(Store.lit("missing weight_map in index.json")) else
-    let c := scanIndexShards(idxRaw, ilen, chkAdd(wm, 1), names, 0);
+    let c := scanIndexShards(idxRaw, ilen, chkAdd(wm, 1), names, 0, skipVision);
     let ss := sortStrings(names, c, 0);
     let fr := Store.free(idxRaw);
     c

@@ -287,16 +287,54 @@ partial def visLayerKey(i: u64, sfx: u64) : u64 uses [Store] :=
   out
 
 -- vs: [0]=ctx, [1]=store, [2]=psos, [3]=bufs, [4]=S, [5]=D, [6]=M, [7]=nH, [8]=hd, [9]=eps, [10]=scale, [11]=nL
-partial def callVisLin(vs: u64, xBuf: u64, yBuf: u64, wTr: u64, bTr: u64, dims: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let lp := zalloc(32);
-  let l0 := st(lp, 0, ld(vs, 0));
-  let l1 := st(lp, 1, ld(ld(vs, 2), 0));
-  let l2 := st(lp, 2, wTr);
-  let l3 := st(lp, 3, bTr);
+--     [12]=hB, [13]=patchesB, [14]=widxB, [15]=iidxB, [16]=useM4, [17]=xBf16
+partial def visPackBf16(vs: u64, xBuf: u64, nElems: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let p0 := mSetBuf(ctx, 0, xBuf, 0);
+  let p1 := mSetBuf(ctx, 1, ld(vs, 17), 0);
+  let pp := mSetP3(ctx, nElems, 0, 0);
+  let pd := mDisp1(ctx, ld(ld(vs, 2), 8), ceilDiv(nElems, 1024), 256);
+  mBarrier(ctx)
+
+partial def callVisLinM4NoBar(vs: u64, xBf: u64, yBuf: u64, wTr: u64, bTr: u64, dims: u64, kind: u64, outBf16: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let R := ld(vs, 4);
   let M := dims / 4294967296;
   let N := dims % 4294967296;
-  let r := visLinear(lp, xBuf, yBuf, ld(vs, 4), M, N, kind);
-  Store.free(lp)
+  let b0 := mSetBuf(ctx, 0, xBf, 0);
+  let b1 := mSetTR(ctx, 1, wTr);
+  let b2 := if bTr != 0 then mSetTR(ctx, 2, bTr) else mSetBuf(ctx, 2, xBf, 0);
+  let b3 := mSetBuf(ctx, 3, yBuf, 0);
+  let p0 := mSetP6(ctx, R, M, N, kind, if bTr != 0 then 1 else 0, outBf16);
+  if R >= 128 then mDisp1(ctx, ld(ld(vs, 2), 9), chkMul(ceilDiv(R, 128), ceilDiv(M, 64)), 128)
+  else mDisp1(ctx, ld(ld(vs, 2), 10), chkMul(ceilDiv(R, 64), ceilDiv(M, 64)), 128)
+
+partial def callVisLin(vs: u64, xBuf: u64, yBuf: u64, wTr: u64, bTr: u64, dims: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let M := dims / 4294967296;
+  let N := dims % 4294967296;
+  if ld(vs, 16) != 0 && chkMod(trOff(wTr), 2) = 0 then (
+    let pk := visPackBf16(vs, xBuf, chkMul(ld(vs, 4), N));
+    let d := callVisLinM4NoBar(vs, ld(vs, 17), yBuf, wTr, bTr, dims, kind, 0);
+    mBarrier(ld(vs, 0))
+  ) else (
+    let lp := zalloc(32);
+    let l0 := st(lp, 0, ld(vs, 0));
+    let l1 := st(lp, 1, ld(ld(vs, 2), 0));
+    let l2 := st(lp, 2, wTr);
+    let l3 := st(lp, 3, bTr);
+    let r := visLinear(lp, xBuf, yBuf, ld(vs, 4), M, N, kind);
+    Store.free(lp)
+  )
+
+partial def callVisLnBf16(vs: u64, xBuf: u64, yBf: u64, wTr: u64, bTr: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(vs, 0);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetTR(ctx, 1, wTr);
+  let b2 := mSetTR(ctx, 2, bTr);
+  let b3 := mSetBuf(ctx, 3, yBf, 0);
+  let p0 := mSetP3(ctx, ld(vs, 4), ld(vs, 5), ld(vs, 9));
+  let d0 := mDisp1(ctx, ld(ld(vs, 2), 13), ld(vs, 4), 256);
+  mBarrier(ctx)
 
 partial def callVisLn(vs: u64, xBuf: u64, yBuf: u64, wTr: u64, bTr: u64) : u64 uses [Console.Write, Metal, Store] :=
   let lp := zalloc(32);
@@ -332,10 +370,27 @@ partial def runVisLayer(vs: u64, i: u64, isFull: u64) : u64 uses [Console.Write,
   let attB := ld(bufs, 5);
   let mlpB := ld(bufs, 6);
 
-  let l1 := callVisLn(vs, hA, normB, stReqSzDt(store, visLayerKey(i, Store.lit(".norm1.weight")), db, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".norm1.bias")), db, 1));
-  let fq := callVisLin(vs, normB, qB, stReqSzDt(store, visLayerKey(i, Store.lit(".attn.q_proj.weight")), ddb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".attn.q_proj.bias")), db, 1), dd, 0);
-  let fk := callVisLin(vs, normB, kB, stReqSzDt(store, visLayerKey(i, Store.lit(".attn.k_proj.weight")), ddb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".attn.k_proj.bias")), db, 1), dd, 0);
-  let fv := callVisLin(vs, normB, vB, stReqSzDt(store, visLayerKey(i, Store.lit(".attn.v_proj.weight")), ddb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".attn.v_proj.bias")), db, 1), dd, 0);
+  let n1w := stReqSzDt(store, visLayerKey(i, Store.lit(".norm1.weight")), db, 1);
+  let n1b := stReqSzDt(store, visLayerKey(i, Store.lit(".norm1.bias")), db, 1);
+  let wq := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.q_proj.weight")), ddb, 1);
+  let bq := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.q_proj.bias")), db, 1);
+  let wk := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.k_proj.weight")), ddb, 1);
+  let bk := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.k_proj.bias")), db, 1);
+  let wv := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.v_proj.weight")), ddb, 1);
+  let bv := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.v_proj.bias")), db, 1);
+  let useM4L := ld(vs, 16) != 0 && chkMod(trOff(wq), 2) = 0 && chkMod(trOff(wk), 2) = 0 && chkMod(trOff(wv), 2) = 0;
+  let qkv := if useM4L then (
+    let l1 := callVisLnBf16(vs, hA, ld(vs, 17), n1w, n1b);
+    let dq := callVisLinM4NoBar(vs, ld(vs, 17), qB, wq, bq, dd, 0, 0);
+    let dk := callVisLinM4NoBar(vs, ld(vs, 17), kB, wk, bk, dd, 0, 0);
+    let dv := callVisLinM4NoBar(vs, ld(vs, 17), vB, wv, bv, dd, 0, 0);
+    mBarrier(ctx)
+  ) else (
+    let l1 := callVisLn(vs, hA, normB, n1w, n1b);
+    let fq := callVisLin(vs, normB, qB, wq, bq, dd, 0);
+    let fk := callVisLin(vs, normB, kB, wk, bk, dd, 0);
+    callVisLin(vs, normB, vB, wv, bv, dd, 0)
+  );
 
   let r0 := mSetBuf(ctx, 0, qB, 0);
   let r1 := mSetBuf(ctx, 1, kB, 0);
@@ -345,19 +400,41 @@ partial def runVisLayer(vs: u64, i: u64, isFull: u64) : u64 uses [Console.Write,
   let rd := mDisp1(ctx, ld(psos, 4), ceilDiv(chkMul(S, chkMul(nH, chkDiv(hd, 2))), 256), 256);
   let rb := mBarrier(ctx);
 
+  let wo := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.proj.weight")), ddb, 1);
+  let bo := stReqSzDt(store, visLayerKey(i, Store.lit(".attn.proj.bias")), db, 1);
+  let attBf16 := ld(vs, 16) != 0 && hd <= 128 && chkMod(trOff(wo), 2) = 0;
   let a0 := mSetBuf(ctx, 0, qB, 0);
   let a1 := mSetBuf(ctx, 1, kB, 0);
   let a2 := mSetBuf(ctx, 2, vB, 0);
   let a3 := mSetBuf(ctx, 3, if isFull != 0 then ld(bufs, 10) else ld(bufs, 9), 0);
   let a4 := mSetBuf(ctx, 4, attB, 0);
-  let ap := mSetP6(ctx, S, nH, hd, ld(vs, 10), 0, 0);
-  let ad := mDisp1(ctx, ld(psos, 5), chkMul(S, nH), 128);
+  let ap := mSetP6(ctx, S, nH, hd, ld(vs, 10), if attBf16 then 1 else 0, 0);
+  let ad := if ld(vs, 16) != 0 && hd <= 128 then mDisp1(ctx, ld(psos, 11), chkMul(ceilDiv(S, 64), nH), 128)
+            else mDisp1(ctx, ld(psos, 5), chkMul(S, nH), 128);
   let ab := mBarrier(ctx);
 
-  let fo := callVisLin(vs, attB, hA, stReqSzDt(store, visLayerKey(i, Store.lit(".attn.proj.weight")), ddb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".attn.proj.bias")), db, 1), dd, 2);
-  let l2 := callVisLn(vs, hA, normB, stReqSzDt(store, visLayerKey(i, Store.lit(".norm2.weight")), db, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".norm2.bias")), db, 1));
-  let f1 := callVisLin(vs, normB, mlpB, stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc1.weight")), mdb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc1.bias")), mb, 1), md, 1);
-  callVisLin(vs, mlpB, hA, stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc2.weight")), mdb, 1), stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc2.bias")), db, 1), dm, 2)
+  let fo := if attBf16 then (
+    let d := callVisLinM4NoBar(vs, attB, hA, wo, bo, dd, 2, 0);
+    mBarrier(ctx)
+  ) else callVisLin(vs, attB, hA, wo, bo, dd, 2);
+
+  let n2w := stReqSzDt(store, visLayerKey(i, Store.lit(".norm2.weight")), db, 1);
+  let n2b := stReqSzDt(store, visLayerKey(i, Store.lit(".norm2.bias")), db, 1);
+  let wf1 := stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc1.weight")), mdb, 1);
+  let bf1 := stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc1.bias")), mb, 1);
+  let wf2 := stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc2.weight")), mdb, 1);
+  let bf2 := stReqSzDt(store, visLayerKey(i, Store.lit(".mlp.fc2.bias")), db, 1);
+  if ld(vs, 16) != 0 && chkMod(trOff(wf1), 2) = 0 && chkMod(trOff(wf2), 2) = 0 then (
+    let l2 := callVisLnBf16(vs, hA, ld(vs, 17), n2w, n2b);
+    let d1 := callVisLinM4NoBar(vs, ld(vs, 17), mlpB, wf1, bf1, md, 1, 1);
+    let b1 := mBarrier(ctx);
+    let d2 := callVisLinM4NoBar(vs, mlpB, hA, wf2, bf2, dm, 2, 0);
+    mBarrier(ctx)
+  ) else (
+    let l2 := callVisLn(vs, hA, normB, n2w, n2b);
+    let f1 := callVisLin(vs, normB, mlpB, wf1, bf1, md, 1);
+    callVisLin(vs, mlpB, hA, wf2, bf2, dm, 2)
+  )
 
 partial def runVisLayersLoop(vs: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   let nL := ld(vs, 11);
@@ -376,6 +453,7 @@ partial def parseVisArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
   else if strEq(arg, Store.lit("--out-feats")) && i1 < argc then let w := st(opts, 2, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--shaders")) && i1 < argc then let w := st(opts, 3, Cli.argStore(i1)); parseVisArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--max-tokens")) && i1 < argc then let w := st(opts, 4, parseU64Strict(Cli.argStore(i1))); parseVisArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--force-m3")) then let w := st(opts, 5, 1); parseVisArgs(argc, i1, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 -- vc (16 * 8 = 128 B): [0]=depth [1]=D [2]=M [3]=nH [4]=ps [5]=merge [6]=side [7]=useIj
@@ -478,10 +556,11 @@ partial def visPrepImage(cfg: u64, ppmPath: u64, maxTok: u64) : u64 uses [Consol
   let i4 := st(img, 4, nVis);
   img
 
-partial def visLoadPsos(ctx: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def visLoadPsos(ctx: u64, shadersDir: u64, forceM3: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let shPath := joinPath(shadersDir, Store.lit("gl_vision.metal"));
   let lib := mLoadLib(ctx, shPath, 3);
-  let psos := zalloc(64);
+  let f3 := Store.free(shPath);
+  let psos := zalloc(112);
   let p0 := st(psos, 0, loadPso(ctx, lib, Store.lit("glv_linear_f32_32x32")));
   let p1 := st(psos, 1, loadPso(ctx, lib, Store.lit("glv_add_pos")));
   let p2 := st(psos, 2, loadPso(ctx, lib, Store.lit("glv_layernorm")));
@@ -490,6 +569,21 @@ partial def visLoadPsos(ctx: u64, shadersDir: u64) : u64 uses [Console.Write, Fi
   let p5 := st(psos, 5, loadPso(ctx, lib, Store.lit("glv_attention")));
   let p6 := st(psos, 6, loadPso(ctx, lib, Store.lit("glv_pixel_shuffle")));
   let p7 := st(psos, 7, loadPso(ctx, lib, Store.lit("glv_rmsnorm_noscale")));
+  let tryM4 := forceM3 = 0 && Metal.info(ctx, 0) >= 10;
+  let l4 := if tryM4 then (
+    let p4path := joinPath(shadersDir, Store.lit("gl_vision_m4.metal"));
+    let lib4 := mTryLoadLib4(ctx, p4path);
+    let f4 := Store.free(p4path);
+    lib4
+  ) else 0;
+  let m4set := if l4 != 0 then (
+    let p8 := st(psos, 8, loadPso(ctx, l4, Store.lit("glv_f32_to_bf16")));
+    let p9 := st(psos, 9, loadPso(ctx, l4, Store.lit("glv_m4_bf16_nax_128x64")));
+    let p10 := st(psos, 10, loadPso(ctx, l4, Store.lit("glv_m4_bf16_nax_64x64")));
+    let p11 := st(psos, 11, loadPso(ctx, l4, Store.lit("glv_m4_attention_nax")));
+    let p13 := st(psos, 13, loadPso(ctx, l4, Store.lit("glv_m4_layernorm_bf16")));
+    st(psos, 12, 1)
+  ) else st(psos, 12, 0);
   psos
 
 partial def visAllocWorkBufs(ctx: u64, S: u64, D: u64, M: u64, posB: u64, invB: u64, wbB: u64, fbB: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -508,8 +602,8 @@ partial def visAllocWorkBufs(ctx: u64, S: u64, D: u64, M: u64, posB: u64, invB: 
   let b10 := st(bufs, 10, fbB);
   bufs
 
--- vs[12]=hB, vs[13]=patchesB, vs[14]=widxB, vs[15]=iidxB
-partial def visInitRuntime(ctx: u64, cfg: u64, img: u64, shadersDir: u64, modelDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+-- vs[12]=hB, vs[13]=patchesB, vs[14]=widxB, vs[15]=iidxB, vs[16]=useM4, vs[17]=xBf16
+partial def visInitRuntime(ctx: u64, cfg: u64, img: u64, shadersDir: u64, modelDir: u64, forceM3: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let S := ld(img, 3);
   let gh := ld(img, 1);
   let gw := ld(img, 2);
@@ -554,10 +648,16 @@ partial def visInitRuntime(ctx: u64, cfg: u64, img: u64, shadersDir: u64, modelD
   let u5 := mUpload(ctx, fbB, 0, fbH, 0, chkMulStrict(S, 8));
   let u6 := mUpload(ctx, invB, 0, invH, 0, chkMulStrict(chkDiv(hd, 4), 4));
 
-  let vs := zalloc(128);
+  let psos := visLoadPsos(ctx, shadersDir, forceM3);
+  let useM4 := ld(psos, 12);
+  let maxRowN := u64Max2(D, u64Max2(ld(cfg, 2), P));
+  let maxPostN := u64Max2(ld(cfg, 10), ld(cfg, 11));
+  let xBf16Elems := u64Max2(chkMulStrict(S, maxRowN), chkMulStrict(ld(img, 4), maxPostN));
+  let xBf16 := if useM4 != 0 then mAlloc(ctx, chkMulStrict(xBf16Elems, 2)) else 0;
+  let vs := zalloc(144);
   let v0 := st(vs, 0, ctx);
-  let v1 := st(vs, 1, openTensorStore(ctx, modelDir, 0));
-  let v2 := st(vs, 2, visLoadPsos(ctx, shadersDir));
+  let v1 := st(vs, 1, openTensorStore(ctx, modelDir, 2));
+  let v2 := st(vs, 2, psos);
   let v3 := st(vs, 3, visAllocWorkBufs(ctx, S, D, ld(cfg, 2), posB, invB, wbB, fbB));
   let v4 := st(vs, 4, S);
   let v5 := st(vs, 5, D);
@@ -571,6 +671,8 @@ partial def visInitRuntime(ctx: u64, cfg: u64, img: u64, shadersDir: u64, modelD
   let v13 := st(vs, 13, patchesB);
   let v14 := st(vs, 14, widxB);
   let v15 := st(vs, 15, iidxB);
+  let v16 := st(vs, 16, useM4);
+  let v17 := st(vs, 17, xBf16);
   vs
 
 partial def visRunBackbone(vs: u64, cfg: u64, img: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -607,7 +709,7 @@ partial def visRunBackbone(vs: u64, cfg: u64, img: u64) : u64 uses [Console.Writ
   let igb := mBarrier(ctx);
   callVisLn(vs, hB, hA, stReqSzDt(store, Store.lit("vision_tower.ln_post.weight"), chkMulStrict(D, 2), 1), stReqSzDt(store, Store.lit("vision_tower.ln_post.bias"), chkMulStrict(D, 2), 1))
 
-partial def visProjectAndWrite(vs: u64, cfg: u64, img: u64, outPath: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+partial def visProjectAndWrite(vs: u64, cfg: u64, img: u64, outPath: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   let ctx := ld(vs, 0);
   let store := ld(vs, 1);
   let psos := ld(vs, 2);
@@ -638,6 +740,7 @@ partial def visProjectAndWrite(vs: u64, cfg: u64, img: u64, outPath: u64) : u64 
   let fBytes := chkMulStrict(nVis, chkMulStrict(textH, 4));
   let outHost := zalloc(chkAddStrict(24, fBytes));
   let dl := mDownload(ctx, outHost, 24, outB, 0, fBytes);
+  let tGpuEnd := Clock.ns();
   let mc0 := copySlice(outHost, 0, Store.lit("GLVF0001"), 0, 8);
   let mc1 := Store.setU32(outHost, 8, nVis);
   let mc2 := Store.setU32(outHost, 12, textH);
@@ -660,7 +763,8 @@ partial def visProjectAndWrite(vs: u64, cfg: u64, img: u64, outPath: u64) : u64 
   let o7 := sbU64(sb, gw);
   let o8 := sbNl(sb);
   let fl := sbFlush(sb, 2);
-  sbFree(sb)
+  let sfr := sbFree(sb);
+  tGpuEnd
 
 partial def runVision() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let opts := zalloc(48);
@@ -675,9 +779,30 @@ partial def runVision() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files
   let img := visPrepImage(cfg, ppmPath, ld(opts, 4));
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
-  let vs := visInitRuntime(ctx, cfg, img, ld(opts, 3), modelDir);
+  let t0 := Clock.ns();
+  let vs := visInitRuntime(ctx, cfg, img, ld(opts, 3), modelDir, ld(opts, 5));
+  let t1 := Clock.ns();
   let vb := visRunBackbone(vs, cfg, img);
-  let pw := visProjectAndWrite(vs, cfg, img, outPath);
+  let tGpuEnd := visProjectAndWrite(vs, cfg, img, outPath);
+  let t2 := Clock.ns();
+  let sb := sbNew(192);
+  let s0 := sbStr(sb, Store.lit("VISION_TIMING m4="));
+  let s1 := sbU64(sb, ld(vs, 16));
+  let s2 := sbStr(sb, Store.lit(" init_ms="));
+  let s3 := sbU64(sb, chkSub(t1, t0) / 1000000);
+  let s4 := sbStr(sb, Store.lit(" gpu_ms="));
+  let s5 := sbU64(sb, chkSub(tGpuEnd, t1) / 1000000);
+  let s6 := sbStr(sb, Store.lit(" write_ms="));
+  let s7 := sbU64(sb, chkSub(t2, tGpuEnd) / 1000000);
+  let s8 := sbStr(sb, Store.lit(" total_ms="));
+  let s9 := sbU64(sb, chkSub(t2, t0) / 1000000);
+  let s10 := sbStr(sb, Store.lit(" m3_d="));
+  let s11 := sbU64(sb, Metal.stat(ctx, 0));
+  let s12 := sbStr(sb, Store.lit(" m4_d="));
+  let s13 := sbU64(sb, Metal.stat(ctx, 1));
+  let s14 := sbNl(sb);
+  let sfl := sbFlush(sb, 2);
+  let sfr := sbFree(sb);
   let mcl := Metal.close(ctx);
   Console.exit(0)
 

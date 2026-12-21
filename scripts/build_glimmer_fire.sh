@@ -67,8 +67,10 @@ if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
     xcrun -sdk macosx metal -std=metal3.2 -Wall -Werror -c "$ROOT/src/glimmer/gl_kernels_m3.metal" -o "$OUT_DIR/gl_kernels_m3.air"
     xcrun -sdk macosx metal -std=metal3.2 -Wall -Werror -c "$ROOT/src/glimmer/gl_vision.metal" -o "$OUT_DIR/gl_vision.air"
     xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c "$ROOT/src/glimmer/gl_kernels_m4.metal" -o "$OUT_DIR/gl_kernels_m4.air"
+    xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c "$ROOT/src/glimmer/gl_vision_m4.metal" -o "$OUT_DIR/gl_vision_m4.air"
     if printf '' | xcrun -sdk macosx metal -std=metal4.1 -x metal - -c -o /dev/null >/dev/null 2>&1; then
         xcrun -sdk macosx metal -std=metal4.1 -Wall -Werror -c "$ROOT/src/glimmer/gl_kernels_m4.metal" -o "$OUT_DIR/gl_kernels_m41.air"
+        xcrun -sdk macosx metal -std=metal4.1 -Wall -Werror -c "$ROOT/src/glimmer/gl_vision_m4.metal" -o "$OUT_DIR/gl_vision_m41.air"
     fi
 elif [ "${GL_SKIP_AIR:-0}" = "1" ]; then
     echo "  skipping offline .air check (GL_SKIP_AIR=1 on CLT-only host; runtime Metal compile validates shaders)"
