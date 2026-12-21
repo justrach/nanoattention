@@ -16,7 +16,7 @@
 --   168 = ane_loaded (0 until lazily initialized)
 --   169 = ane_disabled (0 = enabled, 1 = --disable-ane)
 --   170 = ane_cache_dir_store (UTF-8 path, default "/tmp/nano-glimmer-ane")
---   171 = ane_spec_store (Store of 1152 B for FANE v1 header + cache_dir)
+--   171 = ane_spec_store (Store of 2048 B for FANE v1 header + cache_dir + PRELOAD_BATCH keys)
 --   172 = ane_model_dir_store (UTF-8 modelDir for deterministic cache key)
 --   173 = ane_last_job (last submitted job handle in chunk)
 --   174 = ane_first_job (first submitted job handle in chunk)
@@ -108,6 +108,23 @@ partial def aneFillSpec(eng: u64, layerIdx: u64, flags: u64, tmpBufs6: u64) : u6
     let r1 := Store.setU64(sp, 120, 0);
     let cp := copySlice(sp, 128, cDir, 0, cLen);
     chkAdd(128, cLen)
+
+-- Pass 0: parallel warm PRELOAD_BATCH (flags=17 = CACHE_ONLY | PRELOAD_BATCH) for O(1) claim in Pass 1.
+partial def aneFillPreloadKeysLoop(eng: u64, sp: u64, baseOff: u64, i: u64, nLayers: u64) : u64 uses [Store] :=
+  if i >= nLayers then 0
+  else
+    let w := Store.setU64(sp, chkAdd(baseOff, chkMul(i, 8)), aneLayerCacheKey(eng, i));
+    aneFillPreloadKeysLoop(eng, sp, baseOff, chkAdd(i, 1), nLayers)
+
+partial def anePreloadBatch(eng: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let baseLen := aneFillSpec(eng, 0, 17, 0);
+  let totalLen := chkAdd(baseLen, chkMul(nLayers, 8));
+  if nLayers = 0 || nLayers > 256 || totalLen > 2048 then 0
+  else
+    let sp := ld(eng, 171);
+    let wr := Store.setU32(sp, 28, nLayers);
+    let wk := aneFillPreloadKeysLoop(eng, sp, baseLen, 0, nLayers);
+    mAneLoad(ld(eng, 0), sp, 0, totalLen)
 
 -- Pass 1: try CACHE_ONLY (flags=1) for all layers, returning count of misses.
 partial def aneLoadCacheOnlyLoop(eng: u64, i: u64, nLayers: u64, misses: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -242,10 +259,11 @@ partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Wri
     let bp1 := aneWriteBindPair(binds, 32, xBuf1, yBuf1);
     let w167 := st(eng, 167, binds);
 
-    let specBuf := Store.alloc(1152);
+    let specBuf := Store.alloc(2048);
     let w171 := st(eng, 171, specBuf);
 
-    -- Pass 1: fast CACHE_ONLY load
+    -- Pass 0 + 1: parallel warm PRELOAD_BATCH + O(1) CACHE_ONLY claim
+    let preCnt := anePreloadBatch(eng, nLayers);
     let misses := aneLoadCacheOnlyLoop(eng, 0, nLayers, 0);
     let warmCnt := chkSub(nLayers, misses);
 

@@ -63,7 +63,7 @@ partial def dispQ4CandC(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: 
   let p2 := eSetParam(eng, 2, k);
   let p3 := eSetParam(eng, 3, descIdx);
   let p4 := eSetParam(eng, 4, 0);
-  let p7 := eSetParam(eng, 7, 0);
+  let p7 := eSetParam(eng, 7, if xMode = 2 && isGs64 = 0 then 1 else 0);
   let p8 := eSetParam(eng, 8, sk);
   eDisp(eng, pso, ceilDiv(n, 64), 1, sk, 128)
 
@@ -534,7 +534,7 @@ partial def dispRmsNormBf16At(eng: u64, hByteOff: u64, xnByteOff: u64, xsByteOff
   let p3 := eSetParam(eng, 3, centered);
   let p4 := eSetParam(eng, 4, 0);
   let p6 := eSetParam(eng, 6, 0);
-  eDisp(eng, ld(eng, 22), m, 1, 1, 512)
+  eDisp(eng, ld(eng, 22), m, 1, 1, 1024)
 
 -- Standalone single-pass RMSNorm: h[hByteOff..] -> xn_bf16 + x_sum_buf + inline X_t16_A!
 partial def dispRmsNormBf16(eng: u64, hByteOff: u64, wTR: u64, m: u64, epsBits: u64, centered: u64, writeF32: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -551,7 +551,7 @@ partial def dispRmsNormBf16(eng: u64, hByteOff: u64, wTR: u64, m: u64, epsBits: 
   let p3 := eSetParam(eng, 3, centered);
   let p4 := eSetParam(eng, 4, writeF32);
   let p6 := eSetParam(eng, 6, gs64Mode);
-  eDisp(eng, ld(eng, 22), m, 1, 1, 512)
+  eDisp(eng, ld(eng, 22), m, 1, 1, 1024)
 
 -- Partial-K down_proj slice for hybrid GPU+ANE prefill (K = F_gpu, G_w = F_full / 256, inline x_sum_s32!)
 partial def dispQ4DownProjPartialSlice(eng: u64, descIdx: u64, rmPack: u64, kGpu: u64, gFull: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -608,7 +608,8 @@ partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doN
   let p7 := eSetParam(eng, 7, traceSlot);
   let p8 := eSetParam(eng, 8, 0);
   let p9 := eSetParam(eng, 9, 1);
-  eDisp(eng, ld(eng, 23), m, 1, 1, 512)
+  let p10 := eSetParam(eng, 10, if ld(eng, 16) = 0 && m >= 2 && m <= 8 then 1 else 0);
+  eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
 
 -- Climb 7/8A hybrid prefill PostNorm+Res+PreNorm with fused ANE X/8 write (aneFlags=2) or ANE Y join (aneFlags=1)
 partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, aneFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -657,6 +658,7 @@ partial def dispLmHead(eng: u64, m: u64, applySoftcap: u64) : u64 uses [Console.
   let p4 := eSetParam(eng, 4, applySoftcap);
   let p5 := eSetParam(eng, 5, ld(cfg, 16));
   let p6 := eSetParam(eng, 6, ld(cfg, 17));
+  let p7 := eSetParam(eng, 7, 0);
   if m = 1 then
     let b0 := eSetBuf(eng, 0, ld(eng, 52), 0);
     let b3 := eSetBuf(eng, 3, ld(eng, 75), 0);
@@ -679,7 +681,6 @@ partial def dispLmHead(eng: u64, m: u64, applySoftcap: u64) : u64 uses [Console.
       eDisp(eng, ld(eng, 115), chkDiv(vSize, 32), 1, 2, 64)
     else
       let b0 := eSetBuf(eng, 0, ld(eng, 52), 0);
-      let p7 := eSetParam(eng, 7, 0);
       let p8 := eSetParam(eng, 8, 0);
       eDisp(eng, ld(eng, 112), chkDiv(vSize, 32), ceilDiv(m, 32), 1, 128)
   else
@@ -722,6 +723,7 @@ partial def dispTargetAttnMerge(eng: u64, nTok: u64, nSplits: u64) : u64 uses [C
   let m5 := eSetBuf(eng, 5, ld(eng, 58), 0);
   let mp0 := eSetParam(eng, 0, nTok);
   let mp1 := eSetParam(eng, 1, nSplits);
+  let mp2 := eSetParam(eng, 2, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 then 1 else 0);
   eDisp(eng, ld(eng, 37), 16, nTok, 1, 64)
 
 partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64, nTok: u64, basePos: u64, useTreeMask: u64) : u64 uses [Console.Write, Metal, Store] :=

@@ -133,7 +133,55 @@ partial def draftLoad(eng: u64, draftDir: u64) : u64 uses [Console.Write, Files.
   1
 
 -- Commit tNew target trace rows (in trace_buf[0..tNew-1, 33280] BF16) at basePos into draft KV rings.
-partial def draftCommitLayerLoop(eng: u64, l: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
+-- Climb 8B: for M4 decode (tNew in 2..8), launch all 5 layers' k_proj+v_proj concurrently (disjoint KV/PartSal/locks),
+-- 1 barrier, then all 5 layers' knorm_rope_kv concurrently, 1 barrier (10 barriers -> 2 barriers + 5x L2 X_t16_A reuse!).
+partial def draftCommitKvMatmulLoop(eng: u64, l: u64, tNew: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let k := ld(ld(eng, 1), 0);
+    let isGs64 := ld(eng, 103);
+    let kvOff := chkMul(l, 32768);
+    let salOff := chkMul(l, 262144);
+    let lckOff := chkMul(l, 256);
+    let b0 := eSetBuf(eng, 0, ld(eng, 58), 0);
+    let b1 := eSetBuf(eng, 1, ld(eng, 102), 0);
+    let b2 := eSetBuf(eng, 2, ld(eng, 91), kvOff);
+    let b3 := eSetBuf(eng, 3, ld(eng, 92), kvOff);
+    let b4 := eSetBuf(eng, 4, ld(eng, 92), kvOff);
+    let b5 := eSetBuf(eng, 5, ld(eng, 92), kvOff);
+    let b6 := eSetBuf(eng, 6, ld(eng, 74), 0);
+    let b7 := eSetBuf(eng, 7, ld(eng, 75), salOff);
+    let b8 := eSetBuf(eng, 8, ld(eng, 108), lckOff);
+    let p0 := eSetParam(eng, 0, tNew);
+    let p1 := eSetParam(eng, 1, k);
+    let p2 := eSetParam(eng, 2, 2);
+    let p3 := eSetParam(eng, 3, chkAdd(chkMul(l, 8), 1));
+    let p4 := eSetParam(eng, 4, 4);
+    let pso := if isGs64 = 1 then ld(eng, 150) else ld(eng, 147);
+    let ud := eDisp(eng, pso, 32, 1, 4, 128);
+    draftCommitKvMatmulLoop(eng, chkAdd(l, 1), tNew)
+
+partial def draftCommitKvRopeLoop(eng: u64, l: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let cfg := ld(eng, 1);
+    let dArr := ld(eng, 81);
+    let base := chkMul(l, 44);
+    let kvOff := chkMul(l, 32768);
+    let s0 := eSetBuf(eng, 0, ld(eng, 91), kvOff);
+    let s1 := eSetBuf(eng, 1, ld(eng, 92), kvOff);
+    let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
+    let s3 := eSetBuf(eng, 3, ld(dArr, chkAdd(base, 36)), 0);
+    let s4 := eSetBuf(eng, 4, ld(dArr, chkAdd(base, 37)), 0);
+    let p0 := eSetParam(eng, 0, tNew);
+    let p1 := eSetParam(eng, 1, basePos);
+    let p2 := eSetParam(eng, 2, 1);
+    let p3 := eSetParam(eng, 3, ld(cfg, 12));
+    let p4 := eSetParam(eng, 4, ld(cfg, 15));
+    let ukv := eDisp(eng, ld(eng, 44), 8, tNew, 1, 64);
+    draftCommitKvRopeLoop(eng, chkAdd(l, 1), tNew, basePos)
+
+partial def draftCommitLayerLoopSeq(eng: u64, l: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
   if l >= 5 then 0
   else
     let cfg := ld(eng, 1);
@@ -155,7 +203,16 @@ partial def draftCommitLayerLoop(eng: u64, l: u64, tNew: u64, basePos: u64) : u6
     let p4 := eSetParam(eng, 4, ld(cfg, 15));
     let ukv := eDisp(eng, ld(eng, 44), 8, tNew, 1, 64);
     let b2 := eBarrier(eng);
-    draftCommitLayerLoop(eng, chkAdd(l, 1), tNew, basePos)
+    draftCommitLayerLoopSeq(eng, chkAdd(l, 1), tNew, basePos)
+
+partial def draftCommitLayerLoop(eng: u64, l: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l = 0 && tNew >= 2 && tNew <= 8 && ld(eng, 16) = 0 then
+    let u1 := draftCommitKvMatmulLoop(eng, 0, tNew);
+    let b1 := eBarrier(eng);
+    let u2 := draftCommitKvRopeLoop(eng, 0, tNew, basePos);
+    eBarrier(eng)
+  else
+    draftCommitLayerLoopSeq(eng, l, tNew, basePos)
 
 partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 18) = 0 || tNew = 0 then 0
@@ -167,9 +224,42 @@ partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64)
     let isGs64 := ld(eng, 103);
 
     let tb := tapeBegin(eng);
-    let wOff := st(eng, 111, chkMul(chkMul(skipRows, inK), 2));
-    let ufc := dispQ4Desc(eng, ld(eng, 102), 40, 4, ld(eng, 50), tNew, hDim, inK);
-    let zOff := st(eng, 111, 0);
+    let trOff := chkMul(chkMul(skipRows, inK), 2);
+    let ufc := if tNew >= 2 && tNew <= 8 && ld(eng, 16) = 0 then
+      -- Climb 8B: Pack trace_buf[0..tNew-1, 33280] -> eng[53] (X_t16, 532 KB <= 639 KB) + x_sum -> CandC!
+      let s0 := eSetBuf(eng, 0, ld(eng, 51), 0);
+      let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
+      let s2 := eSetBuf(eng, 2, ld(eng, 51), 0);
+      let s3 := eSetBuf(eng, 3, ld(eng, 50), 0);
+      let s4 := eSetBuf(eng, 4, ld(eng, 72), trOff);
+      let s5 := eSetBuf(eng, 5, ld(eng, 74), 0);
+      let s6 := eSetBuf(eng, 6, ld(eng, 53), 0);
+      let p0 := eSetParam(eng, 0, tNew);
+      let p1 := eSetParam(eng, 1, inK);
+      let p2 := eSetParam(eng, 2, 2);
+      let p3 := eSetParam(eng, 3, isGs64);
+      let p4 := eSetParam(eng, 4, 0);
+      let upk := eDisp(eng, ld(eng, 42), chkDiv(inK, 256), tNew, 1, 256);
+      let bp := eBarrier(eng);
+      let pso := if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
+      let c0 := eSetBuf(eng, 0, ld(eng, 53), 0);
+      let c1 := eSetBuf(eng, 1, ld(eng, 102), 0);
+      let c2 := eSetBuf(eng, 2, ld(eng, 50), 0);
+      let c3 := eSetBuf(eng, 3, ld(eng, 74), 0);
+      let c4 := eSetBuf(eng, 4, ld(eng, 75), 0);
+      let c5 := eSetBuf(eng, 5, ld(eng, 108), 0);
+      let cp0 := eSetParam(eng, 0, tNew);
+      let cp1 := eSetParam(eng, 1, hDim);
+      let cp2 := eSetParam(eng, 2, inK);
+      let cp3 := eSetParam(eng, 3, 40);
+      let cp4 := eSetParam(eng, 4, 0);
+      let cp7 := eSetParam(eng, 7, 0);
+      let cp8 := eSetParam(eng, 8, 8);
+      eDisp(eng, pso, ceilDiv(hDim, 64), 1, 8, 128)
+    else
+      let wOff := st(eng, 111, trOff);
+      let d0 := dispQ4Desc(eng, ld(eng, 102), 40, 4, ld(eng, 50), tNew, hDim, inK);
+      st(eng, 111, 0);
     let b1 := eBarrier(eng);
 
     -- hidden_norm (STANDARD w * x_normed, eps=1e-5) -> xn_bf16 + x_sum (or x_sum64 if BF16 draft!)
@@ -181,9 +271,10 @@ partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64)
     let pe := profEnd(eng, 11, tp);
     st(eng, 19, chkAdd(basePos, tNew))
 
--- Dynamic conv dispatch helper (emits inline x_sum/x_sum64 + X_t16_A on stage=0!)
+-- Dynamic conv dispatch helper (emits inline x_sum/x_sum64 + X_t16_A on stage=0; skips dead out_bf16 when M<=8 M4!)
 partial def dispDraftConv(eng: u64, inpBuf: u64, baseKTR: u64, streamBuf: u64, blockR: u64, stage: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(ld(eng, 1), 0);
+  let skipOb := if stage = 0 && ld(eng, 16) = 0 && blockR >= 2 && blockR <= 8 then 1 else 0;
   let s0 := eSetBuf(eng, 0, inpBuf, 0);
   let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
   let s2 := eSetTR(eng, 2, baseKTR);
@@ -195,10 +286,15 @@ partial def dispDraftConv(eng: u64, inpBuf: u64, baseKTR: u64, streamBuf: u64, b
   let p1 := eSetParam(eng, 1, hDim);
   let p2 := eSetParam(eng, 2, stage);
   let p3 := eSetParam(eng, 3, ld(eng, 103));
+  let p4 := eSetParam(eng, 4, skipOb);
   eDisp(eng, ld(eng, 42), chkDiv(hDim, 256), blockR, 1, 256)
 
 partial def dispDraftAttnCore(eng: u64, kr: u64, vr: u64, blockR: u64, anchorPos: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ld(eng, 16) = 0 && blockR <= 8 then
+    let ctxLen := ld(eng, 19);
+    let ringLen := if ctxLen > 2048 then 2048 else ctxLen;
+    let kvLen := chkAdd(ringLen, blockR);
+    let nSp := if kvLen <= 512 then 1 else if kvLen <= 1024 then 2 else if kvLen <= 1536 then 4 else 8;
     let a0 := eSetBuf(eng, 0, ld(eng, 54), 0);
     let a1 := eSetBuf(eng, 1, kr, 0);
     let a2 := eSetBuf(eng, 2, vr, 0);
@@ -212,10 +308,10 @@ partial def dispDraftAttnCore(eng: u64, kr: u64, vr: u64, blockR: u64, anchorPos
     let a10 := eSetBuf(eng, 10, ld(eng, 58), 0);
     let ap0 := eSetParam(eng, 0, blockR);
     let ap1 := eSetParam(eng, 1, anchorPos);
-    let ap2 := eSetParam(eng, 2, ld(eng, 19));
+    let ap2 := eSetParam(eng, 2, ctxLen);
     let ap3 := eSetParam(eng, 3, ld(eng, 103));
-    let ap4 := eSetParam(eng, 4, 8);
-    eDisp(eng, ld(eng, 155), 8, 1, 8, 128)
+    let ap4 := eSetParam(eng, 4, nSp);
+    eDisp(eng, ld(eng, 155), 8, 1, nSp, 128)
   else
     let a0 := eSetBuf(eng, 0, ld(eng, 54), 0);
     let a1 := eSetBuf(eng, 1, kr, 0);
@@ -419,7 +515,7 @@ partial def draftProposeTree(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u
   let cp3 := eSetParam(eng, 3, treeBudget);
   let cp4 := eSetParam(eng, 4, histPack);
   let cp5 := eSetParam(eng, 5, 256);
-  let cp6 := eSetParam(eng, 6, 100);
+  let cp6 := eSetParam(eng, 6, 70);
   let cp7 := eSetParam(eng, 7, eos1);
   let cp8 := eSetParam(eng, 8, eos2);
   let cp9 := eSetParam(eng, 9, calPack);
