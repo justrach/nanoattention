@@ -1,18 +1,18 @@
--- Climb 7: Hybrid GPU + Public CoreML ANE Prefill module (100% public Apple APIs).
+-- Climb 7/8A: Hybrid GPU + Public CoreML ANE Prefill module (100% public Apple APIs).
 -- Lazily compiles/loads 52 Static W8 1x1 conv SwiGLU FFN slices [F_gpu .. F_full) on ANE
--- ONLY when ANE is enabled (eng[169]=0, forceM3=0) and nPrompt >= ane_S.
+-- ONLY when ANE is enabled (eng[169]=0, forceM3=0) and nPrompt >= min(512, ane_S).
 --
 -- eng[] slots owned by this module:
---   158 = ane_F (default 5120)
---   159 = gpu_F (19968 - ane_F = 14848)
+--   158 = ane_F (default 6144)
+--   159 = gpu_F (19968 - ane_F = 13824)
 --   160 = ane_S (default 1024; supports 512 or 1024)
---   161 = ane_x_buf (IOSurface-backed FP16 [1, H, 1, S])
---   162 = ane_y_buf (IOSurface-backed FP16 [1, H, 1, S])
+--   161 = ane_x_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
+--   162 = ane_y_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
 --   163 = pso_ane_postnorm (loaded in engine_load.fire)
 --   164 = pso_ane_repack_rows (loaded in engine_load.fire)
 --   165 = pso_ane_repack_cols (loaded in engine_load.fire)
 --   166 = ane_models (Store of nLayers * 8 u64 ane_h handles)
---   167 = ane_bind_store (Store of 32 B = 2 x 16 B bindings)
+--   167 = ane_bind_store (Store of 64 B = 2 halves x 2 x 16 B bindings)
 --   168 = ane_loaded (0 until lazily initialized)
 --   169 = ane_disabled (0 = enabled, 1 = --disable-ane)
 --   170 = ane_cache_dir_store (UTF-8 path, default "/tmp/nano-glimmer-ane")
@@ -21,6 +21,8 @@
 --   173 = ane_last_job (last submitted job handle in chunk)
 --   174 = ane_first_job (first submitted job handle in chunk)
 --   175 = ane_init_ns (nanoseconds spent in aneEnsureInit, 0 if skipped)
+--   176 = ane_x_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
+--   177 = ane_y_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
 
 partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Store] :=
   let cfg := ld(eng, 1);
@@ -40,8 +42,8 @@ partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console
     let wF := st(eng, 158, 0);
     let wG := st(eng, 159, ffnDim);
     st(eng, 160, aneS)
-  else if aneF = 0 || aneF >= ffnDim || chkMod(aneF, 512) != 0 || chkMod(chkSub(ffnDim, aneF), 256) != 0 then
-    die(Store.lit("--ane-f must satisfy 0 < F < 19968, F % 512 == 0, and (19968 - F) % 256 == 0"))
+  else if aneF = 0 || aneF >= ffnDim || chkMod(aneF, 256) != 0 || chkMod(chkSub(ffnDim, aneF), 256) != 0 then
+    die(Store.lit("--ane-f must satisfy 0 < F < 19968, F % 256 == 0, and (19968 - F) % 256 == 0"))
   else if aneS < 64 || chkMod(aneS, 64) != 0 then
     die(Store.lit("--ane-s must be a multiple of 64 (e.g. 512 or 1024)"))
   else
@@ -119,7 +121,7 @@ partial def aneLoadCacheOnlyLoop(eng: u64, i: u64, nLayers: u64, misses: u64) : 
     let nMiss := if h = 0 then chkAdd(misses, 1) else misses;
     aneLoadCacheOnlyLoop(eng, chkAdd(i, 1), nLayers, nMiss)
 
--- GPU repack of layer i's trailing F_ane slices directly from Private MGLinearDesc -> 6 Shared buffers
+-- GPU repack of layer i's trailing [F_gpu .. F_full) directly from Private MGLinearDesc -> 6 Shared buffers
 partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -132,7 +134,7 @@ partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 
   let pRows := ld(eng, 164);
   let pCols := ld(eng, 165);
 
-  -- gate_proj trailing rows [gpuF .. ffnDim)
+  -- gate_proj rows [gpuF .. ffnDim)
   let g0 := mSetBuf(ctx, 0, descBuf, 0);
   let g1 := mSetBuf(ctx, 1, ld(tmpBufs6, 0), 0);
   let g2 := mSetBuf(ctx, 2, ld(tmpBufs6, 1), 0);
@@ -142,7 +144,7 @@ partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 
   let gp3 := mSetParam(ctx, 3, hDim);
   let gd := mDispatch(ctx, pRows, aneF, 1, 1, 256, 1, 1);
 
-  -- up_proj trailing rows [gpuF .. ffnDim)
+  -- up_proj rows [gpuF .. ffnDim)
   let u0 := mSetBuf(ctx, 0, descBuf, 0);
   let u1 := mSetBuf(ctx, 1, ld(tmpBufs6, 2), 0);
   let u2 := mSetBuf(ctx, 2, ld(tmpBufs6, 3), 0);
@@ -152,7 +154,7 @@ partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 
   let up3 := mSetParam(ctx, 3, hDim);
   let ud := mDispatch(ctx, pRows, aneF, 1, 1, 256, 1, 1);
 
-  -- down_proj trailing cols [gpuF .. ffnDim)
+  -- down_proj cols [gpuF .. ffnDim)
   let d0 := mSetBuf(ctx, 0, descBuf, 0);
   let d1 := mSetBuf(ctx, 1, ld(tmpBufs6, 4), 0);
   let d2 := mSetBuf(ctx, 2, ld(tmpBufs6, 5), 0);
@@ -198,11 +200,21 @@ partial def aneLogInit(eng: u64, warmCnt: u64, coldCnt: u64, initNs: u64) : u64 
   let fl := sbFlushFd(2, sb);
   sbFree(sb)
 
--- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= ane_S and ANE enabled.
+partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 uses [Store] :=
+  let a0 := Store.setU32(binds, off, xBuf);
+  let a1 := Store.setU32(binds, chkAdd(off, 4), 0);
+  let a2 := Store.setU64(binds, chkAdd(off, 8), 0);
+  let b0 := Store.setU32(binds, chkAdd(off, 16), yBuf);
+  let b1 := Store.setU32(binds, chkAdd(off, 20), 1);
+  Store.setU64(binds, chkAdd(off, 24), 0)
+
+-- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= min(512, aneS) and ANE enabled.
+-- Allocates double-buffered (X0,Y0) and (X1,Y1) IOSurfaces for 2-half H0/H1 cross-layer pipelining.
 -- Returns init duration in nanoseconds (0 when skipped or already loaded).
 partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let aneS := ld(eng, 160);
-  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < aneS then 0
+  let minInit := u64Min(512, aneS);
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < minInit then 0
   else
     let t0 := Clock.ns();
     let ctx := ld(eng, 0);
@@ -211,23 +223,23 @@ partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Wri
     let nLayers := ld(cfg, 2);
     let aneF := ld(eng, 158);
 
-    -- Zero-copy IOSurface-backed FP16 [1, H, 1, S] buffers
-    let xBuf := mAneAllocBuf(ctx, aneS, hDim, 0);
-    let yBuf := mAneAllocBuf(ctx, aneS, hDim, 0);
-    let w161 := st(eng, 161, xBuf);
-    let w162 := st(eng, 162, yBuf);
+    -- Zero-copy double-buffered IOSurface-backed FP16 [1, H, 1, S] buffers (H0 & H1)
+    let xBuf0 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let yBuf0 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let xBuf1 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let yBuf1 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let w161 := st(eng, 161, xBuf0);
+    let w162 := st(eng, 162, yBuf0);
+    let w176 := st(eng, 176, xBuf1);
+    let w177 := st(eng, 177, yBuf1);
 
     let models := zalloc(chkMul(nLayers, 8));
     let w166 := st(eng, 166, models);
 
-    -- 2 x 16B binding table: {xBuf, is_out=0, slot=0}, {yBuf, is_out=1, slot=0}
-    let binds := Store.alloc(32);
-    let bi0 := Store.setU32(binds, 0, xBuf);
-    let bi1 := Store.setU32(binds, 4, 0);
-    let bi2 := Store.setU64(binds, 8, 0);
-    let bo0 := Store.setU32(binds, 16, yBuf);
-    let bo1 := Store.setU32(binds, 20, 1);
-    let bo2 := Store.setU64(binds, 24, 0);
+    -- 64 B binding table: off 0=(X0,Y0), 32=(X1,Y1)
+    let binds := Store.alloc(64);
+    let bp0 := aneWriteBindPair(binds, 0, xBuf0, yBuf0);
+    let bp1 := aneWriteBindPair(binds, 32, xBuf1, yBuf1);
     let w167 := st(eng, 167, binds);
 
     let specBuf := Store.alloc(1152);
@@ -237,7 +249,7 @@ partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Wri
     let misses := aneLoadCacheOnlyLoop(eng, 0, nLayers, 0);
     let warmCnt := chkSub(nLayers, misses);
 
-    -- Pass 2: if any misses, allocate 6 temp Shared buffers (~102 MB), repack & compile, then free!
+    -- Pass 2: if any misses, allocate 6 temp Shared buffers, repack & compile, then free!
     let uCold := if misses = 0 then 0
     else
       let fhBytes := chkMul(aneF, hDim);
@@ -296,4 +308,6 @@ partial def aneShutdown(eng: u64) : u64 uses [Metal, Store] :=
     let u1 := aneFreeModelsLoop(ctx, ld(eng, 166), 0, nLayers);
     let f1 := mFreeBuf(ctx, ld(eng, 161));
     let f2 := mFreeBuf(ctx, ld(eng, 162));
+    let f3 := mFreeBuf(ctx, ld(eng, 176));
+    let f4 := mFreeBuf(ctx, ld(eng, 177));
     st(eng, 168, 0)

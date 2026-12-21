@@ -7,7 +7,7 @@
 --  16=detokCsv(0), 17=ignoreEos(0), 18=shadersDir("build/glimmer"), 19=noDraft(0), 20=raw(0),
 --  21=draftTree(1), 22=treeBudget(8), 23=repeats(1), 24=useHist(1),
 --  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20),
---  28=disableAne(0), 29=aneF(5120), 30=aneS(1024), 31=aneCacheDir("/tmp/nano-glimmer-ane")
+--  28=disableAne(0), 29=aneF(6144), 30=aneS(1024), 31=aneCacheDir("/tmp/nano-glimmer-ane")
 
 partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--disable-ane")) = 1 then
@@ -192,7 +192,10 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
   else
     let ctx := ld(eng, 0);
     let rem := chkSub(nPrompt, startIdx);
-    let nThis := u64Min(rem, chunkSz);
+    let nThis0 := u64Min(rem, chunkSz);
+    let aneS := ld(eng, 160);
+    let minH := chkDiv(aneS, 2);
+    let nThis := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && nThis0 > aneS && nThis0 < chkAdd(aneS, minH) then aneS else nThis0;
     let endIdx := chkAdd(startIdx, nThis);
     let isLast := if endIdx >= nPrompt then 1 else 0;
     let hasDumpHere := if dumpPath != 0 && dumpPos >= startIdx && dumpPos < endIdx then 1 else 0;
@@ -233,8 +236,11 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         dispArgmax(eng, 1)
       else 0
     else if isLast = 0 then
-      let sy := mSync(ctx);
-      aneCheckChunkJobs(eng)
+      if ld(eng, 174) != 0 || useOffset = 0 then
+        let sy := mSync(ctx);
+        aneCheckChunkJobs(eng)
+      else
+        mBarrier(ctx)
     else 0;
 
     let wPos := st(eng, 15, endIdx);
@@ -519,7 +525,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let startIdx := if hitFull = 1 then nPrompt else if hitPart = 1 then pFloor else 0;
 
   let remToks := chkSub(nPrompt, startIdx);
-  let aneInitNs := if startIdx < nPrompt && chunkSz >= ld(eng, 160) then aneEnsureInit(eng, remToks) else 0;
+  let aneInitNs := if startIdx < nPrompt && chunkSz >= chkDiv(ld(eng, 160), 2) then aneEnsureInit(eng, remToks) else 0;
   let uPre := if startIdx < nPrompt then
     let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
     let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
@@ -797,16 +803,16 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d26 := st(opts, 26, u64Max());
   let d27 := st(opts, 27, u64Max());
   let d28 := st(opts, 28, 0);
-  let d29 := st(opts, 29, 5120);
+  let d29 := st(opts, 29, 6144);
   let d30 := st(opts, 30, 1024);
   let d31 := st(opts, 31, Store.lit("/tmp/nano-glimmer-ane"));
   let up := parseCliArgs(Cli.argc(), 1, opts);
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
   let wAneS := st(opts, 30, aneS0);
-  let defaultChunk := if ld(opts, 28) = 1 || ld(opts, 12) = 1 then 512 else aneS0;
+  let defaultChunk := if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 1024 else chkMul(aneS0, 2);
   let effChunk := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
   let wChunk := st(opts, 8, effChunk);
-  let maxChunkReq := if ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, aneS0) else effChunk;
+  let maxChunkReq := if ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;
 
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("Usage: nano-glimmer --model DIR [--draft DIR] [--prompt TEXT] ..."))

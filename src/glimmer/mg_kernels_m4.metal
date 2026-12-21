@@ -421,6 +421,7 @@ kernel void mg_m4_q4_gemm_sal_impl<16, 2>(
     device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint);
 
 // Prefill single Q4 GEMM on wp_tiled (SK=1, BM=32 or BM=64, TN=32, SG=4)
+// p.u[7] = G_w (optional weight K-group stride for partial-K hybrid down_proj)
 template <int BM>
 kernel void mg_m4_q4_gemm_pf_impl(
     device const bfloat       *X     [[buffer(0)]],
@@ -705,7 +706,7 @@ kernel void mg_m4_q4_multi_sal_impl<16, 2>(
     device float *, device float *, device const float *, device coherent(device) float *,
     device atomic_uint *, constant MGParams &, uint3, uint);
 
-// Prefill fused multi-projection on wp_tiled (<BM, 32, 4>)
+// Prefill fused multi-projection on wp_tiled (<BM, 32, 4>, 0 TG barriers!)
 template <int BM>
 kernel void mg_m4_q4_multi_pf_impl(
     device const bfloat       *X     [[buffer(0)]],
@@ -933,7 +934,7 @@ kernel void mg_m4_q4_gu_sk_impl<16, 2>(
     device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
     constant MGParams &, uint3);
 
-// Prefill fused gate + up + SwiGLU on wp_tiled (<BM, 32, 4>)
+// Prefill fused gate + up + SwiGLU on wp_tiled (<BM, 32, 4>, 0 TG mem, 0 barriers!)
 template <int BM>
 kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
     device const bfloat       *X        [[buffer(0)]],
@@ -2285,6 +2286,169 @@ kernel void cand_m4_attn_pf_gqa16_q16_k32_f16(
         const bfloat ob = bfloat(ov / (1.0f + exp2(-gv * l2e)));
         Out_bf16[g_off] = ob;
         sOut_bf[r * 128u + d] = ob;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint grp = tid >> 4; // 0..7
+    const uint l16 = tid & 15u;
+    float s = 0.0f;
+    const uint base_e = grp * 256u + l16 * 16u;
+    #pragma unroll
+    for (uint c = 0u; c < 16u; ++c) s += float(sOut_bf[base_e + c]);
+    const float gs = simd16_sum(s);
+    if (l16 == 0u) x_sum[uint64_t(m0) * 16ull + uint64_t(kvh * 8u + grp)] = gs;
+}
+
+// Climb 8A: Prefill GQA 16:1 MPP FlashAttention (BQ=16, BK=64, direct device-bfloat K/V!)
+// Zero sK/sV TG memory (~10.2 KB total), zero K/V load barriers, 64-aligned blocks (zero sliding wrap!),
+// ~1.87x faster than q16_k32_f16 at 4K/8K!
+// grid = (2, M, 1), tpg = (128, 1, 1)
+kernel void cand_m4_attn_pf_gqa16_q16_k64_dev(
+    device const float  *Q        [[buffer(0)]],
+    device const bfloat *K_cache  [[buffer(1)]],
+    device const bfloat *V_cache  [[buffer(2)]],
+    device const float  *Gate     [[buffer(3)]],
+    device bfloat       *Out_bf16 [[buffer(4)]],
+    device float        *x_sum    [[buffer(5)]],
+    constant MGParams   &p        [[buffer(11)]],
+    uint2 gid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]])
+{
+    constexpr int BQ = 16;
+    constexpr int BK = 64;
+    const uint M = p.u[0];
+    const uint base_pos = p.u[1];
+    const uint is_sliding = p.u[2];
+    const uint kvh = gid.x;
+    const uint m0 = gid.y;
+    if (kvh >= 2u || m0 >= M) return;
+
+    const uint pos0 = base_pos + m0;
+    const uint start0 = (is_sliding != 0u && pos0 >= 2047u) ? (pos0 - 2047u) : 0u;
+    const uint start_blk = start0 & ~63u;
+
+    threadgroup bfloat sQ[BQ][128];
+    threadgroup float  sS[BQ][BK];
+    threadgroup bfloat sP[BQ][BK];
+    threadgroup float  sM[BQ];
+    threadgroup float  sL[BQ];
+    threadgroup float  sAlpha[BQ];
+
+    const float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    for (uint r = tid >> 5; r < uint(BQ); r += 4u) {
+        const uint d4 = tid & 31u;
+        const uint qh = kvh * 16u + r;
+        const uint64_t q_off4 = (uint64_t(m0) * 4096u + uint64_t(qh) * 128u) >> 2;
+        const float4 qv = ((device const float4 *)Q)[q_off4 + d4] * scale_log2;
+        sQ[r][d4 * 4u + 0u] = bfloat(qv.x);
+        sQ[r][d4 * 4u + 1u] = bfloat(qv.y);
+        sQ[r][d4 * 4u + 2u] = bfloat(qv.z);
+        sQ[r][d4 * 4u + 3u] = bfloat(qv.w);
+    }
+    if (tid < uint(BQ)) { sM[tid] = -INFINITY; sL[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(&sQ[0][0], dextents<int32_t, 2>(128, BQ));
+    auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(&sP[0][0], dextents<int32_t, 2>(BK, BQ));
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        BQ, BK, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv = matmul2d_descriptor(
+        BQ, 128, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    auto tK0 = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)K_cache, dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+    auto accS = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto accO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tK0), float>();
+    const uint16_t capS = accS.get_capacity();
+    const uint16_t capO = accO.get_capacity();
+    for (uint16_t i = 0; i < capO; ++i) accO[i] = 0.0f;
+
+    const uint r = tid >> 3;
+    const uint l = tid & 7u;
+
+    for (uint kp_blk = start_blk; kp_blk <= pos0; kp_blk += uint(BK)) {
+        const uint slot0 = (is_sliding != 0u) ? (kp_blk & 4095u) : kp_blk;
+        const uint64_t kv_off = uint64_t(slot0) * 256ull + uint64_t(kvh) * 128ull;
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(K_cache + kv_off), dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            (device bfloat *)(V_cache + kv_off), dextents<int32_t, 2>(128, BK), array<int32_t, 2>{1, 256});
+
+        op_qk.run(tQ, tK, accS);
+        for (uint16_t i = 0; i < capS; ++i) {
+            if (!accS.is_valid_element(i)) continue;
+            auto idx = accS.get_multidimensional_index(i);
+            sS[uint(idx[1])][uint(idx[0])] = accS[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float vals[8];
+        float rmax = -INFINITY;
+        const bool full_blk = (kp_blk >= start0) && (kp_blk + 63u <= pos0);
+        if (full_blk) {
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                const float sv = sS[r][l * 8u + c];
+                vals[c] = sv;
+                rmax = max(rmax, sv);
+            }
+        } else {
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                const uint col = l * 8u + c;
+                const uint kp = kp_blk + col;
+                const float sv = (kp >= start0 && kp <= pos0) ? sS[r][col] : -INFINITY;
+                vals[c] = sv;
+                rmax = max(rmax, sv);
+            }
+        }
+        rmax = max(rmax, simd_shuffle_xor(rmax, 4u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 2u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        const float m_old = sM[r];
+        const float m_new = max(m_old, rmax);
+        const float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+        float psum = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 8u; ++c) {
+            const float pv = (vals[c] == -INFINITY) ? 0.0f : exp2(vals[c] - m_new);
+            sP[r][l * 8u + c] = bfloat(pv);
+            psum += pv;
+        }
+        psum = simd8_sum(psum);
+        if (l == 0u) {
+            sM[r] = m_new;
+            sL[r] = fma(sL[r], alpha, psum);
+            sAlpha[r] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint16_t i = 0; i < capO; ++i) {
+            if (!accO.is_valid_element(i)) continue;
+            accO[i] *= sAlpha[accO.get_multidimensional_index(i)[1]];
+        }
+        op_pv.run(tP, tV, accO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup bfloat *sOut_bf = &sQ[0][0];
+    const float l2e = 1.4426950408889634f;
+    for (uint16_t i = 0; i < capO; ++i) {
+        if (!accO.is_valid_element(i)) continue;
+        auto idx = accO.get_multidimensional_index(i);
+        const uint r2 = uint(idx[1]);
+        const uint d = uint(idx[0]);
+        const float li = sL[r2];
+        const float ov = (li > 0.0f) ? (accO[i] / li) : 0.0f;
+        const uint64_t g_off = uint64_t(m0) * 4096ull + uint64_t(kvh * 16u + r2) * 128ull + uint64_t(d);
+        const float gv = Gate[g_off];
+        const bfloat ob = bfloat(ov / (1.0f + exp2(-gv * l2e)));
+        Out_bf16[g_off] = ob;
+        sOut_bf[r2 * 128u + d] = ob;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -2526,9 +2526,7 @@ kernel void mg_bf16_group_sum(
     device float        *x_sum [[buffer(1)]],
     constant MGParams   &p     [[buffer(11)]],
     uint2 gid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]],
-    uint simd_lane             [[thread_index_in_simdgroup]],
-    uint simd_id               [[simdgroup_index_in_threadgroup]])
+    uint tid                   [[thread_index_in_threadgroup]])
 {
     const uint M = p.u[0];
     const uint K = p.u[1];
@@ -2538,19 +2536,20 @@ kernel void mg_bf16_group_sum(
     const uint m = gid.y;
     if (m >= M || g >= G) return;
 
-    device const bfloat2 *X2 = (device const bfloat2 *)X + (uint64_t(m) * uint64_t(K >> 1)) + uint64_t(g << 7);
-    const bfloat2 v = X2[tid];
-    const float s = simd_sum(float(v.x) + float(v.y));
+    device const bfloat4 *X4 = (device const bfloat4 *)X + (uint64_t(m) * uint64_t(K >> 2)) + uint64_t(g << 6);
+    const bfloat4 v0 = X4[tid * 2u];
+    const bfloat4 v1 = X4[tid * 2u + 1u];
+    const float s = (float(v0.x) + float(v0.y) + float(v0.z) + float(v0.w))
+                  + (float(v1.x) + float(v1.y) + float(v1.z) + float(v1.w));
     if (gs64_mode != 0u) {
-        if (simd_lane == 0u) {
-            x_sum[uint64_t(m) * uint64_t(G << 2) + uint64_t((g << 2) + simd_id)] = s;
+        const float s64 = simd8_sum(s);
+        if ((tid & 7u) == 0u) {
+            x_sum[uint64_t(m) * uint64_t(G << 2) + uint64_t((g << 2) + (tid >> 3))] = s64;
         }
     } else {
-        threadgroup float sg[4];
-        if (simd_lane == 0u) sg[simd_id] = s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = simd_sum(s);
         if (tid == 0u) {
-            x_sum[uint64_t(m) * uint64_t(G) + uint64_t(g)] = (sg[0] + sg[1]) + (sg[2] + sg[3]);
+            x_sum[uint64_t(m) * uint64_t(G) + uint64_t(g)] = tot;
         }
     }
 }
@@ -3929,7 +3928,7 @@ kernel void cand_attn_m8_16q_4sg_2p(
 // 1. Dedicated Post-Norm + Residual Add (+ optional ANE join / ANE X/8 write) + Next Pre-Norm.
 //    Keeps hot decode mg_post_res_prenorm_f32 lean with 0 extra bindings/registers!
 //    p.u[10] = ane_flags: bit 0 = join ane_y into v before sum_sq1 (isfinite guard);
-//                         bit 1 = write half(float(ov) * 0.125f) to ane_x [1, H, 1, S]
+//                         bit 1 = write half(yf * 0.125f) to ane_x [1, H, 1, S] (and zero tail M..S-1)
 //    p.u[11] = ane_y_stride_h (S), p.u[12] = ane_x_stride_h (S), p.u[13] = as_type<uint>(ane_out_scale)
 kernel void mg_ane_post_res_prenorm_f32(
     device float        *h         [[buffer(0)]],
@@ -3963,10 +3962,26 @@ kernel void mg_ane_post_res_prenorm_f32(
     const float ane_out_scale = as_type<float>(p.u[13]);
     const bool join_ane_y = (ane_flags & 1u) != 0u;
     const bool write_ane_x = (ane_flags & 2u) != 0u;
-    threadgroup float sg_buf1[16];
-    threadgroup float sg_buf2[16];
-    threadgroup float sg_gsum[13][16];
-    if (gid >= M) return;
+    threadgroup float sg_buf1[32];
+    threadgroup float sg_buf2[32];
+    threadgroup float sg_gsum[7][32];
+    if (gid >= M) {
+        if (write_ane_x && gid < ane_x_stride_h) {
+            if (H == 6656u) {
+                for (uint i = 0u; i < 6u; ++i) {
+                    ane_x[uint64_t(i * 1024u + tid) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(0.0h);
+                }
+                if (tid < 512u) {
+                    ane_x[uint64_t(6144u + tid) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(0.0h);
+                }
+            } else {
+                for (uint d = tid; d < H; d += 1024u) {
+                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(0.0h);
+                }
+            }
+        }
+        return;
+    }
 
     if (H == 6656u) {
         const uint64_t r0 = uint64_t(gid) * 6656u;
@@ -3976,21 +3991,36 @@ kernel void mg_ane_post_res_prenorm_f32(
         device bfloat       *tr = trace_buf +
             (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 6656u;
 
-        float reg[13];
+        float reg[7];
         float sum_sq1 = 0.0f;
         if (join_ane_y) {
-            for (uint i = 0u; i < 13u; ++i) {
-                const uint idx = i * 512u + tid;
+            for (uint i = 0u; i < 6u; ++i) {
+                const uint idx = i * 1024u + tid;
                 float v = xr[idx];
-                const float av = float(ane_y[uint64_t(idx) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                const uint64_t a_off = uint64_t(idx) * uint64_t(ane_y_stride_h) + uint64_t(gid);
+                const float av = float(ane_y[a_off]);
                 if (isfinite(av)) v = fma(av, ane_out_scale, v);
                 reg[i] = v;
                 sum_sq1 = fma(v, v, sum_sq1);
             }
+            if (tid < 512u) {
+                const uint idx = 6144u + tid;
+                float v = xr[idx];
+                const uint64_t a_off = uint64_t(idx) * uint64_t(ane_y_stride_h) + uint64_t(gid);
+                const float av = float(ane_y[a_off]);
+                if (isfinite(av)) v = fma(av, ane_out_scale, v);
+                reg[6] = v;
+                sum_sq1 = fma(v, v, sum_sq1);
+            }
         } else {
-            for (uint i = 0u; i < 13u; ++i) {
-                const float v = xr[i * 512u + tid];
+            for (uint i = 0u; i < 6u; ++i) {
+                const float v = xr[i * 1024u + tid];
                 reg[i] = v;
+                sum_sq1 = fma(v, v, sum_sq1);
+            }
+            if (tid < 512u) {
+                const float v = xr[6144u + tid];
+                reg[6] = v;
                 sum_sq1 = fma(v, v, sum_sq1);
             }
         }
@@ -4000,18 +4030,28 @@ kernel void mg_ane_post_res_prenorm_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot1 = 0.0f;
         #pragma unroll
-        for (uint k = 0u; k < 16u; ++k) tot1 += sg_buf1[k];
+        for (uint k = 0u; k < 32u; ++k) tot1 += sg_buf1[k];
         const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
 
         float sum_sq2 = 0.0f;
-        for (uint i = 0u; i < 13u; ++i) {
-            const uint idx = i * 512u + tid;
+        for (uint i = 0u; i < 6u; ++i) {
+            const uint idx = i * 1024u + tid;
             float w1 = float(w_post[idx]);
             if (centered1 != 0u) w1 += 1.0f;
             const float hn = hr[idx] + reg[i] * inv1 * w1;
             hr[idx] = hn;
             if (trace_slot < 5u) tr[idx] = bfloat(hn);
             reg[i] = hn;
+            sum_sq2 = fma(hn, hn, sum_sq2);
+        }
+        if (tid < 512u) {
+            const uint idx = 6144u + tid;
+            float w1 = float(w_post[idx]);
+            if (centered1 != 0u) w1 += 1.0f;
+            const float hn = hr[idx] + reg[6] * inv1 * w1;
+            hr[idx] = hn;
+            if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            reg[6] = hn;
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
 
@@ -4021,18 +4061,19 @@ kernel void mg_ane_post_res_prenorm_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot2 = 0.0f;
             #pragma unroll
-            for (uint k = 0u; k < 16u; ++k) tot2 += sg_buf2[k];
+            for (uint k = 0u; k < 32u; ++k) tot2 += sg_buf2[k];
             const float inv2 = rsqrt(tot2 * (1.0f / 6656.0f) + eps2);
 
             const bool emit_t16 = (M <= 8u);
-            for (uint i = 0u; i < 13u; ++i) {
-                const uint idx = i * 512u + tid;
+            for (uint i = 0u; i < 6u; ++i) {
+                const uint idx = i * 1024u + tid;
                 float w2 = float(w_next[idx]);
                 if (centered2 != 0u) w2 += 1.0f;
-                const bfloat ov = bfloat(reg[i] * inv2 * w2);
+                const float yf = reg[i] * inv2 * w2;
+                const bfloat ov = bfloat(yf);
                 ob[idx] = ov;
                 if (write_ane_x) {
-                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(float(ov) * 0.125f);
+                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
                 }
                 if (emit_t16) {
                     x_t16[t16_k64_flat_idx(gid, idx)] = ov;
@@ -4045,10 +4086,33 @@ kernel void mg_ane_post_res_prenorm_f32(
                 const float gs = simd_sum(float(ov));
                 if (simd_lane == 0u) sg_gsum[i][simd_id] = gs;
             }
+            float ov6_f = 0.0f;
+            if (tid < 512u) {
+                const uint idx = 6144u + tid;
+                float w2 = float(w_next[idx]);
+                if (centered2 != 0u) w2 += 1.0f;
+                const float yf = reg[6] * inv2 * w2;
+                const bfloat ov = bfloat(yf);
+                ob[idx] = ov;
+                if (write_ane_x) {
+                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
+                }
+                if (emit_t16) {
+                    x_t16[t16_k64_flat_idx(gid, idx)] = ov;
+                    if (gid == 0u && M < 8u) {
+                        for (uint zr = M; zr < 8u; ++zr) {
+                            x_t16[t16_k64_flat_idx(zr, idx)] = bfloat(0.0f);
+                        }
+                    }
+                }
+                ov6_f = float(ov);
+            }
+            const float gs6 = simd_sum(ov6_f);
+            if (simd_lane == 0u) sg_gsum[6][simd_id] = gs6;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 26u) {
-                const uint ii = tid >> 1;
-                const uint sg0 = (tid & 1u) << 3;
+                const uint ii = tid >> 2;
+                const uint sg0 = (tid & 3u) << 3;
                 x_sum[uint64_t(gid) * 26u + uint64_t(tid)] =
                     ((sg_gsum[ii][sg0 + 0u] + sg_gsum[ii][sg0 + 1u]) +
                      (sg_gsum[ii][sg0 + 2u] + sg_gsum[ii][sg0 + 3u])) +
@@ -4063,10 +4127,11 @@ kernel void mg_ane_post_res_prenorm_f32(
         const uint64_t row_off = uint64_t(gid) * uint64_t(H);
         const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(trace_slot) * uint64_t(H);
         float sum_sq1 = 0.0f;
-        for (uint d = tid; d < H; d += 512u) {
+        for (uint d = tid; d < H; d += 1024u) {
             float v = x_in[row_off + d];
             if (join_ane_y) {
-                const float av = float(ane_y[uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                const uint64_t a_off = uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid);
+                const float av = float(ane_y[a_off]);
                 if (isfinite(av)) v = fma(av, ane_out_scale, v);
             }
             sum_sq1 = fma(v, v, sum_sq1);
@@ -4076,14 +4141,15 @@ kernel void mg_ane_post_res_prenorm_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot1 = 0.0f;
         #pragma unroll
-        for (uint k = 0u; k < 16u; ++k) tot1 += sg_buf1[k];
+        for (uint k = 0u; k < 32u; ++k) tot1 += sg_buf1[k];
         const float inv1 = rsqrt(tot1 / float(H) + eps1);
 
         float sum_sq2 = 0.0f;
-        for (uint d = tid; d < H; d += 512u) {
+        for (uint d = tid; d < H; d += 1024u) {
             float v = x_in[row_off + d];
             if (join_ane_y) {
-                const float av = float(ane_y[uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid)]);
+                const uint64_t a_off = uint64_t(d) * uint64_t(ane_y_stride_h) + uint64_t(gid);
+                const float av = float(ane_y[a_off]);
                 if (isfinite(av)) v = fma(av, ane_out_scale, v);
             }
             const float wt1 = (centered1 != 0u) ? (1.0f + float(w_post[d])) : float(w_post[d]);
@@ -4098,14 +4164,15 @@ kernel void mg_ane_post_res_prenorm_f32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot2 = 0.0f;
             #pragma unroll
-            for (uint k = 0u; k < 16u; ++k) tot2 += sg_buf2[k];
+            for (uint k = 0u; k < 32u; ++k) tot2 += sg_buf2[k];
             const float inv2 = rsqrt(tot2 / float(H) + eps2);
-            for (uint d = tid; d < H; d += 512u) {
+            for (uint d = tid; d < H; d += 1024u) {
                 const float wt2 = (centered2 != 0u) ? (1.0f + float(w_next[d])) : float(w_next[d]);
-                const bfloat ov = bfloat(h[row_off + d] * inv2 * wt2);
+                const float yf = h[row_off + d] * inv2 * wt2;
+                const bfloat ov = bfloat(yf);
                 out_bf16[row_off + d] = ov;
                 if (write_ane_x) {
-                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(float(ov) * 0.125f);
+                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
                 }
             }
         }
