@@ -90,12 +90,14 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
 
   let isSl := if chkMod(i, 4) != 3 then 1 else 0;
-  -- Sliding layers use 4096-slot ring (& 4095u) so M<=512 chunks/trees never overwrite live 2048-window slots!
-  let kvCap := if isSl = 1 then 4096 else maxCtx;
+  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +64 slots for 64-wide direct device-tensor FlashAttn!
+  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 64);
   -- KV cache: [kvCap, 2, 128] BF16 = kvCap * 256 * 2 bytes = kvCap * 512 bytes
   let kvBytes := chkMul(kvCap, 512);
   let kc := mAllocPrivate(ctx, kvBytes);
   let vc := mAllocPrivate(ctx, kvBytes);
+  let zk := mZero(ctx, kc, 0, kvBytes);
+  let zv := mZero(ctx, vc, 0, kvBytes);
   let w36 := st(layersArr, chkAdd(base, 36), kc);
   let w37 := st(layersArr, chkAdd(base, 37), vc);
   let w38 := st(layersArr, chkAdd(base, 38), isSl);
@@ -204,6 +206,7 @@ partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Con
   let s163 := st(eng, 163, mPipe(ctx, l3, Store.lit("mg_ane_post_res_prenorm_f32")));
   let s164 := st(eng, 164, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_rows")));
   let s165 := st(eng, 165, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_cols")));
+  let s178 := st(eng, 178, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_q16_k64_dev")));
   1
 
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
