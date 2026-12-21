@@ -479,7 +479,29 @@ partial def glRunLayerMlp(eng: u64, lay: u64, i: u64, T: u64, capDesc: u64) : u6
     let md := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(T, I), 256), 256);
     mBarrier(ctx)
   );
-  let ldn := glQ4Linear(eng, ld(eng, 41), lay, 25, ld(eng, 38), T, H, I);
+  let ldn := if T = 1 && ld(eng, 128) != 0 && i >= ld(eng, 129) then (
+    let nTiles := chkDiv(H, 256);
+    let c0 := mSetBuf(ctx, 0, ld(eng, 41), 0);
+    let c1 := mSetBuf(ctx, 1, ld(eng, 132), 0);
+    let c2 := mSetBuf(ctx, 2, ld(eng, 133), 0);
+    let c3 := mSetBuf(ctx, 3, ld(eng, 134), 0);
+    let cp := mSetP3(ctx, I, ld(eng, 128), 0);
+    let cd := mDisp1(ctx, ld(eng, 137), 1, 1024);
+    let cb := mBarrier(ctx);
+    let a0 := mSetBuf(ctx, 0, ld(eng, 130), 0);
+    let a1 := mSetBuf(ctx, 1, ld(eng, 131), 0);
+    let a2 := mSetBuf(ctx, 2, ld(eng, 133), 0);
+    let a3 := mSetBuf(ctx, 3, ld(eng, 132), 0);
+    let a4 := mSetBuf(ctx, 4, ld(eng, 134), 0);
+    let a5 := mSetBuf(ctx, 5, ld(eng, 135), 0);
+    let ap := mSetP6(ctx, I, H, 32, i, nTiles, 0);
+    let ad := mDisp2(ctx, ld(eng, 138), nTiles, 32, 128, 1);
+    let ab := mBarrier(ctx);
+    let r0 := mSetBuf(ctx, 0, ld(eng, 135), 0);
+    let r1 := mSetBuf(ctx, 1, ld(eng, 38), 0);
+    let rp := mSetP3(ctx, H, 32, 0);
+    mDisp1(ctx, ld(eng, 139), ceilDiv(H, 256), 256)
+  ) else glQ4Linear(eng, ld(eng, 41), lay, 25, ld(eng, 38), T, H, I);
   let b5 := mBarrier(ctx);
   let hasNext := chkAdd(i, 1) < ld(cfg, 2);
   let nextW := if hasNext then ld(ld(ld(eng, 4), chkAdd(i, 1)), 0) else ld(eng, 8);

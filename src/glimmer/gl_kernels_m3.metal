@@ -3049,3 +3049,194 @@ kernel void gl_kv_clone_slot0(
         vd[c] = vs[c];
     }
 }
+
+// ---- T5: Sparse down_proj via 128B-aligned split-slab W_down_T coalesced AXPY ----
+// Layout for layer l:
+//   w_nib: [nL][nTiles=H/256][I][32 uints = 128 B]   (g=64 along H, 100% DRAM cache-line aligned)
+//   w_sb:  [nL][nTiles=H/256][I][4 uints  =  16 B]   (4x bf16 (scale, bias) packed)
+// Repack down_proj [H, I] Q4 g=64 (along I) -> tile-major W_down_T [nTiles, I] Q4 g=64 (along H).
+// u0=H, u1=I, u2=nTiles, u3=layer_idx; Dispatch: (nTiles * 4, I / 64) TGs of 128 threads.
+kernel void gl_q4_repack_down_t(
+    const device uchar *dw [[buffer(0)]],
+    const device uchar *ds [[buffer(1)]],
+    const device uchar *db [[buffer(2)]],
+    device uchar *w_nib [[buffer(3)]],
+    device uint *w_sb [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid2 [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint H = p.u[0], I = p.u[1], nTiles = p.u[2], li = p.u[3];
+    uint tile = tgid.x >> 2u;
+    uint g = tgid.x & 3u;
+    uint i_base = tgid.y * 64u;
+    uint o_base = tile * 256u + g * 64u;
+    if (tile >= nTiles || i_base >= I || o_base + 63u >= H) return;
+
+    uint lid = lid2.x;
+    bool al4 = (((ulong)dw & 3ul) == 0ul) && (((ulong)ds & 1ul) == 0ul) && (((ulong)db & 1ul) == 0ul);
+    ulong rb = ulong(I >> 1u);
+    ulong ng = ulong(I >> 6u);
+    ulong grp = ulong(i_base >> 6u);
+    threadgroup float mat[64][64];
+
+    // Step 1: 128 threads load 64 rows x 64 cols (each thread loads 16 B = 32 nibbles).
+    uint r = lid >> 1u;
+    uint half_c = lid & 1u;
+    uint row_idx = o_base + r;
+    ulong s_off = ulong(row_idx) * ng * 2ul + grp * 2ul;
+    float sw = al4 ? gl_ld_bf16_al2(ds, s_off) : gl_ld_bf16_u(ds, s_off);
+    float bw = al4 ? gl_ld_bf16_al2(db, s_off) : gl_ld_bf16_u(db, s_off);
+    ulong w_off = ulong(row_idx) * rb + ulong(i_base >> 1u) + ulong(half_c) * 16ul;
+    uint4 pk = al4 ? uint4(*reinterpret_cast<const device uint2 *>(dw + w_off),
+                           *reinterpret_cast<const device uint2 *>(dw + w_off + 8ul))
+                   : gl_ld_u4_u(dw, w_off);
+    uint c0 = half_c * 32u;
+    #pragma clang loop unroll(full)
+    for (uint w = 0u; w < 4u; ++w) {
+        uint vw = pk[w];
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 8u; ++b) {
+            mat[r][c0 + w * 8u + b] = fma(float((vw >> (b * 4u)) & 0xfu), sw, bw);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: 4 SGs quantize 64 transposed columns (g=64 along H), 32 lanes pack 64 rows -> 32 B coalesced.
+    ulong l_tile_off = (ulong(li) * ulong(nTiles) + ulong(tile)) * ulong(I);
+    for (uint col = simd; col < 64u; col += 4u) {
+        float v0 = mat[lane * 2u][col];
+        float v1 = mat[lane * 2u + 1u][col];
+        float mn = simd_min(min(v0, v1));
+        float mx = simd_max(max(v0, v1));
+        ushort h_sc = gl_f32_to_bf16_bits((mx - mn) * (1.0f / 15.0f));
+        ushort h_mn = gl_f32_to_bf16_bits(mn);
+        float f_sc = gl_bf16_bits_to_f32(h_sc);
+        float f_mn = gl_bf16_bits_to_f32(h_mn);
+        float inv = (f_sc > 0.0f) ? (1.0f / f_sc) : 0.0f;
+        uint q0 = uint(clamp(rint((v0 - f_mn) * inv), 0.0f, 15.0f));
+        uint q1 = uint(clamp(rint((v1 - f_mn) * inv), 0.0f, 15.0f));
+        ulong ni = ulong(i_base + col);
+        w_nib[(l_tile_off + ni) * 128ul + ulong(g) * 32ul + ulong(lane)] = uchar(q0 | (q1 << 4u));
+        if (lane == 0u) w_sb[(l_tile_off + ni) * 4ul + ulong(g)] = uint(h_sc) | (uint(h_mn) << 16u);
+    }
+}
+
+// Compute RMS(z) and compact active neurons |z[i]| >= tau * rms(z) into (idx, z_act, n_act) with zero host sync.
+// buf0: z[I], buf1: idx[I], buf2: z_act[I], buf3: n_act[4]
+// u0=I, u1=tau_bits; Dispatch: 1 TG of 1024 threads.
+kernel void gl_z_compact_active(
+    const device float *z [[buffer(0)]],
+    device uint *idx [[buffer(1)]],
+    device float *z_act [[buffer(2)]],
+    device uint *n_act_buf [[buffer(3)]],
+    constant GLParams &p [[buffer(11)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint I = p.u[0];
+    float tau = as_type<float>(p.u[1]);
+    threadgroup float pss[32];
+    threadgroup float thr_tg;
+    threadgroup atomic_uint cnt_tg;
+
+    float ss = 0.0f;
+    for (uint i = lid; i < I; i += 1024u) {
+        float v = z[i];
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) pss[simd] = ss;
+    if (lid == 0u) atomic_store_explicit(&cnt_tg, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float tot = simd_sum(pss[lane]);
+        if (lane == 0u) thr_tg = tau * metal::precise::sqrt(tot / float(max(I, 1u)) + 1e-12f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float thr = thr_tg;
+
+    for (uint base = 0u; base < I; base += 1024u) {
+        uint i = base + lid;
+        float v = (i < I) ? z[i] : 0.0f;
+        bool keep = (i < I) && (fabs(v) >= thr);
+        uint local_off = simd_prefix_exclusive_sum(keep ? 1u : 0u);
+        uint simd_tot = simd_sum(keep ? 1u : 0u);
+        uint sg_base = 0u;
+        if (lane == 0u && simd_tot > 0u) {
+            sg_base = atomic_fetch_add_explicit(&cnt_tg, simd_tot, memory_order_relaxed);
+        }
+        sg_base = simd_broadcast_first(sg_base);
+        if (keep) {
+            uint pos = sg_base + local_off;
+            idx[pos] = i;
+            z_act[pos] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) n_act_buf[0] = atomic_load_explicit(&cnt_tg, memory_order_relaxed);
+}
+
+// 128B-aligned split-slab coalesced W_down_T AXPY (zero atomics, split-K=32, 740 GB/s @ 100%).
+// buf0: w_nib, buf1: w_sb, buf2: z_act, buf3: idx, buf4: n_act_buf, buf5: partials[S_k, H]
+// u0=I, u1=H, u2=S_k, u3=layer_idx, u4=nTiles; Dispatch: (nTiles, S_k) TGs of 128 threads.
+kernel void gl_q4_down_t128_sk(
+    const device uint *w_nib [[buffer(0)]],
+    const device uint *w_sb [[buffer(1)]],
+    const device float *z_act [[buffer(2)]],
+    const device uint *idx [[buffer(3)]],
+    const device uint *n_act_buf [[buffer(4)]],
+    device float *partials [[buffer(5)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid2 [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint tile = tgid.x, sp = tgid.y;
+    uint I = p.u[0], H = p.u[1], S_k = p.u[2], li = p.u[3], nTiles = p.u[4];
+    uint n_act = n_act_buf[0];
+    uint chunk = (n_act + S_k - 1u) / S_k;
+    uint k0 = sp * chunk, k1 = min(n_act, k0 + chunk);
+    ulong l_tile_off = (ulong(li) * ulong(nTiles) + ulong(tile)) * ulong(I);
+    const device uint *nb = w_nib + l_tile_off * 32ul;
+    const device uint *sb = w_sb + l_tile_off * 4ul;
+    uint g = lane >> 3u;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f);
+    for (uint k = k0 + simd; k < k1; k += 4u) {
+        uint ni = idx[k];
+        float z = z_act[k];
+        uint vw = nb[ulong(ni) * 32ul + lane];
+        uint sbp = sb[ulong(ni) * 4ul + g];
+        float sw = gl_bf16_bits_to_f32(ushort(sbp & 0xffffu)) * z;
+        float bw = gl_bf16_bits_to_f32(ushort(sbp >> 16u)) * z;
+        float4 q0 = float4(float(vw & 0xfu), float((vw >> 4u) & 0xfu), float((vw >> 8u) & 0xfu), float((vw >> 12u) & 0xfu));
+        float4 q1 = float4(float((vw >> 16u) & 0xfu), float((vw >> 20u) & 0xfu), float((vw >> 24u) & 0xfu), float((vw >> 28u) & 0xfu));
+        a0 = fma(q0, sw, a0 + bw);
+        a1 = fma(q1, sw, a1 + bw);
+    }
+    threadgroup float4 t0[4][32], t1[4][32];
+    t0[simd][lane] = a0; t1[simd][lane] = a1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float4 s0 = t0[0][lane] + t0[1][lane] + t0[2][lane] + t0[3][lane];
+        float4 s1 = t1[0][lane] + t1[1][lane] + t1[2][lane] + t1[3][lane];
+        uint o = tile * 256u + lane * 8u;
+        if (o + 7u < H) {
+            *reinterpret_cast<device float4 *>(partials + ulong(sp) * H + o + 0u) = s0;
+            *reinterpret_cast<device float4 *>(partials + ulong(sp) * H + o + 4u) = s1;
+        }
+    }
+}
+
+kernel void gl_q4_down_t_reduce(
+    const device float *partials [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint H = p.u[0], S_k = p.u[1];
+    if (gid >= H) return;
+    float s = 0.0f;
+    for (uint sp = 0u; sp < S_k; ++sp) s += partials[ulong(sp) * H + gid];
+    out[gid] = s;
+}

@@ -114,6 +114,10 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s118 := st(eng, 118, loadPso(ctx, l3, Store.lit("gl_kv_compact_tree_batched")));
   let s119 := st(eng, 119, loadPso(ctx, l3, Store.lit("gl_cap_compact_tree_batched")));
   let s120 := st(eng, 120, loadPso(ctx, l3, Store.lit("gl_kv_clone_slot0")));
+  let s136 := st(eng, 136, loadPso(ctx, l3, Store.lit("gl_q4_repack_down_t")));
+  let s137 := st(eng, 137, loadPso(ctx, l3, Store.lit("gl_z_compact_active")));
+  let s138 := st(eng, 138, loadPso(ctx, l3, Store.lit("gl_q4_down_t128_sk")));
+  let s139 := st(eng, 139, loadPso(ctx, l3, Store.lit("gl_q4_down_t_reduce")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -263,7 +267,20 @@ partial def allocGlimmerBuffers(eng: u64, dumpLogits: u64) : u64 uses [Console.W
   let w84 := st(eng, 84, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, chkMulStrict(128, 4))))));
   let w85 := st(eng, 85, mAlloc(ctx, chkMulStrict(ld(cfg, 3), chkMulStrict(32, chkMulStrict(64, 8)))));
   let w87 := st(eng, 87, mAlloc(ctx, chkMulStrict(maxB, 4)));
-  st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16))
+  let w49 := st(eng, 49, if dumpLogits != 0 then mAlloc(ctx, chkMulStrict(V, 4)) else mAlloc(ctx, 16));
+  if ld(eng, 128) != 0 then (
+    if chkMod(H, 256) != 0 || chkMod(I, 64) != 0 then die(Store.lit("--sparse-mlp requires H%256==0 and I%64==0")) else
+    let nL := ld(cfg, 2);
+    let nTiles := chkDiv(H, 256);
+    let nibB := chkMulStrict(nL, chkMulStrict(nTiles, chkMulStrict(I, 128)));
+    let sbB := chkMulStrict(nL, chkMulStrict(nTiles, chkMulStrict(I, 16)));
+    let w130 := st(eng, 130, mAlloc(ctx, nibB));
+    let w131 := st(eng, 131, mAlloc(ctx, sbB));
+    let w132 := st(eng, 132, mAlloc(ctx, chkMulStrict(I, 4)));
+    let w133 := st(eng, 133, mAlloc(ctx, chkMulStrict(I, 4)));
+    let w134 := st(eng, 134, mAlloc(ctx, 16));
+    st(eng, 135, mAlloc(ctx, chkMulStrict(32, chkMulStrict(H, 4))))
+  ) else 0
 
 partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let cfg := ld(eng, 1);
@@ -286,6 +303,23 @@ partial def loadGlimmerWeights(eng: u64, modelDir: u64, shadersDir: u64) : u64 u
   let w4 := st(eng, 4, zalloc(chkMulStrict(nLayers, 8)));
   loadLayersLoop(eng, pfx, 0, nLayers)
 
+partial def repackDownTLoop(eng: u64, i: u64, nL: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nL then mBarrier(ld(eng, 0)) else
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let I := ld(cfg, 1);
+  let nTiles := chkDiv(H, 256);
+  let lay := ld(ld(eng, 4), i);
+  let b0 := mSetTR(ctx, 0, ld(lay, 25));
+  let b1 := mSetTR(ctx, 1, ld(lay, 26));
+  let b2 := mSetTR(ctx, 2, ld(lay, 27));
+  let b3 := mSetBuf(ctx, 3, ld(eng, 130), 0);
+  let b4 := mSetBuf(ctx, 4, ld(eng, 131), 0);
+  let p0 := mSetP6(ctx, H, I, nTiles, i, 0, 0);
+  let d0 := mDisp2(ctx, ld(eng, 136), chkMul(nTiles, 4), chkDiv(I, 64), 128, 1);
+  repackDownTLoop(eng, chkAdd(i, 1), nL)
+
 partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax: u64, maxB: u64, mb: u64, opts: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(Store.lit("Metal.open")) else
@@ -293,7 +327,7 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let budGib := ld(opts, 18);
   let provOnly := ld(opts, 19);
   let dumpLogits := if ld(opts, 21) != 0 then 1 else 0;
-  let eng := zalloc(1024);
+  let eng := zalloc(1152);
   let w0 := st(eng, 0, ctx);
   let w1 := st(eng, 1, cfg);
   let w3 := st(eng, 3, tok);
@@ -319,8 +353,11 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w100 := st(eng, 100, if provOnly != 0 then kvMax else u64Max2(ld(opts, 29), 32));
   let w107 := st(eng, 107, ld(opts, 30));
   let w127 := st(eng, 127, 0);
+  let w128 := st(eng, 128, ld(opts, 32));
+  let w129 := st(eng, 129, ld(opts, 33));
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);
   let ab := allocGlimmerBuffers(eng, dumpLogits);
+  let rp := if ld(eng, 128) != 0 then repackDownTLoop(eng, 0, ld(cfg, 2)) else 0;
   eng

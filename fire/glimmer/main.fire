@@ -95,6 +95,13 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
   else if strEq(arg, Store.lit("--no-kv-wht")) then let w := st(opts, 27, 0); parseArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--shared-prefix")) then let w := st(opts, 28, 1); parseArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--no-shared-prefix")) then let w := st(opts, 28, 2); parseArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--sparse-mlp")) && i1 < argc then
+    let ts := Cli.argStore(i1);
+    let w := st(opts, 32, F32.parseStoreBits(ts, 0, Store.len(ts)));
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--sparse-skip-layers")) && i1 < argc then
+    let w := st(opts, 33, parseU64Strict(Cli.argStore(i1)));
+    parseArgs(argc, i2, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
@@ -402,7 +409,7 @@ partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console
   pair
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(256);
+  let opts := zalloc(288);
   let w6 := st(opts, 6, 64);
   let w7 := st(opts, 7, 4096);
   let w8 := st(opts, 8, Store.lit("low"));
@@ -414,6 +421,8 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w26 := st(opts, 26, 16);
   let w27 := st(opts, 27, 1);
   let w28 := st(opts, 28, 0);
+  let w32 := st(opts, 32, 0);
+  let w33 := st(opts, 33, 2);
   let pa := parseArgs(Cli.argc(), 1, opts);
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
