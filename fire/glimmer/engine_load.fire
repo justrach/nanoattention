@@ -90,8 +90,8 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
 
   let isSl := if chkMod(i, 4) != 3 then 1 else 0;
-  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +64 slots for 64-wide direct device-tensor FlashAttn!
-  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 64);
+  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel FlashAttn!
+  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
   -- KV cache: [kvCap, 2, 128] BF16 = kvCap * 256 * 2 bytes = kvCap * 512 bytes
   let kvBytes := chkMul(kvCap, 512);
   let kc := mAllocPrivate(ctx, kvBytes);
@@ -207,6 +207,8 @@ partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Con
   let s164 := st(eng, 164, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_rows")));
   let s165 := st(eng, 165, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_cols")));
   let s178 := st(eng, 178, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_q16_k64_dev")));
+  let s188 := st(eng, 188, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128")));
+  let s189 := st(eng, 189, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256")));
   1
 
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -266,6 +268,7 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let b108 := mAllocPrivate(ctx, 32768);
   let s108 := st(eng, 108, b108);
   let b61 := allocClimb6Scratch(eng, ctx);
+  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(maxChunk, 8192)));
   let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108);
   1
 

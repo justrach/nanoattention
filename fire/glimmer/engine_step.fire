@@ -740,7 +740,8 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     let ap1 := eSetParam(eng, 1, basePos);
     let ap2 := eSetParam(eng, 2, isSl);
     if nTok >= 128 && forceM3 = 0 then
-      eDisp(eng, ld(eng, 178), 2, nTok, 1, 128)
+      let pso := if isSl = 0 && kvLen >= 4096 then ld(eng, 189) else ld(eng, 188);
+      eDisp(eng, pso, 2, nTok, 1, 128)
     else
       eDisp(eng, ld(eng, 135), 2, ceilDiv(nTok, 2), 1, 256)
   else if nTok = 1 && useTreeMask = 0 && kvLen >= 1024 then
@@ -845,6 +846,7 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
   let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, basePos);
   let p2 := eSetParam(eng, 2, isSl);
@@ -853,6 +855,7 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
   let p7 := eSetParam(eng, 7, useTreeMask);
+  let p8 := eSetParam(eng, 8, 0);
   let uqk := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
@@ -1064,6 +1067,7 @@ partial def aneHalfAttn(eng: u64, layerIdx: u64, halfIdx: u64) : u64 uses [Conso
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
   let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, posStart);
   let p2 := eSetParam(eng, 2, isSl);
@@ -1072,6 +1076,7 @@ partial def aneHalfAttn(eng: u64, layerIdx: u64, halfIdx: u64) : u64 uses [Conso
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
   let p7 := eSetParam(eng, 7, 0);
+  let p8 := eSetParam(eng, 8, 0);
   let u2 := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b2 := eBarrier(eng);
 
@@ -1260,8 +1265,6 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
   let layers := ld(eng, 3);
   let hDim := ld(cfg, 0);
   let nLayers := ld(cfg, 2);
-  let zFj := st(eng, 174, 0);
-  let zLj := st(eng, 173, 0);
   let aneS := ld(eng, 160);
   let minHalf := chkDiv(aneS, 2);
   let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 then 1 else 0;

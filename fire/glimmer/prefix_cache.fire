@@ -3,7 +3,7 @@
 -- and optional DFlash2 draft KV last D=min(P,2048) (ring-unwrapped) with collision-proof tok_ids check.
 
 def pcMagic() : u64 := 3555110212438411086
-def pcStageCap() : u64 := 4194304
+def pcStageCap() : u64 := 16777216
 
 def pcHexDigit(n: u64) : u64 := if n < 10 then chkAdd(48, n) else chkAdd(87, n)
 
