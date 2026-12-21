@@ -153,6 +153,8 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s147 := st(eng, 147, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_dir_16x64")));
     let s148 := st(eng, 148, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_tg_64x64")));
     let s149 := st(eng, 149, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_tg_128x64")));
+    let s151 := st(eng, 151, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_16x16_sk4_f32")));
+    let s152 := st(eng, 152, loadPso(ctx, l4, Store.lit("gl_m4_q3_bf16_nax_dir_16x64_f32")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 

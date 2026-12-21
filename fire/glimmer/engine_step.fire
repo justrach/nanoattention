@@ -118,6 +118,18 @@ partial def glQ3LinearPrepacked(eng: u64, xBuf: u64, q3Buf: u64, offIdx: u64, yB
     mDisp2(ctx, ld(eng, 146), ceilDiv(M, 4), ceilDiv(T, 8), 128, 1)
   )
 
+partial def glQ3LinearF32(eng: u64, xBuf: u64, q3Buf: u64, offIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let offs := ld(eng, 150);
+  let b0 := mSetBuf(ctx, 0, xBuf, 0);
+  let b1 := mSetBuf(ctx, 1, q3Buf, ld(offs, offIdx));
+  let b2 := mSetBuf(ctx, 2, q3Buf, ld(offs, chkAdd(offIdx, 3)));
+  let b3 := mSetBuf(ctx, 3, q3Buf, ld(offs, chkAdd(offIdx, 6)));
+  let b4 := mSetBuf(ctx, 4, yBuf, 0);
+  let p0 := mSetP3(ctx, T, M, K);
+  if M >= 19968 && T >= 9 then mDisp1(ctx, ld(eng, 152), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
+  else mDisp1(ctx, ld(eng, 151), chkMul(ceilDiv(T, 16), ceilDiv(M, 16)), 128)
+
 partial def glRunMlpQ3(eng: u64, q3Buf: u64, T: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -143,6 +155,18 @@ partial def glRunMlpQ3(eng: u64, q3Buf: u64, T: u64) : u64 uses [Console.Write, 
     let d4 := mSetBuf(ctx, 4, ld(eng, 38), 0);
     let dp := mSetP3(ctx, H, I, 0);
     let dd := mDisp1(ctx, ld(eng, 145), ceilDiv(H, 8), 128);
+    mBarrier(ctx)
+  ) else if ld(eng, 19) != 0 && T <= 16 then (
+    let lg1 := glQ3LinearF32(eng, ld(eng, 31), q3Buf, 0, ld(eng, 39), T, I, H);
+    let lu1 := glQ3LinearF32(eng, ld(eng, 31), q3Buf, 1, ld(eng, 40), T, I, H);
+    let bm1 := mBarrier(ctx);
+    let m0 := mSetBuf(ctx, 0, ld(eng, 39), 0);
+    let m1 := mSetBuf(ctx, 1, ld(eng, 40), 0);
+    let m2 := mSetBuf(ctx, 2, ld(eng, 41), 0);
+    let mp := mSetP3(ctx, chkMul(T, I), 0, 0);
+    let md := mDisp1(ctx, ld(eng, 57), ceilDiv(chkMul(T, I), 256), 256);
+    let bm2 := mBarrier(ctx);
+    let ldn := glQ3LinearF32(eng, ld(eng, 41), q3Buf, 2, ld(eng, 38), T, H, I);
     mBarrier(ctx)
   ) else (
     let pk0 := glPackXAny(eng, ld(eng, 31), T, H);
