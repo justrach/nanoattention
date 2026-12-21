@@ -110,6 +110,17 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
   else if strEq(arg, Store.lit("--ffn-skip-layers")) && i1 < argc then
     let w := st(opts, 35, parseU64Strict(Cli.argStore(i1)));
     parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--temperature")) && i1 < argc then
+    let ts := Cli.argStore(i1);
+    let w := st(opts, 36, F32.parseStoreBits(ts, 0, Store.len(ts)));
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--top-p")) && i1 < argc then
+    let ts := Cli.argStore(i1);
+    let w := st(opts, 37, F32.parseStoreBits(ts, 0, Store.len(ts)));
+    parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--seed")) && i1 < argc then
+    let w := st(opts, 38, parseU64Strict(Cli.argStore(i1)));
+    parseArgs(argc, i2, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=
@@ -428,7 +439,7 @@ partial def runLoadPrompt(tok: u64, opts: u64, imgNVis: u64) : u64 uses [Console
   pair
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(288);
+  let opts := zalloc(320);
   let w6 := st(opts, 6, 64);
   let w7 := st(opts, 7, 4096);
   let w8 := st(opts, 8, Store.lit("low"));
@@ -444,8 +455,14 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w33 := st(opts, 33, 2);
   let w34 := st(opts, 34, 4);
   let w35 := st(opts, 35, 4);
+  let w37 := st(opts, 37, 1065353216);
+  let w38 := st(opts, 38, 42);
   let pa := parseArgs(Cli.argc(), 1, opts);
   if ld(opts, 34) = 3 && ld(opts, 32) != 0 then die(Store.lit("--ffn-bits 3 cannot be combined with --sparse-mlp")) else
+  if ld(opts, 36) != 0 && (ld(opts, 17) > 1 || ld(opts, 25) != 0) then die(Store.lit("--temperature > 0 requires --batch 1 and --draft-vocab 0")) else
+  let tempZero := ld(opts, 36) = 0 || ld(opts, 36) = 2147483648;
+  if !tempZero && ld(opts, 36) > 2147483648 then die(Store.lit("--temperature must be >= 0")) else
+  let w36z := if tempZero then st(opts, 36, 0) else 0;
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("missing --model <dir>")) else
   let tokCheck := ld(opts, 15);

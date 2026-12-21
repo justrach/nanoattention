@@ -155,6 +155,7 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
   let s158 := st(eng, 158, loadPso(ctx, l3, Store.lit("gl_logit_argmax_part")));
   let s159 := st(eng, 159, loadPso(ctx, l3, Store.lit("gl_logit_argmax_merge")));
   let s160 := st(eng, 160, loadPso(ctx, l3, Store.lit("gl_q4_multi4_gemv_r2")));
+  let s163 := st(eng, 163, loadPso(ctx, l3, Store.lit("gl_ar_sample_logits")));
 
   let tryM4 := ld(eng, 16) = 0 && Metal.info(ctx, 0) >= 10;
   let l4 := if tryM4 then (
@@ -491,6 +492,9 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w129 := st(eng, 129, ld(opts, 33));
   let w140 := st(eng, 140, ld(opts, 34));
   let w141 := st(eng, 141, ld(opts, 35));
+  let w164 := st(eng, 164, ld(opts, 36));
+  let w165 := st(eng, 165, ld(opts, 37));
+  let w166 := st(eng, 166, ld(opts, 38));
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);

@@ -92,6 +92,34 @@ partial def loadDfCfg(df: u64, draftDir: u64) : u64 uses [Console.Write, Files.R
   let s23 := st(df, 23, zalloc(chkMulStrict(L, 8)));
   Store.free(raw)
 
+partial def allocDfPsosExtra(ctx: u64, df: u64, l3: u64, l4: u64, maxB: u64, PB: u64, P: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let H := ld(df, 2);
+  let vocab := ld(df, 20);
+  let topK := ld(df, 13);
+  let bOn := maxB > 1;
+  let s87 := st(df, 87, mAlloc(ctx, if bOn then chkMulStrict(PB, chkMulStrict(H, 4)) else 16));
+  let s88 := st(df, 88, mAlloc(ctx, if bOn then chkMulStrict(PB, chkMulStrict(vocab, 4)) else 16));
+  let s89 := st(df, 89, ld(df, 49));
+  let s90 := st(df, 90, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s91 := st(df, 91, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s92 := st(df, 92, mAlloc(ctx, if bOn then chkMulStrict(maxB, 512) else 16));
+  let s93 := st(df, 93, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
+  let s94 := st(df, 94, mAlloc(ctx, if bOn then chkMulStrict(maxB, 264) else 16));
+  let s98 := st(df, 98, mAlloc(ctx, chkMulStrict(maxB, 4)));
+  let s99 := st(df, 99, mAlloc(ctx, 768));
+  let s100 := st(df, 100, loadPso(ctx, l3, Store.lit("gl_df_norm_proposals_batched")));
+  let s101 := st(df, 101, loadPso(ctx, l3, Store.lit("gl_df_select_path_prep_batched")));
+  let s102 := st(df, 102, loadPso(ctx, l3, Store.lit("gl_df_pairwise_scores_batched")));
+  let s103 := st(df, 103, loadPso(ctx, l3, Store.lit("gl_df_ddtree_build_batched")));
+  let s104 := st(df, 104, loadPso(ctx, l3, Store.lit("gl_df_gather_cap_rows")));
+  let s105 := st(df, 105, loadPso(ctx, l3, Store.lit("gl_df_kv_prep_ring_store_batched")));
+  let s106 := st(df, 106, loadPso(ctx, l3, Store.lit("gl_df_attention_gqa4_batched")));
+  let s107 := st(df, 107, if l4 != 0 then loadPso(ctx, l4, Store.lit("gl_m4_df_attention_gqa4_nax_batched")) else 0);
+  let s109 := st(df, 109, mAlloc(ctx, chkMulStrict(P, chkMulStrict(topK, 4))));
+  let s110 := st(df, 110, loadPso(ctx, l3, Store.lit("gl_df_select_chain_sample")));
+  let s111 := st(df, 111, loadPso(ctx, l3, Store.lit("gl_df_spec_verify_sample")));
+  st(df, 95, zalloc(40))
+
 partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, l4: u64, capRows: u64) : u64 uses [Console.Write, Metal, Store] :=
   let H := ld(df, 2);
   let I := ld(df, 3);
@@ -173,30 +201,11 @@ partial def allocDfScratchPsos(ctx: u64, df: u64, l3: u64, l4: u64, capRows: u64
   let s79 := st(df, 79, tctx);
   let specLen := if vocab > 200000 then chkSub(vocab, 200000) else 16;
   let s84 := st(df, 84, mAlloc(ctx, chkMulStrict(P, chkMulStrict(specLen, 4))));
-  let bOn := maxB > 1;
-  let s87 := st(df, 87, mAlloc(ctx, if bOn then chkMulStrict(PB, chkMulStrict(H, 4)) else 16));
-  let s88 := st(df, 88, mAlloc(ctx, if bOn then chkMulStrict(PB, chkMulStrict(vocab, 4)) else 16));
-  let s89 := st(df, 89, ld(df, 49));
-  let s90 := st(df, 90, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
-  let s91 := st(df, 91, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
-  let s92 := st(df, 92, mAlloc(ctx, if bOn then chkMulStrict(maxB, 512) else 16));
-  let s93 := st(df, 93, mAlloc(ctx, if bOn then chkMulStrict(maxB, 256) else 16));
-  let s94 := st(df, 94, mAlloc(ctx, if bOn then chkMulStrict(maxB, 264) else 16));
-  let s98 := st(df, 98, mAlloc(ctx, chkMulStrict(maxB, 4)));
-  let s99 := st(df, 99, mAlloc(ctx, 768));
-  let s100 := st(df, 100, loadPso(ctx, l3, Store.lit("gl_df_norm_proposals_batched")));
-  let s101 := st(df, 101, loadPso(ctx, l3, Store.lit("gl_df_select_path_prep_batched")));
-  let s102 := st(df, 102, loadPso(ctx, l3, Store.lit("gl_df_pairwise_scores_batched")));
-  let s103 := st(df, 103, loadPso(ctx, l3, Store.lit("gl_df_ddtree_build_batched")));
-  let s104 := st(df, 104, loadPso(ctx, l3, Store.lit("gl_df_gather_cap_rows")));
-  let s105 := st(df, 105, loadPso(ctx, l3, Store.lit("gl_df_kv_prep_ring_store_batched")));
-  let s106 := st(df, 106, loadPso(ctx, l3, Store.lit("gl_df_attention_gqa4_batched")));
-  let s107 := st(df, 107, if l4 != 0 then loadPso(ctx, l4, Store.lit("gl_m4_df_attention_gqa4_nax_batched")) else 0);
-  st(df, 95, zalloc(40))
+  allocDfPsosExtra(ctx, df, l3, l4, maxB, PB, P)
 
 partial def loadDflash2(eng: u64, draftDir: u64, capRows: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
-  let df := zalloc(880);
+  let df := zalloc(912);
   let s0 := st(df, 0, ctx);
   let s85 := st(df, 85, ld(eng, 14));
   let s96 := st(df, 96, 0);
@@ -670,17 +679,34 @@ partial def dfBuildTreeFromTop16(eng: u64, df: u64, anchor: u64, Kstep: u64, gra
   let pwp := mSetP3(ctx, P, topK, 0);
   let pwd := mDisp1(ctx, ld(df, 67), chkAdd(1, chkMul(chkSub(P, 1), topK)), 512);
   let pb := mBarrier(ctx);
-  let tr0 := mSetBuf(ctx, 0, ld(df, 71), 0);
-  let tr1 := mSetBuf(ctx, 1, ld(df, 72), 0);
-  let tr2 := mSetBuf(ctx, 2, ld(df, 54), 0);
-  let tr3 := mSetBuf(ctx, 3, ld(df, 76), 0);
-  let tr4 := mSetBuf(ctx, 4, ld(eng, 29), 0);
-  let tr5 := mSetBuf(ctx, 5, ld(df, 73), 0);
-  let tr6 := mSetBuf(ctx, 6, ld(df, 74), 0);
-  let tr7 := mSetBuf(ctx, 7, ld(df, 75), 0);
-  let trp := mSetP6(ctx, P, topK, anchor, Kstep, ld(df, 81), graftEn);
-  let trd := mDisp1(ctx, ld(df, 68), 1, 256);
-  mBarrier(ctx)
+  if ld(eng, 164) != 0 then (
+    let rng := chkAdd(ld(eng, 166), 1);
+    let ur := st(eng, 166, rng);
+    let sc0 := mSetBuf(ctx, 0, ld(df, 71), 0);
+    let sc1 := mSetBuf(ctx, 1, ld(df, 72), 0);
+    let sc2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+    let sc3 := mSetBuf(ctx, 3, ld(eng, 29), 0);
+    let sc4 := mSetBuf(ctx, 4, ld(df, 73), 0);
+    let sc5 := mSetBuf(ctx, 5, ld(df, 74), 0);
+    let sc6 := mSetBuf(ctx, 6, ld(df, 75), 0);
+    let sc7 := mSetBuf(ctx, 7, ld(df, 109), 0);
+    let scp := mSetP6(ctx, P, topK, anchor, Kstep, ld(eng, 164), rng % 4294967296);
+    let scp6 := mSetP(ctx, 6, rng / 4294967296);
+    let scd := mDisp1(ctx, ld(df, 110), 1, 256);
+    mBarrier(ctx)
+  ) else (
+    let tr0 := mSetBuf(ctx, 0, ld(df, 71), 0);
+    let tr1 := mSetBuf(ctx, 1, ld(df, 72), 0);
+    let tr2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+    let tr3 := mSetBuf(ctx, 3, ld(df, 76), 0);
+    let tr4 := mSetBuf(ctx, 4, ld(eng, 29), 0);
+    let tr5 := mSetBuf(ctx, 5, ld(df, 73), 0);
+    let tr6 := mSetBuf(ctx, 6, ld(df, 74), 0);
+    let tr7 := mSetBuf(ctx, 7, ld(df, 75), 0);
+    let trp := mSetP6(ctx, P, topK, anchor, Kstep, ld(df, 81), graftEn);
+    let trd := mDisp1(ctx, ld(df, 68), 1, 256);
+    mBarrier(ctx)
+  )
 
 partial def dfProposeTree(eng: u64, df: u64, anchor: u64, Kstep: u64, sam: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(df, 0);
@@ -721,13 +747,29 @@ partial def dfProposeTree(eng: u64, df: u64, anchor: u64, Kstep: u64, sam: u64) 
 partial def dfTreeVerifyAndCompact(eng: u64, df: u64, curPos: u64, Kstep: u64, metaH: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
-  let v0 := mSetBuf(ctx, 0, ld(eng, 43), 0);
-  let v1 := mSetBuf(ctx, 1, ld(eng, 29), 0);
-  let v2 := mSetBuf(ctx, 2, ld(df, 73), 0);
-  let v3 := mSetBuf(ctx, 3, ld(df, 77), 0);
-  let v4 := mSetBuf(ctx, 4, ld(df, 78), 0);
-  let vp := mSetP3(ctx, Kstep, 0, 0);
-  let vd := mDisp1(ctx, ld(df, 69), 1, 32);
+  let vd := if ld(eng, 164) != 0 then (
+    let rng := chkAdd(ld(eng, 166), 7919);
+    let ur := st(eng, 166, rng);
+    let v0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+    let v1 := mSetBuf(ctx, 1, ld(eng, 29), 0);
+    let v2 := mSetBuf(ctx, 2, ld(df, 54), 0);
+    let v3 := mSetBuf(ctx, 3, ld(df, 109), 0);
+    let v4 := mSetBuf(ctx, 4, ld(df, 77), 0);
+    let v5 := mSetBuf(ctx, 5, ld(df, 78), 0);
+    let vp := mSetP6(ctx, Kstep, ld(cfg, 12), ld(cfg, 10), ld(cfg, 11), ld(eng, 164), ld(eng, 165));
+    let vp6 := mSetP(ctx, 6, rng % 4294967296);
+    let vp7 := mSetP(ctx, 7, rng / 4294967296);
+    let vp8 := mSetP(ctx, 8, ld(df, 13));
+    mDisp1(ctx, ld(df, 111), 1, 256)
+  ) else (
+    let v0 := mSetBuf(ctx, 0, ld(eng, 43), 0);
+    let v1 := mSetBuf(ctx, 1, ld(eng, 29), 0);
+    let v2 := mSetBuf(ctx, 2, ld(df, 73), 0);
+    let v3 := mSetBuf(ctx, 3, ld(df, 77), 0);
+    let v4 := mSetBuf(ctx, 4, ld(df, 78), 0);
+    let vp := mSetP3(ctx, Kstep, 0, 0);
+    mDisp1(ctx, ld(df, 69), 1, 32)
+  );
   let vb := mBarrier(ctx);
   let kvDim := chkMul(ld(cfg, 4), ld(cfg, 5));
   let isQ4 := ld(eng, 95) = 4;
@@ -789,7 +831,8 @@ partial def dfTreeDecodeLoop(eng: u64, df: u64, anchor: u64, eosCtx: u64, outArr
   if anchor = eos0 || anchor = eos1 then gPos else
   let rem := chkSub(maxTok, gPos);
   let Kstep0 := u64Min(ld(df, 80), chkSub(ld(eng, 12), curPos));
-  let Kstep := if Kstep0 > 16 then u64Min(Kstep0, u64Max2(16, chkAdd(rem, 1))) else Kstep0;
+  let Kstep1 := if Kstep0 > 16 then u64Min(Kstep0, u64Max2(16, chkAdd(rem, 1))) else Kstep0;
+  let Kstep := if ld(eng, 164) != 0 then u64Min(Kstep1, ld(df, 10)) else Kstep1;
   if Kstep < 2 then gPos else
   let pr := dfProposeTree(eng, df, anchor, Kstep, sam);
   let cd := zalloc(48);

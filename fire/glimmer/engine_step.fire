@@ -765,6 +765,68 @@ partial def glRunLayersLoop(eng: u64, i: u64, nLayers: u64, T: u64, pos0: u64, s
   let r := glRunLayer(eng, i, T, pos0, slotIdx, capDesc);
   glRunLayersLoop(eng, chkAdd(i, 1), nLayers, T, pos0, slotIdx, capDesc)
 
+partial def glForwardHead(eng: u64, xFinal: u64, outRows: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let H := ld(cfg, 0);
+  let V := ld(cfg, 12);
+  let doDump := if ld(eng, 76) != 0 && outRows = 1 then 1 else 0;
+  let doSample := ld(eng, 164) != 0;
+  if doDump = 0 && !doSample && ld(eng, 19) != 0 && outRows >= 2 && outRows <= 16 then (
+    let nPart := ceilDiv(V, 64);
+    let h0 := mSetBuf(ctx, 0, xFinal, 0);
+    let h1 := mSetTR(ctx, 1, ld(eng, 9));
+    let h2 := mSetTR(ctx, 2, ld(eng, 10));
+    let h3 := mSetTR(ctx, 3, ld(eng, 11));
+    let h4 := mSetBuf(ctx, 4, ld(eng, 161), 0);
+    let h5 := mSetBuf(ctx, 5, ld(eng, 162), 0);
+    let hp := mSetP6(ctx, outRows, V, H, ld(cfg, 10), ld(cfg, 11), 0);
+    let hd := mDisp1(ctx, ld(eng, 157), chkMul(ceilDiv(outRows, 16), nPart), 128);
+    let hb := mBarrier(ctx);
+    let m0 := mSetBuf(ctx, 0, ld(eng, 161), 0);
+    let m1 := mSetBuf(ctx, 1, ld(eng, 162), 0);
+    let m2 := mSetBuf(ctx, 2, ld(eng, 43), 0);
+    let mp := mSetP3(ctx, outRows, nPart, 0);
+    let md := mDisp1(ctx, ld(eng, 159), outRows, 256);
+    mBarrier(ctx)
+  ) else (
+    let hd := glQ4Linear(eng, xFinal, eng, 9, ld(eng, 42), outRows, V, H);
+    let hb := mBarrier(ctx);
+    if doSample then (
+      if outRows = 1 then (
+        let rng := chkAdd(ld(eng, 166), 1);
+        let ur := st(eng, 166, rng);
+        let s0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+        let s1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
+        let sp0 := mSetP6(ctx, 1, V, ld(cfg, 10), ld(cfg, 11), ld(eng, 164), ld(eng, 165));
+        let sp6 := mSetP(ctx, 6, rng % 4294967296);
+        let sp7 := mSetP(ctx, 7, rng / 4294967296);
+        let sd := mDisp1(ctx, ld(eng, 163), 1, 256);
+        mBarrier(ctx)
+      ) else 0
+    ) else if doDump = 0 then (
+      let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+      let a1 := mSetBuf(ctx, 1, ld(eng, 161), 0);
+      let a2 := mSetBuf(ctx, 2, ld(eng, 162), 0);
+      let ap := mSetP6(ctx, outRows, V, ld(cfg, 10), ld(cfg, 11), 64, 0);
+      let ad := mDisp2(ctx, ld(eng, 158), 64, outRows, 256, 1);
+      let mb := mBarrier(ctx);
+      let m0 := mSetBuf(ctx, 0, ld(eng, 161), 0);
+      let m1 := mSetBuf(ctx, 1, ld(eng, 162), 0);
+      let m2 := mSetBuf(ctx, 2, ld(eng, 43), 0);
+      let mp := mSetP3(ctx, outRows, 64, 0);
+      let md := mDisp1(ctx, ld(eng, 159), outRows, 256);
+      mBarrier(ctx)
+    ) else (
+      let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
+      let a1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
+      let a2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
+      let ap := mSetP6(ctx, outRows, V, ld(cfg, 10), ld(cfg, 11), doDump, 0);
+      let ad := mDisp1(ctx, ld(eng, 67), outRows, 256);
+      mBarrier(ctx)
+    )
+  )
+
 partial def glForward(eng: u64, tokHost: u64, T: u64, pos0: u64, slotIdx: u64, outRows: u64, useImg: u64, capDesc: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -813,49 +875,7 @@ partial def glForward(eng: u64, tokHost: u64, T: u64, pos0: u64, slotIdx: u64, o
     let fb := mBarrier(ctx);
     ld(eng, 31)
   );
-  let doDump := if ld(eng, 76) != 0 && outRows = 1 then 1 else 0;
-  if doDump = 0 && ld(eng, 19) != 0 && outRows >= 2 && outRows <= 16 then (
-    let nPart := ceilDiv(V, 64);
-    let h0 := mSetBuf(ctx, 0, xFinal, 0);
-    let h1 := mSetTR(ctx, 1, ld(eng, 9));
-    let h2 := mSetTR(ctx, 2, ld(eng, 10));
-    let h3 := mSetTR(ctx, 3, ld(eng, 11));
-    let h4 := mSetBuf(ctx, 4, ld(eng, 161), 0);
-    let h5 := mSetBuf(ctx, 5, ld(eng, 162), 0);
-    let hp := mSetP6(ctx, outRows, V, H, ld(cfg, 10), ld(cfg, 11), 0);
-    let hd := mDisp1(ctx, ld(eng, 157), chkMul(ceilDiv(outRows, 16), nPart), 128);
-    let hb := mBarrier(ctx);
-    let m0 := mSetBuf(ctx, 0, ld(eng, 161), 0);
-    let m1 := mSetBuf(ctx, 1, ld(eng, 162), 0);
-    let m2 := mSetBuf(ctx, 2, ld(eng, 43), 0);
-    let mp := mSetP3(ctx, outRows, nPart, 0);
-    let md := mDisp1(ctx, ld(eng, 159), outRows, 256);
-    mBarrier(ctx)
-  ) else (
-    let hd := glQ4Linear(eng, xFinal, eng, 9, ld(eng, 42), outRows, V, H);
-    let hb := mBarrier(ctx);
-    if doDump = 0 then (
-      let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
-      let a1 := mSetBuf(ctx, 1, ld(eng, 161), 0);
-      let a2 := mSetBuf(ctx, 2, ld(eng, 162), 0);
-      let ap := mSetP6(ctx, outRows, V, ld(cfg, 10), ld(cfg, 11), 64, 0);
-      let ad := mDisp2(ctx, ld(eng, 158), 64, outRows, 256, 1);
-      let mb := mBarrier(ctx);
-      let m0 := mSetBuf(ctx, 0, ld(eng, 161), 0);
-      let m1 := mSetBuf(ctx, 1, ld(eng, 162), 0);
-      let m2 := mSetBuf(ctx, 2, ld(eng, 43), 0);
-      let mp := mSetP3(ctx, outRows, 64, 0);
-      let md := mDisp1(ctx, ld(eng, 159), outRows, 256);
-      mBarrier(ctx)
-    ) else (
-      let a0 := mSetBuf(ctx, 0, ld(eng, 42), 0);
-      let a1 := mSetBuf(ctx, 1, ld(eng, 43), 0);
-      let a2 := mSetBuf(ctx, 2, ld(eng, 49), 0);
-      let ap := mSetP6(ctx, outRows, V, ld(cfg, 10), ld(cfg, 11), doDump, 0);
-      let ad := mDisp1(ctx, ld(eng, 67), outRows, 256);
-      mBarrier(ctx)
-    )
-  )
+  glForwardHead(eng, xFinal, outRows)
 
 partial def glReadToks(eng: u64, dstHost: u64, count: u64) : u64 uses [Console.Write, Metal, Store] :=
   mDownload(ld(eng, 0), dstHost, 0, ld(eng, 43), 0, chkMul(count, 4))

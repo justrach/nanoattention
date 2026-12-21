@@ -4004,3 +4004,299 @@ kernel void gl_df_kv_prep_ring_store_batched(
     v_ring[dst_base + d2] = gl_f32_to_bf16_bits(vp[d2]);
     v_ring[dst_base + d3] = gl_f32_to_bf16_bits(vp[d3]);
 }
+
+// ---- T11: Lossless T>0 speculative sampling (exact softcap + temp + top-p + Leviathan/Chen) ----
+
+inline float gl_u01_splitmix(ulong seed, ulong stream) {
+    ulong z = seed + stream * 0x9e3779b97f4a7c15ul;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
+    z = z ^ (z >> 31u);
+    return float((z >> 40u) & 0xfffffful) * (1.0f / 16777216.0f);
+}
+
+inline float gl_apply_softcap_temp(float v, float mult, float cap, float inv_temp) {
+    float x = v * mult;
+    if (cap > 0.0f) {
+        float s = x / cap;
+        x = (fabs(s) > 18.0f ? copysign(1.0f, s) : tanh(s)) * cap;
+    }
+    return x * inv_temp;
+}
+
+inline float gl_tg_reduce_max(float v, uint lid, uint simd, uint lane, threadgroup float *sm) {
+    v = max(v, simd_shuffle_down(v, 16u));
+    v = max(v, simd_shuffle_down(v, 8u));
+    v = max(v, simd_shuffle_down(v, 4u));
+    v = max(v, simd_shuffle_down(v, 2u));
+    v = max(v, simd_shuffle_down(v, 1u));
+    if (lane == 0u) sm[simd] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float w = (lane < 8u) ? sm[lane] : -INFINITY;
+        w = max(w, simd_shuffle_down(w, 4u));
+        w = max(w, simd_shuffle_down(w, 2u));
+        w = max(w, simd_shuffle_down(w, 1u));
+        if (lane == 0u) sm[0] = w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm[0];
+}
+
+inline float gl_tg_reduce_sum(float v, uint lid, uint simd, uint lane, threadgroup float *sm) {
+    v += simd_shuffle_down(v, 16u);
+    v += simd_shuffle_down(v, 8u);
+    v += simd_shuffle_down(v, 4u);
+    v += simd_shuffle_down(v, 2u);
+    v += simd_shuffle_down(v, 1u);
+    if (lane == 0u) sm[simd] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float w = (lane < 8u) ? sm[lane] : 0.0f;
+        w += simd_shuffle_down(w, 4u);
+        w += simd_shuffle_down(w, 2u);
+        w += simd_shuffle_down(w, 1u);
+        if (lane == 0u) sm[0] = w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm[0];
+}
+
+// Compute softmax stats (mx, inv_se, top_p tau, keep_norm) for one logit row.
+inline void gl_row_dist_stats(
+    const device float *row, uint V, float mult, float cap, float inv_temp, float top_p,
+    uint lid, uint simd, uint lane, threadgroup float *sm,
+    thread float &out_mx, thread float &out_inv_se, thread float &out_tau, thread float &out_knorm) {
+    float lm = -INFINITY;
+    for (uint i = lid; i < V; i += 256u) lm = max(lm, gl_apply_softcap_temp(row[i], mult, cap, inv_temp));
+    float mx = gl_tg_reduce_max(lm, lid, simd, lane, sm);
+    float ls = 0.0f;
+    for (uint i = lid; i < V; i += 256u) ls += metal::precise::exp(gl_apply_softcap_temp(row[i], mult, cap, inv_temp) - mx);
+    float se = gl_tg_reduce_sum(ls, lid, simd, lane, sm);
+    float inv_se = (se > 0.0f) ? (1.0f / se) : 0.0f;
+    float tau = 0.0f, knorm = 1.0f;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float lo = 0.0f, hi = inv_se;
+        for (uint it = 0u; it < 20u; ++it) {
+            float mid = 0.5f * (lo + hi);
+            float ms = 0.0f;
+            for (uint i = lid; i < V; i += 256u) {
+                float p = metal::precise::exp(gl_apply_softcap_temp(row[i], mult, cap, inv_temp) - mx) * inv_se;
+                if (p >= mid) ms += p;
+            }
+            float tot = gl_tg_reduce_sum(ms, lid, simd, lane, sm);
+            if (tot >= top_p) lo = mid; else hi = mid;
+        }
+        tau = lo;
+        float ks = 0.0f;
+        for (uint i = lid; i < V; i += 256u) {
+            float p = metal::precise::exp(gl_apply_softcap_temp(row[i], mult, cap, inv_temp) - mx) * inv_se;
+            if (p >= tau) ks += p;
+        }
+        float kt = gl_tg_reduce_sum(ks, lid, simd, lane, sm);
+        if (kt > 0.0f) knorm = 1.0f / kt; else tau = 0.0f;
+    }
+    out_mx = mx; out_inv_se = inv_se; out_tau = tau; out_knorm = knorm;
+}
+
+// Sample one token from row using exact residual (when q_ids != nullptr && q_sub == true).
+inline uint gl_row_sample_cdf(
+    const device float *row, uint V, float mult, float cap, float inv_temp,
+    float mx, float inv_se, float tau, float knorm,
+    const device uint *q_ids, const device float *q_probs, uint top_k, bool q_sub, float u01,
+    uint lid, uint simd, uint lane, threadgroup float *sm, threadgroup uint *tg_tok) {
+    bool use_sub = q_sub;
+    auto prob_fn = [&](uint i) -> float {
+        float p = metal::precise::exp(gl_apply_softcap_temp(row[i], mult, cap, inv_temp) - mx) * inv_se;
+        float pv = (p >= tau) ? (p * knorm) : 0.0f;
+        if (!use_sub) return pv;
+        float qv = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) if (q_ids[k] == i) { qv = q_probs[k]; break; }
+        return max(0.0f, pv - qv);
+    };
+    float z = 1.0f;
+    if (use_sub) {
+        float lz = 0.0f;
+        for (uint i = lid; i < V; i += 256u) lz += prob_fn(i);
+        z = gl_tg_reduce_sum(lz, lid, simd, lane, sm);
+        if (z <= 1e-12f) {
+            use_sub = false;
+            z = 1.0f;
+        }
+    }
+    float target = u01 * z;
+    float run = 0.0f;
+    if (lid == 0u) tg_tok[0] = 0xffffffffu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_chunks = (V + 255u) >> 8u;
+    uint last_pos = 0u;
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint idx = ch * 256u + lid;
+        float w = (idx < V) ? prob_fn(idx) : 0.0f;
+        float c_inc = simd_prefix_inclusive_sum(w);
+        float s_tot = simd_shuffle(c_inc, 31u);
+        if (lane == 0u) sm[simd] = s_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sg_off = 0.0f;
+        for (uint s = 0u; s < simd; ++s) sg_off += sm[s];
+        float ch_tot = sg_off;
+        for (uint s = simd; s < 8u; ++s) ch_tot += sm[s];
+        if (run + ch_tot >= target || ch + 1u == n_chunks) {
+            float c_exc = run + sg_off + (c_inc - w);
+            float c_end = run + sg_off + c_inc;
+            if (idx < V && w > 0.0f && c_exc <= target && target < c_end) tg_tok[0] = idx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_tok[0] != 0xffffffffu) return tg_tok[0];
+            if (idx < V && w > 0.0f) last_pos = idx;
+        }
+        run += ch_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint lp = last_pos;
+    if (lid == 0u) tg_tok[0] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lp > 0u) tg_tok[0] = lp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tg_tok[0];
+}
+
+// Exact GPU T>0 AR sampler (u0=B, u1=V, u2=mult, u3=cap, u4=temp, u5=top_p, u6=rng_lo, u7=rng_hi).
+kernel void gl_ar_sample_logits(
+    const device float *logits [[buffer(0)]],
+    device uint *out_tok [[buffer(1)]],
+    constant GLParams &p [[buffer(11)]],
+    uint row_i [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint B = p.u[0], V = p.u[1];
+    if (row_i >= B) return;
+    float mult = as_type<float>(p.u[2]), cap = as_type<float>(p.u[3]);
+    float temp = as_type<float>(p.u[4]), top_p = as_type<float>(p.u[5]);
+    float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+    ulong seed = ulong(p.u[6]) | (ulong(p.u[7]) << 32u);
+    threadgroup float sm[8];
+    threadgroup uint tg_tok[1];
+    float mx, inv_se, tau, knorm;
+    const device float *row = logits + ulong(row_i) * V;
+    gl_row_dist_stats(row, V, mult, cap, inv_temp, top_p, lid, simd, lane, sm, mx, inv_se, tau, knorm);
+    float u = gl_u01_splitmix(seed, ulong(row_i) + 1ul);
+    uint tok = gl_row_sample_cdf(row, V, mult, cap, inv_temp, mx, inv_se, tau, knorm, nullptr, nullptr, 0u, false, u, lid, simd, lane, sm, tg_tok);
+    if (lid == 0u) out_tok[row_i] = tok;
+}
+
+// Conditional sampled chain builder for lossless T>0 DFlash2 (stores causal chain + q_probs[P*topK]).
+// buf0: s0, buf1: s_pair, buf2: top_ids, buf3: out_toks[K], buf4: out_parent[K],
+// buf5: out_depth[K], buf6: out_mask[K], buf7: out_qprobs[P*topK]
+// u0=P, u1=topK, u2=anchor, u3=K, u4=temp_bits, u5=rng_lo, u6=rng_hi
+// Dispatch: 1 TG of 256 threads.
+kernel void gl_df_select_chain_sample(
+    const device float *s0 [[buffer(0)]],
+    const device float *s_pair [[buffer(1)]],
+    const device uint *top_ids [[buffer(2)]],
+    device uint *out_toks [[buffer(3)]],
+    device uint *out_parent [[buffer(4)]],
+    device uint *out_depth [[buffer(5)]],
+    device ulong *out_mask [[buffer(6)]],
+    device float *out_qprobs [[buffer(7)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    if (tid != 0u) return;
+    uint P = p.u[0], top_k = p.u[1], anchor = p.u[2], K = p.u[3];
+    float temp = as_type<float>(p.u[4]);
+    float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+    ulong seed = ulong(p.u[5]) | (ulong(p.u[6]) << 32u);
+    out_toks[0] = anchor; out_parent[0] = 0u; out_depth[0] = 0u; out_mask[0] = 1ul;
+    uint n_draft = min(P, (K > 0u) ? (K - 1u) : 0u);
+    uint prev_k = 0u;
+    for (uint pos = 0u; pos < n_draft; ++pos) {
+        const device float *row = (pos == 0u) ? s0 : (s_pair + ulong((pos - 1u) * top_k + prev_k) * top_k);
+        float mx = -INFINITY;
+        for (uint k = 0u; k < top_k; ++k) mx = max(mx, row[k] * inv_temp);
+        float q[16]; float sm = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            float e = metal::precise::exp(row[k] * inv_temp - mx);
+            q[k] = e; sm += e;
+        }
+        float inv_s = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+        for (uint k = 0u; k < top_k; ++k) { q[k] *= inv_s; out_qprobs[ulong(pos) * top_k + k] = q[k]; }
+        float u = gl_u01_splitmix(seed, ulong(pos) + 101ul);
+        float run = 0.0f; uint pick = top_k - 1u;
+        for (uint k = 0u; k < top_k; ++k) {
+            run += q[k];
+            if (u < run) { pick = k; break; }
+        }
+        uint idx = pos + 1u;
+        out_toks[idx] = top_ids[ulong(pos) * top_k + pick];
+        out_parent[idx] = pos;
+        out_depth[idx] = idx;
+        out_mask[idx] = out_mask[pos] | (1ul << idx);
+        prev_k = pick;
+    }
+    for (uint i = n_draft + 1u; i < K; ++i) {
+        out_toks[i] = anchor; out_parent[i] = 0xffffffffu; out_depth[i] = 0u; out_mask[i] = 1ul | (1ul << i);
+    }
+}
+
+// Lossless Leviathan/Chen speculative rejection sampling verifier for B=1 DFlash2 chain.
+// buf0: tgt_logits[K, V], buf1: tree_toks[K], buf2: top_ids[P*topK], buf3: q_probs[P*topK],
+// buf4: out_acc_nodes[K], buf5: out_meta_toks[K+1]
+// u0=K, u1=V, u2=mult, u3=cap, u4=temp, u5=top_p, u6=rng_lo, u7=rng_hi, u8=topK
+// Dispatch: 1 TG of 256 threads.
+kernel void gl_df_spec_verify_sample(
+    const device float *tgt_logits [[buffer(0)]],
+    const device uint *tree_toks [[buffer(1)]],
+    const device uint *top_ids [[buffer(2)]],
+    const device float *q_probs [[buffer(3)]],
+    device uint *out_acc_nodes [[buffer(4)]],
+    device uint *out_meta_toks [[buffer(5)]],
+    constant GLParams &p [[buffer(11)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint K = p.u[0], V = p.u[1], top_k = p.u[8];
+    float mult = as_type<float>(p.u[2]), cap = as_type<float>(p.u[3]);
+    float temp = as_type<float>(p.u[4]), top_p = as_type<float>(p.u[5]);
+    float inv_temp = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+    ulong seed = ulong(p.u[6]) | (ulong(p.u[7]) << 32u);
+    threadgroup float sm[8];
+    threadgroup uint tg_tok[1];
+    threadgroup uint tg_acc;
+    if (lid == 0u) { out_acc_nodes[0] = 0u; tg_acc = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0u; i < K; ++i) {
+        const device float *row = tgt_logits + ulong(i) * V;
+        float mx, inv_se, tau, knorm;
+        gl_row_dist_stats(row, V, mult, cap, inv_temp, top_p, lid, simd, lane, sm, mx, inv_se, tau, knorm);
+        bool is_last = (i + 1u >= K);
+        if (!is_last) {
+            uint d = tree_toks[i + 1u];
+            float p_raw = metal::precise::exp(gl_apply_softcap_temp(row[d], mult, cap, inv_temp) - mx) * inv_se;
+            float p_d = (p_raw >= tau) ? (p_raw * knorm) : 0.0f;
+            float q_d = 0.0f;
+            const device uint *ti = top_ids + ulong(i) * top_k;
+            const device float *qp = q_probs + ulong(i) * top_k;
+            for (uint k = 0u; k < top_k; ++k) if (ti[k] == d) { q_d = qp[k]; break; }
+            float u_acc = gl_u01_splitmix(seed, ulong(i) * 2ul + 1001ul);
+            if (q_d > 0.0f && u_acc * q_d <= p_d) {
+                if (lid == 0u) {
+                    out_meta_toks[1u + i] = d;
+                    out_acc_nodes[i + 1u] = i + 1u;
+                    tg_acc = i + 1u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+            float u_res = gl_u01_splitmix(seed, ulong(i) * 2ul + 1002ul);
+            uint tok = gl_row_sample_cdf(row, V, mult, cap, inv_temp, mx, inv_se, tau, knorm, ti, qp, top_k, true, u_res, lid, simd, lane, sm, tg_tok);
+            if (lid == 0u) { out_meta_toks[0] = i; out_meta_toks[1u + i] = tok; }
+            return;
+        } else {
+            float u_bon = gl_u01_splitmix(seed, ulong(i) * 2ul + 1002ul);
+            uint tok = gl_row_sample_cdf(row, V, mult, cap, inv_temp, mx, inv_se, tau, knorm, nullptr, nullptr, 0u, false, u_bon, lid, simd, lane, sm, tg_tok);
+            if (lid == 0u) { out_meta_toks[0] = i; out_meta_toks[1u + i] = tok; }
+            return;
+        }
+    }
+}
