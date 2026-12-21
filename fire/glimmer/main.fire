@@ -260,6 +260,17 @@ partial def runBatchDflashMode(eng: u64, df: u64, pCtx: u64, promptH: u64, promp
   let nPrompt := if pCtx != 0 then (
     let pf := batchPrefillPrompts(eng, pCtx, bstate, 0, B, df);
     pfSumLen(pCtx, B, 0, 0)
+  ) else if ld(eng, 97) != 0 then (
+    let tok := glCascadePrefillOnce(eng, promptH, promptLen, df);
+    let dfWin := ld(df, 8);
+    let wStart := if promptLen >= dfWin then chkSub(promptLen, chkSub(dfWin, 1)) else 0;
+    let cRows := chkSub(promptLen, wStart);
+    let s96 := st(df, 96, 0);
+    let s97 := st(df, 97, 0);
+    let cc := dfCommitContextAt(eng, df, wStart, cRows, 0);
+    let cl := dfCopyDraftRingsOnly(eng, df, B);
+    let fi := batchFillInit(bstate, tok, promptLen, 0, B);
+    chkMul(B, promptLen)
   ) else (
     let tok := glPrefillSlot(eng, 0, promptH, promptLen, 0, df);
     let dfWin := ld(df, 8);
@@ -274,7 +285,7 @@ partial def runBatchDflashMode(eng: u64, df: u64, pCtx: u64, promptH: u64, promp
   );
   let tPrefillNs := chkSub(Clock.ns(), tp0);
   let fixedK := if ld(opts, 31) != 0 then u64Min(ld(opts, 22), chkDiv(64, B)) else 0;
-  let kInit := if fixedK != 0 then fixedK else if B <= 4 then 8 else 4;
+  let kInit := if fixedK != 0 then fixedK else if B <= 8 then 8 else 4;
   if kInit < 2 then die(Store.lit("--tree-k too small for --batch")) else
   let dfStats := zalloc(24);
   let bs := zalloc(96);
@@ -328,7 +339,7 @@ partial def runBatchMode(eng: u64, pCtx: u64, promptH: u64, promptLen: u64, opts
     let pf := batchPrefillPrompts(eng, pCtx, bstate, 0, batchB, 0);
     pfSumLen(pCtx, batchB, 0, 0)
   ) else if ld(eng, 97) != 0 then (
-    let tok := glCascadePrefillOnce(eng, promptH, promptLen);
+    let tok := glCascadePrefillOnce(eng, promptH, promptLen, 0);
     let fi := batchFillInit(bstate, tok, promptLen, 0, batchB);
     chkMul(batchB, promptLen)
   ) else (
@@ -453,10 +464,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let batchB := ld(opts, 17);
   let draftDir := ld(opts, 1);
   let pfPath := ld(opts, 5);
-  if draftDir != 0 && batchB > 8 then die(Store.lit("--draft-model supports --batch 1..8")) else
+  if draftDir != 0 && batchB > 16 then die(Store.lit("--draft-model supports --batch 1..16")) else
   if draftDir != 0 && batchB > 1 && ld(opts, 25) != 0 then die(Store.lit("--draft-vocab is unsupported with --batch > 1")) else
   let spm := ld(opts, 28);
-  let useCas := if batchB > 1 && draftDir = 0 && pfPath = 0 && spm != 2 then 1 else 0;
+  let useCas := if batchB > 1 && pfPath = 0 && spm != 2 then 1 else 0;
   let w28u := st(opts, 28, useCas);
   let w30 := st(opts, 30, if draftDir != 0 then 1 else 0);
   let maxTok := ld(opts, 6);
@@ -488,7 +499,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let w29 := st(opts, 29, promptLen);
   let kvMax := u64Max2(ld(opts, 7), chkAdd(chkAdd(promptLen, maxTok), 64));
   let maxChunk := if batchB > 1 then 512 else 2048;
-  let treeMinMb := if draftDir != 0 && batchB > 1 then 64
+  let treeMinMb := if draftDir != 0 && batchB > 1 then u64Max2(chkMul(batchB, 16), 64)
                    else if draftDir != 0 && batchB = 1 && ld(opts, 22) > 16 then ld(opts, 22) else 16;
   let mb := u64Max2(if imgNVis > 0 then promptLen else treeMinMb, u64Max2(batchB, u64Min(promptLen, maxChunk)));
   let eng := createGlimmerEngine(modelDir, ld(opts, 14), tok, kvMax, batchB, mb, opts);

@@ -679,7 +679,8 @@ kernel void gl_attn_prep_noscale(
         uint lr = r - ab * K_ag;
         uint bpos = slot_ids[ab];
         slot_idx = ab;
-        kv_pos = bpos + lr;
+        uint abs_kv = bpos + lr;
+        kv_pos = cascade ? (abs_kv - p.u[9]) : abs_kv;
         rpos = bpos + slot_pos[r];
     } else if (batched) {
         slot_idx = slot_ids[r];
@@ -1182,7 +1183,7 @@ kernel void gl_argmax_chunk(
 
 // Grouped 2-tap intra-block causal dynamic conv.
 // buf0: x[T, H], buf1: dyn[T, 2*taps*groups], buf2: base_w[2, taps, H] (bf16), buf3: res[T, H], buf4: y[T, H]
-// u0=T, u1=H, u2=groups, u3=group_size, u4=taps, u5=stage(0 or 1)
+// u0=T, u1=H, u2=groups, u3=group_size, u4=taps, u5=stage(0 or 1), u6=blk(0 => single block)
 // Dispatch: ceil(T*H / 256) TGs of 256 threads.
 kernel void gl_df_grouped_dyn_conv(
     const device float *x [[buffer(0)]],
@@ -1193,16 +1194,19 @@ kernel void gl_df_grouped_dyn_conv(
     constant GLParams &p [[buffer(11)]],
     uint gid [[thread_position_in_grid]]) {
     uint T = p.u[0], H = p.u[1], groups = p.u[2], gsz = p.u[3], taps = p.u[4], stage = p.u[5];
+    uint blk = p.u[6];
+    if (blk == 0u) blk = T;
     uint total = T * H;
     if (gid >= total) return;
     uint r = gid / H;
     uint c = gid % H;
+    uint lr = r % blk;
     uint g = c / gsz;
     uint dyn_stride = 2u * taps * groups;
     bool al2 = (((ulong)base_w & 1ul) == 0ul);
     float acc = 0.0f;
     for (uint off = 0u; off < taps; ++off) {
-        if (r >= off) {
+        if (lr >= off) {
             float v = x[ulong(r - off) * H + c];
             ulong bi = ((ulong(stage) * taps + off) * H + c) * 2ul;
             float bw = al2 ? gl_ld_bf16_al2(base_w, bi) : gl_ld_bf16_u(base_w, bi);
@@ -1215,17 +1219,18 @@ kernel void gl_df_grouped_dyn_conv(
 }
 
 // Per-head RMSNorm (with bf16 weight) + RoPE in-place (head_dim=128) for DFlash2 Q/K.
-// buf0: x[T, heads*128], buf1: w[128] (bf16), buf2: rope_inv[64] (f32)
-// u0=T, u1=heads, u2=pos, u3=eps_bits
+// buf0: x[T, heads*128], buf1: w[128] (bf16), buf2: rope_inv[64] (f32), buf3: slot_pos[B] (when u4>0)
+// u0=T, u1=heads, u2=pos, u3=eps_bits, u4=blk(0 => single block)
 // Dispatch: (T*heads + 3)/4 TGs of 128 threads.
 kernel void gl_df_rmsnorm_rope(
     device float *x [[buffer(0)]],
     const device uchar *w [[buffer(1)]],
     const device float *rope_inv [[buffer(2)]],
+    const device uint *slot_pos [[buffer(3)]],
     constant GLParams &p [[buffer(11)]],
     uint gid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    uint T = p.u[0], heads = p.u[1], pos0 = p.u[2];
+    uint T = p.u[0], heads = p.u[1], pos0 = p.u[2], blk = p.u[4];
     float eps = as_type<float>(p.u[3]);
     uint hidx = gid >> 5u;
     if (hidx >= T * heads) return;
@@ -1242,7 +1247,7 @@ kernel void gl_df_rmsnorm_rope(
     float wb0 = al2 ? gl_ld_bf16_al2(w, d2 * 2ul) : gl_ld_bf16_u(w, d2 * 2ul);
     float wb1 = al2 ? gl_ld_bf16_al2(w, d3 * 2ul) : gl_ld_bf16_u(w, d3 * 2ul);
     a0 *= inv * wa0; a1 *= inv * wa1; b0 *= inv * wb0; b1 *= inv * wb1;
-    float pf = float(pos0 + r);
+    float pf = (blk != 0u) ? float(slot_pos[r / blk] + (r % blk)) : float(pos0 + r);
     float th0 = pf * rope_inv[d0], th1 = pf * rope_inv[d1];
     float c0 = metal::precise::cos(th0), s0 = metal::precise::sin(th0);
     float c1 = metal::precise::cos(th1), s1 = metal::precise::sin(th1);
@@ -2277,7 +2282,8 @@ kernel void gl_attn_prep_q4(
         uint lr = r - ab * K_ag;
         uint bpos = slot_ids[ab];
         slot_idx = ab;
-        kv_pos = bpos + lr;
+        uint abs_kv = bpos + lr;
+        kv_pos = cascade ? (abs_kv - p.u[9]) : abs_kv;
         rpos = bpos + slot_pos[r];
     } else if (batched) {
         slot_idx = slot_ids[r];
@@ -2852,7 +2858,8 @@ kernel void gl_attention_q4_m3(
     }
 }
 
-// MSL 3.2 batched tree-mask attention (BF16 or Q4 KV, u9=is_q4, u10=do_wht).
+// MSL 3.2 batched tree-mask attention (BF16 or Q4 KV, optional Cascade shared-prefix).
+// u9=is_q4, u10=do_wht, u11=P(0 => no cascade), u12=pfx_cap, u13=pfxOffLo, u14=pfxOffHi
 // Dispatch: (B * K, Hq) TGs of 128 threads.
 kernel void gl_attention_tree_batched_m3(
     const device float *q_buf [[buffer(0)]],
@@ -2863,6 +2870,8 @@ kernel void gl_attention_tree_batched_m3(
     const device ulong *tree_mask [[buffer(5)]],
     const device uint *tree_depth [[buffer(6)]],
     const device uint *slot_pos [[buffer(7)]],
+    const device uchar *pfx_k [[buffer(8)]],
+    const device uchar *pfx_v [[buffer(9)]],
     constant GLParams &p [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -2872,6 +2881,8 @@ kernel void gl_attention_tree_batched_m3(
     ulong layer_off = ulong(p.u[7]) | (ulong(p.u[8]) << 32u);
     bool is_q4 = (p.u[9] != 0u);
     bool do_wht = is_q4 && (p.u[10] != 0u);
+    uint P = p.u[11], pfx_cap = p.u[12];
+    ulong pfx_off = ulong(p.u[13]) | (ulong(p.u[14]) << 32u);
     uint gr = tgid.x, h = tgid.y;
     if (gr >= B * K || h >= Hq) return;
     uint ab = gr / K;
@@ -2891,15 +2902,21 @@ kernel void gl_attention_tree_batched_m3(
     float m = -INFINITY, l = 0.0f;
     for (uint t = start + simd; t < end_pos; t += 4u) {
         if (t >= pos0 && (((rmask >> (t - pos0)) & 1ul) == 0ul)) continue;
+        bool in_pfx = (P > 0u) && (t < P);
+        uint t_idx = in_pfx ? (t % pfx_cap) : ((P > 0u ? (t - P) : t) % cap);
         float4 kv, vv;
         if (is_q4) {
-            ulong off = ulong(t % cap) * row_units + ulong(kvh) * 80ul;
-            kv = gl_q4_kv_ld4(k_slab + sbase + off, d0);
-            vv = gl_q4_kv_ld4(v_slab + sbase + off, d0);
+            const device uchar *ksrc = in_pfx ? (pfx_k + pfx_off) : (k_slab + sbase);
+            const device uchar *vsrc = in_pfx ? (pfx_v + pfx_off) : (v_slab + sbase);
+            ulong off = ulong(t_idx) * row_units + ulong(kvh) * 80ul;
+            kv = gl_q4_kv_ld4(ksrc + off, d0);
+            vv = gl_q4_kv_ld4(vsrc + off, d0);
         } else {
-            const device ushort *Kb = reinterpret_cast<const device ushort *>(k_slab) + sbase;
-            const device ushort *Vb = reinterpret_cast<const device ushort *>(v_slab) + sbase;
-            ulong off = ulong(t % cap) * row_units + ulong(kvh) * 128ul + d0;
+            const device ushort *Kb = in_pfx ? (reinterpret_cast<const device ushort *>(pfx_k) + pfx_off)
+                                             : (reinterpret_cast<const device ushort *>(k_slab) + sbase);
+            const device ushort *Vb = in_pfx ? (reinterpret_cast<const device ushort *>(pfx_v) + pfx_off)
+                                             : (reinterpret_cast<const device ushort *>(v_slab) + sbase);
+            ulong off = ulong(t_idx) * row_units + ulong(kvh) * 128ul + d0;
             kv = float4(gl_bf16_bits_to_f32(Kb[off]), gl_bf16_bits_to_f32(Kb[off+1]), gl_bf16_bits_to_f32(Kb[off+2]), gl_bf16_bits_to_f32(Kb[off+3]));
             vv = float4(gl_bf16_bits_to_f32(Vb[off]), gl_bf16_bits_to_f32(Vb[off+1]), gl_bf16_bits_to_f32(Vb[off+2]), gl_bf16_bits_to_f32(Vb[off+3]));
         }
@@ -2983,6 +3000,8 @@ kernel void gl_kv_compact_tree_batched(
     if (acc == 0u) return;
     const device uint *an = acc_nodes + ulong(b) * K;
     uint pos0 = (p.u[8] != 0u) ? slot_pos[b] : p.u[7];
+    uint pfx = p.u[9];
+    uint pos0_eff = (pos0 >= pfx) ? (pos0 - pfx) : pos0;
     ulong lay_bytes = ulong(p.u[4]) | (ulong(p.u[5]) << 32u);
     ulong sbase = ulong(li) * lay_bytes + ulong(b) * ulong(cap) * row_bytes;
     device uchar *Kb = k_slab + sbase;
@@ -2991,8 +3010,8 @@ kernel void gl_kv_compact_tree_batched(
     for (uint j = 1u; j <= acc; ++j) {
         uint src_r = an[j];
         if (src_r == j) continue;
-        ulong soff = ulong((pos0 + src_r) % cap) * row_bytes;
-        ulong doff = ulong((pos0 + j) % cap) * row_bytes;
+        ulong soff = ulong((pos0_eff + src_r) % cap) * row_bytes;
+        ulong doff = ulong((pos0_eff + j) % cap) * row_bytes;
         for (uint c = lid; c < chunks; c += 256u) {
             *reinterpret_cast<device uint4 *>(Kb + doff + ulong(c) * 16ul) = *reinterpret_cast<const device uint4 *>(Kb + soff + ulong(c) * 16ul);
             *reinterpret_cast<device uint4 *>(Vb + doff + ulong(c) * 16ul) = *reinterpret_cast<const device uint4 *>(Vb + soff + ulong(c) * 16ul);
@@ -3611,4 +3630,377 @@ kernel void gl_logit_argmax_merge(
         }
         out_tok[r] = gi;
     }
+}
+
+// ---- T10: Fully batched DFlash2 draft/tree/commit kernels (B=2..16) ----
+
+// Extract and RMSNorm proposal rows [1..blk-1] from [B, blk, H] -> [B*P, H].
+// u0=B, u1=blk, u2=H, u3=eps_bits; Dispatch: B * (blk - 1) TGs of 1024 threads.
+kernel void gl_df_norm_proposals_batched(
+    const device float *x [[buffer(0)]],
+    const device uchar *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant GLParams &p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint lid [[thread_position_in_threadgroup]]) {
+    uint B = p.u[0], blk = p.u[1], H = p.u[2];
+    uint P = blk - 1u;
+    if (tgid >= B * P) return;
+    uint ab = tgid / P, pr = tgid % P;
+    float eps = as_type<float>(p.u[3]);
+    const device float *xr = x + ulong(ab * blk + 1u + pr) * H;
+    device float *yr = y + ulong(tgid) * H;
+    float ss = 0.0f;
+    for (uint c = lid; c < H; c += 1024u) { float v = xr[c]; ss = fma(v, v, ss); }
+    ss = simd_sum(ss);
+    threadgroup float partial[32];
+    if (lane == 0u) partial[simd] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float tot = simd_sum(partial[lane]);
+        if (lane == 0u) partial[0] = metal::precise::rsqrt(tot / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partial[0];
+    bool al2 = (((ulong)w & 1ul) == 0ul);
+    for (uint c = lid; c < H; c += 1024u) {
+        float wv = al2 ? gl_ld_bf16_al2(w, ulong(c) * 2ul) : gl_ld_bf16_u(w, ulong(c) * 2ul);
+        yr[c] = xr[c] * inv * wv;
+    }
+}
+
+// MSL 3.2 batched DFlash2 non-causal GQA-4 attention.
+// buf0: q[B*blk, Hq*128], buf1: k_blk[B*blk, Hkv*128], buf2: v_blk[B*blk, Hkv*128],
+// buf3: k_ring, buf4: v_ring, buf5: out[B*blk, Hq*128], buf6: slot_pos[B]
+// u0=blk, u1=Hq, u2=Hkv, u3=B_ag, u4=window, u5=cap, u6=scale_bits, u7=layStr, u8=slotStr, u9=li
+// Dispatch: (B_ag * blk, Hq) TGs of 128 threads.
+kernel void gl_df_attention_gqa4_batched(
+    const device float *q_buf [[buffer(0)]],
+    const device float *k_blk [[buffer(1)]],
+    const device float *v_blk [[buffer(2)]],
+    const device ushort *k_ring [[buffer(3)]],
+    const device ushort *v_ring [[buffer(4)]],
+    device float *out_buf [[buffer(5)]],
+    const device uint *slot_pos [[buffer(6)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint blk = p.u[0], Hq = p.u[1], Hkv = p.u[2], B_ag = p.u[3], window = p.u[4], cap = p.u[5];
+    float scale = as_type<float>(p.u[6]);
+    ulong lay_str = ulong(p.u[7]), slot_str = ulong(p.u[8]), li = ulong(p.u[9]);
+    uint gr = tgid.x, h = tgid.y;
+    if (gr >= B_ag * blk || h >= Hq) return;
+    uint ab = gr / blk, r = gr % blk;
+    uint ctx_pos = slot_pos[ab];
+    uint kvh = h / (Hq / Hkv);
+    uint qpos = ctx_pos + r;
+    uint start_raw = (window != 0u && qpos + 1u > window) ? (qpos + 1u - window) : 0u;
+    uint start = min(ctx_pos, start_raw);
+    uint end_pos = ctx_pos + blk;
+    ulong kv_stride = ulong(Hkv) * 128ul;
+    ulong ring_off = ulong(ab) * slot_str + li * lay_str;
+    const device ushort *Kr = k_ring + ring_off;
+    const device ushort *Vr = v_ring + ring_off;
+    const device float *Kb = k_blk + ulong(ab) * ulong(blk) * kv_stride;
+    const device float *Vb = v_blk + ulong(ab) * ulong(blk) * kv_stride;
+
+    uint d0 = lane * 4u;
+    ulong qoff = ulong(gr) * ulong(Hq) * 128ul + ulong(h) * 128ul;
+    float4 qv = *reinterpret_cast<const device float4 *>(q_buf + qoff + d0) * scale;
+    float4 o = float4(0.0f);
+    float m = -INFINITY, l = 0.0f;
+    for (uint pos = start + simd; pos < end_pos; pos += 4u) {
+        float4 kv, vv;
+        if (pos < ctx_pos) {
+            ulong base = ulong(pos % cap) * kv_stride + ulong(kvh) * 128ul + d0;
+            kv = float4(gl_bf16_bits_to_f32(Kr[base]), gl_bf16_bits_to_f32(Kr[base+1u]),
+                        gl_bf16_bits_to_f32(Kr[base+2u]), gl_bf16_bits_to_f32(Kr[base+3u]));
+            vv = float4(gl_bf16_bits_to_f32(Vr[base]), gl_bf16_bits_to_f32(Vr[base+1u]),
+                        gl_bf16_bits_to_f32(Vr[base+2u]), gl_bf16_bits_to_f32(Vr[base+3u]));
+        } else {
+            ulong base = ulong(pos - ctx_pos) * kv_stride + ulong(kvh) * 128ul + d0;
+            kv = *reinterpret_cast<const device float4 *>(Kb + base);
+            vv = *reinterpret_cast<const device float4 *>(Vb + base);
+        }
+        float s = simd_sum(dot(qv, kv));
+        float nm = max(m, s);
+        float f = (m == -INFINITY) ? 0.0f : metal::precise::exp(m - nm);
+        float e = metal::precise::exp(s - nm);
+        m = nm; l = l * f + e; o = o * f + e * vv;
+    }
+    threadgroup float maxes[4], sums[4];
+    threadgroup float4 outs[4][32];
+    if (lane == 0u) { maxes[simd] = m; sums[simd] = l; }
+    outs[simd][lane] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        float gm = max(max(maxes[0], maxes[1]), max(maxes[2], maxes[3]));
+        float w0 = (maxes[0] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[0] - gm);
+        float w1 = (maxes[1] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[1] - gm);
+        float w2 = (maxes[2] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[2] - gm);
+        float w3 = (maxes[3] == -INFINITY) ? 0.0f : metal::precise::exp(maxes[3] - gm);
+        float gs = w0 * sums[0] + w1 * sums[1] + w2 * sums[2] + w3 * sums[3];
+        float inv = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+        *reinterpret_cast<device float4 *>(out_buf + qoff + d0) =
+            (w0 * outs[0][lane] + w1 * outs[1][lane] + w2 * outs[2][lane] + w3 * outs[3][lane]) * inv;
+    }
+}
+
+// Batched codebook gather: u0=P, u1=topK, u2=B; Dispatch: (selRows, B) TGs of 32 threads.
+kernel void gl_df_select_path_prep_batched(
+    const device uchar *pred_cb [[buffer(0)]],
+    const device uchar *succ_cb [[buffer(1)]],
+    const device uint *top_ids [[buffer(2)]],
+    device uint4 *scratch [[buffer(3)]],
+    const device uint *anchors [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint P = p.u[0], top_k = p.u[1], B = p.u[2];
+    uint row_id = tgid.x, ab = tgid.y;
+    uint n_pred = 1u + (P - 1u) * top_k;
+    uint total_rows = n_pred + P * top_k;
+    if (ab >= B || row_id >= total_rows) return;
+    const device uint *ti = top_ids + ulong(ab) * ulong(P) * top_k;
+    device uint4 *sc = scratch + ulong(ab) * ulong(total_rows) * 32ul;
+    const device uchar *src_row;
+    if (row_id < n_pred) {
+        uint tok = (row_id == 0u) ? anchors[ab] : ti[row_id - 1u];
+        src_row = pred_cb + ulong(tok) * 512ul;
+    } else {
+        uint tok = ti[row_id - n_pred];
+        src_row = succ_cb + ulong(tok) * 512ul;
+    }
+    const device uchar *sp = src_row + ulong(lane) * 16ul;
+    sc[ulong(row_id) * 32ul + lane] = (((ulong)sp & 15ul) == 0ul)
+        ? *reinterpret_cast<const device uint4 *>(sp) : gl_ld_u4_u(sp, 0ul);
+}
+
+// Batched pairwise Markov scores: u0=P, u1=topK, u2=B; Dispatch: (1+(P-1)*topK, B) TGs of 512 threads.
+kernel void gl_df_pairwise_scores_batched(
+    const device float *h_sel [[buffer(0)]],
+    const device uint4 *scratch [[buffer(1)]],
+    const device float *top_vals [[buffer(2)]],
+    device float *s0 [[buffer(3)]],
+    device float *s_pair [[buffer(4)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint P = p.u[0], top_k = p.u[1], B = p.u[2];
+    uint row_id = tgid.x, ab = tgid.y;
+    uint total_rows = 1u + (P - 1u) * top_k;
+    if (ab >= B || row_id >= total_rows || simd >= top_k) return;
+    uint sel_rows = total_rows + P * top_k;
+    const device uint4 *pred_base = scratch + ulong(ab) * ulong(sel_rows) * 32ul;
+    const device uint4 *succ_base = pred_base + ulong(total_rows) * 32ul;
+    const device float *hs = h_sel + ulong(ab) * ulong(P) * 256ul;
+    const device float *tv = top_vals + ulong(ab) * ulong(P) * top_k;
+    device float *s0_a = s0 + ulong(ab) * 16ul;
+    device float *sp_a = s_pair + ulong(ab) * ulong(P) * 256ul;
+
+    uint pos = (row_id == 0u) ? 0u : (1u + (row_id - 1u) / top_k);
+    uint4 pr_u = pred_base[ulong(row_id) * 32ul + lane];
+    uint4 sc_u = succ_base[ulong(pos * top_k + simd) * 32ul + lane];
+    const device float4 *hs4 = reinterpret_cast<const device float4 *>(hs + ulong(pos) * 256ul);
+    float4 hs0 = hs4[lane * 2u], hs1 = hs4[lane * 2u + 1u];
+    float4 pr0 = as_type<float4>(uint4(as_type<ushort4>(pr_u.xy)) << 16u);
+    float4 pr1 = as_type<float4>(uint4(as_type<ushort4>(pr_u.zw)) << 16u);
+    float4 sc0 = as_type<float4>(uint4(as_type<ushort4>(sc_u.xy)) << 16u);
+    float4 sc1 = as_type<float4>(uint4(as_type<ushort4>(sc_u.zw)) << 16u);
+    float edge = simd_sum(dot(pr0 * hs0, sc0) + dot(pr1 * hs1, sc1));
+    if (lane == 0u) {
+        float val = tv[ulong(pos) * top_k + simd] + edge;
+        if (row_id == 0u) s0_a[simd] = val;
+        else sp_a[ulong(row_id - 1u) * top_k + simd] = val;
+    }
+}
+
+// Batched Pairwise-DDTree builder: u0=P, u1=topK, u2=K, u3=temp_bits, u4=B; Dispatch: B TGs of 256 threads.
+kernel void gl_df_ddtree_build_batched(
+    const device float *s0_all [[buffer(0)]],
+    const device float *s_pair_all [[buffer(1)]],
+    const device uint *top_ids_all [[buffer(2)]],
+    const device uint *sam_unused [[buffer(3)]],
+    device uint *out_toks_all [[buffer(4)]],
+    device uint *out_parent_all [[buffer(5)]],
+    device uint *out_depth_all [[buffer(6)]],
+    device ulong *out_mask_all [[buffer(7)]],
+    const device uint *anchors [[buffer(8)]],
+    constant GLParams &p [[buffer(11)]],
+    uint ab [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    uint P = p.u[0], top_k = p.u[1], K = p.u[2], B = p.u[4];
+    if (ab >= B) return;
+    (void)sam_unused;
+    uint anchor = anchors[ab];
+    float temp = as_type<float>(p.u[3]);
+    if (temp <= 0.0f) temp = 1.0f;
+    float inv_t = 1.0f / temp;
+    uint total_rows = 1u + (P - 1u) * top_k;
+    const device float *s0 = s0_all + ulong(ab) * 16ul;
+    const device float *s_pair = s_pair_all + ulong(ab) * ulong(P) * 256ul;
+    const device uint *top_ids = top_ids_all + ulong(ab) * ulong(P) * top_k;
+    device uint *out_toks = out_toks_all + ulong(ab) * K;
+    device uint *out_parent = out_parent_all + ulong(ab) * K;
+    device uint *out_depth = out_depth_all + ulong(ab) * K;
+    device ulong *out_mask = out_mask_all + ulong(ab) * K;
+
+    threadgroup float lp[225][16];
+    threadgroup uchar ord[225][16];
+    threadgroup DDFNode pq[128];
+
+    if (tid < total_rows) {
+        const device float *row = (tid == 0u) ? s0 : (s_pair + ulong(tid - 1u) * top_k);
+        float z[16]; float mx = -INFINITY;
+        for (uint k = 0u; k < top_k; ++k) { float v = row[k] * inv_t; z[k] = v; mx = max(mx, v); }
+        float sm = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) { float e = metal::precise::exp(z[k] - mx); z[k] = e; sm += e; }
+        float lse = log(max(sm, 1e-30f));
+        for (uint k = 0u; k < top_k; ++k) { lp[tid][k] = (row[k] * inv_t - mx) - lse; ord[tid][k] = uchar(k); }
+        for (uint i = 1u; i < top_k; ++i) {
+            uchar key = ord[tid][i]; float kv = lp[tid][key]; int j = int(i) - 1;
+            while (j >= 0 && (lp[tid][ord[tid][j]] < kv || (lp[tid][ord[tid][j]] == kv && ord[tid][j] > key))) {
+                ord[tid][j + 1] = ord[tid][j]; j--;
+            }
+            ord[tid][j + 1] = key;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+
+    out_toks[0] = anchor; out_parent[0] = 0u; out_depth[0] = 0u; out_mask[0] = 1ul;
+    uint n_nodes = 1u, hsz = 0u;
+    auto push_pq = [&](DDFNode nd) {
+        if (hsz >= 127u) return;
+        uint idx = ++hsz;
+        while (idx > 1u) {
+            uint par = idx >> 1u;
+            if (pq[par].jlp >= nd.jlp) break;
+            pq[idx] = pq[par]; idx = par;
+        }
+        pq[idx] = nd;
+    };
+    auto pop_pq = [&]() {
+        DDFNode top = pq[1], last = pq[hsz--];
+        if (hsz > 0u) {
+            uint idx = 1u;
+            while ((idx << 1u) <= hsz) {
+                uint ch = idx << 1u;
+                if (ch < hsz && pq[ch + 1u].jlp > pq[ch].jlp) ch++;
+                if (last.jlp >= pq[ch].jlp) break;
+                pq[idx] = pq[ch]; idx = ch;
+            }
+            pq[idx] = last;
+        }
+        return top;
+    };
+    DDFNode r0{}; uchar ck0 = ord[0][0];
+    r0.jlp = lp[0][ck0]; r0.par_jlp = 0.0f;
+    push_pq(r0);
+    uint guard = 0u;
+    while (n_nodes < K && hsz > 0u && guard < 256u) {
+        guard++;
+        DDFNode cur = pop_pq();
+        uint pos = cur.pos, prev_k = cur.prev_k, ridx = cur.ridx, par = cur.parent;
+        uint row_i = (pos == 0u) ? 0u : (1u + (pos - 1u) * top_k + prev_k);
+        uchar ck = ord[row_i][ridx];
+        if (ridx + 1u < top_k) {
+            uchar nk = ord[row_i][ridx + 1u];
+            DDFNode sib{}; sib.jlp = cur.par_jlp + lp[row_i][nk]; sib.par_jlp = cur.par_jlp;
+            sib.pos = uchar(pos); sib.prev_k = uchar(prev_k); sib.ridx = uchar(ridx + 1u); sib.parent = uchar(par);
+            push_pq(sib);
+        }
+        uint tok = top_ids[pos * top_k + ck];
+        uint my = 0u;
+        for (uint c = par + 1u; c < n_nodes; ++c) {
+            if (out_parent[c] == par && out_toks[c] == tok) { my = c; break; }
+        }
+        if (my == 0u) {
+            my = n_nodes++;
+            out_toks[my] = tok; out_parent[my] = par;
+            out_depth[my] = out_depth[par] + 1u;
+            out_mask[my] = out_mask[par] | (1ul << my);
+        }
+        if (pos + 1u < P && n_nodes < K) {
+            uint nrow = 1u + pos * top_k + ck;
+            uchar nck = ord[nrow][0];
+            DDFNode ch{}; ch.jlp = cur.jlp + lp[nrow][nck]; ch.par_jlp = cur.jlp;
+            ch.pos = uchar(pos + 1u); ch.prev_k = ck; ch.parent = uchar(my);
+            push_pq(ch);
+        }
+    }
+    for (uint i = n_nodes; i < K; ++i) {
+        out_toks[i] = anchor; out_parent[i] = 0xffffffffu; out_depth[i] = 0u; out_mask[i] = 1ul | (1ul << i);
+    }
+}
+
+// Gather accepted captured hidden-state rows into disjoint tail [dstRowBase..dstRowBase+totalRows).
+// buf0: cap_buf, buf1: commit_meta[totalRows * 3] ({srcRow, dstSlot, dstPos})
+// u0=inW, u1=totalRows, u2=dstRowBase; Dispatch: (ceilDiv(inW, 256), totalRows) TGs of 256 threads.
+kernel void gl_df_gather_cap_rows(
+    device float *cap_buf [[buffer(0)]],
+    const device uint *commit_meta [[buffer(1)]],
+    constant GLParams &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid2 [[thread_position_in_threadgroup]]) {
+    uint inW = p.u[0], total_rows = p.u[1], dst_base = p.u[2];
+    uint c = tgid.x * 256u + lid2.x;
+    uint r = tgid.y;
+    if (r >= total_rows || c >= inW) return;
+    uint src_r = commit_meta[ulong(r) * 3ul];
+    cap_buf[ulong(dst_base + r) * inW + c] = cap_buf[ulong(src_r) * inW + c];
+}
+
+// Batched DFlash2 K/V RMSNorm + RoPE + ring store into per-slot (dstSlot, dstPos).
+// buf0: k_in, buf1: v_in, buf2: k_norm, buf3: rope_inv, buf4: k_ring, buf5: v_ring, buf6: commit_meta
+// u0=totalRows, u1=Hkv, u2=cap, u3=eps_bits, u4=layStr, u5=slotStr, u6=li
+// Dispatch: (totalRows * Hkv + 3) / 4 TGs of 128 threads.
+kernel void gl_df_kv_prep_ring_store_batched(
+    const device float *k_in [[buffer(0)]],
+    const device float *v_in [[buffer(1)]],
+    const device uchar *k_norm [[buffer(2)]],
+    const device float *rope_inv [[buffer(3)]],
+    device ushort *k_ring [[buffer(4)]],
+    device ushort *v_ring [[buffer(5)]],
+    const device uint *commit_meta [[buffer(6)]],
+    constant GLParams &p [[buffer(11)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint total_rows = p.u[0], Hkv = p.u[1], cap = p.u[2];
+    float eps = as_type<float>(p.u[3]);
+    ulong lay_str = ulong(p.u[4]), slot_str = ulong(p.u[5]), li = ulong(p.u[6]);
+    uint hidx = gid >> 5u;
+    if (hidx >= total_rows * Hkv) return;
+    uint r = hidx / Hkv, h = hidx % Hkv;
+    uint dst_slot = commit_meta[ulong(r) * 3ul + 1ul];
+    uint dst_pos = commit_meta[ulong(r) * 3ul + 2ul];
+    uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+    ulong kv_stride = ulong(Hkv) * 128ul;
+    const device float *kp = k_in + ulong(r) * kv_stride + ulong(h) * 128ul;
+    float a0 = kp[d0], a1 = kp[d1], b0 = kp[d2], b1 = kp[d3];
+    float ss = simd_sum(fma(a0, a0, fma(a1, a1, fma(b0, b0, b1 * b1))));
+    float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + eps);
+    bool al2 = (((ulong)k_norm & 1ul) == 0ul);
+    a0 *= inv * (al2 ? gl_ld_bf16_al2(k_norm, d0 * 2ul) : gl_ld_bf16_u(k_norm, d0 * 2ul));
+    a1 *= inv * (al2 ? gl_ld_bf16_al2(k_norm, d1 * 2ul) : gl_ld_bf16_u(k_norm, d1 * 2ul));
+    b0 *= inv * (al2 ? gl_ld_bf16_al2(k_norm, d2 * 2ul) : gl_ld_bf16_u(k_norm, d2 * 2ul));
+    b1 *= inv * (al2 ? gl_ld_bf16_al2(k_norm, d3 * 2ul) : gl_ld_bf16_u(k_norm, d3 * 2ul));
+    float pf = float(dst_pos);
+    float th0 = pf * rope_inv[d0], th1 = pf * rope_inv[d1];
+    float c0 = metal::precise::cos(th0), s0 = metal::precise::sin(th0);
+    float c1 = metal::precise::cos(th1), s1 = metal::precise::sin(th1);
+    ulong dst_base = ulong(dst_slot) * slot_str + li * lay_str + ulong(dst_pos % cap) * kv_stride + ulong(h) * 128ul;
+    k_ring[dst_base + d0] = gl_f32_to_bf16_bits(a0 * c0 - b0 * s0);
+    k_ring[dst_base + d1] = gl_f32_to_bf16_bits(a1 * c1 - b1 * s1);
+    k_ring[dst_base + d2] = gl_f32_to_bf16_bits(a0 * s0 + b0 * c0);
+    k_ring[dst_base + d3] = gl_f32_to_bf16_bits(a1 * s1 + b1 * c1);
+    const device float *vp = v_in + ulong(r) * kv_stride + ulong(h) * 128ul;
+    v_ring[dst_base + d0] = gl_f32_to_bf16_bits(vp[d0]);
+    v_ring[dst_base + d1] = gl_f32_to_bf16_bits(vp[d1]);
+    v_ring[dst_base + d2] = gl_f32_to_bf16_bits(vp[d2]);
+    v_ring[dst_base + d3] = gl_f32_to_bf16_bits(vp[d3]);
 }
