@@ -90,7 +90,7 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
 
   let isSl := if chkMod(i, 4) != 3 then 1 else 0;
-  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel FlashAttn!
+  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
   let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
   -- KV cache: [kvCap, 2, 128] BF16 = kvCap * 256 * 2 bytes = kvCap * 512 bytes
   let kvBytes := chkMul(kvCap, 512);
@@ -209,6 +209,7 @@ partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Con
   let s178 := st(eng, 178, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_q16_k64_dev")));
   let s188 := st(eng, 188, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128")));
   let s189 := st(eng, 189, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256")));
+  let s190 := st(eng, 190, mPipe(ctx, l4, Store.lit("cand_m4_attn_m4_16q_mpp_sk")));
   1
 
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -243,9 +244,10 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s63 := st(eng, 63, mAllocFast(ctx, chkMul(chkMul(16, vSize), 4)));
   let s64 := st(eng, 64, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
   let s65 := st(eng, 65, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
-  -- Split-K attention scratch: up to M=8 x 32 heads x 32 splits x 128 dim = 4 MiB
-  let s66 := st(eng, 66, mAllocPrivate(ctx, 4194304));
-  let s67 := st(eng, 67, mAllocPrivate(ctx, 65536));
+  -- Split-K attention scratch: up to M=8 x 32 heads x 128 splits x 128 dim = 16 MiB
+  let s66 := st(eng, 66, mAllocPrivate(ctx, 16777216));
+  let s67 := st(eng, 67, mAllocPrivate(ctx, 262144));
+  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
   let tokCap := u64Max2(ld(eng, 13), maxChunk);
   let s68 := st(eng, 68, mAlloc(ctx, chkMul(tokCap, 4)));
   let s69 := st(eng, 69, mAlloc(ctx, 64));
@@ -268,7 +270,6 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let b108 := mAllocPrivate(ctx, 32768);
   let s108 := st(eng, 108, b108);
   let b61 := allocClimb6Scratch(eng, ctx);
-  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(maxChunk, 8192)));
   let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108);
   1
 
