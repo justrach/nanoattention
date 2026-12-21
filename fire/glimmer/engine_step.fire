@@ -1266,7 +1266,7 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
   let minHalf := chkDiv(aneS, 2);
   let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 then 1 else 0;
   let useAne2 := if aneReady = 1 && nTok >= chkAdd(aneS, minHalf) && nTok <= chkMul(aneS, 2) then 1 else 0;
-  let useAne1 := if aneReady = 1 && useAne2 = 0 && nTok >= minHalf && nTok <= aneS then 1 else 0;
+  let useAne1 := if aneReady = 1 && useAne2 = 0 && nTok = aneS then 1 else 0;
 
   let tb := tapeBegin(eng);
 

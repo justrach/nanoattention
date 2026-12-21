@@ -225,13 +225,12 @@ partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 u
   let b1 := Store.setU32(binds, chkAdd(off, 20), 1);
   Store.setU64(binds, chkAdd(off, 24), 0)
 
--- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= min(512, aneS) and ANE enabled.
+-- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= aneS and ANE enabled.
 -- Allocates double-buffered (X0,Y0) and (X1,Y1) IOSurfaces for 2-half H0/H1 cross-layer pipelining.
 -- Returns init duration in nanoseconds (0 when skipped or already loaded).
 partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let aneS := ld(eng, 160);
-  let minInit := u64Min(512, aneS);
-  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < minInit then 0
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < aneS then 0
   else
     let t0 := Clock.ns();
     let ctx := ld(eng, 0);
