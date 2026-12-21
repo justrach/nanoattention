@@ -6,6 +6,7 @@ const weights = @import("weights");
 const metal = weights.metal;
 const inkling = @import("inkling_vision.zig");
 const qwen4 = @import("qwen4_vision.zig");
+const glimmer = @import("glimmer_vision.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ImageInput = inkling.ImageInput;
@@ -40,10 +41,17 @@ pub const EncodedBatch = struct {
 pub const VisionEncoder = union(enum) {
     inkling: inkling.VisionEncoder,
     qwen4: qwen4.VisionEncoder,
+    glimmer: glimmer.VisionEncoder,
 
     pub fn init(gpa: Allocator, ctx: metal.Context, store: *const weights.Store, config_bytes: []const u8) !VisionEncoder {
         if (qwen4.VisionEncoder.init(gpa, ctx, store, config_bytes)) |q| {
             return .{ .qwen4 = q };
+        } else |err| switch (err) {
+            error.UnsupportedVisionModelType => {},
+            else => return err,
+        }
+        if (glimmer.VisionEncoder.init(gpa, ctx, store, config_bytes)) |g| {
+            return .{ .glimmer = g };
         } else |err| switch (err) {
             error.UnsupportedVisionModelType => {},
             else => return err,
@@ -61,6 +69,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => inkling.image_token_id,
             .qwen4 => |q| q.cfg.image_token_id,
+            .glimmer => |g| g.cfg.image_token_id,
         };
     }
 
@@ -72,6 +81,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => "inkling2_vision",
             .qwen4 => "qwen4_moe_vision",
+            .glimmer => "muse_glimmer_vision",
         };
     }
 
@@ -79,6 +89,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.num_hidden_layers,
             .qwen4 => |e| e.cfg.depth,
+            .glimmer => |e| e.cfg.depth,
         };
     }
 
@@ -86,6 +97,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.hidden_size,
             .qwen4 => |e| e.cfg.hidden_size,
+            .glimmer => |e| e.cfg.hidden_size,
         };
     }
 
@@ -93,6 +105,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.num_attention_heads,
             .qwen4 => |e| e.cfg.num_heads,
+            .glimmer => |e| e.cfg.num_heads,
         };
     }
 
@@ -100,6 +113,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.native_patch_size,
             .qwen4 => |e| e.cfg.patch_size,
+            .glimmer => |e| e.cfg.patch_size,
         };
     }
 
@@ -107,6 +121,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.adapter_merge_size,
             .qwen4 => |e| e.cfg.spatial_merge_size,
+            .glimmer => |e| e.cfg.merge_size,
         };
     }
 
@@ -114,6 +129,7 @@ pub const VisionEncoder = union(enum) {
         return switch (self.*) {
             .inkling => |e| e.cfg.text_hidden_size,
             .qwen4 => |e| e.cfg.out_hidden_size,
+            .glimmer => |e| e.cfg.text_hidden_size,
         };
     }
 
@@ -143,6 +159,19 @@ pub const VisionEncoder = union(enum) {
                     .width = qb.width,
                     .image_token_id = e.cfg.image_token_id,
                     .uses_mrope = true,
+                };
+            },
+            .glimmer => |*e| blk: {
+                const gb = try e.encodeInputs(a, inputs, max_image_tokens);
+                const empty_grids = try e.gpa.alloc([2]u32, 0);
+                break :blk .{
+                    .buffer = gb.buffer,
+                    .counts = gb.counts,
+                    .grids = empty_grids,
+                    .total_tokens = gb.total_tokens,
+                    .width = gb.width,
+                    .image_token_id = e.cfg.image_token_id,
+                    .uses_mrope = false,
                 };
             },
         };

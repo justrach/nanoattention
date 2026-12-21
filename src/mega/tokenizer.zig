@@ -634,7 +634,7 @@ pub const Tokenizer = struct {
         if (o.get("post_processor")) |v| if (v != .null) {
             const ty = typeName(v);
             const ok_pp = std.mem.eql(u8, ty, "ByteLevel") or
-                (self.mode == .metaspace and std.mem.eql(u8, ty, "TemplateProcessing"));
+                std.mem.eql(u8, ty, "TemplateProcessing");
             if (!ok_pp) return diag.fail("post_processor \"{s}\" is not supported", .{ty});
         };
         const decoder = o.get("decoder") orelse return diag.fail("no decoder", .{});

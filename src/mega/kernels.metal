@@ -25,6 +25,7 @@ constant uint MK_ROUND_OUT = 16u;
 constant uint MK_BIAS16 = 32u;
 constant uint MK_FIXED_TAPS = 128u;
 constant uint MK_ROWS8_PAD = 256u;
+constant uint MK_ADD_ONE = 256u;
 
 inline float mk_load(device const uchar *base, ulong offset, uint dtype, ulong i) {
     if (dtype == 0) {
@@ -139,7 +140,9 @@ kernel void mk_rmsnorm(device const uchar *w [[buffer(0)]], device float *arena 
         for (uint j = 0; j < 4; ++j) if (base + j < p.n) {
             float v = x[base + j] * inv;
             if (p.flags & MK_ROUND_BF16) v = mk_bf16(v);
-            float result = (p.flags & MK_HAS_WEIGHT) ? mk_load(w, p.w, p.dtype, base + j) * v : v;
+            float wv = (p.flags & MK_HAS_WEIGHT) ? mk_load(w, p.w, p.dtype, base + j) : 0.0f;
+            if (p.flags & MK_ADD_ONE) wv += 1.0f;
+            float result = (p.flags & MK_HAS_WEIGHT) ? wv * v : v;
             y[base + j] = (p.flags & MK_ROUND_OUT) ? mk_bf16(result) : result;
         }
 }
@@ -611,7 +614,8 @@ kernel void mk_activate(device float *arena [[buffer(0)]], constant MK &p [[buff
     uint r = i / p.n, c = i % p.n;
     if (r >= p.rows) return;
     uint row = p.row0 + r;
-    arena[p.z + row * p.zs + c] = mk_act(arena[p.x + row * p.xs + c], p.act_a);
+    float sc = (p.scale != 0.0f) ? p.scale : 1.0f;
+    arena[p.z + row * p.zs + c] = mk_act(arena[p.x + row * p.xs + c] * sc, p.act_a);
 }
 
 // ---- state writes -----------------------------------------------------------

@@ -1,0 +1,9 @@
+{
+ "batch": 256,
+ "scratch_reuse": true,
+ "head_trim": true,
+ "decode_argmax": 1,
+ "mlx_linear": true,
+ "mlx_multi": true,
+ "mlx_qmm2": true
+}

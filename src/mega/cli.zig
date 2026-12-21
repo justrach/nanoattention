@@ -15,6 +15,7 @@ const sample = @import("sample.zig");
 const dflash2 = @import("dflash2.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
+const muse_glimmer = @import("muse_glimmer.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const presets = @import("presets.zig");
@@ -901,6 +902,8 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
                     preset_bytes = presets.qwen38;
                 } else if (std.mem.eql(u8, mt, "nanbeige")) {
                     preset_bytes = presets.nanbeige;
+                } else if (std.mem.eql(u8, mt, "muse_glimmer") or std.mem.eql(u8, mt, "muse_glimmer_text")) {
+                    preset_bytes = presets.glimmer;
                 }
             } else |_| {}
         } else |_| {}
@@ -1083,8 +1086,8 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var vision_seconds: f64 = 0;
     if (o.images.items.len > 0) {
         const mt = loaded.program.meta.model_type;
-        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text"))
-            return fail("--image is currently supported for inkling2_loop and qwen4_moe models only", .{});
+        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text") and !std.mem.eql(u8, mt, "muse_glimmer") and !std.mem.eql(u8, mt, "muse_glimmer_text"))
+            return fail("--image is currently supported for inkling2_loop, qwen4_moe, and muse_glimmer models only", .{});
         const v_start = try io.now();
         encoded_batch = vision.?.encodeFiles(ctx.a, o.images.items, o.max_image_tokens) catch |err|
             return fail("image encoding failed: {s}", .{@errorName(err)});
@@ -1096,6 +1099,8 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     else if (encoded_batch) |eb|
         (if (eb.uses_mrope)
             try qwen4_moe.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
+        else if (std.mem.eql(u8, loaded.program.meta.model_type, "muse_glimmer") or std.mem.eql(u8, loaded.program.meta.model_type, "muse_glimmer_text"))
+            try muse_glimmer.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
         else
             try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking))
     else
