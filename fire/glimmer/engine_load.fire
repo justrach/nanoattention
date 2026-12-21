@@ -192,6 +192,10 @@ partial def loadGlimmerPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write
     let s154 := st(eng, 154, loadPso(ctx, l4, Store.lit("gl_m4_q4_gate_up_swiglu_sk4_f32")));
     let s156 := st(eng, 156, loadPso(ctx, l4, Store.lit("gl_m4_q4_multi4_sk4_f32")));
     let s157 := st(eng, 157, loadPso(ctx, l4, Store.lit("gl_m4_q4_lmhead_argmax_dir_16x64_f32")));
+    let s168 := st(eng, 168, loadPso(ctx, l4, Store.lit("gl_m4_q4_bf16_nax_tg_128x64_8sg")));
+    let s169 := st(eng, 169, loadPso(ctx, l4, Store.lit("gl_m4_quant_x_g64")));
+    let s170 := st(eng, 170, loadPso(ctx, l4, Store.lit("gl_m4_q4_w4a8_128x64_8sg")));
+    let s171 := st(eng, 171, loadPso(ctx, l4, Store.lit("gl_m4_q4_w4a8_bias_128x64_8sg")));
     st(eng, 72, loadPso(ctx, l4, Store.lit("gl_m4_nax_attention_bf16_gated")))
   ) else st(eng, 19, 0)
 
@@ -495,6 +499,7 @@ partial def createGlimmerEngine(modelDir: u64, shadersDir: u64, tok: u64, kvMax:
   let w164 := st(eng, 164, ld(opts, 36));
   let w165 := st(eng, 165, ld(opts, 37));
   let w166 := st(eng, 166, ld(opts, 38));
+  let w167 := st(eng, 167, ld(opts, 39));
   let cp := checkProvision(eng, computeKvBytes(eng), mb);
   if provOnly != 0 then eng else
   let lw := loadGlimmerWeights(eng, modelDir, shadersDir);

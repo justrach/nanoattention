@@ -121,6 +121,7 @@ partial def parseArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Wri
   else if strEq(arg, Store.lit("--seed")) && i1 < argc then
     let w := st(opts, 38, parseU64Strict(Cli.argStore(i1)));
     parseArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--w4a8")) then let w := st(opts, 39, 1); parseArgs(argc, i1, opts)
   else (let a := errStr(Store.lit("unknown flag: ")); die(arg))
 
 partial def sbCsvU32(sb: u64, arr: u64, n: u64, i: u64) : u64 uses [Store] :=

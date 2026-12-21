@@ -2,7 +2,8 @@
 
 partial def glDispM4Bf16(eng: u64, T: u64, M: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
-  if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
+  if T >= 128 && T <= 192 then mDisp1(ctx, ld(eng, 168), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 256)
+  else if T >= 128 then mDisp1(ctx, ld(eng, 68), chkMul(ceilDiv(T, 128), ceilDiv(M, 64)), 128)
   else if T >= 65 then mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
   else if T >= 33 then (
     if M > 19968 then mDisp1(ctx, ld(eng, 69), chkMul(ceilDiv(T, 64), ceilDiv(M, 64)), 128)
@@ -11,6 +12,39 @@ partial def glDispM4Bf16(eng: u64, T: u64, M: u64) : u64 uses [Console.Write, Me
     if M > 19968 then mDisp1(ctx, ld(eng, 81), chkMul(ceilDiv(T, 32), ceilDiv(M, 64)), 128)
     else mDisp1(ctx, ld(eng, 80), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
   ) else mDisp1(ctx, ld(eng, 80), chkMul(ceilDiv(T, 16), ceilDiv(M, 64)), 128)
+
+partial def glW4A8Pack(eng: u64, xBuf: u64, T: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let offSx := chkMul(T, K);
+  let sxB := chkMul(ceilDiv(chkMul(T, chkDiv(K, 32)), 16), 16);
+  let offSxxs := chkAdd(offSx, sxB);
+  let q0 := mSetBuf(ctx, 0, xBuf, 0);
+  let q1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
+  let q2 := mSetBuf(ctx, 2, ld(eng, 32), offSx);
+  let q3 := mSetBuf(ctx, 3, ld(eng, 32), offSxxs);
+  let qp := mSetP3(ctx, T, K, 0);
+  let qd := mDisp1(ctx, ld(eng, 169), ceilDiv(chkMul(T, chkDiv(K, 64)), 8), 256);
+  mBarrier(ctx)
+
+partial def glW4A8LinearPrepacked(eng: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let offSx := chkMul(T, K);
+  let sxB := chkMul(ceilDiv(chkMul(T, chkDiv(K, 32)), 16), 16);
+  let offSxxs := chkAdd(offSx, sxB);
+  let tgs := chkMul(ceilDiv(T, 128), ceilDiv(M, 64));
+  let b0 := mSetBuf(ctx, 0, ld(eng, 32), 0);
+  let b1 := mSetBuf(ctx, 1, ld(eng, 32), offSx);
+  let b2 := mSetTR(ctx, 2, ld(wArr, wIdx));
+  let b3 := mSetTR(ctx, 3, ld(wArr, chkAdd(wIdx, 1)));
+  let b4 := mSetBuf(ctx, 4, yBuf, 0);
+  let p0 := mSetP3(ctx, T, M, K);
+  let d0 := mDisp1(ctx, ld(eng, 170), tgs, 256);
+  let bm := mBarrier(ctx);
+  let c0 := mSetBuf(ctx, 0, ld(eng, 32), offSxxs);
+  let c1 := mSetTR(ctx, 1, ld(wArr, chkAdd(wIdx, 2)));
+  let c2 := mSetBuf(ctx, 2, yBuf, 0);
+  let p1 := mSetP3(ctx, T, M, K);
+  mDisp1(ctx, ld(eng, 171), tgs, 256)
 
 partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -27,6 +61,9 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
     let b4 := mSetBuf(ctx, 4, yBuf, 0);
     let p0 := mSetP3(ctx, M, K, 0);
     mDisp1(ctx, if al8 then ld(eng, 58) else ld(eng, 59), ceilDiv(M, 8), 128)
+  ) else if useM4 && ld(eng, 167) != 0 && T >= 256 then (
+    let pk := glW4A8Pack(eng, xBuf, T, K);
+    glW4A8LinearPrepacked(eng, wArr, wIdx, yBuf, T, M, K)
   ) else if useM4 && (T >= 17 || M > 19968) then (
     let f0 := mSetBuf(ctx, 0, xBuf, 0);
     let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
@@ -61,7 +98,9 @@ partial def glQ4Linear(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: 
 
 partial def glQ4LinearPrepacked(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf: u64, T: u64, M: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
-  if ld(eng, 19) != 0 && T >= 17 then (
+  if ld(eng, 19) != 0 && ld(eng, 167) != 0 && T >= 256 then
+    glW4A8LinearPrepacked(eng, wArr, wIdx, yBuf, T, M, K)
+  else if ld(eng, 19) != 0 && T >= 17 then (
     let wTr := ld(wArr, wIdx);
     let sTr := ld(wArr, chkAdd(wIdx, 1));
     let bTr := ld(wArr, chkAdd(wIdx, 2));
@@ -75,7 +114,8 @@ partial def glQ4LinearPrepacked(eng: u64, xBuf: u64, wArr: u64, wIdx: u64, yBuf:
   ) else glQ4Linear(eng, xBuf, wArr, wIdx, yBuf, T, M, K)
 
 partial def glPackX(eng: u64, xBuf: u64, T: u64, K: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if ld(eng, 19) != 0 && T >= 17 then (
+  if ld(eng, 19) != 0 && ld(eng, 167) != 0 && T >= 256 then glW4A8Pack(eng, xBuf, T, K)
+  else if ld(eng, 19) != 0 && T >= 17 then (
     let ctx := ld(eng, 0);
     let f0 := mSetBuf(ctx, 0, xBuf, 0);
     let f1 := mSetBuf(ctx, 1, ld(eng, 32), 0);
