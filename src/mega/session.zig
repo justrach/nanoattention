@@ -32,6 +32,11 @@ fn catchCancel() void {
 
 pub const max_line_bytes = 64 * 1024 * 1024;
 
+pub const Options = struct {
+    tree: bool = false,
+    tree_nodes: u32 = 7,
+};
+
 pub const Request = struct {
     id: u32 = 0,
     tokens: []const u32,
@@ -55,6 +60,8 @@ pub const Request = struct {
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
     think_end_token: u32 = 0,
+    tree: ?bool = null,
+    tree_nodes: ?u32 = null,
 };
 
 pub const Response = struct {
@@ -154,7 +161,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token", "tree", "tree_nodes" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -176,6 +183,11 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         for (arr, out) |item, *dst| dst.* = try jsonString(item);
         images = out;
     }
+    const tree_nodes: ?u32 = if (object.get("tree_nodes")) |v| blk: {
+        const tn = try jsonU32(v);
+        if (tn == 0 or tn > 31) return error.InvalidTreeSize;
+        break :blk tn;
+    } else null;
     return .{
         .id = if (object.get("id")) |v| try jsonU32(v) else 0,
         .tokens = tokens,
@@ -199,6 +211,8 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
         .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
+        .tree = if (object.get("tree")) |v| try jsonBool(v) else null,
+        .tree_nodes = tree_nodes,
     };
 }
 
@@ -281,7 +295,7 @@ fn saveCartridgeOut(
     }
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
+fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter, opts: Options) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -322,6 +336,15 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         try io.out("\n");
         return;
     }
+
+    const tree_nodes: u32 = request.tree_nodes orelse opts.tree_nodes;
+    if (tree_nodes == 0 or tree_nodes > 31) return error.InvalidTreeSize;
+    const use_tree: bool = if (draft) |d| blk: {
+        const use_t = if (request.tree) |t| t else (opts.tree or d.cfg.is_lfm3_dflash2);
+        if (!use_t and d.cfg.is_lfm3_dflash2) return error.UnsupportedNonTreeDraft;
+        if (use_t and !engine.supportsTree()) return error.UnsupportedTreeModel;
+        break :blk use_t;
+    } else false;
 
     var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
@@ -474,14 +497,18 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                     try s.sample(gpa, try engine.logits(row))
                 else
                     try engine.next(row);
-                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                const d_opts: dflash2.DecodeOptions = .{
                     .stop_on_eos = true,
                     .commit_all = true,
                     .stream = stream_hook,
                     .stop_token = stop_tok,
                     .sampler = if (sampler_val) |*s| s else null,
                     .sampler_gpa = gpa,
-                });
+                };
+                const res = if (use_tree)
+                    try d.decodeTree(engine, first_tok, generated[count..phase_end], d_opts, tree_nodes)
+                else
+                    try d.decodeGreedy(engine, first_tok, generated[count..phase_end], d_opts);
                 count += res.count;
                 eos = res.eos;
                 if (res.interrupted) cancelled = true;
@@ -581,21 +608,27 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
 }
 
 pub fn run(engine: *exec.Engine, gpa: Allocator) !void {
-    return runWithVision(engine, gpa, null, null);
+    return runWithOptions(engine, gpa, null, null, .{});
 }
 
 pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft) !void {
-    return runWithVision(engine, gpa, draft, null);
+    return runWithOptions(engine, gpa, draft, null, .{});
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runImpl(engine, gpa, draft, vision) catch |err| {
+    return runWithOptions(engine, gpa, draft, vision, .{});
+}
+
+pub fn runWithOptions(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
+    if (opts.tree_nodes == 0 or opts.tree_nodes > 31) return error.InvalidTreeSize;
+    if (draft) |d| if ((opts.tree or d.cfg.is_lfm3_dflash2) and !engine.supportsTree()) return error.UnsupportedTreeModel;
+    return runImpl(engine, gpa, draft, vision, opts) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
@@ -611,7 +644,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, opts);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -622,7 +655,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, opts);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
