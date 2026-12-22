@@ -855,10 +855,12 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d26 := st(opts, 26, u64Max());
   let d27 := st(opts, 27, u64Max());
   let d28 := st(opts, 28, 0);
-  let d29 := st(opts, 29, 6144);
-  let d30 := st(opts, 30, 1024);
+  let d29 := st(opts, 29, 7168);
+  let d30 := st(opts, 30, 0);
   let d31 := st(opts, 31, Store.lit("/tmp/nano-glimmer-ane"));
   let up := parseCliArgs(Cli.argc(), 1, opts);
+  let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;
+  let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
   let wAneS := st(opts, 30, aneS0);
   let defaultChunk := if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 1024 else chkMul(aneS0, 2);
@@ -897,10 +899,17 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let promptIds := ld(pBox, 0);
     let nPrompt := ld(pBox, 1);
 
+    -- Auto-select S=512 (2-half 512+512 Hybrid2) for nPrompt in [768, 1535] when --ane-s is not pinned;
+    -- nPrompt < 768 keeps aneS=1024 so aneEnsureInit lazy-skips (pure GPU, zero padding).
+    let useAuto512 := if ld(opts, 28) = 0 && ld(opts, 12) = 0 && aneSAuto = 1 && nPrompt >= 768 && nPrompt <= 1535 then 1 else 0;
+    let wAneS1 := if useAuto512 = 1 then st(opts, 30, 512) else 0;
+    let wChk1 := if useAuto512 = 1 && chunkAuto = 1 then st(opts, 8, 1024) else 0;
+    let effMaxChunk := if useAuto512 = 1 && chunkAuto = 1 then 1024 else maxChunkReq;
+
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), maxChunkReq, ld(opts, 12), ld(opts, 11), wantDraft);
+    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effMaxChunk, ld(opts, 12), ld(opts, 11), wantDraft);
     let uAneCfg := aneConfigure(eng, opts, modelDir);
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir) else 0;
     let uCal := applyAutoTreeCal(eng, opts);
