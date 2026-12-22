@@ -210,6 +210,10 @@ partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Con
   let s188 := st(eng, 188, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128")));
   let s189 := st(eng, 189, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256")));
   let s190 := st(eng, 190, mPipe(ctx, l4, Store.lit("cand_m4_attn_m4_16q_mpp_sk")));
+  let s191 := st(eng, 191, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp32_k128")));
+  let s192 := st(eng, 192, mPipe(ctx, l4, Store.lit("mg_m4_bf16_group_sum_pf")));
+  let s193 := st(eng, 193, mPipe(ctx, l4, Store.lit("mg_m4_qk_norm_rope_kv_pf")));
+  let s194 := st(eng, 194, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_pf")));
   1
 
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
