@@ -243,7 +243,7 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
       let fj := ld(eng, 174);
       let lj := ld(eng, 173);
       let nPend := if fj != 0 && lj >= fj then chkAdd(chkSub(lj, fj), 1) else 0;
-      if useOffset = 0 || nPend >= aneSafeJobWindow() then
+      if useOffset = 0 || nPend >= aneSafeJobWindow() || ld(eng, 168) = 0 then
         let sy := mSync(ctx);
         aneCheckChunkJobs(eng)
       else

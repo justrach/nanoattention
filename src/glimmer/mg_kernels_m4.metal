@@ -1082,7 +1082,93 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
     const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
     const bool inside_m = (m0 + BM <= M);
 
-    if (inside_m) {
+    if constexpr (BM == 64) {
+        if (inside_m) {
+            const auto idx0 = acc.get_multidimensional_index(uint16_t(0));
+            const uint c0 = uint(idx0[0]);
+            const uint r0 = uint(idx0[1]);
+            device const float *xs = x_sum + uint64_t(m0 + int(r0)) * uint64_t(G);
+            const uint g16 = G * 16u, g32 = G * 32u, g48 = G * 48u;
+            for (uint g = 0u; g < G; ++g) {
+                const uint64_t tidx = nt_g + uint64_t(g);
+                auto mX = tX.slice(int(g << 8), m0);
+                const float x0 = xs[g], x1 = xs[g + g16], x2 = xs[g + g32], x3 = xs[g + g48];
+                auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWg, acc);
+                device const half2 *wsog = dg.wso + tidx * 32ull;
+                const float2 s0 = float2(wsog[c0 +  0u]), s1 = float2(wsog[c0 +  1u]);
+                const float2 s2 = float2(wsog[c0 + 16u]), s3 = float2(wsog[c0 + 17u]);
+                tg[ 0] = fma(s0.y, x0, fma(s0.x, acc[ 0], tg[ 0]));
+                tg[ 1] = fma(s1.y, x0, fma(s1.x, acc[ 1], tg[ 1]));
+                tg[ 2] = fma(s2.y, x0, fma(s2.x, acc[ 2], tg[ 2]));
+                tg[ 3] = fma(s3.y, x0, fma(s3.x, acc[ 3], tg[ 3]));
+                tg[ 4] = fma(s0.y, x1, fma(s0.x, acc[ 4], tg[ 4]));
+                tg[ 5] = fma(s1.y, x1, fma(s1.x, acc[ 5], tg[ 5]));
+                tg[ 6] = fma(s2.y, x1, fma(s2.x, acc[ 6], tg[ 6]));
+                tg[ 7] = fma(s3.y, x1, fma(s3.x, acc[ 7], tg[ 7]));
+                tg[ 8] = fma(s0.y, x2, fma(s0.x, acc[ 8], tg[ 8]));
+                tg[ 9] = fma(s1.y, x2, fma(s1.x, acc[ 9], tg[ 9]));
+                tg[10] = fma(s2.y, x2, fma(s2.x, acc[10], tg[10]));
+                tg[11] = fma(s3.y, x2, fma(s3.x, acc[11], tg[11]));
+                tg[12] = fma(s0.y, x3, fma(s0.x, acc[12], tg[12]));
+                tg[13] = fma(s1.y, x3, fma(s1.x, acc[13], tg[13]));
+                tg[14] = fma(s2.y, x3, fma(s2.x, acc[14], tg[14]));
+                tg[15] = fma(s3.y, x3, fma(s3.x, acc[15], tg[15]));
+                auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWu, acc);
+                device const half2 *wsou = du.wso + tidx * 32ull;
+                const float2 u0 = float2(wsou[c0 +  0u]), u1 = float2(wsou[c0 +  1u]);
+                const float2 u2 = float2(wsou[c0 + 16u]), u3 = float2(wsou[c0 + 17u]);
+                tu[ 0] = fma(u0.y, x0, fma(u0.x, acc[ 0], tu[ 0]));
+                tu[ 1] = fma(u1.y, x0, fma(u1.x, acc[ 1], tu[ 1]));
+                tu[ 2] = fma(u2.y, x0, fma(u2.x, acc[ 2], tu[ 2]));
+                tu[ 3] = fma(u3.y, x0, fma(u3.x, acc[ 3], tu[ 3]));
+                tu[ 4] = fma(u0.y, x1, fma(u0.x, acc[ 4], tu[ 4]));
+                tu[ 5] = fma(u1.y, x1, fma(u1.x, acc[ 5], tu[ 5]));
+                tu[ 6] = fma(u2.y, x1, fma(u2.x, acc[ 6], tu[ 6]));
+                tu[ 7] = fma(u3.y, x1, fma(u3.x, acc[ 7], tu[ 7]));
+                tu[ 8] = fma(u0.y, x2, fma(u0.x, acc[ 8], tu[ 8]));
+                tu[ 9] = fma(u1.y, x2, fma(u1.x, acc[ 9], tu[ 9]));
+                tu[10] = fma(u2.y, x2, fma(u2.x, acc[10], tu[10]));
+                tu[11] = fma(u3.y, x2, fma(u3.x, acc[11], tu[11]));
+                tu[12] = fma(u0.y, x3, fma(u0.x, acc[12], tu[12]));
+                tu[13] = fma(u1.y, x3, fma(u1.x, acc[13], tu[13]));
+                tu[14] = fma(u2.y, x3, fma(u2.x, acc[14], tu[14]));
+                tu[15] = fma(u3.y, x3, fma(u3.x, acc[15], tu[15]));
+            }
+        } else {
+            for (uint g = 0u; g < G; ++g) {
+                const uint64_t tidx = nt_g + uint64_t(g);
+                auto mX = tX.slice(int(g << 8), m0);
+                auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWg, acc);
+                device const half2 *wsog = dg.wso + tidx * 32ull;
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const int gm = m0 + idx[1];
+                    const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
+                    const float2 sog = float2(wsog[idx[0]]);
+                    tg[i] = fma(sog.y, xs, fma(sog.x, acc[i], tg[i]));
+                }
+                auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWu, acc);
+                device const half2 *wsou = du.wso + tidx * 32ull;
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const int gm = m0 + idx[1];
+                    const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
+                    const float2 sou = float2(wsou[idx[0]]);
+                    tu[i] = fma(sou.y, xs, fma(sou.x, acc[i], tu[i]));
+                }
+            }
+        }
+    } else if (inside_m) {
         for (uint g = 0u; g < G; ++g) {
             const uint64_t tidx = nt_g + uint64_t(g);
             auto mX = tX.slice(int(g << 8), m0);
@@ -3719,8 +3805,8 @@ kernel void mg_m4_qk_norm_rope_kv_pf(
         const float neg_log2_t = -log2(theta) * (1.0f / 64.0f);
         const float fpos = float(pos);
         float c0, c1;
-        const float s0 = sincos(fpos * fast::exp2(neg_log2_t * float(lane * 2u)), c0);
-        const float s1 = sincos(fpos * fast::exp2(neg_log2_t * float(lane * 2u + 1u)), c1);
+        const float s0 = sincos(fpos * exp2(neg_log2_t * float(lane * 2u)), c0);
+        const float s1 = sincos(fpos * exp2(neg_log2_t * float(lane * 2u + 1u)), c1);
         cs2 = float2(c0, c1);
         sn2 = float2(s0, s1);
     }

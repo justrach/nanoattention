@@ -612,10 +612,7 @@ partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doN
   let p8 := eSetParam(eng, 8, 0);
   let p9 := eSetParam(eng, 9, 1);
   let p10 := eSetParam(eng, 10, if ld(eng, 16) = 0 && m >= 2 && m <= 8 then 1 else 0);
-  if ld(eng, 16) = 0 && m >= 32 && hDim = 6656 then
-    eDisp(eng, ld(eng, 194), m, 1, 1, 256)
-  else
-    eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
+  eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
 
 -- Climb 7/8A hybrid prefill PostNorm+Res+PreNorm with fused ANE X/8 write (aneFlags=2) or ANE Y join (aneFlags=1)
 partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, aneFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -859,6 +856,8 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let s2 := eSetBuf(eng, 2, ld(eng, 56), 0);
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
+  let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, basePos);
   let p2 := eSetParam(eng, 2, isSl);
@@ -866,14 +865,9 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let p4 := eSetParam(eng, 4, ld(cfg, 12));
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
-  let uqk := if ld(eng, 16) = 0 && nTok >= 32 && useTreeMask = 0 then
-    eDisp(eng, ld(eng, 193), 17, nTok, 1, 32)
-  else
-    let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
-    let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
-    let p7 := eSetParam(eng, 7, useTreeMask);
-    let p8 := eSetParam(eng, 8, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0);
-    eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
+  let p7 := eSetParam(eng, 7, useTreeMask);
+  let p8 := eSetParam(eng, 8, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0);
+  let uqk := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
 
