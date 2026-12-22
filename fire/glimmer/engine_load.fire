@@ -222,6 +222,18 @@ partial def loadPsosDecodeC12(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [
   let s197 := st(eng, 197, mPipe(ctx, l3, Store.lit("mg_post_res_prenorm_dec_v4")));
   1
 
+partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s205 := st(eng, 205, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_gemm_m64")));
+  let s206 := st(eng, 206, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_multi_m64")));
+  let s207 := st(eng, 207, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_gate_m64")));
+  let s208 := st(eng, 208, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_up_swiglu_m64")));
+  let s209 := st(eng, 209, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128_kvh")));
+  let s210 := st(eng, 210, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256_kvh")));
+  let s211 := st(eng, 211, mPipe(ctx, l4, Store.lit("mg_m4_ane_write_x_tiled")));
+  let s212 := st(eng, 212, mPipe(ctx, l4, Store.lit("mg_m4_ane_join_y_tiled")));
+  let s213 := st(eng, 213, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_ane_tmp")));
+  1
+
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
   let z0 := mZero(ctx, b61, 0, 4096);
   let z1 := mZero(ctx, b108, 0, 32768);
@@ -251,6 +263,7 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s57 := st(eng, 57, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 4)));
   let s59 := st(eng, 59, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
   let s62 := st(eng, 62, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 2)));
+  let s214 := st(eng, 214, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 4)));
   let s63 := st(eng, 63, mAllocFast(ctx, chkMul(chkMul(16, vSize), 4)));
   let s64 := st(eng, 64, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
   let s65 := st(eng, 65, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
@@ -304,7 +317,8 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up3 := loadPsosM3(eng, ctx, l3);
     let up4 := loadPsosM4(eng, ctx, l4);
     let up6 := loadPsosClimb6(eng, ctx, l3, l4);
-    let up12 := loadPsosDecodeC12(eng, ctx, l3, l4);
+    let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
+    let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
 
     -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
     let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
