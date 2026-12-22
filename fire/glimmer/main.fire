@@ -462,16 +462,17 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
   let maxTok := ld(opts, 6);
   let ignoreEos := ld(opts, 17);
   let nGen := ld(genBox, 1);
-  if nGen >= maxTok then 0
+  if nGen >= maxTok then mSync(ld(eng, 0))
   else
     let cfg := ld(eng, 1);
-    if isEosTok(cfg, anchorTok, ignoreEos) = 1 then 0
+    if isEosTok(cfg, anchorTok, ignoreEos) = 1 then mSync(ld(eng, 0))
     else
       let curPos := ld(eng, 15);
       let maxCtx := ld(eng, 13);
       let treeBudget := ld(tState, 6);
       if chkAdd(curPos, treeBudget) > maxCtx then
-        decodeAutoLoop(eng, genBox, anchorTok, maxTok, ignoreEos)
+        let uA := decodeAutoLoop(eng, genBox, anchorTok, maxTok, ignoreEos);
+        mSync(ld(eng, 0))
       else
         let ctx := ld(eng, 0);
         let allBox := ld(tState, 1);
@@ -499,7 +500,7 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let st1 := st(statsBox, 1, chkAdd(ld(statsBox, 1), kAcc));
         let wPos := st(eng, 15, chkAdd(curPos, nCommitted));
 
-        if hitEos = 1 || ld(genBox, 1) >= maxTok then 0
+        if hitEos = 1 || ld(genBox, 1) >= maxTok then mSync(ctx)
         else
           let tb2 := tapeBegin(eng);
           let uCmp := if needCmp = 1 && kAcc > 0 then compactKvAndTrace(eng, curPos, kAcc) else 0;

@@ -327,12 +327,12 @@ partial def mDispatch(ctx: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty
 
 partial def mBarrier(ctx: u64) : u64 uses [Metal] := Metal.barrier(ctx)
 
-partial def mSyncRetry(ctx: u64, tries: u64) : u64 uses [Metal] :=
+partial def mSyncRetry(ctx: u64, tries: u64) : u64 uses [Console.Write, Metal, Store] :=
   if Metal.sync(ctx) != 0 then 1
-  else if tries = 0 then 0
+  else if tries = 0 then dieMetal(ctx, Store.lit("Metal.sync"))
   else mSyncRetry(ctx, chkSub(tries, 1))
 
-partial def mSync(ctx: u64) : u64 uses [Metal] := mSyncRetry(ctx, 24)
+partial def mSync(ctx: u64) : u64 uses [Console.Write, Metal, Store] := mSyncRetry(ctx, 24)
 
 partial def mTrGpuAddr(ctx: u64, tr: u64) : u64 uses [Metal] :=
   if tr = 0 then 0 else chkAdd(Metal.bufGpuAddr(ctx, trBuf(tr)), trOff(tr))
@@ -533,13 +533,13 @@ partial def eBarrier(eng: u64) : u64 uses [Metal, Store] :=
       Store.setU32(tape, chkAdd(prevBase, 4), bitOr(fl, 2))
 
 -- Zero-overhead per-stage profiler helpers (only syncs when --profile / eng[17]=1)
-partial def profBegin(eng: u64) : u64 uses [Clock, Metal, Store] :=
+partial def profBegin(eng: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 17) = 0 then 0
   else
     let sy := mSync(ld(eng, 0));
     Clock.ns()
 
-partial def profEnd(eng: u64, slot: u64, t0: u64) : u64 uses [Clock, Metal, Store] :=
+partial def profEnd(eng: u64, slot: u64, t0: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 17) = 0 then 0
   else
     let sy := mSync(ld(eng, 0));
