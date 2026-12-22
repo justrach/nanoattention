@@ -863,7 +863,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
   let wAneS := st(opts, 30, aneS0);
-  let defaultChunk := if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 1024 else chkMul(aneS0, 2);
+  let defaultChunk := if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 2048 else chkMul(aneS0, 2);
   let effChunk := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
   let wChunk := st(opts, 8, effChunk);
   let maxChunkReq := if ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;

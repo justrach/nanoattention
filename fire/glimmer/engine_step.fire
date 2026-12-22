@@ -32,7 +32,10 @@ partial def dispBf16GroupSumTo(eng: u64, xBuf: u64, xOff: u64, xsBuf: u64, m: u6
   let p0 := eSetParam(eng, 0, m);
   let p1 := eSetParam(eng, 1, k);
   let p2 := eSetParam(eng, 2, gs64Mode);
-  let d := eDisp(eng, ld(eng, 48), chkDiv(k, 256), m, 1, 32);
+  let d := if ld(eng, 16) = 0 && gs64Mode = 0 && m >= 32 then
+    eDisp(eng, ld(eng, 192), ceilDiv(chkDiv(k, 256), 8), m, 1, 256)
+  else
+    eDisp(eng, ld(eng, 48), chkDiv(k, 256), m, 1, 32);
   eBarrier(eng)
 
 partial def dispBf16GroupSum(eng: u64, xBuf: u64, xOff: u64, m: u64, k: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -609,7 +612,10 @@ partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doN
   let p8 := eSetParam(eng, 8, 0);
   let p9 := eSetParam(eng, 9, 1);
   let p10 := eSetParam(eng, 10, if ld(eng, 16) = 0 && m >= 2 && m <= 8 then 1 else 0);
-  eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
+  if ld(eng, 16) = 0 && m >= 32 && hDim = 6656 then
+    eDisp(eng, ld(eng, 194), m, 1, 1, 256)
+  else
+    eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
 
 -- Climb 7/8A hybrid prefill PostNorm+Res+PreNorm with fused ANE X/8 write (aneFlags=2) or ANE Y join (aneFlags=1)
 partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, aneFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -741,7 +747,7 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     let ap1 := eSetParam(eng, 1, basePos);
     let ap2 := eSetParam(eng, 2, isSl);
     if nTok >= 128 && forceM3 = 0 then
-      let pso := if isSl = 0 && kvLen >= 4096 then ld(eng, 189) else ld(eng, 188);
+      let pso := if isSl = 0 && kvLen >= 8192 && kvLen < 24576 then ld(eng, 189) else ld(eng, 188);
       eDisp(eng, pso, 2, nTok, 1, 128)
     else
       eDisp(eng, ld(eng, 135), 2, ceilDiv(nTok, 2), 1, 256)
@@ -853,8 +859,6 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let s2 := eSetBuf(eng, 2, ld(eng, 56), 0);
   let s3 := eSetBuf(eng, 3, kc, 0);
   let s4 := eSetBuf(eng, 4, vc, 0);
-  let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
-  let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
   let p0 := eSetParam(eng, 0, nTok);
   let p1 := eSetParam(eng, 1, basePos);
   let p2 := eSetParam(eng, 2, isSl);
@@ -862,9 +866,14 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let p4 := eSetParam(eng, 4, ld(cfg, 12));
   let p5 := eSetParam(eng, 5, ld(cfg, 14));
   let p6 := eSetParam(eng, 6, ld(cfg, 15));
-  let p7 := eSetParam(eng, 7, useTreeMask);
-  let p8 := eSetParam(eng, 8, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0);
-  let uqk := eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
+  let uqk := if ld(eng, 16) = 0 && nTok >= 32 && useTreeMask = 0 then
+    eDisp(eng, ld(eng, 193), 17, nTok, 1, 32)
+  else
+    let s5 := eSetBuf(eng, 5, ld(eng, 70), 0);
+    let s6 := eSetBuf(eng, 6, ld(eng, 187), 0);
+    let p7 := eSetParam(eng, 7, useTreeMask);
+    let p8 := eSetParam(eng, 8, if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0);
+    eDisp(eng, ld(eng, 34), 17, nTok, 1, 32);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
 
