@@ -4000,12 +4000,86 @@ pub const LatencyStats = struct {
     iterations: u32,
 };
 
+pub const PrefixCache = struct {
+    gpa: Allocator,
+    engine_id: u64 = 0,
+    snapshot: ?exec.D1PrefixSnapshot = null,
+    prefix_tokens: ?[]u32 = null,
+    state_len: u32 = 0,
+    has_images: bool = false,
+    img_batch_id: u64 = 0,
+    img_total_tokens: u32 = 0,
+    img_token_id: u32 = 0,
+    has_state_norm_h: bool = false,
+
+    pub fn init(gpa: Allocator) PrefixCache {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn clear(self: *PrefixCache) void {
+        if (self.snapshot) |*snap| snap.deinit();
+        self.snapshot = null;
+        if (self.prefix_tokens) |toks| self.gpa.free(toks);
+        self.prefix_tokens = null;
+        self.engine_id = 0;
+        self.state_len = 0;
+        self.has_images = false;
+        self.img_batch_id = 0;
+        self.img_total_tokens = 0;
+        self.img_token_id = 0;
+        self.has_state_norm_h = false;
+    }
+
+    pub fn deinit(self: *PrefixCache) void {
+        self.clear();
+    }
+
+    pub fn matches(
+        self: *const PrefixCache,
+        engine_id: u64,
+        engine_gen: u64,
+        tokens: []const u32,
+        state_len: u32,
+        encoded_images: ?*const lfm3_vision.EncodedBatch,
+        img_token_id: u32,
+        need_ptr: bool,
+    ) bool {
+        const snap = self.snapshot orelse return false;
+        const cached_tokens = self.prefix_tokens orelse return false;
+        if (self.engine_id != engine_id) return false;
+        if (snap.generation != engine_gen) return false;
+        if (self.state_len != state_len) return false;
+        if (!std.mem.eql(u32, cached_tokens, tokens)) return false;
+        if (encoded_images) |enc| {
+            if (!self.has_images) return false;
+            if (self.img_batch_id != enc.id) return false;
+            if (self.img_total_tokens != enc.total_tokens) return false;
+            if (self.img_token_id != img_token_id) return false;
+        } else {
+            if (self.has_images) return false;
+        }
+        if (need_ptr and !self.has_state_norm_h) return false;
+        return true;
+    }
+};
+
 pub fn executePrepared(
     a: Allocator,
     engine: *exec.Engine,
     cal: ?*const Calibration,
     prep: *const PreparedRequest,
     encoded_images: ?*const lfm3_vision.EncodedBatch,
+) ![]const u8 {
+    return executePreparedWithCache(a, engine, cal, prep, encoded_images, null);
+}
+
+pub fn executePreparedWithCache(
+    a: Allocator,
+    engine: *exec.Engine,
+    cal: ?*const Calibration,
+    prep: *const PreparedRequest,
+    encoded_images: ?*const lfm3_vision.EncodedBatch,
+    prefix_cache: ?*PrefixCache,
 ) ![]const u8 {
     // Scratch buffers for answers (per question).
     const code_probs = try a.alloc(std.ArrayList([]const f64), prep.req.questions.len);
@@ -4015,37 +4089,118 @@ pub fn executePrepared(
     @memset(read_results, null);
     @memset(read_found_raw, 0.0);
 
+    var need_ptr = false;
+    for (prep.chunks) |c| {
+        if (c.ptr_query_pos.len > 0 and c.ptr_state_len > 0) {
+            need_ptr = true;
+            break;
+        }
+    }
+    const mode_ok = prep.cfg.d1_attention == .state or prep.cfg.d1_attention == .causal;
+
     for (prep.chunks) |chunk| {
         const out_code = try a.alloc(f32, chunk.code_opt_ids.len);
         const ptr_total = chunk.ptr_query_pos.len * @as(usize, chunk.ptr_state_len);
         const out_ptr = try a.alloc(f32, ptr_total);
 
-        var vs_storage: ?exec.VisionStream = null;
-        defer if (vs_storage) |*vs| vs.deinit();
-        var ov_storage: ?exec.EmbedOverride = null;
-        if (encoded_images) |enc| {
-            vs_storage = try exec.VisionStream.init(engine.ctx, @intCast(chunk.len), enc.buffer, enc.width, enc.total_tokens, prep.cfg.image_token_id);
-            ov_storage = try vs_storage.?.prepareChunk(chunk.packed_set.ids);
-            try vs_storage.?.finish();
-        }
-
-        const mask: exec.D1MaskSpec = .{
-            .state_len = chunk.mask_state_len,
-            .question_ids = chunk.mask_question_ids,
+        const use_prefix = blk: {
+            if (prefix_cache == null or !mode_ok or !engine.supportsD1Prefix()) break :blk false;
+            const prefix_len = chunk.packed_set.state_len;
+            if (prefix_len == 0 or prefix_len >= chunk.len) break :blk false;
+            if (chunk.ptr_state_len > prefix_len) break :blk false;
+            for (chunk.code_slot_pos) |sp| {
+                if (sp < prefix_len) break :blk false;
+            }
+            for (chunk.ptr_query_pos) |qp| {
+                if (qp < prefix_len) break :blk false;
+            }
+            for (chunk.packed_set.ids[prefix_len..]) |tid| {
+                if (tid == prep.cfg.image_token_id) break :blk false;
+            }
+            break :blk true;
         };
-        try engine.forwardD1(
-            chunk.packed_set.ids,
-            mask,
-            if (ov_storage) |*ov| ov else null,
-            chunk.code_slot_pos,
-            chunk.code_opt_ids,
-            chunk.code_opt_offsets,
-            chunk.code_opt_counts,
-            chunk.ptr_query_pos,
-            chunk.ptr_state_len,
-            out_code,
-            out_ptr,
-        );
+
+        if (use_prefix) {
+            const pc = prefix_cache.?;
+            const prefix_len: usize = chunk.packed_set.state_len;
+            const prefix_ids = chunk.packed_set.ids[0..prefix_len];
+            const delta_ids = chunk.packed_set.ids[prefix_len..];
+            if (!pc.matches(engine.engine_id, engine.d1_prefix_gen, prefix_ids, chunk.mask_state_len, encoded_images, prep.cfg.image_token_id, need_ptr)) {
+                pc.clear();
+                var vs_storage: ?exec.VisionStream = null;
+                defer if (vs_storage) |*vs| vs.deinit();
+                var ov_storage: ?exec.EmbedOverride = null;
+                if (encoded_images) |enc| {
+                    vs_storage = try exec.VisionStream.init(engine.ctx, @intCast(prefix_len), enc.buffer, enc.width, enc.total_tokens, prep.cfg.image_token_id);
+                    ov_storage = try vs_storage.?.prepareChunk(prefix_ids);
+                    try vs_storage.?.finish();
+                }
+                var snap = try engine.forwardD1Prefix(
+                    prefix_ids,
+                    chunk.mask_state_len,
+                    prep.max_seq_len,
+                    if (ov_storage) |*ov| ov else null,
+                    need_ptr,
+                );
+                errdefer snap.deinit();
+                const cached_toks = try pc.gpa.dupe(u32, prefix_ids);
+                pc.engine_id = engine.engine_id;
+                pc.snapshot = snap;
+                pc.prefix_tokens = cached_toks;
+                pc.state_len = chunk.mask_state_len;
+                if (encoded_images) |enc| {
+                    pc.has_images = true;
+                    pc.img_batch_id = enc.id;
+                    pc.img_total_tokens = enc.total_tokens;
+                    pc.img_token_id = prep.cfg.image_token_id;
+                } else {
+                    pc.has_images = false;
+                    pc.img_batch_id = 0;
+                    pc.img_total_tokens = 0;
+                    pc.img_token_id = 0;
+                }
+                pc.has_state_norm_h = need_ptr;
+            }
+            try engine.forwardD1Delta(
+                &pc.snapshot.?,
+                delta_ids,
+                chunk.code_slot_pos,
+                chunk.code_opt_ids,
+                chunk.code_opt_offsets,
+                chunk.code_opt_counts,
+                chunk.ptr_query_pos,
+                chunk.ptr_state_len,
+                out_code,
+                out_ptr,
+            );
+        } else {
+            var vs_storage: ?exec.VisionStream = null;
+            defer if (vs_storage) |*vs| vs.deinit();
+            var ov_storage: ?exec.EmbedOverride = null;
+            if (encoded_images) |enc| {
+                vs_storage = try exec.VisionStream.init(engine.ctx, @intCast(chunk.len), enc.buffer, enc.width, enc.total_tokens, prep.cfg.image_token_id);
+                ov_storage = try vs_storage.?.prepareChunk(chunk.packed_set.ids);
+                try vs_storage.?.finish();
+            }
+
+            const mask: exec.D1MaskSpec = .{
+                .state_len = chunk.mask_state_len,
+                .question_ids = chunk.mask_question_ids,
+            };
+            try engine.forwardD1(
+                chunk.packed_set.ids,
+                mask,
+                if (ov_storage) |*ov| ov else null,
+                chunk.code_slot_pos,
+                chunk.code_opt_ids,
+                chunk.code_opt_offsets,
+                chunk.code_opt_counts,
+                chunk.ptr_query_pos,
+                chunk.ptr_state_len,
+                out_code,
+                out_ptr,
+            );
+        }
 
         // Decode code slots.
         for (chunk.slots) |slot| {
@@ -4344,7 +4499,7 @@ pub fn runRequest(
 }
 
 // ---------------------------------------------------------------------------
-// CLI entry point: `nano decide CHECKPOINT ...`
+// CLI entry point: `nano decide CHECKPOINT [--attention state|set|causal|prompt] [--no-prefix-cache] ...`
 // ---------------------------------------------------------------------------
 
 pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
@@ -4360,10 +4515,16 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     var max_pixels_override: ?u64 = null;
     var context_override: ?u32 = null;
     var knobs_arg: ?[]const u8 = null;
+    var no_prefix_cache = false;
+    var attention_override: ?D1Attention = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
+        if (std.mem.eql(u8, flag, "--no-prefix-cache")) {
+            no_prefix_cache = true;
+            continue;
+        }
         if (i + 1 >= args.len) return error.MissingArgumentValue;
         i += 1;
         const value = args[i];
@@ -4395,6 +4556,8 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             context_override = ctx_n;
         } else if (std.mem.eql(u8, flag, "--knobs")) {
             knobs_arg = value;
+        } else if (std.mem.eql(u8, flag, "--attention")) {
+            attention_override = std.meta.stringToEnum(D1Attention, value) orelse return error.InvalidD1Attention;
         } else {
             std.debug.print("nano decide: unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -4410,7 +4573,8 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
 
     const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
     const cfg_bytes = try loader.readFile(a, cfg_path);
-    const d1_cfg = try D1Config.parseJson(a, cfg_bytes);
+    var d1_cfg = try D1Config.parseJson(a, cfg_bytes);
+    if (attention_override) |att| d1_cfg.d1_attention = att;
 
     var cal: ?Calibration = null;
     const cal_path = try std.fs.path.join(a, &.{ directory, "calibration.json" });
@@ -4451,7 +4615,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     }
 
     if (@import("builtin").os.tag == .ios) return error.UnsupportedOnIos;
-    const ctx = try gpu.open();
+    const ctx = try gpu.openHybrid();
     defer ctx.deinit();
     var store = try weights.Store.init(a, ctx, directory, try exec.quantGroup(a, cfg_bytes));
     defer store.deinit();
@@ -4500,13 +4664,16 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     defer program.deinit();
     var engine = try exec.Engine.initWithSlots(gpa, &program, ctx, &store, knobs, context, 1);
     defer engine.deinit();
+    var prefix_cache = PrefixCache.init(gpa);
+    defer prefix_cache.deinit();
+    const pc_ptr: ?*PrefixCache = if (!no_prefix_cache) &prefix_cache else null;
 
     const cal_ptr: ?*const Calibration = if (cal) |*c| c else null;
     const enc_ptr: ?*const lfm3_vision.EncodedBatch = if (enc_batch) |*eb| eb else null;
 
     if (bench_iters) |iters| {
         // 1 warmup + N timed iterations.
-        _ = try executePrepared(a, &engine, cal_ptr, &prep, enc_ptr);
+        _ = try executePreparedWithCache(a, &engine, cal_ptr, &prep, enc_ptr, pc_ptr);
         const samples_ms = try a.alloc(f64, iters);
         var sum: f64 = 0.0;
         var min_v: f64 = std.math.inf(f64);
@@ -4514,7 +4681,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
         var last_answers: []const u8 = "{}";
         for (samples_ms) |*s| {
             const t0 = try io.now();
-            last_answers = try executePrepared(a, &engine, cal_ptr, &prep, enc_ptr);
+            last_answers = try executePreparedWithCache(a, &engine, cal_ptr, &prep, enc_ptr, pc_ptr);
             const dt = (try io.now() - t0) * 1000.0;
             s.* = dt;
             sum += dt;
@@ -4540,7 +4707,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     }
 
     const t0 = try io.now();
-    const answers = try executePrepared(a, &engine, cal_ptr, &prep, enc_ptr);
+    const answers = try executePreparedWithCache(a, &engine, cal_ptr, &prep, enc_ptr, pc_ptr);
     const dt_ms = (try io.now() - t0) * 1000.0;
     const out = try std.fmt.allocPrint(a, "{{\"answers\":{s},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}},\"latency_ms\":{d:.3}}}\n", .{
         answers,

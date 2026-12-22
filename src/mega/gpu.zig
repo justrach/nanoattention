@@ -6,6 +6,9 @@ const builtin = @import("builtin");
 const metal = @import("weights").metal;
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
+extern fn fm_open_hybrid([*:0]const u8, [*:0]const u8) ?*anyopaque;
+extern fn fm_mpp_mode(*anyopaque) c_int;
+extern fn fm_is_metal4(*anyopaque) c_int;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
 extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
@@ -180,12 +183,33 @@ pub const source: [:0]const u8 = if (metal.is_cuda) "" else @embedFile("kernels.
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal") ++ "\n" ++ @embedFile("m1_opt.metal") ++ "\n" ++ @embedFile("qwen4_vision.metal") ++ "\n" ++ @embedFile("nanbeige.metal") ++ "\n" ++ @embedFile("lfm3_vision.metal") ++ "\n" ++ @embedFile("d1.metal") ++ "\n" ++ @embedFile("dflash2_tree.metal");
 
+pub const m4_source: [:0]const u8 = if (metal.is_cuda or builtin.os.tag == .ios) "" else @embedFile("lfm3_m4.metal");
+
+pub fn hasMpp(ctx: metal.Context) bool {
+    return if (metal.is_cuda) false else fm_mpp_mode(ctx.handle) > 0;
+}
+
+pub fn isMetal4(ctx: metal.Context) bool {
+    return if (metal.is_cuda) false else fm_is_metal4(ctx.handle) != 0;
+}
+
 pub fn openSource(src: [:0]const u8) !metal.Context {
     const handle = fm_open(src) orelse {
         std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
         return error.MetalFailure;
     };
     return .{ .handle = handle };
+}
+
+pub fn openHybrid() !metal.Context {
+    if (!metal.is_cuda and builtin.os.tag != .ios and m4_source.len > 0) {
+        const handle = fm_open_hybrid(source, m4_source) orelse {
+            std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
+            return error.MetalFailure;
+        };
+        return .{ .handle = handle };
+    }
+    return openSource(source);
 }
 
 pub fn openForModel(model_type: []const u8) !metal.Context {
@@ -195,6 +219,9 @@ pub fn openForModel(model_type: []const u8) !metal.Context {
         (builtin.os.tag == .ios and std.mem.eql(u8, model_type, "lfm3")))
     {
         return openSource(lfm_source);
+    }
+    if (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm3_vl")) {
+        return openHybrid();
     }
     return openSource(source);
 }

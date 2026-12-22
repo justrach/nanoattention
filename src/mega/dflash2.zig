@@ -711,6 +711,11 @@ pub const Draft = struct {
     fc_q: ?QuantSlice = null,
     unembed_q: ?QuantSlice = null,
     quant_layers: ?[]QuantLayer = null,
+    draft_q8_buf: ?metal.Buffer = null,
+    draft_bf16_x: ?metal.Buffer = null,
+    draft_sk_partials: ?metal.Buffer = null,
+    fc_bf16: ?weights.Weight = null,
+    nax_enabled: bool = false,
 
     // Scratch offsets inside `arena` (words)
     off_ctx_proj: u32,
@@ -1225,6 +1230,89 @@ pub const Draft = struct {
             }
         }
 
+        const nax_enabled = if (!metal.is_cuda and @import("builtin").os.tag != .ios)
+            gpu.hasMpp(target.ctx) and envNotZero("NANO_LFM3_NAX")
+        else
+            false;
+
+        var draft_q8_buf: ?metal.Buffer = null;
+        errdefer if (draft_q8_buf) |qb| qb.deinit();
+        const fc_bf16: ?weights.Weight = null;
+        if (cfg.is_lfm3_dflash2 and !metal.is_cuda and @import("builtin").os.tag != .ios and quant_mode == .bf16 and envIsOne("NANO_DFLASH_Q8")) {
+            const Q8Slot = struct {
+                w_ptr: *weights.Weight,
+                w_off: u64,
+                s_off: u64,
+                b_off: u64,
+            };
+            const reserveQ8 = struct {
+                fn add(list: *std.ArrayList(Q8Slot), alloc: std.mem.Allocator, cursor: *u64, w_ptr: *weights.Weight) !void {
+                    const w = w_ptr.*;
+                    if (w.quant != null or w.tensor.dtype != .bf16 or w.tensor.shape.len != 2) return;
+                    const rows = w.tensor.shape[0];
+                    const cols = w.tensor.shape[1];
+                    if (rows == 0 or cols == 0 or cols % 64 != 0) return;
+                    const q_bytes = std.math.cast(u64, try std.math.mul(usize, rows, cols)) orelse return error.InvalidQuantOffset;
+                    const q_groups = try std.math.mul(usize, rows, cols / 64);
+                    const sb_bytes = std.math.cast(u64, try std.math.mul(usize, q_groups, 2)) orelse return error.InvalidQuantOffset;
+                    const w_off = (cursor.* + 63) & ~@as(u64, 63);
+                    const s_off = (w_off + q_bytes + 63) & ~@as(u64, 63);
+                    const b_off = (s_off + sb_bytes + 63) & ~@as(u64, 63);
+                    cursor.* = (b_off + sb_bytes + 63) & ~@as(u64, 63);
+                    try list.append(alloc, .{ .w_ptr = w_ptr, .w_off = w_off, .s_off = s_off, .b_off = b_off });
+                }
+            }.add;
+            var slots: std.ArrayList(Q8Slot) = .empty;
+            defer slots.deinit(sa);
+            var q8_cursor: u64 = 0;
+            for (layers) |*lw| {
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.q_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.k_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.v_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.o_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.gate_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.up_proj);
+                try reserveQ8(&slots, sa, &q8_cursor, &lw.down_proj);
+            }
+            if (q8_cursor > 0) {
+                const q8_words = std.math.cast(usize, (q8_cursor + 3) / 4) orelse return error.InvalidQuantOffset;
+                const qb = try target.ctx.alloc(q8_words);
+                draft_q8_buf = qb;
+                const qb_bytes = qb.structs(u8);
+                var any_quantized = false;
+                for (slots.items) |slot| {
+                    if (try quantizeBf16ToQ8G64(slot.w_ptr, qb, qb_bytes, slot.w_off, slot.s_off, slot.b_off)) {
+                        any_quantized = true;
+                    }
+                }
+                if (!any_quantized) {
+                    qb.deinit();
+                    draft_q8_buf = null;
+                }
+            }
+        }
+
+        var draft_bf16_x: ?metal.Buffer = null;
+        errdefer if (draft_bf16_x) |bx| bx.deinit();
+        var draft_sk_partials: ?metal.Buffer = null;
+        errdefer if (draft_sk_partials) |sp| sp.deinit();
+        if (cfg.is_lfm3_dflash2 and !metal.is_cuda and @import("builtin").os.tag != .ios and
+            nax_enabled and quant_mode == .bf16 and draft_q8_buf == null)
+        {
+            const max_rows_raw: usize = @max(@as(usize, max_block), @as(usize, commit_chunk));
+            const max_rows_pad: usize = (try std.math.add(usize, max_rows_raw, 31)) & ~@as(usize, 31);
+            const fc_in_width: usize = try std.math.mul(usize, @as(usize, num_capture), H);
+            const max_k: usize = @max(@max(@as(usize, H), @as(usize, I)), @max(@as(usize, q_dim), fc_in_width));
+            const bf16_elems = try std.math.mul(usize, max_rows_pad, max_k);
+            const bf16_bytes = try std.math.mul(usize, bf16_elems, 2);
+            const bf16_words = try std.math.divCeil(usize, bf16_bytes, 4);
+            draft_bf16_x = try target.ctx.alloc(bf16_words);
+
+            const sk_max_n: usize = @max(@as(usize, H), @as(usize, I));
+            const sk_elems = try std.math.mul(usize, 4 * 16, sk_max_n);
+            draft_sk_partials = try target.ctx.alloc(sk_elems);
+        }
+
         try target.enableGdnTape();
 
         var history = try HistoryMatcher.init(gpa);
@@ -1288,6 +1376,11 @@ pub const Draft = struct {
             .fc_q = fc_q,
             .unembed_q = unembed_q,
             .quant_layers = quant_layers,
+            .draft_q8_buf = draft_q8_buf,
+            .draft_bf16_x = draft_bf16_x,
+            .draft_sk_partials = draft_sk_partials,
+            .fc_bf16 = fc_bf16,
+            .nax_enabled = nax_enabled,
             .off_ctx_proj = off_ctx_proj,
             .off_k_ctx = off_k_ctx,
             .off_v_ctx = off_v_ctx,
@@ -1321,6 +1414,9 @@ pub const Draft = struct {
 
     pub fn deinit(self: *Draft) void {
         self.history.deinit(self.gpa);
+        if (self.draft_sk_partials) |sp| sp.deinit();
+        if (self.draft_bf16_x) |bx| bx.deinit();
+        if (self.draft_q8_buf) |qb| qb.deinit();
         if (self.quant_layers) |ql| self.gpa.free(ql);
         if (self.s_buf) |sb| sb.deinit();
         if (self.q_buf) |qb| qb.deinit();
@@ -1370,6 +1466,247 @@ pub const Draft = struct {
         q_cur.* += ((q_len + 15) / 16) * 16;
         s_cur.* += ((s_len + 15) / 16) * 16;
         return .{ .q_off = q_off, .s_off = s_off, .m = m, .n = n, .is_q8 = is_q8 };
+    }
+
+    fn envNotZero(name: [:0]const u8) bool {
+        const raw = std.c.getenv(name) orelse return true;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+        return !std.mem.eql(u8, s, "0");
+    }
+
+    fn envIsOne(name: [:0]const u8) bool {
+        const raw = std.c.getenv(name) orelse return false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+
+    fn canM4Bf16Dev(self: *const Draft, rows: u32, k: u32, pad_align: u32) bool {
+        if (metal.is_cuda or @import("builtin").os.tag == .ios) return false;
+        if (!self.nax_enabled or rows < 2 or k == 0 or k % 64 != 0 or pad_align == 0) return false;
+        if (!std.math.isPowerOfTwo(pad_align)) return false;
+        const bx = self.draft_bf16_x orelse return false;
+        if (self.draft_sk_partials == null) return false;
+        const pad_r: usize = (@as(usize, rows) + pad_align - 1) & ~@as(usize, pad_align - 1);
+        const row_bytes = std.math.mul(usize, @as(usize, k), 2) catch return false;
+        const total_bytes = std.math.mul(usize, pad_r, row_bytes) catch return false;
+        return total_bytes <= bx.len;
+    }
+
+    fn castBf16X(
+        self: *const Draft,
+        ctx: metal.Context,
+        src_buf: metal.Buffer,
+        x_off: u32,
+        xs: u32,
+        row0: u32,
+        rows: u32,
+        k: u32,
+        pad_align: u32,
+    ) !void {
+        const bx = self.draft_bf16_x orelse return error.InvalidDispatch;
+        if (rows == 0 or k == 0 or !std.math.isPowerOfTwo(pad_align)) return error.InvalidDispatch;
+        const pad_r: u32 = (rows + pad_align - 1) & ~(pad_align - 1);
+        const total_bytes = try std.math.mul(usize, @as(usize, pad_r), try std.math.mul(usize, @as(usize, k), 2));
+        if (total_bytes > bx.len) return error.InvalidDispatch;
+        var cp: gpu.Params = .{
+            .rows = rows,
+            .row0 = row0,
+            .pad_r = pad_r,
+            .x = x_off,
+            .xs = xs,
+            .n = k,
+        };
+        const elems = @as(usize, pad_r) * k;
+        try gpu.dispatch(ctx, "mk_m4_f32_to_bf16", &.{ src_buf, bx }, &cp, (elems + 3) / 4, 256);
+    }
+
+    fn dispatchM4Bf16DevNoSk(
+        self: *const Draft,
+        ctx: metal.Context,
+        w: weights.Weight,
+        dst_buf: metal.Buffer,
+        y_off: u32,
+        ys: u32,
+        rows: u32,
+        row0: u32,
+        m: u32,
+        k: u32,
+    ) !void {
+        const bx = self.draft_bf16_x orelse return error.InvalidDispatch;
+        const n_tiles = (@as(usize, m) + 63) / 64;
+        if (rows <= 16) {
+            var p: gpu.Params = .{
+                .w = w.tensor.offset,
+                .rows = rows,
+                .row0 = row0,
+                .pad_r = 16,
+                .y = y_off,
+                .ys = ys,
+                .n = k,
+                .m = m,
+                .flags = 0,
+            };
+            try gpu.dispatch(ctx, "mk_m4_bf16_dev_16x64", &.{ w.buffer, bx, dst_buf }, &p, n_tiles * 128, 128);
+        } else {
+            const pad_r: u32 = (rows + 31) & ~@as(u32, 31);
+            var p: gpu.Params = .{
+                .w = w.tensor.offset,
+                .rows = rows,
+                .row0 = row0,
+                .pad_r = pad_r,
+                .y = y_off,
+                .ys = ys,
+                .n = k,
+                .m = m,
+                .flags = 0,
+            };
+            try gpu.dispatch(ctx, "mk_m4_bf16_dev_32x64", &.{ w.buffer, bx, dst_buf }, &p, (@as(usize, pad_r) / 32) * n_tiles * 128, 128);
+        }
+    }
+
+    fn dispatchM4Bf16Dev(
+        self: *const Draft,
+        ctx: metal.Context,
+        w: weights.Weight,
+        dst_buf: metal.Buffer,
+        y_off: u32,
+        ys: u32,
+        rows: u32,
+        row0: u32,
+        m: u32,
+        k: u32,
+    ) !void {
+        const bx = self.draft_bf16_x orelse return error.InvalidDispatch;
+        const sk = self.draft_sk_partials orelse return error.InvalidDispatch;
+        if (rows <= 16 and m <= 2048 and k >= 2048 and sk.len >= @as(usize, 4) * 16 * m * 4) {
+            var p: gpu.Params = .{
+                .w = w.tensor.offset,
+                .rows = rows,
+                .row0 = row0,
+                .pad_r = 16,
+                .pad_k = 4,
+                .n = k,
+                .m = m,
+                .y = y_off,
+                .ys = ys,
+                .flags = 0,
+            };
+            const grid = ((@as(usize, m) + 63) / 64) * 4 * 128;
+            try gpu.dispatch(ctx, "mk_m4_bf16_dev_16x64_sk", &.{ w.buffer, bx, sk }, &p, grid, 128);
+            var rp: gpu.Params = .{
+                .rows = rows,
+                .row0 = row0,
+                .m = m,
+                .pad_k = 4,
+                .y = y_off,
+                .ys = ys,
+                .flags = 0,
+            };
+            try gpu.dispatch(ctx, "mk_m4_sk_reduce", &.{ sk, dst_buf }, &rp, @as(usize, rows) * m, 256);
+            return;
+        }
+        try self.dispatchM4Bf16DevNoSk(ctx, w, dst_buf, y_off, ys, rows, row0, m, k);
+    }
+
+    fn rangesDisjoint(a_off: u32, a_len: u64, b_off: u32, b_len: u64) bool {
+        return (@as(u64, a_off) + a_len <= b_off) or (@as(u64, b_off) + b_len <= a_off);
+    }
+
+    /// MLX affine Q8 (group_size = 64, F16 scales/biases) on-the-fly quantization.
+    /// Fails loudly on non-finite weights; skips tensor if scale/bias overflows f16 or
+    /// scale underflows to 0 for a non-constant group.
+    fn quantizeBf16ToQ8G64(
+        w_ptr: *weights.Weight,
+        dst_buf: metal.Buffer,
+        dst_bytes: []u8,
+        w_off: u64,
+        s_off: u64,
+        b_off: u64,
+    ) !bool {
+        const w = w_ptr.*;
+        if (w.quant != null or w.tensor.dtype != .bf16 or w.tensor.shape.len != 2) return false;
+        const rows = w.tensor.shape[0];
+        const cols = w.tensor.shape[1];
+        if (rows == 0 or cols == 0 or cols % 64 != 0) return false;
+        const elems = try std.math.mul(usize, rows, cols);
+        const src_len = try std.math.mul(usize, elems, 2);
+        const src_all = w.buffer.structs(u8);
+        if (w.tensor.offset > src_all.len or src_len > src_all.len - w.tensor.offset) return error.TruncatedDraftWeight;
+        const src_bytes = src_all[w.tensor.offset..][0..src_len];
+
+        const groups_per_row = cols / 64;
+        const total_groups = try std.math.mul(usize, rows, groups_per_row);
+        const sb_len = try std.math.mul(usize, total_groups, 2);
+        const w_off_usize = std.math.cast(usize, w_off) orelse return error.InvalidQuantOffset;
+        const s_off_usize = std.math.cast(usize, s_off) orelse return error.InvalidQuantOffset;
+        const b_off_usize = std.math.cast(usize, b_off) orelse return error.InvalidQuantOffset;
+        const q_dst = dst_bytes[w_off_usize..][0..elems];
+        const s_dst = dst_bytes[s_off_usize..][0..sb_len];
+        const b_dst = dst_bytes[b_off_usize..][0..sb_len];
+
+        var vals: [64]f32 = undefined;
+        for (0..rows) |r| {
+            for (0..groups_per_row) |g| {
+                const g_idx = r * groups_per_row + g;
+                const base_elem = r * cols + g * 64;
+                var min_v: f32 = undefined;
+                var max_v: f32 = undefined;
+                for (0..64) |k| {
+                    const raw = std.mem.readInt(u16, src_bytes[(base_elem + k) * 2 ..][0..2], .little);
+                    const v: f32 = @bitCast(@as(u32, raw) << 16);
+                    if (!std.math.isFinite(v)) return error.NonFiniteDraftWeight;
+                    vals[k] = v;
+                    if (k == 0) {
+                        min_v = v;
+                        max_v = v;
+                    } else {
+                        if (v < min_v) min_v = v;
+                        if (v > max_v) max_v = v;
+                    }
+                }
+                const raw_scale: f32 = if (max_v == min_v) 0.0 else (max_v - min_v) / 255.0;
+                const scale_f16: f16 = @floatCast(raw_scale);
+                const bias_f16: f16 = @floatCast(min_v);
+                const scale_f32: f32 = @floatCast(scale_f16);
+                const bias_f32: f32 = @floatCast(bias_f16);
+                if (!std.math.isFinite(scale_f32) or !std.math.isFinite(bias_f32)) return false;
+                if (max_v > min_v and !(scale_f32 > 0.0)) return false;
+
+                std.mem.writeInt(u16, s_dst[g_idx * 2 ..][0..2], @bitCast(scale_f16), .little);
+                std.mem.writeInt(u16, b_dst[g_idx * 2 ..][0..2], @bitCast(bias_f16), .little);
+                if (max_v == min_v) {
+                    @memset(q_dst[base_elem..][0..64], 0);
+                } else {
+                    for (0..64) |k| {
+                        const qf = std.math.clamp(@round((vals[k] - bias_f32) / scale_f32), 0.0, 255.0);
+                        if (!std.math.isFinite(qf)) return false;
+                        q_dst[base_elem + k] = @intFromFloat(qf);
+                    }
+                }
+            }
+        }
+
+        std.debug.assert(w_off % 4 == 0 and s_off % 2 == 0 and b_off % 2 == 0);
+        w_ptr.* = .{
+            .buffer = dst_buf,
+            .tensor = .{
+                .dtype = .u8,
+                .shape = w.tensor.shape,
+                .offset = w_off_usize,
+                .len = elems,
+            },
+            .quant = .{
+                .scales = dst_buf,
+                .biases = dst_buf,
+                .scale_offset = s_off,
+                .bias_offset = b_off,
+                .scale_dtype = 1, // f16 (0=f32, 1=f16, 2=bf16)
+                .bias_dtype = 1, // f16
+                .bits = 8,
+                .group_size = 64,
+            },
+        };
+        return true;
     }
 
     fn dispatchQuantizeWeight(ctx: metal.Context, w: weights.Weight, pad_m: u32, qs: QuantSlice, q_buf: metal.Buffer, s_buf: metal.Buffer) !void {
@@ -1559,6 +1896,24 @@ pub const Draft = struct {
                 try gpu.dispatch(first_ctx, kn, &.{ w.buffer, q.scales, q.biases, src_buf, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
                 return;
             }
+            if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
+                src_buf.handle == dst_buf.handle and
+                rows >= 2 and rows <= 8 and m > 1 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and
+                q.scale_dtype == 2 and q.bias_dtype == 2 and
+                q.scales.handle == w.buffer.handle and q.biases.handle == w.buffer.handle and
+                src_off % 4 == 0 and src_stride % 4 == 0 and !round_in and !round_out and
+                w.tensor.offset % 16 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0)
+            {
+                p.s = q.scale_offset;
+                p.b = q.bias_offset;
+                p.sdtype = q.scale_dtype;
+                p.bdtype = q.bias_dtype;
+                p.bits = q.bits;
+                p.group = q.group_size;
+                p.pad_k = 0;
+                try gpu.dispatch(first_ctx, "mk_m1_q4_verify_dspark_nt4_s8", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 256, 256);
+                return;
+            }
             if (!metal.is_cuda and rows <= 16 and q.bits == 4 and q.group_size == 64 and n % 64 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                 p.s = q.scale_offset;
                 p.b = q.bias_offset;
@@ -1603,6 +1958,49 @@ pub const Draft = struct {
                     }
                 }
                 return;
+            }
+            if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
+                src_buf.handle == dst_buf.handle and
+                q.bits == 8 and q.group_size == 32 and q.scale_dtype == 2 and q.bias_dtype == 2 and
+                !round_in and rows >= 2 and rows <= 16 and n % 32 == 0 and m > 1 and
+                src_off % 4 == 0 and src_stride % 4 == 0 and
+                w.tensor.offset % 4 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0)
+            {
+                p.s = q.scale_offset;
+                p.b = q.bias_offset;
+                p.sdtype = q.scale_dtype;
+                p.bdtype = q.bias_dtype;
+                p.bits = q.bits;
+                p.group = q.group_size;
+                p.pad_k = 0;
+                if (m % 64 == 0) {
+                    try gpu.dispatch(first_ctx, "mk_lfm3_q8_g32_dspark_m16_bf16_nt4_s4", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 63) / 64) * 128, 128);
+                } else {
+                    try gpu.dispatch(first_ctx, "mk_lfm3_q8_g32_dspark_m16_bf16_nt2_s8", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 256, 256);
+                }
+                return;
+            }
+            if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
+                q.bits == 8 and q.group_size == 64 and q.scale_dtype == 1 and q.bias_dtype == 1 and
+                !round_in and rows >= 2 and n % 64 == 0 and m > 1 and
+                src_off % 4 == 0 and src_stride % 4 == 0 and
+                w.tensor.offset % 4 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0)
+            {
+                p.s = q.scale_offset;
+                p.b = q.bias_offset;
+                p.sdtype = q.scale_dtype;
+                p.bdtype = q.bias_dtype;
+                p.bits = q.bits;
+                p.group = q.group_size;
+                p.pad_k = 0;
+                if (rows <= 16 and src_buf.handle == dst_buf.handle) {
+                    if (m % 64 == 0) {
+                        try gpu.dispatch(first_ctx, "mk_lfm3_q8_g64_dspark_m16_f16_nt4_s4", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, (@as(usize, m) / 64) * 128, 128);
+                    } else {
+                        try gpu.dispatch(first_ctx, "mk_lfm3_q8_g64_dspark_m16_f16_nt2_s8", &.{ w.buffer, q.scales, q.biases, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 256, 256);
+                    }
+                    return;
+                }
             }
             if (!metal.is_cuda and q.bits == 8 and src_buf.handle == dst_buf.handle) {
                 p.s = q.scale_offset;
@@ -1680,6 +2078,16 @@ pub const Draft = struct {
         if (metal.is_cuda) {
             const threads = ((@as(usize, m) + 15) / 16) * 128;
             try gpu.dispatch(first_ctx, "df_bf16_linear", &.{ src_buf, w.buffer, dst_buf }, &p, threads, 128);
+            return;
+        }
+        if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
+            (rows > 16 or m >= 4096 or n >= 4096) and
+            w.tensor.dtype == .bf16 and (w.tensor.offset & 1) == 0 and m > 0 and !round_in and !round_out and
+            self.canM4Bf16Dev(rows, n, if (rows <= 16) 16 else 32))
+        {
+            const pad_align: u32 = if (rows <= 16) 16 else 32;
+            try self.castBf16X(barrier_ctx, src_buf, src_off, src_stride, 0, rows, n, pad_align);
+            try self.dispatchM4Bf16Dev(barrier_ctx, w, dst_buf, dst_off, dst_stride, rows, 0, m, n);
             return;
         }
         if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
@@ -1889,7 +2297,19 @@ pub const Draft = struct {
             if (chunk <= 8 and self.fc_q != null and self.q_buf != null and self.s_buf != null and in_w % 128 == 0 and src_off % 4 == 0 and self.off_ctx_proj % 4 == 0 and H % 16 == 0) {
                 try self.dispatchQuantLinear(mctx, self.capture_buf, src_off, in_w, self.fc_q.?, self.arena, self.off_ctx_proj, H, chunk, false, conc_first);
             } else {
-                try self.dispatchLinear(mctx, self.capture_buf, src_off, in_w, self.fc, self.arena, self.off_ctx_proj, H, chunk, H, in_w, false, false, conc_first);
+                const fc_w = self.fc_bf16 orelse self.fc;
+                const fc_pad: u32 = if (chunk <= 16) 16 else 32;
+                if (self.cfg.is_lfm3_dflash2 and (chunk > 16 or in_w >= 4096) and
+                    fc_w.quant == null and fc_w.tensor.dtype == .bf16 and
+                    (fc_w.tensor.offset & 1) == 0 and H > 0 and self.canM4Bf16Dev(chunk, in_w, fc_pad))
+                {
+                    var fc_cast_ctx = mctx;
+                    if (conc_first) fc_cast_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                    try self.castBf16X(fc_cast_ctx, self.capture_buf, src_off, in_w, 0, chunk, in_w, fc_pad);
+                    try self.dispatchM4Bf16Dev(ctx, fc_w, self.arena, self.off_ctx_proj, H, chunk, 0, H, in_w);
+                } else {
+                    try self.dispatchLinear(mctx, self.capture_buf, src_off, in_w, fc_w, self.arena, self.off_ctx_proj, H, chunk, H, in_w, false, false, conc_first);
+                }
             }
             try dispatchNorm(mctx, self.arena, self.hidden_norm, self.off_ctx_proj, H, self.off_ctx_proj, H, chunk, 1, H, self.cfg.rms_norm_eps, false);
 
@@ -1913,7 +2333,22 @@ pub const Draft = struct {
                         try gpu.dispatch(ctx, if (lq.k_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                     }
                 } else {
-                    const can_multi_kv = !metal.is_cuda and chunk <= 16 and !(self.cfg.is_lfm3_dflash2 and chunk > 8) and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
+                    const m4_dev_kv = self.cfg.is_lfm3_dflash2 and chunk > 16 and kv_dim > 0 and
+                        lw.k_proj.quant == null and lw.v_proj.quant == null and
+                        lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                        (lw.k_proj.tensor.offset & 1) == 0 and (lw.v_proj.tensor.offset & 1) == 0 and
+                        self.canM4Bf16Dev(chunk, H, 32);
+                    if (m4_dev_kv) {
+                        try self.castBf16X(ctx, self.arena, self.off_ctx_proj, H, 0, chunk, H, 32);
+                        try self.dispatchM4Bf16DevNoSk(ctx, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, 0, kv_dim, H);
+                        var vctx = ctx;
+                        if (rangesDisjoint(self.off_k_ctx, @as(u64, chunk) * kv_dim, self.off_v_ctx, @as(u64, chunk) * kv_dim)) {
+                            vctx.nano_dispatch_flags = gpu.d2_concurrent;
+                        }
+                        try self.dispatchM4Bf16DevNoSk(vctx, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, 0, kv_dim, H);
+                    } else {
+                    const can_multi_kv = !metal.is_cuda and chunk <= 16 and !(self.cfg.is_lfm3_dflash2 and chunk > 8) and
+                        lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
                         lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
                         H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
                         lw.k_proj.tensor.offset % 8 == 0 and lw.v_proj.tensor.offset % 8 == 0 and
@@ -1937,8 +2372,18 @@ pub const Draft = struct {
                             try gpu.dispatch(cctx, kv_kn, &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
                         }
                     } else {
+                        const kv_disjoint = rangesDisjoint(self.off_ctx_proj, @as(u64, chunk) * H, self.off_k_ctx, @as(u64, chunk) * kv_dim) and
+                            rangesDisjoint(self.off_ctx_proj, @as(u64, chunk) * H, self.off_v_ctx, @as(u64, chunk) * kv_dim) and
+                            rangesDisjoint(self.off_k_ctx, @as(u64, chunk) * kv_dim, self.off_v_ctx, @as(u64, chunk) * kv_dim);
+                        const kv_no_splitk =
+                            (lw.k_proj.quant != null and lw.v_proj.quant != null) or
+                            (chunk >= 9 and chunk <= 16 and H % 32 == 0 and
+                                lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                                lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0);
+                        const v_conc = !metal.is_cuda and self.cfg.is_lfm3_dflash2 and chunk >= 2 and kv_disjoint and kv_no_splitk;
                         try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
-                        try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
+                        try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, kv_dim, H, false, false, v_conc);
+                    }
                     }
                 }
 
@@ -2158,6 +2603,22 @@ pub const Draft = struct {
                     try gpu.dispatch(ctx, if (lq.q_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                 }
             } else {
+                const m4_dev_qkv = self.cfg.is_lfm3_dflash2 and B > 16 and q_dim > 0 and kv_dim > 0 and
+                    lw.q_proj.quant == null and lw.k_proj.quant == null and lw.v_proj.quant == null and
+                    lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                    (lw.q_proj.tensor.offset & 1) == 0 and (lw.k_proj.tensor.offset & 1) == 0 and (lw.v_proj.tensor.offset & 1) == 0 and
+                    self.canM4Bf16Dev(B, H, 32);
+                if (m4_dev_qkv) {
+                    try self.castBf16X(ctx, self.arena, self.off_conv_x, H, 0, B, H, 32);
+                    const qkv_out_disjoint = rangesDisjoint(self.off_q, @as(u64, B) * q_dim, self.off_k, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_q, @as(u64, B) * q_dim, self.off_v, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_k, @as(u64, B) * kv_dim, self.off_v, @as(u64, B) * kv_dim);
+                    var cctx = ctx;
+                    if (qkv_out_disjoint) cctx.nano_dispatch_flags = gpu.d2_concurrent;
+                    try self.dispatchM4Bf16DevNoSk(ctx, lw.q_proj, self.arena, self.off_q, q_dim, B, 0, q_dim, H);
+                    try self.dispatchM4Bf16DevNoSk(cctx, lw.k_proj, self.arena, self.off_k, kv_dim, B, 0, kv_dim, H);
+                    try self.dispatchM4Bf16DevNoSk(cctx, lw.v_proj, self.arena, self.off_v, kv_dim, B, 0, kv_dim, H);
+                } else {
                 const can_multi_qkv = !metal.is_cuda and B <= 16 and !(self.cfg.is_lfm3_dflash2 and B > 8) and
                     lw.q_proj.buffer.handle == lw.k_proj.buffer.handle and
                     lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
@@ -2185,9 +2646,22 @@ pub const Draft = struct {
                         try gpu.dispatch(qctx, qkv_kn, &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 128, 128);
                     }
                 } else {
+                    const qkv_disjoint = rangesDisjoint(self.off_conv_x, @as(u64, B) * H, self.off_q, @as(u64, B) * q_dim) and
+                        rangesDisjoint(self.off_conv_x, @as(u64, B) * H, self.off_k, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_conv_x, @as(u64, B) * H, self.off_v, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_q, @as(u64, B) * q_dim, self.off_k, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_q, @as(u64, B) * q_dim, self.off_v, @as(u64, B) * kv_dim) and
+                        rangesDisjoint(self.off_k, @as(u64, B) * kv_dim, self.off_v, @as(u64, B) * kv_dim);
+                    const qkv_no_splitk =
+                        (lw.q_proj.quant != null and lw.k_proj.quant != null and lw.v_proj.quant != null) or
+                        (B >= 9 and B <= 16 and H % 32 == 0 and
+                            lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                            lw.q_proj.tensor.offset % 16 == 0 and lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0);
+                    const kv_conc = !metal.is_cuda and self.cfg.is_lfm3_dflash2 and B >= 2 and qkv_disjoint and qkv_no_splitk;
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.q_proj, self.arena, self.off_q, q_dim, B, q_dim, H, false, false, false);
-                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.k_proj, self.arena, self.off_k, kv_dim, B, kv_dim, H, false, false, false);
-                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.v_proj, self.arena, self.off_v, kv_dim, B, kv_dim, H, false, false, false);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.k_proj, self.arena, self.off_k, kv_dim, B, kv_dim, H, false, false, kv_conc);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.v_proj, self.arena, self.off_v, kv_dim, B, kv_dim, H, false, false, kv_conc);
+                }
                 }
             }
 
@@ -2406,6 +2880,7 @@ pub const Draft = struct {
             }
 
             const use_q_glu = has_q and I % 16 == 0 and H % 128 == 0 and self.off_conv_x % 4 == 0 and H % 4 == 0;
+            var down_done = false;
             if (use_q_glu) {
                 const lq = self.quant_layers.?[li];
                 var mx: gpu.ParamsX = .{
@@ -2420,6 +2895,24 @@ pub const Draft = struct {
                     try gpu.dispatch(ctx, if (lq.gate_proj.is_q8) "df_q8_gate_up_swiglu_mma" else "df_q4_gate_up_swiglu_mma", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, ((@as(usize, I) + 15) / 16) * 64, 64);
                 }
             } else {
+                const can_q8_glu = !metal.is_cuda and @import("builtin").os.tag != .ios and self.cfg.is_lfm3_dflash2 and
+                    B >= 2 and B <= 16 and H % 64 == 0 and I % 64 == 0 and
+                    self.off_conv_x % 4 == 0 and H % 4 == 0 and
+                    lw.gate_proj.quant != null and lw.up_proj.quant != null and
+                    lw.gate_proj.quant.?.bits == 8 and lw.gate_proj.quant.?.group_size == 64 and
+                    lw.gate_proj.quant.?.scale_dtype == 1 and lw.gate_proj.quant.?.bias_dtype == 1 and
+                    lw.up_proj.quant.?.bits == 8 and lw.up_proj.quant.?.group_size == 64 and
+                    lw.up_proj.quant.?.scale_dtype == 1 and lw.up_proj.quant.?.bias_dtype == 1 and
+                    lw.gate_proj.tensor.offset % 4 == 0 and lw.up_proj.tensor.offset % 4 == 0 and
+                    lw.gate_proj.quant.?.scale_offset % 2 == 0 and lw.gate_proj.quant.?.bias_offset % 2 == 0 and
+                    lw.up_proj.quant.?.scale_offset % 2 == 0 and lw.up_proj.quant.?.bias_offset % 2 == 0;
+                const can_m4_dev_glu = self.cfg.is_lfm3_dflash2 and B >= 9 and B <= 16 and I > 0 and I % 64 == 0 and
+                    lw.gate_proj.quant == null and lw.up_proj.quant == null and
+                    lw.gate_proj.tensor.dtype == .bf16 and lw.up_proj.tensor.dtype == .bf16 and
+                    lw.gate_proj.buffer.handle == lw.up_proj.buffer.handle and
+                    (lw.gate_proj.tensor.offset & 1) == 0 and (lw.up_proj.tensor.offset & 1) == 0 and
+                    rangesDisjoint(self.off_gate, @as(u64, B) * I, self.off_up, @as(u64, B) * I) and
+                    self.canM4Bf16Dev(B, H, 16);
                 const gate_rows: u32 = @intCast(lw.gate_proj.tensor.shape[0]);
                 const up_rows: u32 = @intCast(lw.up_proj.tensor.shape[0]);
                 const pad16_I: u32 = ((I + 15) / 16) * 16;
@@ -2429,7 +2922,70 @@ pub const Draft = struct {
                     (I % 16 == 0 or (gate_rows >= pad16_I and up_rows >= pad16_I)) and
                     H % 64 == 0 and lw.gate_proj.tensor.offset % 8 == 0 and lw.up_proj.tensor.offset % 8 == 0 and
                     self.off_conv_x % 4 == 0 and H % 4 == 0;
-                if (can_fused_glu) {
+                if (can_q8_glu) {
+                    const gq = lw.gate_proj.quant.?;
+                    const uq = lw.up_proj.quant.?;
+                    var mx: gpu.ParamsX = .{
+                        .p = .{
+                            .rows = B,
+                            .row0 = 0,
+                            .x = self.off_conv_x,
+                            .xs = H,
+                            .y = self.off_gate,
+                            .ys = I,
+                            .n = H,
+                            .m = I,
+                            .bits = 8,
+                            .group = 64,
+                            .sdtype = 1,
+                            .bdtype = 1,
+                        },
+                        .count = 2,
+                        .act_a = 1,
+                        .act_b = 0,
+                        .kind = 1,
+                    };
+                    mx.mat[0] = .{ .w = lw.gate_proj.tensor.offset, .s = gq.scale_offset, .b = gq.bias_offset, .m = I, .y = self.off_gate, .ys = I, .sdtype = 1, .bdtype = 1 };
+                    mx.mat[1] = .{ .w = lw.up_proj.tensor.offset, .s = uq.scale_offset, .b = uq.bias_offset, .m = I, .y = self.off_up, .ys = I, .sdtype = 1, .bdtype = 1 };
+                    try gpu.dispatch(ctx, "mk_lfm3_glu_q8_g64_dspark_m16_f16_nt1_s4", &.{ lw.gate_proj.buffer, gq.scales, gq.biases, lw.up_proj.buffer, uq.scales, uq.biases, self.arena }, &mx, ((@as(usize, I) + 15) / 16) * 128, 128);
+                } else if (can_m4_dev_glu) {
+                    try self.castBf16X(ctx, self.arena, self.off_conv_x, H, 0, B, H, 16);
+                    var mx: gpu.ParamsX = .{
+                        .p = .{
+                            .rows = B,
+                            .row0 = 0,
+                            .pad_r = 16,
+                            .n = H,
+                            .flags = 0,
+                        },
+                        .count = 2,
+                    };
+                    mx.mat[0] = .{ .w = lw.gate_proj.tensor.offset, .m = I, .y = self.off_gate, .ys = I };
+                    mx.mat[1] = .{ .w = lw.up_proj.tensor.offset, .m = I, .y = self.off_up, .ys = I };
+                    const grid = 2 * ((@as(usize, I) + 63) / 64) * 128;
+                    try gpu.dispatch(ctx, "mk_m4_bf16_dev_multi_16x64", &.{ lw.gate_proj.buffer, self.draft_bf16_x.?, self.arena }, &mx, grid, 128);
+                    if (lw.down_proj.quant == null and lw.down_proj.tensor.dtype == .bf16 and
+                        (lw.down_proj.tensor.offset & 1) == 0 and H > 0 and self.canM4Bf16Dev(B, I, 16))
+                    {
+                        var sm_p: gpu.Params = .{
+                            .rows = B,
+                            .row0 = 0,
+                            .pad_r = 16,
+                            .x = self.off_gate,
+                            .xs = I,
+                            .z = self.off_up,
+                            .zs = I,
+                            .n = I,
+                            .flags = 0,
+                        };
+                        try gpu.dispatch(ctx, "mk_m4_silu_mul_to_bf16", &.{ self.arena, self.draft_bf16_x.? }, &sm_p, (@as(usize, 16) * I + 3) / 4, 256);
+                        try self.dispatchM4Bf16Dev(ctx, lw.down_proj, self.arena, self.off_proj, H, B, 0, H, I);
+                        down_done = true;
+                    } else {
+                        var sg_p: gpu.Params = .{ .rows = B, .n = I, .x = self.off_gate, .xs = I, .y = self.off_up, .ys = I, .z = self.off_gate, .zs = I };
+                        try gpu.dispatch(ctx, "df_swiglu_mul", &.{self.arena}, &sg_p, @as(usize, B) * I, 256);
+                    }
+                } else if (can_fused_glu) {
                     var gu_p: gpu.Params = .{
                         .w = lw.gate_proj.tensor.offset,
                         .s = lw.up_proj.tensor.offset,
@@ -2458,16 +3014,24 @@ pub const Draft = struct {
                         }
                     }
                 } else {
+                    const up_disjoint = rangesDisjoint(self.off_conv_x, @as(u64, B) * H, self.off_gate, @as(u64, B) * I) and
+                        rangesDisjoint(self.off_conv_x, @as(u64, B) * H, self.off_up, @as(u64, B) * I) and
+                        rangesDisjoint(self.off_gate, @as(u64, B) * I, self.off_up, @as(u64, B) * I);
+                    const up_no_splitk = I > self.splitk_max_m or
+                        (lw.gate_proj.quant != null and lw.up_proj.quant != null);
+                    const up_conc = !metal.is_cuda and self.cfg.is_lfm3_dflash2 and B >= 2 and up_disjoint and up_no_splitk;
                     try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.gate_proj, self.arena, self.off_gate, I, B, I, H, false, false, false);
-                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.up_proj, self.arena, self.off_up, I, B, I, H, false, false, false);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.up_proj, self.arena, self.off_up, I, B, I, H, false, false, up_conc);
                     var sg_p: gpu.Params = .{ .rows = B, .n = I, .x = self.off_gate, .xs = I, .y = self.off_up, .ys = I, .z = self.off_gate, .zs = I };
                     try gpu.dispatch(ctx, "df_swiglu_mul", &.{self.arena}, &sg_p, @as(usize, B) * I, 256);
                 }
             }
-            if (has_q and I % 128 == 0 and H % 16 == 0 and self.off_gate % 4 == 0 and self.off_proj % 4 == 0) {
-                try self.dispatchQuantLinear(ctx, self.arena, self.off_gate, I, self.quant_layers.?[li].down_proj, self.arena, self.off_proj, H, B, false, false);
-            } else {
-                try self.dispatchLinear(ctx, self.arena, self.off_gate, I, lw.down_proj, self.arena, self.off_proj, H, B, H, I, false, false, false);
+            if (!down_done) {
+                if (has_q and I % 128 == 0 and H % 16 == 0 and self.off_gate % 4 == 0 and self.off_proj % 4 == 0) {
+                    try self.dispatchQuantLinear(ctx, self.arena, self.off_gate, I, self.quant_layers.?[li].down_proj, self.arena, self.off_proj, H, B, false, false);
+                } else {
+                    try self.dispatchLinear(ctx, self.arena, self.off_gate, I, lw.down_proj, self.arena, self.off_proj, H, B, H, I, false, false, false);
+                }
             }
 
             var mc1: gpu.Params = .{
@@ -2501,6 +3065,9 @@ pub const Draft = struct {
         const use_active_vocab = !for_tree and self.active_vocab_enabled and !self.vocab_widened and self.unembed.quant != null and P <= 8;
         const logit_vocab: u32 = if (use_active_vocab) self.vsplit + (self.valid_vocab - self.vtail_start) else self.valid_vocab;
         const active_shards: u32 = if (use_active_vocab) @min(self.shards, @as(u32, 64)) else self.shards;
+        const head_pad: u32 = if (P <= 16) 16 else 32;
+        const can_head_m4 = self.cfg.is_lfm3_dflash2 and self.canM4Bf16Dev(P, H, head_pad);
+        var norm_cast = false;
         if (use_active_vocab) {
             const vtail_len = self.valid_vocab - self.vtail_start;
             var tail_w = self.unembed;
@@ -2513,11 +3080,35 @@ pub const Draft = struct {
             try self.dispatchLinear(ctx, self.arena, self.off_norm, H, tail_w, self.arena, self.off_logits + self.vsplit, logit_vocab, P, vtail_len, H, false, false, true);
         } else if (P <= 8 and self.unembed_q != null and self.q_buf != null and self.s_buf != null and H % 128 == 0 and self.off_norm % 4 == 0) {
             try self.dispatchQuantLinear(ctx, self.arena, self.off_norm, H, self.unembed_q.?, self.arena, self.off_logits, self.valid_vocab, P, false, false);
+        } else if (can_head_m4 and (P > 16 or self.valid_vocab >= 4096) and
+            self.unembed.quant == null and self.unembed.tensor.dtype == .bf16 and
+            (self.unembed.tensor.offset & 1) == 0 and self.valid_vocab > 0)
+        {
+            try self.castBf16X(ctx, self.arena, self.off_norm, H, 0, P, H, head_pad);
+            norm_cast = true;
+            try self.dispatchM4Bf16DevNoSk(ctx, self.unembed, self.arena, self.off_logits, self.valid_vocab, P, 0, self.valid_vocab, H);
         } else {
             try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.unembed, self.arena, self.off_logits, self.valid_vocab, P, self.valid_vocab, H, false, false, false);
         }
-        // Disjoint output (`off_hsel` vs `off_logits`) reading same immutable `off_norm`.
-        try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.sel_hidden_proj, self.arena, self.off_hsel, self.cfg.selector_rank, P, self.cfg.selector_rank, H, false, false, true);
+        // Disjoint output (`off_hsel` vs `off_logits`) reading same immutable `off_norm` / `draft_bf16_x`.
+        if (can_head_m4 and (P > 16 or norm_cast or self.cfg.selector_rank >= 4096) and
+            self.sel_hidden_proj.quant == null and self.sel_hidden_proj.tensor.dtype == .bf16 and
+            (self.sel_hidden_proj.tensor.offset & 1) == 0 and self.cfg.selector_rank > 0)
+        {
+            var sel_ctx = ctx;
+            if (norm_cast) {
+                if (rangesDisjoint(self.off_logits, @as(u64, P) * logit_vocab, self.off_hsel, @as(u64, P) * self.cfg.selector_rank)) {
+                    sel_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                }
+            } else {
+                var cast_ctx = ctx;
+                cast_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                try self.castBf16X(cast_ctx, self.arena, self.off_norm, H, 0, P, H, head_pad);
+            }
+            try self.dispatchM4Bf16DevNoSk(sel_ctx, self.sel_hidden_proj, self.arena, self.off_hsel, self.cfg.selector_rank, P, 0, self.cfg.selector_rank, H);
+        } else {
+            try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.sel_hidden_proj, self.arena, self.off_hsel, self.cfg.selector_rank, P, self.cfg.selector_rank, H, false, false, true);
+        }
         return .{ .logit_vocab = logit_vocab, .active_shards = active_shards, .use_active_vocab = use_active_vocab };
     }
 

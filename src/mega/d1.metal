@@ -788,3 +788,53 @@ kernel void mk_d1_pointer_logits(device const float *arena [[buffer(0)]],
     acc = simd_sum(acc);
     if (lane == 0u) out[pair_idx] = acc * p.scale;
 }
+
+// ---- scaled pointer-head logits (split prefix norm_h) -----------------------
+// One SIMD group (32 threads) per (p_idx, t) pair.
+// out[p_idx * ptr_state_len + t] = dot(arena[query_pos[p_idx], 0..H], state_norm_h[t, 0..H]) * p.scale
+// where p.scale = 1.0f / sqrt(float(H)).
+//
+// Buffers:
+//   0: arena (query norm_h at p.x, stride p.xs)
+//   1: state_norm_h (key norm_h at p.y, stride p.ys)
+//   2: query_pos [p.m] uint32
+//   3: out [p.m * p.pad_r] float32
+//   8: MK params (n = H, m = ptr_query_pos.len, pad_r = ptr_state_len, scale = 1/sqrt(H))
+kernel void mk_d1_pointer_logits_split(device const float *arena [[buffer(0)]],
+                                       device const float *state_norm_h [[buffer(1)]],
+                                       device const uint *query_pos [[buffer(2)]],
+                                       device float *out [[buffer(3)]],
+                                       constant MK &p [[buffer(8)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       uint tg [[threads_per_threadgroup]],
+                                       uint simd [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    const ulong pair_idx = ulong(tgid) * ulong(tg / 32u) + ulong(simd);
+    const ulong total_pairs = ulong(p.m) * ulong(p.pad_r);
+    if (pair_idx >= total_pairs) return;
+
+    const uint p_idx = uint(pair_idx / ulong(p.pad_r));
+    const uint t = uint(pair_idx % ulong(p.pad_r));
+    const uint q_row = query_pos[p_idx];
+
+    device const float *qh = arena + ulong(p.x) + ulong(q_row) * ulong(p.xs);
+    device const float *kh = state_norm_h + ulong(p.y) + ulong(t) * ulong(p.ys);
+
+    float acc = 0.0f;
+    if (((p.n & 3u) == 0u) && ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u) &&
+        ((p.y & 3u) == 0u) && ((p.ys & 3u) == 0u)) {
+        device const float4 *q4 = reinterpret_cast<device const float4 *>(qh);
+        device const float4 *k4 = reinterpret_cast<device const float4 *>(kh);
+        const uint n4 = p.n >> 2u;
+        for (uint j = lane; j < n4; j += 32u) {
+            acc += dot(q4[j], k4[j]);
+        }
+    } else {
+        for (uint d = lane; d < p.n; d += 32u) {
+            acc += qh[d] * kh[d];
+        }
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0u) out[pair_idx] = acc * p.scale;
+}
