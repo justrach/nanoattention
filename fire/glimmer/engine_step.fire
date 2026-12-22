@@ -639,7 +639,8 @@ partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   let p10 := eSetParam(eng, 10, aneFlags);
   let p11 := eSetParam(eng, 11, aneS);
   let p12 := eSetParam(eng, 12, aneS);
-  let p13 := eSetParam(eng, 13, 1065353216); -- 1.0f (FANE MIL already scales y_s * 8.0f)
+  let p13 := eSetParam(eng, 13, 1090519040); -- 8.0f (Compact-SiLU v2 outputs y/8, free GPU *8 join)
+  let p14 := eSetParam(eng, 14, 1040187392); -- 0.125f input scale (prevents ANE FP16 conv overflow)
   let gx := if aneFlags = 2 then aneS else m;
   eDisp(eng, ld(eng, 163), gx, 1, 1, 1024)
 
@@ -1043,7 +1044,8 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   let p10 := eSetParam(eng, 10, aneFlags);
   let p11 := eSetParam(eng, 11, aneS);
   let p12 := eSetParam(eng, 12, aneS);
-  let p13 := eSetParam(eng, 13, 1065353216);
+  let p13 := eSetParam(eng, 13, 1090519040); -- 8.0f (Compact-SiLU v2 outputs y/8, free GPU *8 join)
+  let p14 := eSetParam(eng, 14, 1040187392); -- 0.125f input scale (prevents ANE FP16 conv overflow)
   let gx := if aneFlags = 2 then aneS else m;
   eDisp(eng, ld(eng, 163), gx, 1, 1, 1024)
 
@@ -1194,20 +1196,22 @@ partial def targetLayersLoopHybrid2(eng: u64, i: u64, nLayers: u64) : u64 uses [
   else
     let ctx := ld(eng, 0);
     let nxt := chkAdd(i, 1);
-    -- Step 1: overlap GPU (H0 F_gpu FFN + H1 Attn -> X1) with in-flight ANE job0 (L=i, H0)
-    let uF0 := aneHalfFfnGpu(eng, i, 0);
+    -- Step 1 (Attn-First): H1 Attn -> X1 -> submit job1 immediately so ANE queues L=i H1 behind L=i H0
     let uA1 := aneHalfAttn(eng, i, 1);
     let j1 := aneSubmitHalf(eng, i, 1);
     let wJ1 := st(eng, 185, j1);
-    -- Step 2: hardware-wait job0 (0 CPU stall) and join Y0 into H0
+    -- Step 2: overlap GPU H0 F_gpu FFN with in-flight ANE job0/job1, flush tape, wait job0, join Y0
+    let uF0 := aneHalfFfnGpu(eng, i, 0);
+    let fl0 := tapeFlush(eng);
     let w0 := mAneWait(ctx, ld(eng, 184), 1);
     let uJ0 := aneHalfJoin(eng, i, 0, nLayers);
-    -- Step 3: overlap GPU (H1 F_gpu FFN + H0 Attn(L=i+1) -> X0) with in-flight ANE job1 (L=i, H1)
-    let uF1 := aneHalfFfnGpu(eng, i, 1);
+    -- Step 3 (Attn-First): H0 Attn(L=i+1) -> X0 -> submit job0' immediately so ANE never idles
     let uA0 := aneHalfAttn(eng, nxt, 0);
     let j0 := aneSubmitHalf(eng, nxt, 0);
     let wJ0 := st(eng, 184, j0);
-    -- Step 4: hardware-wait job1 (0 CPU stall) and join Y1 into H1
+    -- Step 4: overlap GPU H1 F_gpu FFN with in-flight ANE job1/job0', flush tape, wait job1, join Y1
+    let uF1 := aneHalfFfnGpu(eng, i, 1);
+    let fl1 := tapeFlush(eng);
     let w1 := mAneWait(ctx, j1, 1);
     let uJ1 := aneHalfJoin(eng, i, 1, nLayers);
     targetLayersLoopHybrid2(eng, nxt, nLayers)
@@ -1239,15 +1243,16 @@ partial def targetLayersHybrid2Run(eng: u64, nTok: u64, basePos: u64, recordTrac
   -- Steady-state cross-layer loop i = 0 .. nLayers-2
   let uLoop := targetLayersLoopHybrid2(eng, 0, nLayers);
 
-  -- Epilogue: L = nLayers-1
+  -- Epilogue: L = nLayers-1 (Attn-First)
   let last := chkSub(nLayers, 1);
-  let uF0 := aneHalfFfnGpu(eng, last, 0);
   let uA1 := aneHalfAttn(eng, last, 1);
   let j1 := aneSubmitHalf(eng, last, 1);
+  let uF0 := aneHalfFfnGpu(eng, last, 0);
+  let fl0 := tapeFlush(eng);
   let w0 := mAneWait(ctx, ld(eng, 184), 1);
   let uJ0 := aneHalfJoin(eng, last, 0, nLayers);
   let uF1 := aneHalfFfnGpu(eng, last, 1);
-  let fl := tapeFlush(eng);
+  let fl1 := tapeFlush(eng);
   let w1 := mAneWait(ctx, j1, 1);
   aneHalfJoin(eng, last, 1, nLayers)
 

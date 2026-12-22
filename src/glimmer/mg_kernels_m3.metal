@@ -4062,8 +4062,9 @@ kernel void cand_attn_m8_16q_4sg_2p(
 // 1. Dedicated Post-Norm + Residual Add (+ optional ANE join / ANE X/8 write) + Next Pre-Norm.
 //    Keeps hot decode mg_post_res_prenorm_f32 lean with 0 extra bindings/registers!
 //    p.u[10] = ane_flags: bit 0 = join ane_y into v before sum_sq1 (isfinite guard);
-//                         bit 1 = write half(yf * 0.125f) to ane_x [1, H, 1, S] (and zero tail M..S-1)
-//    p.u[11] = ane_y_stride_h (S), p.u[12] = ane_x_stride_h (S), p.u[13] = as_type<uint>(ane_out_scale)
+//                         bit 1 = write half(yf * ane_in_scale) to ane_x [1, H, 1, S] (and zero tail M..S-1)
+//    p.u[11] = ane_y_stride_h (S), p.u[12] = ane_x_stride_h (S),
+//    p.u[13] = as_type<uint>(ane_out_scale), p.u[14] = as_type<uint>(ane_in_scale) (0 -> 0.125f)
 kernel void mg_ane_post_res_prenorm_f32(
     device float        *h         [[buffer(0)]],
     device const float  *x_in      [[buffer(1)]],
@@ -4094,6 +4095,7 @@ kernel void mg_ane_post_res_prenorm_f32(
     const uint ane_y_stride_h = p.u[11];
     const uint ane_x_stride_h = p.u[12];
     const float ane_out_scale = as_type<float>(p.u[13]);
+    const float ane_in_scale = (p.u[14] != 0u) ? as_type<float>(p.u[14]) : 0.125f;
     const bool join_ane_y = (ane_flags & 1u) != 0u;
     const bool write_ane_x = (ane_flags & 2u) != 0u;
     threadgroup float sg_buf1[32];
@@ -4207,7 +4209,7 @@ kernel void mg_ane_post_res_prenorm_f32(
                 const bfloat ov = bfloat(yf);
                 ob[idx] = ov;
                 if (write_ane_x) {
-                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
+                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * ane_in_scale);
                 }
                 if (emit_t16) {
                     x_t16[t16_k64_flat_idx(gid, idx)] = ov;
@@ -4229,7 +4231,7 @@ kernel void mg_ane_post_res_prenorm_f32(
                 const bfloat ov = bfloat(yf);
                 ob[idx] = ov;
                 if (write_ane_x) {
-                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
+                    ane_x[uint64_t(idx) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * ane_in_scale);
                 }
                 if (emit_t16) {
                     x_t16[t16_k64_flat_idx(gid, idx)] = ov;
@@ -4306,7 +4308,7 @@ kernel void mg_ane_post_res_prenorm_f32(
                 const bfloat ov = bfloat(yf);
                 out_bf16[row_off + d] = ov;
                 if (write_ane_x) {
-                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * 0.125f);
+                    ane_x[uint64_t(d) * uint64_t(ane_x_stride_h) + uint64_t(gid)] = half(yf * ane_in_scale);
                 }
             }
         }

@@ -3,9 +3,9 @@
 -- ONLY when ANE is enabled (eng[169]=0, forceM3=0) and nPrompt >= min(512, ane_S).
 --
 -- eng[] slots owned by this module:
---   158 = ane_F (default 6144)
---   159 = gpu_F (19968 - ane_F = 13824)
---   160 = ane_S (default 1024; supports 512 or 1024)
+--   158 = ane_F (default 7168)
+--   159 = gpu_F (19968 - ane_F = 12800)
+--   160 = ane_S (default auto: 512 for nPrompt in [768,1535], 1024 for >=1536, lazy-skip <768)
 --   161 = ane_x_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
 --   162 = ane_y_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
 --   163 = pso_ane_postnorm (loaded in engine_load.fire)
@@ -51,11 +51,14 @@ partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console
     let wG := st(eng, 159, chkSub(ffnDim, aneF));
     st(eng, 160, aneS)
 
+-- Persistent MIL flags: COMPACT_SILU (32) with 0.125f input / 8.0f free GPU join (no ANE trailing mul)
+def aneMilFlags() : u64 := 32
+
 partial def aneLayerCacheKey(eng: u64, layerIdx: u64) : u64 uses [Store] :=
   let cfg := ld(eng, 1);
   let stObj := ld(eng, 2);
   let sb := sbNew(256);
-  let u0 := sbPushStr(sb, Store.lit("MGANE1"));
+  let u0 := sbPushStr(sb, Store.lit("MGANE2"));
   let u1 := sbPushStr(sb, ld(eng, 172));
   let u2 := sbPushByte(sb, 0);
   let u3 := pcPushU64Le(sb, ld(stObj, 22));
@@ -64,7 +67,8 @@ partial def aneLayerCacheKey(eng: u64, layerIdx: u64) : u64 uses [Store] :=
   let u6 := pcPushU64Le(sb, ld(eng, 158));
   let u7 := pcPushU64Le(sb, ld(eng, 160));
   let u8 := pcPushU64Le(sb, layerIdx);
-  let u9 := pcPushU64Le(sb, 1);
+  let u9 := pcPushU64Le(sb, 2);
+  let u10 := pcPushU64Le(sb, aneMilFlags());
   let key := Store.fnv1a64(ld(sb, 0), 0, ld(sb, 1));
   let f := sbFree(sb);
   key
@@ -193,7 +197,7 @@ partial def aneCompileMissedLoop(eng: u64, i: u64, nLayers: u64, tmpBufs6: u64) 
     else
       let ctx := ld(eng, 0);
       let rp := aneRepackLayerWeights(eng, i, tmpBufs6);
-      let specLen := aneFillSpec(eng, i, 0, tmpBufs6);
+      let specLen := aneFillSpec(eng, i, aneMilFlags(), tmpBufs6);
       let h := mAneLoad(ctx, ld(eng, 171), 0, specLen);
       if h = 0 then dieMetal(ctx, Store.lit("Metal.aneLoad (cold compile)"))
       else st(models, i, h);
