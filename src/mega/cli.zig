@@ -35,6 +35,7 @@ const usage =
     \\  nano chat [MODEL]               a conversation (interactive, or one turn per input line)
     \\  nano tokenize [MODEL] "text"    token ids as a JSON array
     \\  nano detokenize [MODEL] IDS...  the text of token ids
+    \\  nano decide MODEL --request F   typed System One decisions (d1-2B)
     \\  nano COMMAND --help, nano --version
     \\MODEL is a checkpoint folder (config.json, tokenizer.json, weights). If omitted:
     \\$NANO_MODEL, then $LFM3_CHECKPOINT. See docs/CLI.md.
