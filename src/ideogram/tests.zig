@@ -1,0 +1,1352 @@
+//! Comprehensive unit and Metal 3 / Metal 4 kernel tests for Ideogram 4.6 dev.
+const std = @import("std");
+const config = @import("config.zig");
+const dit = @import("dit.zig");
+const gpu = @import("gpu.zig");
+const image = @import("image.zig");
+const pipeline = @import("pipeline.zig");
+const scheduler = @import("scheduler.zig");
+const text_encoder = @import("text_encoder.zig");
+const tokenizer = @import("tokenizer.zig");
+const vae = @import("vae.zig");
+const weights = @import("weights.zig");
+const metal = weights.metal;
+
+test {
+    _ = config;
+    _ = dit;
+    _ = gpu;
+    _ = image;
+    _ = pipeline;
+    _ = scheduler;
+    _ = text_encoder;
+    _ = tokenizer;
+    _ = vae;
+    _ = weights;
+}
+
+// ============================================================================
+// Pure helpers for deterministic inputs & exact conversions
+// ============================================================================
+
+const Rng = struct {
+    state: u64,
+
+    fn nextU64(self: *Rng) u64 {
+        self.state +%= 0x9E3779B97F4A7C15;
+        var z = self.state;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        return z ^ (z >> 31);
+    }
+
+    fn uniform(self: *Rng, lo: f32, hi: f32) f32 {
+        const u = @as(f64, @floatFromInt(self.nextU64() >> 11)) / 9007199254740992.0;
+        return @floatCast(@as(f64, lo) + (@as(f64, hi) - @as(f64, lo)) * u);
+    }
+
+    fn e4m3Finite(self: *Rng) u8 {
+        while (true) {
+            const b: u8 = @truncate(self.nextU64());
+            // Keep exponent <= 8 (values <= ~4.0) and never NaN (0x7F/0xFF).
+            const exp = (b >> 3) & 0x0F;
+            const mant = b & 0x07;
+            if (exp == 0x0F and mant == 0x07) continue;
+            if (exp > 8) continue;
+            return b;
+        }
+    }
+};
+
+fn uploadBf16FromF32(buf: metal.Buffer, src: []const f32) void {
+    const dst = buf.structs(u16);
+    for (src, 0..) |v, i| dst[i] = gpu.f32ToBf16(v);
+}
+
+fn uploadF32(buf: metal.Buffer, src: []const f32) void {
+    @memcpy(buf.structs(f32)[0..src.len], src);
+}
+
+fn uploadU8(buf: metal.Buffer, src: []const u8) void {
+    @memcpy(buf.structs(u8)[0..src.len], src);
+}
+
+fn uploadI32(buf: metal.Buffer, src: []const i32) void {
+    @memcpy(buf.structs(i32)[0..src.len], src);
+}
+
+fn readAsF32(gpa: std.mem.Allocator, buf: metal.Buffer, count: usize, is_bf16: bool) ![]f32 {
+    const out = try gpa.alloc(f32, count);
+    if (is_bf16) {
+        const src = buf.structs(u16);
+        for (0..count) |i| out[i] = gpu.bf16ToF32(src[i]);
+    } else {
+        @memcpy(out, buf.structs(f32)[0..count]);
+    }
+    return out;
+}
+
+fn maxAbsDiff(a: []const f32, b: []const f32) f32 {
+    std.debug.assert(a.len == b.len);
+    var worst: f32 = 0.0;
+    for (a, b) |x, y| {
+        const d = @abs(x - y);
+        if (d > worst or std.math.isNan(d)) worst = d;
+    }
+    return worst;
+}
+
+fn silu(x: f32) f32 {
+    if (x < -80.0) return 0.0;
+    if (x > 80.0) return x;
+    return x / (1.0 + @exp(-x));
+}
+
+fn cpuGemm(
+    x: []const f32,
+    w: []const f32,
+    scale: ?[]const f32,
+    bias: ?[]const f32,
+    dst_init: ?[]const f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    out: []f32,
+) void {
+    for (0..m) |r| {
+        for (0..n) |c| {
+            var acc: f64 = 0.0;
+            for (0..k) |kk| {
+                acc += @as(f64, x[r * k + kk]) * @as(f64, w[c * k + kk]);
+            }
+            var v: f32 = @floatCast(acc);
+            if (scale) |s| v *= s[c];
+            if (bias) |b| v += b[c];
+            if (dst_init) |d| v += d[r * n + c];
+            out[r * n + c] = v;
+        }
+    }
+}
+
+fn cpuAttn(
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    seg: ?[]const i32,
+    mask: ?[]const i32,
+    causal: bool,
+    len: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    scale: f32,
+    out: []f32,
+) void {
+    const gqa = heads / kv_heads;
+    for (0..len) |qi| {
+        for (0..heads) |h| {
+            const kvh = h / gqa;
+            const q_base = (qi * heads + h) * dim;
+            const out_base = q_base;
+            var max_s: f64 = -std.math.inf(f64);
+            var sum_e: f64 = 0.0;
+            for (0..dim) |d| out[out_base + d] = 0.0;
+
+            const max_k = if (causal) qi + 1 else len;
+            for (0..max_k) |ki| {
+                if (seg) |s| if (s[ki] != s[qi]) continue;
+                if (mask) |mk| if (mk[ki] == 0) continue;
+                const k_base = (ki * kv_heads + kvh) * dim;
+                var dot: f64 = 0.0;
+                for (0..dim) |d| dot += @as(f64, q[q_base + d]) * @as(f64, k[k_base + d]);
+                const sc = dot * @as(f64, scale);
+                if (sc > max_s) max_s = sc;
+            }
+            if (!std.math.isFinite(max_s)) continue;
+            for (0..max_k) |ki| {
+                if (seg) |s| if (s[ki] != s[qi]) continue;
+                if (mask) |mk| if (mk[ki] == 0) continue;
+                const k_base = (ki * kv_heads + kvh) * dim;
+                const v_base = k_base;
+                var dot: f64 = 0.0;
+                for (0..dim) |d| dot += @as(f64, q[q_base + d]) * @as(f64, k[k_base + d]);
+                const w = @exp(dot * @as(f64, scale) - max_s);
+                sum_e += w;
+                for (0..dim) |d| out[out_base + d] += @floatCast(w * @as(f64, v[v_base + d]));
+            }
+            if (sum_e > 0.0) {
+                const inv: f32 = @floatCast(1.0 / sum_e);
+                for (0..dim) |d| out[out_base + d] *= inv;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unit tests: config, scheduler, gpu conversions, image, weights
+// ============================================================================
+
+test "config tables, size checks, snapping, and JSON parsing" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(usize, 128), config.LATENT_SHIFT.len);
+    try std.testing.expectEqual(@as(usize, 128), config.LATENT_SCALE.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.01984364), config.LATENT_SHIFT[0], 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.01760592), config.LATENT_SHIFT[127], 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.63933691), config.LATENT_SCALE[0], 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.68533454), config.LATENT_SCALE[127], 1e-7);
+    for (config.LATENT_SCALE) |s| try std.testing.expect(s > 0.0);
+
+    const pcfg: config.PipelineConfig = .{};
+    const ok = try config.checkSizes(pcfg, &.{}, 1024, 768);
+    try std.testing.expectEqual(@as(u32, 1024), ok.width);
+    try std.testing.expectEqual(@as(u32, 768), ok.height);
+    try std.testing.expectError(error.SizeNotAligned, config.checkSizes(pcfg, &.{}, 1000, 1024));
+    try std.testing.expectError(error.IncompleteSize, config.checkSizes(pcfg, &.{}, 1024, null));
+    try std.testing.expectError(error.MissingSizeAndReference, config.checkSizes(pcfg, &.{}, null, null));
+    try std.testing.expectError(error.InvalidImageSize, config.checkSizes(pcfg, &.{}, 256, 2048)); // aspect 8 > 6
+
+    const snapped = config.snapReferenceSize(pcfg, 1000, 700);
+    try std.testing.expectEqual(@as(u32, 992), snapped.width);
+    try std.testing.expectEqual(@as(u32, 672), snapped.height);
+    const auto_out = try config.checkSizes(pcfg, &.{.{ .width = 1000, .height = 700 }}, null, null);
+    try std.testing.expectEqual(snapped.width, auto_out.width);
+    try std.testing.expectEqual(snapped.height, auto_out.height);
+
+    // Huge ref downscales within max_reference_pixels.
+    const big = config.snapReferenceSize(pcfg, 8192, 8192);
+    try std.testing.expect(@as(u64, big.width) * @as(u64, big.height) <= pcfg.max_reference_pixels);
+    try std.testing.expectEqual(@as(u32, 0), big.width % 32);
+    try std.testing.expectEqual(@as(u32, 0), big.height % 32);
+
+    const dit_native = try config.parseTransformerConfig(gpa,
+        \\{"emb_dim":1024,"num_layers":4,"num_heads":8,"intermediate_size":2048,"mrope_section":[16,12,12]}
+    );
+    try std.testing.expectEqual(@as(u32, 1024), dit_native.emb_dim);
+    try std.testing.expectEqual(@as(u32, 4), dit_native.num_layers);
+
+    const dit_diff = try config.parseTransformerConfig(gpa,
+        \\{"num_attention_heads":18,"attention_head_dim":256,"num_layers":34,"intermediate_size":12288}
+    );
+    try std.testing.expectEqual(@as(u32, 4608), dit_diff.emb_dim);
+    try std.testing.expectEqual(@as(u32, 18), dit_diff.num_heads);
+
+    const vae_native = try config.parseAutoEncoderConfig(gpa,
+        \\{"resolution":256,"in_channels":3,"ch":128,"out_ch":3,"ch_mult":[1,2,4,4],"num_res_blocks":2,"z_channels":32}
+    );
+    try std.testing.expectEqual(@as(u32, 128), vae_native.ch);
+    try std.testing.expectEqual(@as(u32, 32), vae_native.z_channels);
+
+    const vae_diff = try config.parseAutoEncoderConfig(gpa,
+        \\{"sample_size":1024,"block_out_channels":[128,256,512,512],"layers_per_block":2,"latent_channels":32,"out_channels":3}
+    );
+    try std.testing.expectEqual(@as(u32, 128), vae_diff.ch);
+    try std.testing.expectEqual([4]u32{ 1, 2, 4, 4 }, vae_diff.ch_mult);
+
+    const qwen_cfg = try config.parseQwen3VLTextConfig(gpa,
+        \\{"text_config":{"hidden_size":4096,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"intermediate_size":12288,"vocab_size":151936,"rms_norm_eps":1e-6,"rope_theta":5000000.0}}
+    );
+    try std.testing.expectEqual(@as(u32, 36), qwen_cfg.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 8), qwen_cfg.num_key_value_heads);
+}
+
+test "scheduler ndtri and V4_6_TURBO_12 schedules" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), scheduler.ndtri(0.5), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.959963984540054), scheduler.ndtri(0.975), 1e-11);
+    try std.testing.expectApproxEqAbs(@as(f64, -1.959963984540054), scheduler.ndtri(0.025), 1e-11);
+    try std.testing.expectApproxEqAbs(@as(f64, -4.753424308822899), scheduler.ndtri(1e-6), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.753424308822899), scheduler.ndtri(1.0 - 1e-6), 1e-9);
+    try std.testing.expect(scheduler.ndtri(0.0) == -std.math.inf(f64));
+    try std.testing.expect(scheduler.ndtri(1.0) == std.math.inf(f64));
+
+    const s512 = scheduler.V4_6_TURBO_12.scheduleFor(512, 512);
+    const s1024 = scheduler.V4_6_TURBO_12.scheduleFor(1024, 1024);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), s512.mean, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25 + 0.25 * @log(4.0)), s1024.mean, 1e-12);
+
+    const expected_512_mid: f32 = @floatCast(1.0 - scheduler.expit(1.25));
+    const expected_1024_mid: f32 = @floatCast(1.0 - scheduler.expit(1.25 + 0.25 * @log(4.0)));
+    try std.testing.expectApproxEqAbs(expected_512_mid, s512.eval(0.5), 1e-6);
+    try std.testing.expectApproxEqAbs(expected_1024_mid, s1024.eval(0.5), 1e-6);
+
+    const ivs = try scheduler.makeStepIntervals(gpa, 12);
+    defer gpa.free(ivs);
+    try std.testing.expectEqual(@as(usize, 13), ivs.len);
+    try std.testing.expectEqual(@as(f32, 0.0), ivs[0]);
+    try std.testing.expectEqual(@as(f32, 1.0), ivs[12]);
+    for (0..12) |i| {
+        const t_hi = s1024.eval(@as(f64, ivs[i + 1]));
+        const t_lo = s1024.eval(@as(f64, ivs[i]));
+        try std.testing.expect(t_hi <= t_lo);
+    }
+}
+
+test "gpu IdParams ABI, bf16 rounding, and e4m3fn decoding" {
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(gpu.IdParams));
+
+    // BF16 round-to-nearest-even ties.
+    try std.testing.expectEqual(@as(u16, 0x3F80), gpu.f32ToBf16(@bitCast(@as(u32, 0x3F80_8000)))); // tie -> even
+    try std.testing.expectEqual(@as(u16, 0x3F82), gpu.f32ToBf16(@bitCast(@as(u32, 0x3F81_8000)))); // tie -> even
+    try std.testing.expectEqual(@as(u16, 0x3F81), gpu.f32ToBf16(@bitCast(@as(u32, 0x3F80_8001)))); // above tie -> up
+    try std.testing.expectEqual(@as(u16, 0x0000), gpu.f32ToBf16(0.0));
+    try std.testing.expectEqual(@as(u16, 0x8000), gpu.f32ToBf16(-0.0));
+    try std.testing.expect(std.math.isNan(gpu.bf16ToF32(gpu.f32ToBf16(std.math.nan(f32)))));
+
+    // Exact OCP e4m3fn values.
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(gpu.e4m3ToF32(0x00))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(gpu.e4m3ToF32(0x80))));
+    try std.testing.expectEqual(@as(f32, 1.0 / 512.0), gpu.e4m3ToF32(0x01));
+    try std.testing.expectEqual(@as(f32, 1.0 / 64.0), gpu.e4m3ToF32(0x08));
+    try std.testing.expectEqual(@as(f32, 1.0), gpu.e4m3ToF32(0x38));
+    try std.testing.expectEqual(@as(f32, 448.0), gpu.e4m3ToF32(0x7E));
+    try std.testing.expectEqual(@as(f32, -448.0), gpu.e4m3ToF32(0xFE));
+    try std.testing.expect(std.math.isNan(gpu.e4m3ToF32(0x7F)));
+    try std.testing.expect(std.math.isNan(gpu.e4m3ToF32(0xFF)));
+}
+
+test "image PNG round-trip, bicubic resize, and diffSnapback" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 64;
+    const h: u32 = 64;
+    const pixels = try gpa.alloc(u8, w * h * 3);
+    var img: image.ImageRGB = .{ .width = w, .height = h, .pixels = pixels };
+    defer img.deinit(gpa);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const o = (y * w + x) * 3;
+            img.pixels[o + 0] = @intCast((x * 4) & 255);
+            img.pixels[o + 1] = @intCast((y * 4) & 255);
+            img.pixels[o + 2] = @intCast(((x + y) * 2) & 255);
+        }
+    }
+
+    const tmp_path = "/tmp/nano_ideogram_test.png";
+    try image.savePng(gpa, tmp_path, img);
+    var loaded = try image.loadRgb(gpa, tmp_path);
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(w, loaded.width);
+    try std.testing.expectEqual(h, loaded.height);
+    try std.testing.expectEqualSlices(u8, img.pixels, loaded.pixels);
+
+    var const_img: image.ImageRGB = .{ .width = 16, .height = 16, .pixels = try gpa.alloc(u8, 16 * 16 * 3) };
+    defer const_img.deinit(gpa);
+    @memset(const_img.pixels, 123);
+    var resized = try image.resizeBicubic(gpa, const_img, 24, 12);
+    defer resized.deinit(gpa);
+    for (resized.pixels) |px| try std.testing.expectEqual(@as(u8, 123), px);
+
+    // diffSnapback: unedited far pixels stay identical to ref; bright edited square stays preserved.
+    const sb_w: u32 = 128;
+    const sb_h: u32 = 128;
+    var ref_img: image.ImageRGB = .{ .width = sb_w, .height = sb_h, .pixels = try gpa.alloc(u8, sb_w * sb_h * 3) };
+    defer ref_img.deinit(gpa);
+    var out_img: image.ImageRGB = .{ .width = sb_w, .height = sb_h, .pixels = try gpa.alloc(u8, sb_w * sb_h * 3) };
+    defer out_img.deinit(gpa);
+    @memset(ref_img.pixels, 40);
+    @memset(out_img.pixels, 42); // slight global noise on unedited region
+    for (48..80) |y| {
+        for (48..80) |x| {
+            const o = (y * sb_w + x) * 3;
+            out_img.pixels[o + 0] = 220;
+            out_img.pixels[o + 1] = 20;
+            out_img.pixels[o + 2] = 30;
+        }
+    }
+    var snapped = try image.diffSnapback(gpa, out_img, ref_img, null, .{ .change_thr = 15.0, .blur = 4.0, .feather = 12.0, .shade_match = false });
+    defer snapped.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 40), snapped.pixels[0]); // corner unedited -> exact ref
+    const center = (64 * sb_w + 64) * 3;
+    try std.testing.expectEqual(@as(u8, 220), snapped.pixels[center + 0]);
+    try std.testing.expectEqual(@as(u8, 20), snapped.pixels[center + 1]);
+    try std.testing.expectEqual(@as(u8, 30), snapped.pixels[center + 2]);
+}
+
+test "weights rewriteDiffusersVaeKey mappings" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "decoder.up.3.block.1.nin_shortcut.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "decoder.up_blocks.0.resnets.1.conv_shortcut.weight").?,
+    );
+    try std.testing.expectEqualStrings(
+        "decoder.up.0.upsample.conv.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "decoder.up_blocks.3.upsamplers.0.conv.weight").?,
+    );
+    try std.testing.expectEqualStrings(
+        "decoder.mid.attn_1.q.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "decoder.mid_block.attentions.0.to_q.weight").?,
+    );
+    try std.testing.expectEqualStrings(
+        "encoder.mid.attn_1.proj_out.bias",
+        weights.rewriteDiffusersVaeKey(&buf, "encoder.mid_block.attentions.0.to_out.0.bias").?,
+    );
+    try std.testing.expectEqualStrings(
+        "encoder.quant_conv.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "quant_conv.weight").?,
+    );
+    try std.testing.expectEqualStrings(
+        "decoder.post_quant_conv.bias",
+        weights.rewriteDiffusersVaeKey(&buf, "post_quant_conv.bias").?,
+    );
+    try std.testing.expectEqualStrings(
+        "encoder.norm_out.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "encoder.conv_norm_out.weight").?,
+    );
+    try std.testing.expectEqualStrings(
+        "encoder.down.2.downsample.conv.weight",
+        weights.rewriteDiffusersVaeKey(&buf, "encoder.down_blocks.2.downsamplers.0.conv.weight").?,
+    );
+    try std.testing.expect(weights.isMidAttn2dWeight("decoder.mid.attn_1.q.weight", &.{ 512, 512 }));
+}
+
+// ============================================================================
+// Metal 3 & Metal 4 GPU kernel tests
+// ============================================================================
+
+test "GPU GEMM bf16 (M3, M4 32x64, M4 64x64) vs CPU ref" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0x12345678 };
+    const cases = [_]struct { m: u32, n: u32, k: u32, out_bf16: bool, with_bias: bool, with_add: bool }{
+        .{ .m = 35, .n = 67, .k = 64, .out_bf16 = false, .with_bias = true, .with_add = false },
+        .{ .m = 35, .n = 67, .k = 96, .out_bf16 = true, .with_bias = true, .with_add = true },
+        .{ .m = 19, .n = 29, .k = 27, .out_bf16 = false, .with_bias = true, .with_add = true },
+    };
+
+    for (cases) |tc| {
+        const m: usize = tc.m;
+        const n: usize = tc.n;
+        const k: usize = tc.k;
+
+        const x_f32 = try gpa.alloc(f32, m * k);
+        defer gpa.free(x_f32);
+        const w_f32 = try gpa.alloc(f32, n * k);
+        defer gpa.free(w_f32);
+        const bias_f32 = try gpa.alloc(f32, n);
+        defer gpa.free(bias_f32);
+        const dst_init = try gpa.alloc(f32, m * n);
+        defer gpa.free(dst_init);
+        const ref = try gpa.alloc(f32, m * n);
+        defer gpa.free(ref);
+
+        for (x_f32) |*v| v.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.5, 1.5)));
+        for (w_f32) |*v| v.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.5, 1.5)));
+        for (bias_f32) |*v| v.* = rng.uniform(-0.5, 0.5);
+        for (dst_init) |*v| v.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-0.5, 0.5)));
+
+        cpuGemm(
+            x_f32,
+            w_f32,
+            null,
+            if (tc.with_bias) bias_f32 else null,
+            if (tc.with_add) dst_init else null,
+            m,
+            n,
+            k,
+            ref,
+        );
+
+        const x_buf = try ctx.allocBytes(m * k * 2);
+        defer x_buf.deinit();
+        const w_buf = try ctx.allocBytes(n * k * 2);
+        defer w_buf.deinit();
+        const b_buf = try ctx.allocBytes(n * 4);
+        defer b_buf.deinit();
+        const d_buf = try ctx.allocBytes(m * n * 4);
+        defer d_buf.deinit();
+
+        uploadBf16FromF32(x_buf, x_f32);
+        uploadBf16FromF32(w_buf, w_f32);
+        uploadF32(b_buf, bias_f32);
+
+        var flags: u32 = gpu.gemm_x_bf16;
+        if (tc.with_bias) flags |= gpu.gemm_has_bias;
+        if (tc.with_add) flags |= gpu.gemm_add_dst;
+        if (tc.out_bf16) flags |= gpu.gemm_out_bf16;
+
+        const p: gpu.IdParams = .{ .m = tc.m, .n = tc.n, .k = tc.k, .flags = flags };
+        const tol: f32 = if (tc.out_bf16) 0.15 else 1e-2;
+
+        // M3.
+        if (tc.out_bf16) uploadBf16FromF32(d_buf, dst_init) else uploadF32(d_buf, dst_init);
+        const g_m3 = ((m + 31) / 32) * ((n + 31) / 32);
+        try gpu.dispatchGroups(ctx, "id_gemm_bf16_m3", &.{ x_buf, w_buf, b_buf, d_buf }, &p, g_m3, 128);
+        try gpu.finish(ctx);
+        const out_m3 = try readAsF32(gpa, d_buf, m * n, tc.out_bf16);
+        defer gpa.free(out_m3);
+        try std.testing.expect(maxAbsDiff(out_m3, ref) < tol);
+
+        if (gpu.useM4(ctx)) {
+            // M4 32x64.
+            if (tc.out_bf16) uploadBf16FromF32(d_buf, dst_init) else uploadF32(d_buf, dst_init);
+            const g32 = ((m + 31) / 32) * ((n + 63) / 64);
+            try gpu.dispatchGroups(ctx, "id_m4_gemm_bf16_32x64", &.{ x_buf, w_buf, b_buf, d_buf }, &p, g32, 128);
+            try gpu.finish(ctx);
+            const out_32 = try readAsF32(gpa, d_buf, m * n, tc.out_bf16);
+            defer gpa.free(out_32);
+            try std.testing.expect(maxAbsDiff(out_32, ref) < tol);
+            try std.testing.expect(maxAbsDiff(out_32, out_m3) < tol);
+
+            // M4 64x64.
+            if (tc.out_bf16) uploadBf16FromF32(d_buf, dst_init) else uploadF32(d_buf, dst_init);
+            const g64 = ((m + 63) / 64) * ((n + 63) / 64);
+            try gpu.dispatchGroups(ctx, "id_m4_gemm_bf16_64x64", &.{ x_buf, w_buf, b_buf, d_buf }, &p, g64, 128);
+            try gpu.finish(ctx);
+            const out_64 = try readAsF32(gpa, d_buf, m * n, tc.out_bf16);
+            defer gpa.free(out_64);
+            try std.testing.expect(maxAbsDiff(out_64, ref) < tol);
+            try std.testing.expect(maxAbsDiff(out_64, out_m3) < tol);
+        }
+    }
+}
+
+test "GPU GEMM fp8 e4m3fn (M3, M4 32x64, M4 64x64) vs CPU ref" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0xDEADBEEF };
+    const cases = [_]struct { m: u32, n: u32, k: u32, with_bias: bool, with_add: bool }{
+        .{ .m = 35, .n = 67, .k = 64, .with_bias = true, .with_add = false },
+        .{ .m = 35, .n = 67, .k = 96, .with_bias = true, .with_add = true },
+        .{ .m = 19, .n = 29, .k = 27, .with_bias = true, .with_add = true },
+    };
+
+    for (cases) |tc| {
+        const m: usize = tc.m;
+        const n: usize = tc.n;
+        const k: usize = tc.k;
+
+        const x_f32 = try gpa.alloc(f32, m * k);
+        defer gpa.free(x_f32);
+        const w_fp8 = try gpa.alloc(u8, n * k);
+        defer gpa.free(w_fp8);
+        const w_f32 = try gpa.alloc(f32, n * k);
+        defer gpa.free(w_f32);
+        const scale_f32 = try gpa.alloc(f32, n);
+        defer gpa.free(scale_f32);
+        const bias_f32 = try gpa.alloc(f32, n);
+        defer gpa.free(bias_f32);
+        const dst_init = try gpa.alloc(f32, m * n);
+        defer gpa.free(dst_init);
+        const ref = try gpa.alloc(f32, m * n);
+        defer gpa.free(ref);
+
+        for (x_f32) |*v| v.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.5, 1.5)));
+        for (w_fp8, 0..) |*b, idx| {
+            b.* = rng.e4m3Finite();
+            w_f32[idx] = gpu.e4m3ToF32(b.*);
+        }
+        for (scale_f32) |*s| s.* = rng.uniform(0.05, 0.8);
+        for (bias_f32) |*b| b.* = rng.uniform(-0.5, 0.5);
+        for (dst_init) |*d| d.* = rng.uniform(-0.5, 0.5);
+
+        cpuGemm(
+            x_f32,
+            w_f32,
+            scale_f32,
+            if (tc.with_bias) bias_f32 else null,
+            if (tc.with_add) dst_init else null,
+            m,
+            n,
+            k,
+            ref,
+        );
+
+        const x_buf = try ctx.allocBytes(m * k * 2);
+        defer x_buf.deinit();
+        const w_buf = try ctx.allocBytes(n * k);
+        defer w_buf.deinit();
+        const s_buf = try ctx.allocBytes(n * 4);
+        defer s_buf.deinit();
+        const b_buf = try ctx.allocBytes(n * 4);
+        defer b_buf.deinit();
+        const d_buf = try ctx.allocBytes(m * n * 4);
+        defer d_buf.deinit();
+
+        uploadBf16FromF32(x_buf, x_f32);
+        uploadU8(w_buf, w_fp8);
+        uploadF32(s_buf, scale_f32);
+        uploadF32(b_buf, bias_f32);
+
+        var flags: u32 = gpu.gemm_x_bf16;
+        if (tc.with_bias) flags |= gpu.gemm_has_bias;
+        if (tc.with_add) flags |= gpu.gemm_add_dst;
+
+        const p: gpu.IdParams = .{ .m = tc.m, .n = tc.n, .k = tc.k, .flags = flags };
+
+        // M3.
+        uploadF32(d_buf, dst_init);
+        const g_m3 = ((m + 31) / 32) * ((n + 31) / 32);
+        try gpu.dispatchGroups(ctx, "id_gemm_fp8_m3", &.{ x_buf, w_buf, s_buf, b_buf, d_buf }, &p, g_m3, 128);
+        try gpu.finish(ctx);
+        const out_m3 = try readAsF32(gpa, d_buf, m * n, false);
+        defer gpa.free(out_m3);
+        try std.testing.expect(maxAbsDiff(out_m3, ref) < 1e-2);
+
+        if (gpu.useM4(ctx)) {
+            uploadF32(d_buf, dst_init);
+            const g32 = ((m + 31) / 32) * ((n + 63) / 64);
+            try gpu.dispatchGroups(ctx, "id_m4_gemm_fp8_32x64", &.{ x_buf, w_buf, s_buf, b_buf, d_buf }, &p, g32, 128);
+            try gpu.finish(ctx);
+            const out_32 = try readAsF32(gpa, d_buf, m * n, false);
+            defer gpa.free(out_32);
+            try std.testing.expect(maxAbsDiff(out_32, ref) < 1e-2);
+
+            uploadF32(d_buf, dst_init);
+            const g64 = ((m + 63) / 64) * ((n + 63) / 64);
+            try gpu.dispatchGroups(ctx, "id_m4_gemm_fp8_64x64", &.{ x_buf, w_buf, s_buf, b_buf, d_buf }, &p, g64, 128);
+            try gpu.finish(ctx);
+            const out_64 = try readAsF32(gpa, d_buf, m * n, false);
+            defer gpa.free(out_64);
+            try std.testing.expect(maxAbsDiff(out_64, ref) < 1e-2);
+        }
+    }
+}
+
+test "GPU FlashAttention D=256 (M3 & M4) unmasked and segment_ids" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0xA5A5A5A5 };
+    const seq_len: u32 = 37;
+    const heads: u32 = 4;
+    const kv_heads: u32 = 4;
+    const dim: u32 = 256;
+    const n_elems: usize = @as(usize, seq_len) * heads * dim;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+
+    const q = try gpa.alloc(f32, n_elems);
+    defer gpa.free(q);
+    const k = try gpa.alloc(f32, n_elems);
+    defer gpa.free(k);
+    const v = try gpa.alloc(f32, n_elems);
+    defer gpa.free(v);
+    const seg = try gpa.alloc(i32, seq_len);
+    defer gpa.free(seg);
+    const ref = try gpa.alloc(f32, n_elems);
+    defer gpa.free(ref);
+
+    for (q) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+    for (k) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+    for (v) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+    for (seg, 0..) |*s, i| s.* = if (i < 11) 0 else if (i < 25) 1 else 2;
+
+    const q_buf = try ctx.allocBytes(n_elems * 2);
+    defer q_buf.deinit();
+    const k_buf = try ctx.allocBytes(n_elems * 2);
+    defer k_buf.deinit();
+    const v_buf = try ctx.allocBytes(n_elems * 2);
+    defer v_buf.deinit();
+    const seg_buf = try ctx.allocBytes(seq_len * 4);
+    defer seg_buf.deinit();
+    const o_buf = try ctx.allocBytes(n_elems * 4);
+    defer o_buf.deinit();
+
+    uploadBf16FromF32(q_buf, q);
+    uploadBf16FromF32(k_buf, k);
+    uploadBf16FromF32(v_buf, v);
+    uploadI32(seg_buf, seg);
+
+    for ([_]bool{ false, true }) |use_seg| {
+        cpuAttn(q, k, v, if (use_seg) seg else null, null, false, seq_len, heads, kv_heads, dim, scale, ref);
+        var flags: u32 = gpu.attn_qkv_bf16;
+        if (use_seg) flags |= gpu.attn_use_segment_ids;
+        const p: gpu.IdParams = .{
+            .m = seq_len,
+            .n = seq_len,
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .dim = dim,
+            .scale = scale,
+            .flags = flags,
+        };
+
+        try o_buf.zero(ctx);
+        try gpu.dispatchGroups(ctx, "id_flash_attn_m3", &.{ q_buf, k_buf, v_buf, seg_buf, o_buf }, &p, @as(usize, seq_len) * heads, 128);
+        try gpu.finish(ctx);
+        const out_m3 = try readAsF32(gpa, o_buf, n_elems, false);
+        defer gpa.free(out_m3);
+        try std.testing.expect(maxAbsDiff(out_m3, ref) < 1e-3);
+
+        if (gpu.useM4(ctx)) {
+            try o_buf.zero(ctx);
+            const g_m4 = ((@as(usize, seq_len) + 31) / 32) * heads;
+            try gpu.dispatchGroups(ctx, "id_m4_flash_attn_d256", &.{ q_buf, k_buf, v_buf, seg_buf, o_buf }, &p, g_m4, 128);
+            try gpu.finish(ctx);
+            const out_m4 = try readAsF32(gpa, o_buf, n_elems, false);
+            defer gpa.free(out_m4);
+            try std.testing.expect(maxAbsDiff(out_m4, ref) < 2e-2);
+            try std.testing.expect(maxAbsDiff(out_m4, out_m3) < 2e-2);
+        }
+    }
+}
+
+test "GPU FlashAttention D=128 GQA causal + mask (M3 & M4) and D=512 (M3)" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0x51515151 };
+    // D=128, GQA 32/8, L=41.
+    {
+        const seq_len: u32 = 41;
+        const heads: u32 = 32;
+        const kv_heads: u32 = 8;
+        const dim: u32 = 128;
+        const q_elems: usize = @as(usize, seq_len) * heads * dim;
+        const kv_elems: usize = @as(usize, seq_len) * kv_heads * dim;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+
+        const q = try gpa.alloc(f32, q_elems);
+        defer gpa.free(q);
+        const k = try gpa.alloc(f32, kv_elems);
+        defer gpa.free(k);
+        const v = try gpa.alloc(f32, kv_elems);
+        defer gpa.free(v);
+        const mask = try gpa.alloc(i32, seq_len);
+        defer gpa.free(mask);
+        const ref = try gpa.alloc(f32, q_elems);
+        defer gpa.free(ref);
+
+        for (q) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+        for (k) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+        for (v) |*x| x.* = gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-1.0, 1.0)));
+        @memset(mask, 1);
+        mask[2] = 0;
+        mask[15] = 0;
+
+        const q_buf = try ctx.allocBytes(q_elems * 2);
+        defer q_buf.deinit();
+        const k_buf = try ctx.allocBytes(kv_elems * 2);
+        defer k_buf.deinit();
+        const v_buf = try ctx.allocBytes(kv_elems * 2);
+        defer v_buf.deinit();
+        const m_buf = try ctx.allocBytes(seq_len * 4);
+        defer m_buf.deinit();
+        const o_buf = try ctx.allocBytes(q_elems * 4);
+        defer o_buf.deinit();
+
+        uploadBf16FromF32(q_buf, q);
+        uploadBf16FromF32(k_buf, k);
+        uploadBf16FromF32(v_buf, v);
+        uploadI32(m_buf, mask);
+
+        for ([_]bool{ false, true }) |use_mask| {
+            cpuAttn(q, k, v, null, if (use_mask) mask else null, true, seq_len, heads, kv_heads, dim, scale, ref);
+            var flags: u32 = gpu.attn_qkv_bf16 | gpu.attn_causal;
+            if (use_mask) flags |= gpu.attn_use_mask;
+            const p: gpu.IdParams = .{
+                .m = seq_len,
+                .n = seq_len,
+                .heads = heads,
+                .kv_heads = kv_heads,
+                .dim = dim,
+                .scale = scale,
+                .flags = flags,
+            };
+
+            try o_buf.zero(ctx);
+            try gpu.dispatchGroups(ctx, "id_flash_attn_m3", &.{ q_buf, k_buf, v_buf, m_buf, o_buf }, &p, @as(usize, seq_len) * heads, 128);
+            try gpu.finish(ctx);
+            const out_m3 = try readAsF32(gpa, o_buf, q_elems, false);
+            defer gpa.free(out_m3);
+            try std.testing.expect(maxAbsDiff(out_m3, ref) < 1e-3);
+
+            if (gpu.useM4(ctx)) {
+                try o_buf.zero(ctx);
+                const g_m4 = ((@as(usize, seq_len) + 31) / 32) * heads;
+                try gpu.dispatchGroups(ctx, "id_m4_flash_attn_d128", &.{ q_buf, k_buf, v_buf, m_buf, o_buf }, &p, g_m4, 128);
+                try gpu.finish(ctx);
+                const out_m4 = try readAsF32(gpa, o_buf, q_elems, false);
+                defer gpa.free(out_m4);
+                try std.testing.expect(maxAbsDiff(out_m4, ref) < 2e-2);
+            }
+        }
+    }
+
+    // D=512 VAE mid-block attention (M3).
+    {
+        const seq_len: u32 = 17;
+        const dim: u32 = 512;
+        const n_elems: usize = @as(usize, seq_len) * dim;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+
+        const q = try gpa.alloc(f32, n_elems);
+        defer gpa.free(q);
+        const k = try gpa.alloc(f32, n_elems);
+        defer gpa.free(k);
+        const v = try gpa.alloc(f32, n_elems);
+        defer gpa.free(v);
+        const ref = try gpa.alloc(f32, n_elems);
+        defer gpa.free(ref);
+
+        for (q) |*x| x.* = rng.uniform(-1.0, 1.0);
+        for (k) |*x| x.* = rng.uniform(-1.0, 1.0);
+        for (v) |*x| x.* = rng.uniform(-1.0, 1.0);
+        cpuAttn(q, k, v, null, null, false, seq_len, 1, 1, dim, scale, ref);
+
+        const q_buf = try ctx.allocBytes(n_elems * 4);
+        defer q_buf.deinit();
+        const k_buf = try ctx.allocBytes(n_elems * 4);
+        defer k_buf.deinit();
+        const v_buf = try ctx.allocBytes(n_elems * 4);
+        defer v_buf.deinit();
+        const d_buf = try ctx.allocBytes(16);
+        defer d_buf.deinit();
+        const o_buf = try ctx.allocBytes(n_elems * 4);
+        defer o_buf.deinit();
+        uploadF32(q_buf, q);
+        uploadF32(k_buf, k);
+        uploadF32(v_buf, v);
+        try d_buf.zero(ctx);
+
+        const p: gpu.IdParams = .{ .m = seq_len, .n = seq_len, .heads = 1, .kv_heads = 1, .dim = dim, .scale = scale, .flags = 0 };
+        try gpu.dispatchGroups(ctx, "id_flash_attn_m3", &.{ q_buf, k_buf, v_buf, d_buf, o_buf }, &p, seq_len, 128);
+        try gpu.finish(ctx);
+        const out_m3 = try readAsF32(gpa, o_buf, n_elems, false);
+        defer gpa.free(out_m3);
+        try std.testing.expect(maxAbsDiff(out_m3, ref) < 1e-4);
+    }
+}
+
+test "GPU QK-norm + interleaved 3D MRoPE (pos=65536+) and 1D RoPE vs CPU ref" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0x2468ACE0 };
+    const seq_len: u32 = 5;
+    const heads: u32 = 4;
+    const kv_heads: u32 = 2;
+    const dim: u32 = 128;
+    const row_stride: u32 = (heads + 2 * kv_heads) * dim;
+    const total: usize = @as(usize, seq_len) * row_stride;
+    const theta: f32 = 5_000_000.0;
+    const eps: f32 = 1e-6;
+    const sec = [3]u32{ 24, 20, 20 };
+
+    const qkv_init = try gpa.alloc(f32, total);
+    defer gpa.free(qkv_init);
+    const nq = try gpa.alloc(f32, dim);
+    defer gpa.free(nq);
+    const nk = try gpa.alloc(f32, dim);
+    defer gpa.free(nk);
+    const pos = try gpa.alloc(i32, seq_len * 3);
+    defer gpa.free(pos);
+    const ref = try gpa.alloc(f32, total);
+    defer gpa.free(ref);
+
+    for (qkv_init) |*x| x.* = rng.uniform(-1.0, 1.0);
+    for (nq) |*x| x.* = rng.uniform(0.5, 1.5);
+    for (nk) |*x| x.* = rng.uniform(0.5, 1.5);
+    for (0..seq_len) |r| {
+        pos[r * 3 + 0] = 65536 + @as(i32, @intCast(r));
+        pos[r * 3 + 1] = 65540 + @as(i32, @intCast(r * 2));
+        pos[r * 3 + 2] = 65545 + @as(i32, @intCast(r * 3));
+    }
+
+    const qkv_buf = try ctx.allocBytes(total * 4);
+    defer qkv_buf.deinit();
+    const nq_buf = try ctx.allocBytes(dim * 4);
+    defer nq_buf.deinit();
+    const nk_buf = try ctx.allocBytes(dim * 4);
+    defer nk_buf.deinit();
+    const pos_buf = try ctx.allocBytes(seq_len * 3 * 4);
+    defer pos_buf.deinit();
+    const inv_freq_vals = try gpa.alloc(f32, dim / 2);
+    defer gpa.free(inv_freq_vals);
+    for (inv_freq_vals, 0..) |*dst, j| {
+        const exp_f: f64 = @as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(dim));
+        dst.* = @floatCast(1.0 / std.math.pow(f64, @as(f64, theta), exp_f));
+    }
+    const inv_freq_buf = try ctx.allocBytes((dim / 2) * 4);
+    defer inv_freq_buf.deinit();
+    uploadF32(nq_buf, nq);
+    uploadF32(nk_buf, nk);
+    uploadI32(pos_buf, pos);
+    uploadF32(inv_freq_buf, inv_freq_vals);
+
+    for ([_]u32{ 2, 3 }) |mode| {
+        @memcpy(ref, qkv_init);
+        const half_dim = dim / 2;
+        for (0..seq_len) |r| {
+            for (0..(heads + kv_heads)) |h| {
+                const is_k = h >= heads;
+                const nw = if (is_k) nk else nq;
+                const base = r * row_stride + h * dim;
+                var sq: f64 = 0.0;
+                for (0..dim) |j| sq += @as(f64, ref[base + j]) * @as(f64, ref[base + j]);
+                const inv: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, dim) + eps));
+                var tmp: [128]f32 = undefined;
+                for (0..dim) |j| tmp[j] = (ref[base + j] * inv) * nw[j];
+                for (0..half_dim) |j| {
+                    const inv_freq: f32 = inv_freq_vals[j];
+                    const pval: f32 = if (mode == 3)
+                        @floatFromInt(r)
+                    else blk: {
+                        var axis: usize = 0;
+                        if ((j % 3) == 1 and j < sec[1] * 3) axis = 1 else if ((j % 3) == 2 and j < sec[2] * 3) axis = 2;
+                        break :blk @floatFromInt(pos[r * 3 + axis]);
+                    };
+                    const ang = pval * inv_freq;
+                    const c = @cos(ang);
+                    const s = @sin(ang);
+                    ref[base + j] = tmp[j] * c - tmp[j + half_dim] * s;
+                    ref[base + j + half_dim] = tmp[j + half_dim] * c + tmp[j] * s;
+                }
+            }
+        }
+
+        uploadF32(qkv_buf, qkv_init);
+        const p: gpu.IdParams = .{
+            .m = seq_len,
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .dim = dim,
+            .eps = eps,
+            .theta = theta,
+            .extra0 = row_stride,
+            .extra1 = mode,
+            .extra2 = sec[0],
+            .extra3 = sec[1],
+            .extra4 = sec[2],
+            .flags = 8,
+        };
+        try gpu.dispatchGroups(ctx, "id_qk_norm_mrope", &.{ qkv_buf, nq_buf, nk_buf, pos_buf, inv_freq_buf }, &p, @as(usize, seq_len) * (heads + kv_heads), 128);
+        try gpu.finish(ctx);
+        const got = try readAsF32(gpa, qkv_buf, total, false);
+        defer gpa.free(got);
+        const d = maxAbsDiff(got, ref);
+        if (d >= 1e-4) {
+            var worst: usize = 0;
+            var wd: f32 = 0;
+            for (0..got.len) |idx| {
+                const diff = @abs(got[idx] - ref[idx]);
+                if (diff > wd) {
+                    wd = diff;
+                    worst = idx;
+                }
+            }
+            const wr = worst / row_stride;
+            const wc = worst % row_stride;
+            const wh = wc / dim;
+            const wj = wc % dim;
+            std.debug.print("MRoPE mode={d} maxAbs={e} at r={d} h={d} j={d} pos=({d},{d},{d}) got={d} ref={d}\n", .{
+                mode, d, wr, wh, wj, pos[wr * 3], pos[wr * 3 + 1], pos[wr * 3 + 2], got[worst], ref[worst],
+            });
+        }
+        try std.testing.expect(d < 1e-4);
+    }
+}
+
+test "GPU norms, sinusoidal_t, packing, tap capture, and VAE kernels vs CPU ref" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var rng: Rng = .{ .state = 0xCAFEBABE };
+
+    // 1. id_rmsnorm_scale, id_rmsnorm_gate_add, id_layernorm_scale
+    {
+        const rows: u32 = 4;
+        const dim: u32 = 64;
+        const n: usize = rows * dim;
+        const eps: f32 = 1e-5;
+
+        const x = try gpa.alloc(f32, n);
+        defer gpa.free(x);
+        const res = try gpa.alloc(f32, n);
+        defer gpa.free(res);
+        const w = try gpa.alloc(f32, dim);
+        defer gpa.free(w);
+        const mod = try gpa.alloc(f32, dim);
+        defer gpa.free(mod);
+        const ref = try gpa.alloc(f32, n);
+        defer gpa.free(ref);
+        for (x) |*v| v.* = rng.uniform(-2.0, 2.0);
+        for (res) |*v| v.* = rng.uniform(-1.0, 1.0);
+        for (w) |*v| v.* = rng.uniform(0.5, 1.5);
+        for (mod) |*v| v.* = rng.uniform(-0.8, 0.8);
+
+        const x_buf = try ctx.allocBytes(n * 4);
+        defer x_buf.deinit();
+        const r_buf = try ctx.allocBytes(n * 4);
+        defer r_buf.deinit();
+        const w_buf = try ctx.allocBytes(dim * 4);
+        defer w_buf.deinit();
+        const m_buf = try ctx.allocBytes(dim * 4);
+        defer m_buf.deinit();
+        const o_buf = try ctx.allocBytes(n * 4);
+        defer o_buf.deinit();
+        uploadF32(x_buf, x);
+        uploadF32(r_buf, res);
+        uploadF32(w_buf, w);
+        uploadF32(m_buf, mod);
+
+        // rmsnorm_scale
+        for (0..rows) |row| {
+            var sq: f64 = 0.0;
+            for (0..dim) |c| sq += @as(f64, x[row * dim + c]) * @as(f64, x[row * dim + c]);
+            const inv: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, dim) + eps));
+            for (0..dim) |c| ref[row * dim + c] = (x[row * dim + c] * inv) * w[c] * (1.0 + mod[c]);
+        }
+        const p_rs: gpu.IdParams = .{ .m = rows, .n = dim, .eps = eps };
+        try gpu.dispatchGroups(ctx, "id_rmsnorm_scale", &.{ x_buf, w_buf, m_buf, o_buf }, &p_rs, rows, 256);
+        try gpu.finish(ctx);
+        const got_rs = try readAsF32(gpa, o_buf, n, false);
+        defer gpa.free(got_rs);
+        try std.testing.expect(maxAbsDiff(got_rs, ref) < 1e-5);
+
+        // rmsnorm_gate_add
+        for (0..rows) |row| {
+            var sq: f64 = 0.0;
+            for (0..dim) |c| sq += @as(f64, x[row * dim + c]) * @as(f64, x[row * dim + c]);
+            const inv: f32 = @floatCast(1.0 / @sqrt(sq / @as(f64, dim) + eps));
+            for (0..dim) |c| ref[row * dim + c] = res[row * dim + c] + std.math.tanh(mod[c]) * ((x[row * dim + c] * inv) * w[c]);
+        }
+        try gpu.dispatchGroups(ctx, "id_rmsnorm_gate_add", &.{ r_buf, x_buf, w_buf, m_buf }, &p_rs, rows, 256);
+        try gpu.finish(ctx);
+        const got_rg = try readAsF32(gpa, r_buf, n, false);
+        defer gpa.free(got_rg);
+        try std.testing.expect(maxAbsDiff(got_rg, ref) < 1e-5);
+
+        // layernorm_scale
+        for (0..rows) |row| {
+            var sum: f64 = 0.0;
+            for (0..dim) |c| sum += x[row * dim + c];
+            const mean: f32 = @floatCast(sum / @as(f64, dim));
+            var vsum: f64 = 0.0;
+            for (0..dim) |c| {
+                const d = x[row * dim + c] - mean;
+                vsum += @as(f64, d) * @as(f64, d);
+            }
+            const inv: f32 = @floatCast(1.0 / @sqrt(vsum / @as(f64, dim) + eps));
+            for (0..dim) |c| ref[row * dim + c] = ((x[row * dim + c] - mean) * inv) * (1.0 + mod[c]);
+        }
+        try gpu.dispatchGroups(ctx, "id_layernorm_scale", &.{ x_buf, m_buf, o_buf }, &p_rs, rows, 256);
+        try gpu.finish(ctx);
+        const got_ln = try readAsF32(gpa, o_buf, n, false);
+        defer gpa.free(got_ln);
+        try std.testing.expect(maxAbsDiff(got_ln, ref) < 1e-5);
+    }
+
+    // 2. id_sinusoidal_t
+    {
+        const dim: u32 = 32;
+        const t_val: f32 = 0.37;
+        const out_buf = try ctx.allocBytes(dim * 4);
+        defer out_buf.deinit();
+        const p: gpu.IdParams = .{ .m = dim, .scale = t_val, .alpha = 0.0, .theta = 1.0 };
+        try gpu.dispatchGroups(ctx, "id_sinusoidal_t", &.{out_buf}, &p, 1, 128);
+        try gpu.finish(ctx);
+        const got = try readAsF32(gpa, out_buf, dim, false);
+        defer gpa.free(got);
+        const half = dim / 2;
+        var ref: [32]f32 = undefined;
+        for (0..half) |j| {
+            const freq = @exp(-@as(f32, @floatFromInt(j)) * @log(@as(f32, 10000.0)) / @as(f32, @floatFromInt(half - 1)));
+            const arg = (10000.0 * t_val) * freq;
+            ref[j] = @sin(arg);
+            ref[half + j] = @cos(arg);
+        }
+        const d = maxAbsDiff(got, &ref);
+        if (d >= 5e-4) std.debug.print("sinusoidal_t maxAbs={e}\n", .{d});
+        try std.testing.expect(d < 5e-4);
+    }
+
+    // 3. id_pack_dit_inputs & id_capture_tap_interleaved
+    {
+        const seq: u32 = 6;
+        const hid: u32 = 8;
+        const total = seq * hid;
+        const ind = [_]i32{ 3, 3, 5, 5, 2, 2 };
+        var xp: [total]f32 = undefined;
+        var lp: [total]f32 = undefined;
+        var rp: [total]f32 = undefined;
+        var ie: [2 * hid]f32 = undefined;
+        var re: [2 * hid]f32 = undefined;
+        for (&xp) |*v| v.* = rng.uniform(-1, 1);
+        for (&lp) |*v| v.* = rng.uniform(-1, 1);
+        for (&rp) |*v| v.* = rng.uniform(-1, 1);
+        for (&ie) |*v| v.* = rng.uniform(-1, 1);
+        for (&re) |*v| v.* = rng.uniform(-1, 1);
+
+        const h_b = try ctx.allocBytes(total * 4);
+        defer h_b.deinit();
+        const xp_b = try ctx.allocBytes(total * 4);
+        defer xp_b.deinit();
+        const lp_b = try ctx.allocBytes(total * 4);
+        defer lp_b.deinit();
+        const rp_b = try ctx.allocBytes(total * 4);
+        defer rp_b.deinit();
+        const ind_b = try ctx.allocBytes(seq * 4);
+        defer ind_b.deinit();
+        const ie_b = try ctx.allocBytes(2 * hid * 4);
+        defer ie_b.deinit();
+        const re_b = try ctx.allocBytes(2 * hid * 4);
+        defer re_b.deinit();
+        uploadF32(xp_b, &xp);
+        uploadF32(lp_b, &lp);
+        uploadF32(rp_b, &rp);
+        uploadI32(ind_b, &ind);
+        uploadF32(ie_b, &ie);
+        uploadF32(re_b, &re);
+
+        const p: gpu.IdParams = .{ .m = seq, .n = hid };
+        try gpu.dispatchGroups(ctx, "id_pack_dit_inputs", &.{ h_b, xp_b, lp_b, rp_b, ind_b, ie_b, re_b }, &p, 1, 256);
+        try gpu.finish(ctx);
+        const got_h = try readAsF32(gpa, h_b, total, false);
+        defer gpa.free(got_h);
+        var ref_h: [total]f32 = undefined;
+        for (0..seq) |r| {
+            for (0..hid) |c| {
+                const idx = r * hid + c;
+                var val: f32 = 0.0;
+                if (ind[r] == 2) val += xp[idx];
+                if (ind[r] == 3) val += lp[idx];
+                if (ind[r] == 5) val += rp[idx];
+                val += ie[(if (ind[r] == 2) @as(usize, 1) else 0) * hid + c];
+                val += re[(if (ind[r] == 5) @as(usize, 1) else 0) * hid + c];
+                ref_h[idx] = val;
+            }
+        }
+        try std.testing.expect(maxAbsDiff(got_h, &ref_h) < 1e-6);
+
+        const num_taps: u32 = 3;
+        const tap_idx: u32 = 1;
+        const tap_b = try ctx.allocBytes(total * num_taps * 4);
+        defer tap_b.deinit();
+        try tap_b.zero(ctx);
+        const tp: gpu.IdParams = .{ .m = seq, .n = hid, .extra0 = num_taps, .extra1 = tap_idx };
+        try gpu.dispatchGroups(ctx, "id_capture_tap_interleaved", &.{ h_b, tap_b }, &tp, 1, 256);
+        try gpu.finish(ctx);
+        const got_t = try readAsF32(gpa, tap_b, total * num_taps, false);
+        defer gpa.free(got_t);
+        for (0..total) |idx| {
+            try std.testing.expectEqual(@as(f32, 0.0), got_t[idx * num_taps + 0]);
+            try std.testing.expectApproxEqAbs(ref_h[idx], got_t[idx * num_taps + 1], 1e-6);
+            try std.testing.expectEqual(@as(f32, 0.0), got_t[idx * num_taps + 2]);
+        }
+    }
+
+    // 4. id_groupnorm_silu (with & without SiLU)
+    {
+        const c_dim: u32 = 8;
+        const groups: u32 = 2;
+        const hw: u32 = 12;
+        const n: usize = c_dim * hw;
+        const eps: f32 = 1e-6;
+        var x: [n]f32 = undefined;
+        var g: [c_dim]f32 = undefined;
+        var b: [c_dim]f32 = undefined;
+        var ref: [n]f32 = undefined;
+        for (&x) |*v| v.* = rng.uniform(-2, 2);
+        for (&g) |*v| v.* = rng.uniform(0.5, 1.5);
+        for (&b) |*v| v.* = rng.uniform(-0.5, 0.5);
+
+        const x_b = try ctx.allocBytes(n * 4);
+        defer x_b.deinit();
+        const g_b = try ctx.allocBytes(c_dim * 4);
+        defer g_b.deinit();
+        const b_b = try ctx.allocBytes(c_dim * 4);
+        defer b_b.deinit();
+        const o_b = try ctx.allocBytes(n * 4);
+        defer o_b.deinit();
+        uploadF32(x_b, &x);
+        uploadF32(g_b, &g);
+        uploadF32(b_b, &b);
+
+        for ([_]bool{ false, true }) |use_silu| {
+            const gch = c_dim / groups;
+            for (0..groups) |gr| {
+                var sum: f64 = 0.0;
+                const cnt: usize = gch * hw;
+                for (0..cnt) |i| sum += x[gr * cnt + i];
+                const mean: f32 = @floatCast(sum / @as(f64, @floatFromInt(cnt)));
+                var vsum: f64 = 0.0;
+                for (0..cnt) |i| {
+                    const d = x[gr * cnt + i] - mean;
+                    vsum += @as(f64, d) * @as(f64, d);
+                }
+                const inv: f32 = @floatCast(1.0 / @sqrt(vsum / @as(f64, @floatFromInt(cnt)) + eps));
+                for (0..gch) |lc| {
+                    const ch = gr * gch + lc;
+                    for (0..hw) |s| {
+                        const idx = ch * hw + s;
+                        var v = (x[idx] - mean) * inv * g[ch] + b[ch];
+                        if (use_silu) v = silu(v);
+                        ref[idx] = v;
+                    }
+                }
+            }
+            const p: gpu.IdParams = .{ .m = hw, .n = c_dim, .extra0 = groups, .eps = eps, .flags = if (use_silu) 8 else 0 };
+            try gpu.dispatchGroups(ctx, "id_groupnorm_silu", &.{ x_b, g_b, b_b, o_b }, &p, groups, 256);
+            try gpu.finish(ctx);
+            const got = try readAsF32(gpa, o_b, n, false);
+            defer gpa.free(got);
+            try std.testing.expect(maxAbsDiff(got, &ref) < 1e-5);
+        }
+    }
+
+    // 5. id_im2col_3x3 (stride 1 sym & stride 2 asym)
+    {
+        const c_dim: u32 = 2;
+        const h_dim: u32 = 4;
+        const w_dim: u32 = 4;
+        var src: [c_dim * h_dim * w_dim]f32 = undefined;
+        for (&src, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+        const s_b = try ctx.allocBytes(src.len * 4);
+        defer s_b.deinit();
+        uploadF32(s_b, &src);
+
+        for ([_]struct { stride: u32, pad_mode: u32, oh: u32, ow: u32 }{
+            .{ .stride = 1, .pad_mode = 0, .oh = 4, .ow = 4 },
+            .{ .stride = 2, .pad_mode = 1, .oh = 2, .ow = 2 },
+        }) |tc| {
+            const pix_cnt = tc.oh * tc.ow;
+            const col_k = c_dim * 9;
+            const total = pix_cnt * col_k;
+            const c_b = try ctx.allocBytes(total * 4);
+            defer c_b.deinit();
+            const p: gpu.IdParams = .{
+                .m = c_dim,
+                .n = h_dim,
+                .k = w_dim,
+                .extra0 = tc.stride,
+                .extra1 = tc.pad_mode,
+                .extra2 = tc.oh,
+                .extra3 = tc.ow,
+                .extra4 = 0,
+                .extra5 = pix_cnt,
+            };
+            const tg_cnt = (total + 255) / 256;
+            try gpu.dispatchGroups(ctx, "id_im2col_3x3", &.{ s_b, c_b }, &p, tg_cnt, 256);
+            try gpu.finish(ctx);
+            const got = try readAsF32(gpa, c_b, total, false);
+            defer gpa.free(got);
+            const pad_tl: i32 = if (tc.pad_mode == 1) 0 else 1;
+            for (0..pix_cnt) |pix| {
+                const oy: i32 = @intCast(pix / tc.ow);
+                const ox: i32 = @intCast(pix % tc.ow);
+                for (0..c_dim) |ic| {
+                    for (0..3) |ky| {
+                        for (0..3) |kx| {
+                            const iy = oy * @as(i32, @intCast(tc.stride)) + @as(i32, @intCast(ky)) - pad_tl;
+                            const ix = ox * @as(i32, @intCast(tc.stride)) + @as(i32, @intCast(kx)) - pad_tl;
+                            const expected: f32 = if (iy >= 0 and iy < h_dim and ix >= 0 and ix < w_dim)
+                                src[(ic * h_dim + @as(usize, @intCast(iy))) * w_dim + @as(usize, @intCast(ix))]
+                            else
+                                0.0;
+                            try std.testing.expectEqual(expected, got[pix * col_k + ic * 9 + ky * 3 + kx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. id_upsample2x_nearest
+    {
+        const c_dim: u32 = 2;
+        const h_dim: u32 = 2;
+        const w_dim: u32 = 3;
+        var src: [c_dim * h_dim * w_dim]f32 = undefined;
+        for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+        const s_b = try ctx.allocBytes(src.len * 4);
+        defer s_b.deinit();
+        const d_b = try ctx.allocBytes(src.len * 4 * 4);
+        defer d_b.deinit();
+        uploadF32(s_b, &src);
+        const p: gpu.IdParams = .{ .m = c_dim, .n = h_dim, .k = w_dim };
+        try gpu.dispatchGroups(ctx, "id_upsample2x_nearest", &.{ s_b, d_b }, &p, 1, 256);
+        try gpu.finish(ctx);
+        const got = try readAsF32(gpa, d_b, src.len * 4, false);
+        defer gpa.free(got);
+        for (0..c_dim) |c| {
+            for (0..h_dim * 2) |y| {
+                for (0..w_dim * 2) |x| {
+                    const dst_i = (c * h_dim * 2 + y) * w_dim * 2 + x;
+                    const src_i = (c * h_dim + (y >> 1)) * w_dim + (x >> 1);
+                    try std.testing.expectEqual(src[src_i], got[dst_i]);
+                }
+            }
+        }
+    }
+
+    // 7. id_unpatch_denorm + id_norm_patch4 round-trip
+    {
+        const gh: u32 = 2;
+        const gw: u32 = 2;
+        const ae_c: u32 = 32;
+        const z_elems: usize = gh * gw * 4 * ae_c; // 512
+        const z_in = try gpa.alloc(f32, z_elems);
+        defer gpa.free(z_in);
+        for (z_in) |*v| v.* = rng.uniform(-2.0, 2.0);
+
+        const zi_b = try ctx.allocBytes(z_elems * 4);
+        defer zi_b.deinit();
+        const sh_b = try ctx.allocBytes(128 * 4);
+        defer sh_b.deinit();
+        const sc_b = try ctx.allocBytes(128 * 4);
+        defer sc_b.deinit();
+        const zm_b = try ctx.allocBytes(z_elems * 4);
+        defer zm_b.deinit();
+        const ref_b = try ctx.allocBytes(z_elems * 4);
+        defer ref_b.deinit();
+        uploadF32(zi_b, z_in);
+        uploadF32(sh_b, &config.LATENT_SHIFT);
+        uploadF32(sc_b, &config.LATENT_SCALE);
+
+        const pu: gpu.IdParams = .{ .m = gh, .n = gw, .k = ae_c, .extra0 = 2 };
+        try gpu.dispatchGroups(ctx, "id_unpatch_denorm", &.{ zi_b, sh_b, sc_b, zm_b }, &pu, (z_elems + 255) / 256, 256);
+        const pn: gpu.IdParams = .{ .m = gh * 2, .n = gw * 2, .k = ae_c };
+        try gpu.dispatchGroups(ctx, "id_norm_patch4", &.{ zm_b, sh_b, sc_b, ref_b }, &pn, (z_elems + 255) / 256, 256);
+        try gpu.finish(ctx);
+
+        const got_ref = try readAsF32(gpa, ref_b, z_elems, false);
+        defer gpa.free(got_ref);
+        // Verify exact bijection back to `z_in`.
+        for (0..ae_c) |c| {
+            for (0..(gh * 2)) |y| {
+                for (0..(gw * 2)) |x| {
+                    const tok = (y / 2) * gw + (x / 2);
+                    const d = ((y % 2) * 2 + (x % 2)) * ae_c + c;
+                    const out_col = ((y % 4) * 4 + (x % 4)) * ae_c + c;
+                    try std.testing.expectApproxEqAbs(z_in[tok * 128 + d], got_ref[out_col], 1e-5);
+                }
+            }
+        }
+    }
+
+    // 8. id_rgb_u8_to_nchw + id_nchw_to_rgb_u8 exact round-trip over all 256 u8 values
+    {
+        const h_dim: u32 = 16;
+        const w_dim: u32 = 16;
+        const nbytes: usize = @as(usize, h_dim) * w_dim * 3;
+        var src_rgb: [nbytes]u8 = undefined;
+        for (0..256) |i| {
+            src_rgb[i * 3 + 0] = @intCast(i);
+            src_rgb[i * 3 + 1] = @intCast(255 - i);
+            src_rgb[i * 3 + 2] = @intCast((i * 7) & 255);
+        }
+        const s_b = try ctx.allocBytes(nbytes);
+        defer s_b.deinit();
+        const mid_b = try ctx.allocBytes(nbytes * 4);
+        defer mid_b.deinit();
+        const d_b = try ctx.allocBytes(nbytes);
+        defer d_b.deinit();
+        uploadU8(s_b, &src_rgb);
+
+        const p: gpu.IdParams = .{ .m = h_dim, .n = w_dim };
+        const tg = (nbytes + 255) / 256;
+        try gpu.dispatchGroups(ctx, "id_rgb_u8_to_nchw", &.{ s_b, mid_b }, &p, tg, 256);
+        try gpu.dispatchGroups(ctx, "id_nchw_to_rgb_u8", &.{ mid_b, d_b }, &p, tg, 256);
+        try gpu.finish(ctx);
+
+        try std.testing.expectEqualSlices(u8, &src_rgb, d_b.structs(u8)[0..nbytes]);
+    }
+}
