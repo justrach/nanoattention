@@ -1,0 +1,345 @@
+-- Nano-Glimmer engine loader: Metal 3.2/4.0 libraries, PSOs, target weights,
+-- GPU linear descriptor table (MGLinearDesc), KV descriptor table (MGKvDesc), and KV caches.
+
+partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u64) : u64 uses [Console.Write, Files.Read, Metal, Store]
+  requires ver = 3 || ver = 4
+:=
+  let p1 := joinPath(dirH, libFileH);
+  let l1 := mLoadLib(ctx, p1, ver);
+  let f1 := Store.free(p1);
+  if l1 != 0 then l1
+  else
+    let p2 := joinPath(dirH, srcFileH);
+    let l2 := mLoadLib(ctx, p2, ver);
+    let f2 := Store.free(p2);
+    if l2 != 0 then l2
+    else
+      let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+      let l3 := mLoadLib(ctx, p3, ver);
+      let f3 := Store.free(p3);
+      if l3 = 0 then dieMetal(ctx, srcFileH) else l3
+
+partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let stObj := ld(eng, 2);
+  let layersArr := ld(eng, 3);
+  let descBuf := ld(eng, 73);
+  let kvDescBuf := ld(eng, 78);
+  let maxCtx := ld(eng, 13);
+  let base := chkMul(i, 40);
+  let dBase := chkMul(i, 8);
+  let hDim := ld(cfg, 0);
+  let ffnDim := ld(cfg, 1);
+  let pfx := Store.lit("model.language_model.layers.");
+
+  let kIn := buildLayerKey(pfx, i, Store.lit(".input_layernorm.weight"));
+  let w0 := st(layersArr, base, stRequire(stObj, kIn));
+  let f0 := Store.free(kIn);
+
+  let kPa := buildLayerKey(pfx, i, Store.lit(".post_attention_layernorm.weight"));
+  let w1 := st(layersArr, chkAdd(base, 1), stRequire(stObj, kPa));
+  let f1 := Store.free(kPa);
+
+  let kPf := buildLayerKey(pfx, i, Store.lit(".pre_feedforward_layernorm.weight"));
+  let w2 := st(layersArr, chkAdd(base, 2), stRequire(stObj, kPf));
+  let f2 := Store.free(kPf);
+
+  let kPff := buildLayerKey(pfx, i, Store.lit(".post_feedforward_layernorm.weight"));
+  let w3 := st(layersArr, chkAdd(base, 3), stRequire(stObj, kPff));
+  let f3 := Store.free(kPff);
+
+  let kQ := buildLayerKey(pfx, i, Store.lit(".self_attn.q_proj"));
+  let uq := stLoadLinear(stObj, kQ, layersArr, chkAdd(base, 4));
+  let fq := Store.free(kQ);
+  let dq := mWriteDesc(ctx, descBuf, dBase, layersArr, chkAdd(base, 4), 4096, hDim);
+
+  let kK := buildLayerKey(pfx, i, Store.lit(".self_attn.k_proj"));
+  let uk := stLoadLinear(stObj, kK, layersArr, chkAdd(base, 8));
+  let fk := Store.free(kK);
+  let dk := mWriteDesc(ctx, descBuf, chkAdd(dBase, 1), layersArr, chkAdd(base, 8), 256, hDim);
+
+  let kV := buildLayerKey(pfx, i, Store.lit(".self_attn.v_proj"));
+  let uv := stLoadLinear(stObj, kV, layersArr, chkAdd(base, 12));
+  let fv := Store.free(kV);
+  let dv := mWriteDesc(ctx, descBuf, chkAdd(dBase, 2), layersArr, chkAdd(base, 12), 256, hDim);
+
+  let kAg := buildLayerKey(pfx, i, Store.lit(".self_attn.gate_proj"));
+  let uag := stLoadLinear(stObj, kAg, layersArr, chkAdd(base, 16));
+  let fag := Store.free(kAg);
+  let dag := mWriteDesc(ctx, descBuf, chkAdd(dBase, 3), layersArr, chkAdd(base, 16), 4096, hDim);
+
+  let kO := buildLayerKey(pfx, i, Store.lit(".self_attn.o_proj"));
+  let uo := stLoadLinear(stObj, kO, layersArr, chkAdd(base, 20));
+  let fo := Store.free(kO);
+  let do0 := mWriteDesc(ctx, descBuf, chkAdd(dBase, 4), layersArr, chkAdd(base, 20), hDim, 4096);
+
+  let kMg := buildLayerKey(pfx, i, Store.lit(".mlp.gate_proj"));
+  let umg := stLoadLinear(stObj, kMg, layersArr, chkAdd(base, 24));
+  let fmg := Store.free(kMg);
+  let dmg := mWriteDesc(ctx, descBuf, chkAdd(dBase, 5), layersArr, chkAdd(base, 24), ffnDim, hDim);
+
+  let kMu := buildLayerKey(pfx, i, Store.lit(".mlp.up_proj"));
+  let umu := stLoadLinear(stObj, kMu, layersArr, chkAdd(base, 28));
+  let fmu := Store.free(kMu);
+  let dmu := mWriteDesc(ctx, descBuf, chkAdd(dBase, 6), layersArr, chkAdd(base, 28), ffnDim, hDim);
+
+  let kMd := buildLayerKey(pfx, i, Store.lit(".mlp.down_proj"));
+  let umd := stLoadLinear(stObj, kMd, layersArr, chkAdd(base, 32));
+  let fmd := Store.free(kMd);
+  let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
+
+  let isSl := if chkMod(i, 4) != 3 then 1 else 0;
+  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
+  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
+  -- KV cache: [kvCap, 2, 128] BF16 = kvCap * 256 * 2 bytes = kvCap * 512 bytes
+  let kvBytes := chkMul(kvCap, 512);
+  let kc := mAllocPrivate(ctx, kvBytes);
+  let vc := mAllocPrivate(ctx, kvBytes);
+  let zk := mZero(ctx, kc, 0, kvBytes);
+  let zv := mZero(ctx, vc, 0, kvBytes);
+  let w36 := st(layersArr, chkAdd(base, 36), kc);
+  let w37 := st(layersArr, chkAdd(base, 37), vc);
+  let w38 := st(layersArr, chkAdd(base, 38), isSl);
+  let w39 := st(layersArr, chkAdd(base, 39), kvCap);
+
+  -- Write 24-byte MGKvDesc { kc, vc, is_sliding, pad } for 1-dispatch mg_compact_kv_all
+  let kdOff := chkMul(i, 24);
+  let kd0 := Metal.writeU64(ctx, kvDescBuf, kdOff, Metal.bufGpuAddr(ctx, kc));
+  let kd1 := Metal.writeU64(ctx, kvDescBuf, chkAdd(kdOff, 8), Metal.bufGpuAddr(ctx, vc));
+  let kd2 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 16), isSl);
+  let kd3 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 20), 0);
+  1
+
+partial def loadTargetLayersLoop(eng: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nLayers then 0
+  else
+    let u := loadTargetLayer(eng, i);
+    loadTargetLayersLoop(eng, chkAdd(i, 1), nLayers)
+
+partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s20 := st(eng, 20, mPipe(ctx, l3, Store.lit("mg_embed_q4")));
+  let s21 := st(eng, 21, mPipe(ctx, l3, Store.lit("mg_embed_bf16")));
+  let s22 := st(eng, 22, mPipe(ctx, l3, Store.lit("mg_rmsnorm_bf16")));
+  let s23 := st(eng, 23, mPipe(ctx, l3, Store.lit("mg_post_res_prenorm_f32")));
+  let s24 := st(eng, 24, mPipe(ctx, l3, Store.lit("mg_q4_gemv_m1")));
+  let s25 := st(eng, 25, mPipe(ctx, l3, Store.lit("mg_q4_multi_m1")));
+  let s26 := st(eng, 26, mPipe(ctx, l3, Store.lit("mg_q4_gate_up_swiglu_m1")));
+  let s27 := st(eng, 27, mPipe(ctx, l3, Store.lit("mg_q4_gemm_reg_m8")));
+  let s28 := st(eng, 28, mPipe(ctx, l3, Store.lit("mg_q4_gemm_reg_m16")));
+  let s29 := st(eng, 29, mPipe(ctx, l3, Store.lit("mg_q4_multi_reg_m8")));
+  let s30 := st(eng, 30, mPipe(ctx, l3, Store.lit("mg_q4_multi_reg_m16")));
+  let s31 := st(eng, 31, mPipe(ctx, l3, Store.lit("mg_q4_gate_up_swiglu_reg_m8")));
+  let s32 := st(eng, 32, mPipe(ctx, l3, Store.lit("mg_q4_gate_up_swiglu_reg_m16")));
+  let s33 := st(eng, 33, mPipe(ctx, l3, Store.lit("mg_bf16_gemv")));
+  let s34 := st(eng, 34, mPipe(ctx, l3, Store.lit("mg_qk_norm_rope_kv")));
+  let s35 := st(eng, 35, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_direct")));
+  let s36 := st(eng, 36, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split")));
+  let s37 := st(eng, 37, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_merge_gate")));
+  let s38 := st(eng, 38, mPipe(ctx, l3, Store.lit("mg_argmax_p1")));
+  let s39 := st(eng, 39, mPipe(ctx, l3, Store.lit("mg_argmax_p2")));
+  let s40 := st(eng, 40, mPipe(ctx, l3, Store.lit("mg_top16_p1")));
+  let s41 := st(eng, 41, mPipe(ctx, l3, Store.lit("mg_top16_p2")));
+  let s42 := st(eng, 42, mPipe(ctx, l3, Store.lit("mg_draft_conv_dyn")));
+  let s43 := st(eng, 43, mPipe(ctx, l3, Store.lit("mg_draft_qnorm_rope")));
+  let s44 := st(eng, 44, mPipe(ctx, l3, Store.lit("mg_draft_knorm_rope_kv")));
+  let s45 := st(eng, 45, mPipe(ctx, l3, Store.lit("mg_draft_attn_gqa4")));
+  let s46 := st(eng, 46, mPipe(ctx, l3, Store.lit("mg_draft_select_chain")));
+  let s47 := st(eng, 47, mPipe(ctx, l3, Store.lit("mg_repack_q4_tiles")));
+  let s48 := st(eng, 48, mPipe(ctx, l3, Store.lit("mg_bf16_group_sum")));
+  let s49 := st(eng, 49, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_f32")));
+  let s128 := st(eng, 128, mPipe(ctx, l3, Store.lit("mg_quant_bf16_q4_gs64_tiles")));
+  let s130 := st(eng, 130, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_multi")));
+  let s131 := st(eng, 131, mPipe(ctx, l3, Store.lit("mg_splitk_reduce_swiglu")));
+  let s132 := st(eng, 132, mPipe(ctx, l3, Store.lit("mg_draft_select_tree")));
+  let s133 := st(eng, 133, mPipe(ctx, l3, Store.lit("mg_compact_kv_all")));
+  let s134 := st(eng, 134, mPipe(ctx, l3, Store.lit("mg_compact_trace")));
+  let s135 := st(eng, 135, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_prefill")));
+  let s136 := st(eng, 136, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m4")));
+  let s137 := st(eng, 137, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m8")));
+  1
+
+partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s129 := st(eng, 129, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_sal_m8")));
+  let s139 := st(eng, 139, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_sal_m16")));
+  let s140 := st(eng, 140, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_sal_m8")));
+  let s141 := st(eng, 141, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_sal_m16")));
+  let s142 := st(eng, 142, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m8")));
+  let s143 := st(eng, 143, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m16")));
+  let s144 := st(eng, 144, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_m32")));
+  let s145 := st(eng, 145, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m32")));
+  1
+
+partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s112 := st(eng, 112, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m32")));
+  let s113 := st(eng, 113, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m64")));
+  let s114 := st(eng, 114, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m8_sg1")));
+  let s127 := st(eng, 127, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m8_sg2")));
+  let s115 := st(eng, 115, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_sal_m16")));
+  let s116 := st(eng, 116, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sal_m8")));
+  let s117 := st(eng, 117, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_sal_m16")));
+  let s118 := st(eng, 118, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_m32")));
+  let s119 := st(eng, 119, mPipe(ctx, l4, Store.lit("mg_m4_q4_multi_m64")));
+  let s120 := st(eng, 120, mPipe(ctx, l4, Store.lit("mg_m4_q4_gu_sk_m8")));
+  let s121 := st(eng, 121, mPipe(ctx, l4, Store.lit("mg_m4_q4_gu_sk_m16")));
+  let s122 := st(eng, 122, mPipe(ctx, l4, Store.lit("mg_m4_q4_gate_up_swiglu_m32")));
+  let s123 := st(eng, 123, mPipe(ctx, l4, Store.lit("mg_m4_q4_gate_up_swiglu_m64")));
+  let s124 := st(eng, 124, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m8")));
+  let s125 := st(eng, 125, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m16")));
+  let s126 := st(eng, 126, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_m32")));
+  let s138 := st(eng, 138, mPipe(ctx, l4, Store.lit("mg_m4_bf16_gemm_sk_m8")));
+  loadPsosM4Gs64(eng, ctx, l4)
+
+partial def loadPsosClimb6(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s146 := st(eng, 146, mPipe(ctx, l4, Store.lit("candC_bf_u2_n64")));
+  let s147 := st(eng, 147, mPipe(ctx, l4, Store.lit("candC_bf_multi_u2_n64")));
+  let s148 := st(eng, 148, mPipe(ctx, l4, Store.lit("candC_bf_up_u2_n64")));
+  let s149 := st(eng, 149, mPipe(ctx, l4, Store.lit("candC_bf_gs64_u2_n64")));
+  let s150 := st(eng, 150, mPipe(ctx, l4, Store.lit("candC_bf_gs64_multi_u2_n64")));
+  let s151 := st(eng, 151, mPipe(ctx, l4, Store.lit("candC_bf_gs64_up_u2_n64")));
+  let s152 := st(eng, 152, mPipe(ctx, l3, Store.lit("cand_attn_m1_16q_4sg_sal")));
+  let s153 := st(eng, 153, mPipe(ctx, l3, Store.lit("cand_attn_m8_16q_4sg_2p")));
+  let s154 := st(eng, 154, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_q16_k32_f16")));
+  let s155 := st(eng, 155, mPipe(ctx, l4, Store.lit("cand_m4_draft_attn_gqa4_q32_k32_sal")));
+  let s156 := st(eng, 156, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_m64")));
+  let s157 := st(eng, 157, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m64")));
+  let s163 := st(eng, 163, mPipe(ctx, l3, Store.lit("mg_ane_post_res_prenorm_f32")));
+  let s164 := st(eng, 164, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_rows")));
+  let s165 := st(eng, 165, mPipe(ctx, l3, Store.lit("mg_ane_repack_q4_w8_cols")));
+  let s178 := st(eng, 178, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_q16_k64_dev")));
+  let s188 := st(eng, 188, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128")));
+  let s189 := st(eng, 189, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256")));
+  let s190 := st(eng, 190, mPipe(ctx, l4, Store.lit("cand_m4_attn_m4_16q_mpp_sk")));
+  let s191 := st(eng, 191, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp32_k128")));
+  let s192 := st(eng, 192, mPipe(ctx, l4, Store.lit("mg_m4_bf16_group_sum_pf")));
+  let s193 := st(eng, 193, mPipe(ctx, l4, Store.lit("mg_m4_qk_norm_rope_kv_pf")));
+  let s194 := st(eng, 194, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_pf")));
+  1
+
+partial def loadPsosDecodeC12(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s195 := st(eng, 195, mPipe(ctx, l4, Store.lit("candC_bf_gu_fused_n32")));
+  let s196 := st(eng, 196, mPipe(ctx, l4, Store.lit("candC_bf_gs64_gu_fused_n32")));
+  let s197 := st(eng, 197, mPipe(ctx, l3, Store.lit("mg_post_res_prenorm_dec_v4")));
+  1
+
+partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s205 := st(eng, 205, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_gemm_m64")));
+  let s206 := st(eng, 206, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_multi_m64")));
+  let s207 := st(eng, 207, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_gate_m64")));
+  let s208 := st(eng, 208, mPipe(ctx, l4, Store.lit("mg_m4_q4_staged_up_swiglu_m64")));
+  let s209 := st(eng, 209, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k128_kvh")));
+  let s210 := st(eng, 210, mPipe(ctx, l4, Store.lit("cand_m4_attn_pf_gqa16_pp_k256_kvh")));
+  let s211 := st(eng, 211, mPipe(ctx, l4, Store.lit("mg_m4_ane_write_x_tiled")));
+  let s212 := st(eng, 212, mPipe(ctx, l4, Store.lit("mg_m4_ane_join_y_tiled")));
+  let s213 := st(eng, 213, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_ane_tmp")));
+  1
+
+partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let z0 := mZero(ctx, b61, 0, 4096);
+  let z1 := mZero(ctx, b108, 0, 32768);
+  let z2 := mZero(ctx, b70, 0, 64);
+  let z3 := mZero(ctx, b71, 0, 64);
+  mBarrier(ctx)
+
+partial def allocClimb6Scratch(eng: u64, ctx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s53 := st(eng, 53, mAllocPrivate(ctx, 638976));
+  let s58 := st(eng, 58, mAllocPrivate(ctx, 319488));
+  let s96 := st(eng, 96, mAllocPrivate(ctx, 319488));
+  let s60 := st(eng, 60, mAllocPrivate(ctx, 16384));
+  let b61 := mAllocPrivate(ctx, 4096);
+  let s61 := st(eng, 61, b61);
+  b61
+
+partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, wantDraft: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(cfg, 0);
+  let ffnDim := ld(cfg, 1);
+  let vSize := ld(cfg, 6);
+  let s50 := st(eng, 50, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)));
+  let s51 := st(eng, 51, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)));
+  let s52 := st(eng, 52, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 2)));
+  let s54 := st(eng, 54, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 4)));
+  let s55 := st(eng, 55, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 256), 4)));
+  let s56 := st(eng, 56, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 256), 4)));
+  let s57 := st(eng, 57, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 4)));
+  let s59 := st(eng, 59, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
+  let s62 := st(eng, 62, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 2)));
+  let s214 := st(eng, 214, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 4)));
+  let s63 := st(eng, 63, mAllocFast(ctx, chkMul(chkMul(16, vSize), 4)));
+  let s64 := st(eng, 64, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
+  let s65 := st(eng, 65, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
+  -- Split-K attention scratch: up to M=8 x 32 heads x 128 splits x 128 dim = 16 MiB
+  let s66 := st(eng, 66, mAllocPrivate(ctx, 16777216));
+  let s67 := st(eng, 67, mAllocPrivate(ctx, 262144));
+  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
+  let tokCap := u64Max2(ld(eng, 13), maxChunk);
+  let s68 := st(eng, 68, mAlloc(ctx, chkMul(tokCap, 4)));
+  let s69 := st(eng, 69, mAlloc(ctx, 64));
+  let b70 := mAllocPrivate(ctx, 64);
+  let b71 := mAllocPrivate(ctx, 64);
+  let s70 := st(eng, 70, b70);
+  let s71 := st(eng, 71, b71);
+  -- +64 rows pad keeps offset-sliced draftCut trace commits in-bounds for BM<=64 matmul2d
+  let trBytes := if wantDraft = 1 then chkMul(chkMul(chkAdd(maxChunk, 64), chkMul(5, hDim)), 2) else 64;
+  let s72 := st(eng, 72, mAllocPrivate(ctx, trBytes));
+  -- Climb 5A/6B scratch: x_sum [maxChunk, 520] f32 + 32 MiB PartSal + GPU-zeroed Private SAL locks + 256 KiB execBatch tape!
+  let s74 := st(eng, 74, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 520), 4)));
+  let s75 := st(eng, 75, mAllocPrivate(ctx, 33554432));
+  let s76 := st(eng, 76, mAlloc(ctx, 64));
+  let s77 := st(eng, 77, mAlloc(ctx, 64));
+  let s79 := st(eng, 79, mAlloc(ctx, 64));
+  let s105 := st(eng, 105, Store.alloc(chkMul(1024, 256)));
+  let s106 := st(eng, 106, 0);
+  let s107 := st(eng, 107, 0);
+  let b108 := mAllocPrivate(ctx, 32768);
+  let s108 := st(eng, 108, b108);
+  let b61 := allocClimb6Scratch(eng, ctx);
+  let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108);
+  1
+
+partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, forceM3: u64, profile: u64, wantDraft: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let maxChunk := chkMul(ceilDiv(u64Max2(maxChunk0, 64), 64), 64);
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
+  else
+    let eng := zalloc(2048);
+    let w0 := st(eng, 0, ctx);
+    let cfg := cfgLoadTarget(modelDir);
+    let w1 := st(eng, 1, cfg);
+    let w13 := st(eng, 13, maxCtx);
+    let w14 := st(eng, 14, maxChunk);
+    let w15 := st(eng, 15, 0);
+    let w16 := st(eng, 16, forceM3);
+    let w17 := st(eng, 17, profile);
+    let w104 := st(eng, 104, zalloc(128));
+
+    let l3 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m3.metallib"), Store.lit("mg_kernels_m3.metal"), 3);
+    let l4 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
+    let up3 := loadPsosM3(eng, ctx, l3);
+    let up4 := loadPsosM4(eng, ctx, l4);
+    let up6 := loadPsosClimb6(eng, ctx, l3, l4);
+    let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
+    let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
+
+    -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
+    let w2 := st(eng, 2, stObj);
+
+    let uEmb := stLoadEmbed(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
+    let w8 := st(eng, 8, stRequire(stObj, Store.lit("model.language_model.norm.weight")));
+    let uLm := stLoadLinear(stObj, Store.lit("lm_head"), eng, 9);
+
+    let nLayers := ld(cfg, 2);
+    let hDim := ld(cfg, 0);
+    let vSize := ld(cfg, 6);
+    let descBuf := mAlloc(ctx, chkMul(chkAdd(chkMul(nLayers, 8), 4), 32));
+    let w73 := st(eng, 73, descBuf);
+    let dLm := mWriteDesc(ctx, descBuf, chkMul(nLayers, 8), eng, 9, vSize, hDim);
+
+    let kvDescBuf := mAlloc(ctx, chkMul(nLayers, 24));
+    let w78 := st(eng, 78, kvDescBuf);
+
+    let layersArr := zalloc(chkMul(chkMul(nLayers, 40), 8));
+    let w3 := st(eng, 3, layersArr);
+    let uLay := loadTargetLayersLoop(eng, 0, nLayers);
+    let uScr := allocTargetScratch(eng, ctx, cfg, maxChunk, wantDraft);
+    eng

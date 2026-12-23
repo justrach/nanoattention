@@ -1,0 +1,439 @@
+-- Opt-in pure checked Firelang persistent prefix KV cache (--prefix-cache <dir>).
+-- Stores exact target global KV [0..P), target sliding KV last S=min(P,2048) (ring-unwrapped),
+-- and optional DFlash2 draft KV last D=min(P,2048) (ring-unwrapped) with collision-proof tok_ids check.
+
+def pcMagic() : u64 := 3555110212438411086
+def pcStageCap() : u64 := 16777216
+
+def pcHexDigit(n: u64) : u64 := if n < 10 then chkAdd(48, n) else chkAdd(87, n)
+
+partial def pcPushHexNibbles(sb: u64, v: u64, rem: u64) : u64 uses [Store] :=
+  if rem = 0 then 0
+  else
+    let u := pcPushHexNibbles(sb, chkDiv(v, 16), chkSub(rem, 1));
+    sbPushByte(sb, pcHexDigit(chkMod(v, 16)))
+
+partial def pcPushU64Le(sb: u64, v: u64) : u64 uses [Store] :=
+  let e := sbEnsure(sb, 8);
+  let curLen := ld(sb, 1);
+  let w := Store.setU64(ld(sb, 0), curLen, v);
+  st(sb, 1, chkAdd(curLen, 8))
+
+partial def pcBuildPath(cacheDir: u64, key64: u64) : u64 uses [Store] :=
+  let sb := sbNew(64);
+  let u1 := sbPushStr(sb, Store.lit("kv_"));
+  let u2 := pcPushHexNibbles(sb, key64, 16);
+  let u3 := sbPushStr(sb, Store.lit(".mgkv"));
+  let fname := sbToStore(sb);
+  let f1 := sbFree(sb);
+  let full := joinPath(cacheDir, fname);
+  let f2 := Store.free(fname);
+  full
+
+partial def pcPushCfgWords(sb: u64, cfg: u64, idx: u64, endIdx: u64) : u64 uses [Store] :=
+  if idx >= endIdx then 0
+  else
+    let u := pcPushU64Le(sb, ld(cfg, idx));
+    pcPushCfgWords(sb, cfg, chkAdd(idx, 1), endIdx)
+
+partial def pcCfgHash(eng: u64, opts: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let stObj := ld(eng, 2);
+  let wantDraft := if ld(eng, 18) = 1 && ld(opts, 19) = 0 then 1 else 0;
+  let sb := sbNew(512);
+  let u0 := sbPushStr(sb, Store.lit("MGPC1"));
+  let u1 := sbPushStr(sb, ld(opts, 0));
+  let u2 := sbPushByte(sb, 0);
+  let u3 := pcPushU64Le(sb, ld(stObj, 22));
+  let u4 := pcPushCfgWords(sb, cfg, 0, 8);
+  let u5 := pcPushCfgWords(sb, cfg, 12, 16);
+  let u6 := pcPushU64Le(sb, ld(stObj, 10));
+  let u7 := pcPushU64Le(sb, wantDraft);
+  let u8 := if wantDraft = 1 then
+    let stD := ld(eng, 80);
+    let dDir := ld(opts, 1);
+    let d1 := if dDir != 0 then sbPushStr(sb, dDir) else 0;
+    let d2 := sbPushByte(sb, 0);
+    let d3 := pcPushU64Le(sb, ld(stD, 22));
+    pcPushU64Le(sb, ld(eng, 103))
+  else 0;
+  let u9 := if ld(eng, 169) = 0 && ld(eng, 16) = 0 && ld(opts, 8) >= ld(eng, 160) then
+    let a1 := pcPushU64Le(sb, 1095648561); -- "ANE1"
+    let a2 := pcPushU64Le(sb, ld(eng, 158));
+    pcPushU64Le(sb, ld(eng, 160))
+  else 0;
+  let h := Store.fnv1a64(ld(sb, 0), 0, ld(sb, 1));
+  let f := sbFree(sb);
+  h
+
+partial def pcKey64(cfgHash: u64, promptIds: u64, pTok: u64) : u64 uses [Store] :=
+  let idBytes := chkMul(pTok, 4);
+  let tot := chkAdd(16, idBytes);
+  let buf := Store.alloc(tot);
+  let w0 := Store.setU64(buf, 0, cfgHash);
+  let w1 := Store.setU64(buf, 8, pTok);
+  let cp := copySlice(buf, 16, promptIds, 0, idBytes);
+  let h := Store.fnv1a64(buf, 0, tot);
+  let fr := Store.free(buf);
+  h
+
+def pcTotalBytes(pTok: u64, nGlobal: u64, nSliding: u64, hasDraft: u64) : u64 :=
+  let sTok := u64Min(pTok, 2048);
+  let dTok := if hasDraft = 1 then u64Min(pTok, 2048) else 0;
+  let bHdr := 128;
+  let bIds := chkMul(pTok, 4);
+  let bGlob := chkMul(chkMul(nGlobal, pTok), 1024);
+  let bSl := chkMul(chkMul(nSliding, sTok), 1024);
+  let bDr := if hasDraft = 1 then chkMul(chkMul(5, dTok), 4096) else 0;
+  chkAdd(chkAdd(chkAdd(bHdr, bIds), chkAdd(bGlob, bSl)), bDr)
+
+partial def pcEnsureGpuStage(eng: u64) : u64 uses [Metal, Store] :=
+  let cur := ld(eng, 110);
+  if cur != 0 then cur
+  else
+    let bh := Metal.allocFast(ld(eng, 0), pcStageCap());
+    if bh = 0 then 0
+    else
+      let w := st(eng, 110, bh);
+      bh
+
+partial def pcSaveGpuRange(ctx: u64, fh: u64, stg: u64, gpuStg: u64, gpuBuf: u64, gpuOff: u64, rem: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if rem = 0 then 1
+  else
+    let chunk := u64Min(rem, pcStageCap());
+    let cp := Metal.copyBuf(ctx, gpuStg, 0, gpuBuf, gpuOff, chunk);
+    if cp = 0 then 0
+    else
+      let sy := mSync(ctx);
+      if sy = 0 then 0
+      else
+        let dl := Metal.download(ctx, stg, 0, gpuStg, 0, chunk);
+        if dl = 0 then 0
+        else
+          let wr := Disk.writeStore(fh, stg, 0, chunk);
+          if wr != chunk then 0
+          else pcSaveGpuRange(ctx, fh, stg, gpuStg, gpuBuf, chkAdd(gpuOff, chunk), chkSub(rem, chunk))
+
+-- ringSpec: 0 = target sliding (4096 slots, 512 B/slot), 1 = draft (2048 slots, 2048 B/slot)
+partial def pcSaveRingBuf(ctx: u64, fh: u64, stg: u64, gpuStg: u64, gpuBuf: u64, pTok: u64, ringSpec: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  let ringSlots := if ringSpec = 0 then 4096 else 2048;
+  let slotBytes := if ringSpec = 0 then 512 else 2048;
+  let cnt := u64Min(pTok, 2048);
+  let startPos := chkSub(pTok, cnt);
+  let slotStart := chkMod(startPos, ringSlots);
+  let firstSlots := u64Min(cnt, chkSub(ringSlots, slotStart));
+  let secondSlots := chkSub(cnt, firstSlots);
+  let ok1 := pcSaveGpuRange(ctx, fh, stg, gpuStg, gpuBuf, chkMul(slotStart, slotBytes), chkMul(firstSlots, slotBytes));
+  if ok1 = 0 then 0
+  else if secondSlots = 0 then 1
+  else pcSaveGpuRange(ctx, fh, stg, gpuStg, gpuBuf, 0, chkMul(secondSlots, slotBytes))
+
+partial def pcSaveGlobalLoop(eng: u64, fh: u64, stg: u64, pTok: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= nLayers then 1
+  else
+    let layers := ld(eng, 3);
+    let base := chkMul(i, 40);
+    let isSl := ld(layers, chkAdd(base, 38));
+    if isSl = 0 then
+      let ctx := ld(eng, 0);
+      let gpuStg := ld(eng, 110);
+      let bytes := chkMul(pTok, 512);
+      let okK := pcSaveGpuRange(ctx, fh, stg, gpuStg, ld(layers, chkAdd(base, 36)), 0, bytes);
+      if okK = 0 then 0
+      else
+        let okV := pcSaveGpuRange(ctx, fh, stg, gpuStg, ld(layers, chkAdd(base, 37)), 0, bytes);
+        if okV = 0 then 0
+        else pcSaveGlobalLoop(eng, fh, stg, pTok, chkAdd(i, 1), nLayers)
+    else
+      pcSaveGlobalLoop(eng, fh, stg, pTok, chkAdd(i, 1), nLayers)
+
+partial def pcSaveSlidingLoop(eng: u64, fh: u64, stg: u64, pTok: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= nLayers then 1
+  else
+    let layers := ld(eng, 3);
+    let base := chkMul(i, 40);
+    let isSl := ld(layers, chkAdd(base, 38));
+    if isSl != 0 then
+      let ctx := ld(eng, 0);
+      let gpuStg := ld(eng, 110);
+      let okK := pcSaveRingBuf(ctx, fh, stg, gpuStg, ld(layers, chkAdd(base, 36)), pTok, 0);
+      if okK = 0 then 0
+      else
+        let okV := pcSaveRingBuf(ctx, fh, stg, gpuStg, ld(layers, chkAdd(base, 37)), pTok, 0);
+        if okV = 0 then 0
+        else pcSaveSlidingLoop(eng, fh, stg, pTok, chkAdd(i, 1), nLayers)
+    else
+      pcSaveSlidingLoop(eng, fh, stg, pTok, chkAdd(i, 1), nLayers)
+
+partial def pcSaveDraftLoop(eng: u64, fh: u64, stg: u64, pTok: u64, l: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if l >= 5 then 1
+  else
+    let ctx := ld(eng, 0);
+    let gpuStg := ld(eng, 110);
+    let dArr := ld(eng, 81);
+    let base := chkMul(l, 44);
+    let okK := pcSaveRingBuf(ctx, fh, stg, gpuStg, ld(dArr, chkAdd(base, 36)), pTok, 1);
+    if okK = 0 then 0
+    else
+      let okV := pcSaveRingBuf(ctx, fh, stg, gpuStg, ld(dArr, chkAdd(base, 37)), pTok, 1);
+      if okV = 0 then 0
+      else pcSaveDraftLoop(eng, fh, stg, pTok, chkAdd(l, 1))
+
+partial def pcWriteHeader(fh: u64, hdr: u64, key64: u64, cfgHash: u64, pTok: u64, nLayers: u64, hasDraft: u64, firstTok: u64) : u64 uses [Disk.Write, Store] :=
+  let nGlobal := chkDiv(nLayers, 4);
+  let nSliding := chkSub(nLayers, nGlobal);
+  let sTok := u64Min(pTok, 2048);
+  let dTok := if hasDraft = 1 then u64Min(pTok, 2048) else 0;
+  let tot := pcTotalBytes(pTok, nGlobal, nSliding, hasDraft);
+  let w0 := Store.setU64(hdr, 0, pcMagic());
+  let w1 := Store.setU64(hdr, 8, 1);
+  let w2 := Store.setU64(hdr, 16, key64);
+  let w3 := Store.setU64(hdr, 24, cfgHash);
+  let w4 := Store.setU64(hdr, 32, pTok);
+  let w5 := Store.setU64(hdr, 40, nLayers);
+  let w6 := Store.setU64(hdr, 48, nGlobal);
+  let w7 := Store.setU64(hdr, 56, nSliding);
+  let w8 := Store.setU64(hdr, 64, sTok);
+  let w9 := Store.setU64(hdr, 72, hasDraft);
+  let w10 := Store.setU64(hdr, 80, dTok);
+  let w11 := Store.setU64(hdr, 88, firstTok);
+  let w12 := Store.setU64(hdr, 96, tot);
+  let w13 := Store.setU64(hdr, 104, 0);
+  let w14 := Store.setU64(hdr, 112, 0);
+  let w15 := Store.setU64(hdr, 120, 0);
+  let wr := Disk.writeStore(fh, hdr, 0, 128);
+  if wr = 128 then tot else 0
+
+partial def pcSave(eng: u64, opts: u64, cfgHash: u64, promptIds: u64, pTok: u64, firstTok: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  let cacheDir := ld(opts, 25);
+  if cacheDir = 0 || pTok = 0 then 0
+  else
+    let mk := Disk.mkdirs(cacheDir, 0, Store.len(cacheDir));
+    let key64 := pcKey64(cfgHash, promptIds, pTok);
+    let pathH := pcBuildPath(cacheDir, key64);
+    let fh := Disk.openWrite(pathH, 0, Store.len(pathH));
+    let fp := Store.free(pathH);
+    if fh = 0 then 0
+    else
+      let gpuStg := pcEnsureGpuStage(eng);
+      if gpuStg = 0 then
+        let cl := Disk.closeWrite(fh);
+        0
+      else
+        let cfg := ld(eng, 1);
+        let nLayers := ld(cfg, 2);
+        let hasDraft := if ld(eng, 18) = 1 && ld(opts, 19) = 0 && ld(eng, 19) = pTok then 1 else 0;
+        let stg := Store.alloc(pcStageCap());
+        let tot := pcWriteHeader(fh, stg, key64, cfgHash, pTok, nLayers, hasDraft, firstTok);
+        let idBytes := chkMul(pTok, 4);
+        let okIds := if tot != 0 && Disk.writeStore(fh, promptIds, 0, idBytes) = idBytes then 1 else 0;
+        let okG := if okIds = 1 then pcSaveGlobalLoop(eng, fh, stg, pTok, 0, nLayers) else 0;
+        let okS := if okG = 1 then pcSaveSlidingLoop(eng, fh, stg, pTok, 0, nLayers) else 0;
+        let okD := if okS = 1 then (if hasDraft = 1 then pcSaveDraftLoop(eng, fh, stg, pTok, 0) else 1) else 0;
+        let cl := Disk.closeWrite(fh);
+        let fs := Store.free(stg);
+        if okD = 1 then tot else 0
+
+partial def pcVerifyToksLoop(mh: u64, stg: u64, promptIds: u64, fileOff: u64, memOff: u64, rem: u64) : u64 uses [Files.Read, Store] :=
+  if rem = 0 then 1
+  else
+    let chunk := u64Min(rem, pcStageCap());
+    let cp := Files.mmapCopy(mh, fileOff, stg, 0, chunk);
+    if cp != chunk then 0
+    else if Store.cmp(stg, 0, promptIds, memOff, chunk) != 0 then 0
+    else pcVerifyToksLoop(mh, stg, promptIds, chkAdd(fileOff, chunk), chkAdd(memOff, chunk), chkSub(rem, chunk))
+
+partial def pcLoadGpuRange(ctx: u64, mh: u64, stg: u64, gpuStg: u64, gpuBuf: u64, gpuOff: u64, fileOff: u64, rem: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if rem = 0 then 1
+  else
+    let chunk := u64Min(rem, pcStageCap());
+    let cp := Files.mmapCopy(mh, fileOff, stg, 0, chunk);
+    if cp != chunk then 0
+    else
+      let up := Metal.upload(ctx, gpuStg, 0, stg, 0, chunk);
+      if up = 0 then 0
+      else
+        let gc := Metal.copyBuf(ctx, gpuBuf, gpuOff, gpuStg, 0, chunk);
+        if gc = 0 then 0
+        else
+          let sy := mSync(ctx);
+          if sy = 0 then 0
+          else pcLoadGpuRange(ctx, mh, stg, gpuStg, gpuBuf, chkAdd(gpuOff, chunk), chkAdd(fileOff, chunk), chkSub(rem, chunk))
+
+-- ringSpec: 0 = target sliding (4096 slots, 512 B/slot), 1 = draft (2048 slots, 2048 B/slot)
+partial def pcLoadRingBuf(ctx: u64, mh: u64, stg: u64, gpuStg: u64, gpuBuf: u64, fileOff: u64, pTok: u64, ringSpec: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ringSlots := if ringSpec = 0 then 4096 else 2048;
+  let slotBytes := if ringSpec = 0 then 512 else 2048;
+  let cnt := u64Min(pTok, 2048);
+  let startPos := chkSub(pTok, cnt);
+  let slotStart := chkMod(startPos, ringSlots);
+  let firstSlots := u64Min(cnt, chkSub(ringSlots, slotStart));
+  let secondSlots := chkSub(cnt, firstSlots);
+  let b1 := chkMul(firstSlots, slotBytes);
+  let ok1 := pcLoadGpuRange(ctx, mh, stg, gpuStg, gpuBuf, chkMul(slotStart, slotBytes), fileOff, b1);
+  if ok1 = 0 then 0
+  else if secondSlots = 0 then chkAdd(fileOff, b1)
+  else
+    let b2 := chkMul(secondSlots, slotBytes);
+    let ok2 := pcLoadGpuRange(ctx, mh, stg, gpuStg, gpuBuf, 0, chkAdd(fileOff, b1), b2);
+    if ok2 = 0 then 0 else chkAdd(chkAdd(fileOff, b1), b2)
+
+partial def pcLoadGlobalLoop(eng: u64, mh: u64, stg: u64, pTok: u64, i: u64, nLayers: u64, fileOff: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= nLayers then fileOff
+  else
+    let layers := ld(eng, 3);
+    let base := chkMul(i, 40);
+    let isSl := ld(layers, chkAdd(base, 38));
+    if isSl = 0 then
+      let ctx := ld(eng, 0);
+      let gpuStg := ld(eng, 110);
+      let bytes := chkMul(pTok, 512);
+      let okK := pcLoadGpuRange(ctx, mh, stg, gpuStg, ld(layers, chkAdd(base, 36)), 0, fileOff, bytes);
+      if okK = 0 then 0
+      else
+        let offV := chkAdd(fileOff, bytes);
+        let okV := pcLoadGpuRange(ctx, mh, stg, gpuStg, ld(layers, chkAdd(base, 37)), 0, offV, bytes);
+        if okV = 0 then 0
+        else pcLoadGlobalLoop(eng, mh, stg, pTok, chkAdd(i, 1), nLayers, chkAdd(offV, bytes))
+    else
+      pcLoadGlobalLoop(eng, mh, stg, pTok, chkAdd(i, 1), nLayers, fileOff)
+
+partial def pcLoadSlidingLoop(eng: u64, mh: u64, stg: u64, pTok: u64, i: u64, nLayers: u64, fileOff: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= nLayers then fileOff
+  else
+    let layers := ld(eng, 3);
+    let base := chkMul(i, 40);
+    let isSl := ld(layers, chkAdd(base, 38));
+    if isSl != 0 then
+      let ctx := ld(eng, 0);
+      let gpuStg := ld(eng, 110);
+      let off1 := pcLoadRingBuf(ctx, mh, stg, gpuStg, ld(layers, chkAdd(base, 36)), fileOff, pTok, 0);
+      if off1 = 0 then 0
+      else
+        let off2 := pcLoadRingBuf(ctx, mh, stg, gpuStg, ld(layers, chkAdd(base, 37)), off1, pTok, 0);
+        if off2 = 0 then 0
+        else pcLoadSlidingLoop(eng, mh, stg, pTok, chkAdd(i, 1), nLayers, off2)
+    else
+      pcLoadSlidingLoop(eng, mh, stg, pTok, chkAdd(i, 1), nLayers, fileOff)
+
+partial def pcLoadDraftLoop(eng: u64, mh: u64, stg: u64, pTok: u64, l: u64, fileOff: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if l >= 5 then fileOff
+  else
+    let ctx := ld(eng, 0);
+    let gpuStg := ld(eng, 110);
+    let dArr := ld(eng, 81);
+    let base := chkMul(l, 44);
+    let off1 := pcLoadRingBuf(ctx, mh, stg, gpuStg, ld(dArr, chkAdd(base, 36)), fileOff, pTok, 1);
+    if off1 = 0 then 0
+    else
+      let off2 := pcLoadRingBuf(ctx, mh, stg, gpuStg, ld(dArr, chkAdd(base, 37)), off1, pTok, 1);
+      if off2 = 0 then 0
+      else pcLoadDraftLoop(eng, mh, stg, pTok, chkAdd(l, 1), off2)
+
+partial def pcValidateHdrB(cfg: u64, mh: u64, wantP: u64, nPrompt: u64, wantDraft: u64, fLen: u64) : u64 uses [Files.Read, Store] :=
+  let nLayers := ld(cfg, 2);
+  let nGlobal := chkDiv(nLayers, 4);
+  let nSliding := chkSub(nLayers, nGlobal);
+  let hHasD := Files.mmapU64(mh, 72);
+  let hD := Files.mmapU64(mh, 80);
+  let hFirst := Files.mmapU64(mh, 88);
+  let hTot := Files.mmapU64(mh, 96);
+  let expD := if hHasD = 1 then u64Min(wantP, 2048) else 0;
+  let expTot := pcTotalBytes(wantP, nGlobal, nSliding, hHasD);
+  if hD != expD || hTot != fLen || hTot != expTot then 0
+  else if wantP = nPrompt && hFirst >= ld(cfg, 6) then 0
+  else if wantDraft = 1 && hHasD = 0 && (wantP >= nPrompt || chkSub(nPrompt, wantP) < 2048) then 0
+  else 1
+
+partial def pcValidateHdr(eng: u64, mh: u64, key64: u64, cfgHash: u64, wantP: u64, nPrompt: u64, wantDraft: u64) : u64 uses [Files.Read, Store] :=
+  let fLen := Files.mmapLen(mh);
+  if fLen < 128 then 0
+  else
+    let cfg := ld(eng, 1);
+    let nLayers := ld(cfg, 2);
+    let nGlobal := chkDiv(nLayers, 4);
+    let nSliding := chkSub(nLayers, nGlobal);
+    if Files.mmapU64(mh, 0) != pcMagic() || Files.mmapU64(mh, 8) != 1 then 0
+    else if Files.mmapU64(mh, 16) != key64 || Files.mmapU64(mh, 24) != cfgHash then 0
+    else if Files.mmapU64(mh, 32) != wantP || Files.mmapU64(mh, 40) != nLayers then 0
+    else if Files.mmapU64(mh, 48) != nGlobal || Files.mmapU64(mh, 56) != nSliding then 0
+    else if Files.mmapU64(mh, 64) != u64Min(wantP, 2048) then 0
+    else pcValidateHdrB(cfg, mh, wantP, nPrompt, wantDraft, fLen)
+
+-- outRes4: [0]=hit(0/1), [1]=firstTok, [2]=totalBytes, [3]=hasDraft
+partial def pcTryLoad(eng: u64, opts: u64, cfgHash: u64, promptIds: u64, wantP: u64, nPrompt: u64, outRes4: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let cacheDir := ld(opts, 25);
+  let z0 := st(outRes4, 0, 0);
+  if cacheDir = 0 || wantP = 0 || wantP > ld(eng, 13) then 0
+  else
+    let key64 := pcKey64(cfgHash, promptIds, wantP);
+    let pathH := pcBuildPath(cacheDir, key64);
+    let ex := Files.exists(pathH, 0, Store.len(pathH));
+    if ex = 0 then
+      let f0 := Store.free(pathH);
+      0
+    else
+      let mh := Files.mmapOpen(pathH, 0, Store.len(pathH));
+      let f0 := Store.free(pathH);
+      if mh = 0 then 0
+      else
+        let wantDraft := if ld(eng, 18) = 1 && ld(opts, 19) = 0 then 1 else 0;
+        let hdrOk := pcValidateHdr(eng, mh, key64, cfgHash, wantP, nPrompt, wantDraft);
+        if hdrOk = 0 then
+          let mc := Files.mmapClose(mh);
+          0
+        else
+          let gpuStg := pcEnsureGpuStage(eng);
+          if gpuStg = 0 then
+            let mc := Files.mmapClose(mh);
+            0
+          else
+            let hHasD := Files.mmapU64(mh, 72);
+            let hFirst := Files.mmapU64(mh, 88);
+            let hTot := Files.mmapU64(mh, 96);
+            let nLayers := ld(ld(eng, 1), 2);
+            let idBytes := chkMul(wantP, 4);
+            let stg := Store.alloc(pcStageCap());
+            let okIds := pcVerifyToksLoop(mh, stg, promptIds, 128, 0, idBytes);
+            let off1 := if okIds = 1 then pcLoadGlobalLoop(eng, mh, stg, wantP, 0, nLayers, chkAdd(128, idBytes)) else 0;
+            let off2 := if off1 != 0 then pcLoadSlidingLoop(eng, mh, stg, wantP, 0, nLayers, off1) else 0;
+            let off3 := if off2 != 0 then (if hHasD = 1 && wantDraft = 1 then pcLoadDraftLoop(eng, mh, stg, wantP, 0, off2) else off2) else 0;
+            let fs := Store.free(stg);
+            let mc := Files.mmapClose(mh);
+            if off3 = hTot then
+              let wPos := st(eng, 15, wantP);
+              let wD := if wantDraft = 1 then st(eng, 19, if hHasD = 1 then wantP else 0) else 0;
+              let r0 := st(outRes4, 0, 1);
+              let r1 := st(outRes4, 1, hFirst);
+              let r2 := st(outRes4, 2, hTot);
+              let r3 := st(outRes4, 3, hHasD);
+              1
+            else 0
+
+partial def pcLogHit(modeFull: u64, hitP: u64, remP: u64, totalBytes: u64, elapsedNs: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(160);
+  let u0 := sbPushStr(sb, Store.lit("PREFIX_CACHE hit mode="));
+  let u1 := sbPushStr(sb, if modeFull = 1 then Store.lit("full") else Store.lit("partial"));
+  let u2 := sbPushStr(sb, Store.lit(" P="));
+  let u3 := sbPushU64(sb, hitP);
+  let u4 := sbPushStr(sb, Store.lit(" rem="));
+  let u5 := sbPushU64(sb, remP);
+  let u6 := sbPushStr(sb, Store.lit(" bytes="));
+  let u7 := sbPushU64(sb, totalBytes);
+  let u8 := sbPushStr(sb, Store.lit(" ms="));
+  let u9 := sbPushFixed2(sb, chkDiv(elapsedNs, 10000));
+  let u10 := sbPushByte(sb, 10);
+  let fl := sbFlushFd(2, sb);
+  sbFree(sb)
+
+partial def pcLogMiss(nPrompt: u64, savedBytes: u64, saveNs: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(160);
+  let u0 := sbPushStr(sb, Store.lit("PREFIX_CACHE miss P="));
+  let u1 := sbPushU64(sb, nPrompt);
+  let u2 := sbPushStr(sb, Store.lit(" saved_bytes="));
+  let u3 := sbPushU64(sb, savedBytes);
+  let u4 := sbPushStr(sb, Store.lit(" save_ms="));
+  let u5 := sbPushFixed2(sb, chkDiv(saveNs, 10000));
+  let u6 := sbPushByte(sb, 10);
+  let fl := sbFlushFd(2, sb);
+  sbFree(sb)

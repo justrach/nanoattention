@@ -1,0 +1,334 @@
+-- Climb 7/8A: Hybrid GPU + Public CoreML ANE Prefill module (100% public Apple APIs).
+-- Lazily compiles/loads 52 Static W8 1x1 conv SwiGLU FFN slices [F_gpu .. F_full) on ANE
+-- ONLY when ANE is enabled (eng[169]=0, forceM3=0) and nPrompt >= min(512, ane_S).
+--
+-- eng[] slots owned by this module:
+--   158 = ane_F (default 7168)
+--   159 = gpu_F (19968 - ane_F = 12800)
+--   160 = ane_S (default auto: 512 for nPrompt in [768,1535], 1024 for >=1536, lazy-skip <768)
+--   161 = ane_x_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
+--   162 = ane_y_buf[0] (IOSurface-backed FP16 [1, H, 1, S])
+--   163 = pso_ane_postnorm (loaded in engine_load.fire)
+--   164 = pso_ane_repack_rows (loaded in engine_load.fire)
+--   165 = pso_ane_repack_cols (loaded in engine_load.fire)
+--   166 = ane_models (Store of nLayers * 8 u64 ane_h handles)
+--   167 = ane_bind_store (Store of 64 B = 2 halves x 2 x 16 B bindings)
+--   168 = ane_loaded (0 until lazily initialized)
+--   169 = ane_disabled (0 = enabled, 1 = --disable-ane)
+--   170 = ane_cache_dir_store (UTF-8 path, default "/tmp/nano-glimmer-ane")
+--   171 = ane_spec_store (Store of 2048 B for FANE v1 header + cache_dir + PRELOAD_BATCH keys)
+--   172 = ane_model_dir_store (UTF-8 modelDir for deterministic cache key)
+--   173 = ane_last_job (last submitted job handle in chunk)
+--   174 = ane_first_job (first submitted job handle in chunk)
+--   175 = ane_init_ns (nanoseconds spent in aneEnsureInit, 0 if skipped)
+--   176 = ane_x_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
+--   177 = ane_y_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
+
+partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Store] :=
+  let cfg := ld(eng, 1);
+  let ffnDim := ld(cfg, 1);
+  let disabled := ld(opts, 28);
+  let aneF := ld(opts, 29);
+  let aneS := ld(opts, 30);
+  let cDir := ld(opts, 31);
+  let wDis := st(eng, 169, disabled);
+  let wLoaded := st(eng, 168, 0);
+  let wCache := st(eng, 170, cDir);
+  let wMdir := st(eng, 172, modelDir);
+  let wFj := st(eng, 174, 0);
+  let wLj := st(eng, 173, 0);
+  let wInitNs := st(eng, 175, 0);
+  if disabled = 1 then
+    let wF := st(eng, 158, 0);
+    let wG := st(eng, 159, ffnDim);
+    st(eng, 160, aneS)
+  else if aneF = 0 || aneF >= ffnDim || chkMod(aneF, 256) != 0 || chkMod(chkSub(ffnDim, aneF), 256) != 0 then
+    die(Store.lit("--ane-f must satisfy 0 < F < 19968, F % 256 == 0, and (19968 - F) % 256 == 0"))
+  else if aneS < 64 || chkMod(aneS, 64) != 0 then
+    die(Store.lit("--ane-s must be a multiple of 64 (e.g. 512 or 1024)"))
+  else
+    let wF := st(eng, 158, aneF);
+    let wG := st(eng, 159, chkSub(ffnDim, aneF));
+    st(eng, 160, aneS)
+
+-- Persistent MIL flags: COMPACT_SILU (32) with 0.125f input / 8.0f free GPU join (no ANE trailing mul)
+def aneMilFlags() : u64 := 32
+
+partial def aneLayerCacheKey(eng: u64, layerIdx: u64) : u64 uses [Store] :=
+  let cfg := ld(eng, 1);
+  let stObj := ld(eng, 2);
+  let sb := sbNew(256);
+  let u0 := sbPushStr(sb, Store.lit("MGANE2"));
+  let u1 := sbPushStr(sb, ld(eng, 172));
+  let u2 := sbPushByte(sb, 0);
+  let u3 := pcPushU64Le(sb, ld(stObj, 22));
+  let u4 := pcPushU64Le(sb, ld(cfg, 0));
+  let u5 := pcPushU64Le(sb, ld(cfg, 1));
+  let u6 := pcPushU64Le(sb, ld(eng, 158));
+  let u7 := pcPushU64Le(sb, ld(eng, 160));
+  let u8 := pcPushU64Le(sb, layerIdx);
+  let u9 := pcPushU64Le(sb, 2);
+  let u10 := pcPushU64Le(sb, aneMilFlags());
+  let key := Store.fnv1a64(ld(sb, 0), 0, ld(sb, 1));
+  let f := sbFree(sb);
+  key
+
+-- Fill 128B FANE v1 header + cache_dir into specBuf (eng[171]).
+-- tmpBufs6 = 0 for CACHE_ONLY pass; otherwise Store of 6 u64 Shared Metal buffer handles:
+--   [0]=wg, [1]=sg, [2]=wu, [3]=su, [4]=wd, [5]=sd
+partial def aneFillSpec(eng: u64, layerIdx: u64, flags: u64, tmpBufs6: u64) : u64 uses [Console.Write, Store] :=
+  let cfg := ld(eng, 1);
+  let hDim := ld(cfg, 0);
+  let aneF := ld(eng, 158);
+  let aneS := ld(eng, 160);
+  let cDir := ld(eng, 170);
+  let cLen := Store.len(cDir);
+  if cLen > 1024 then die(Store.lit("--ane-cache path exceeds 1024 bytes"))
+  else
+    let sp := ld(eng, 171);
+    let key := aneLayerCacheKey(eng, layerIdx);
+    let a0 := Store.setU32(sp, 0, 1162756422); -- "FANE" (0x454E4146)
+    let a1 := Store.setU32(sp, 4, 1);          -- version 1 (Static W8 1x1 conv SwiGLU)
+    let a2 := Store.setU32(sp, 8, flags);
+    let a3 := Store.setU32(sp, 12, hDim);
+    let a4 := Store.setU32(sp, 16, aneF);
+    let a5 := Store.setU32(sp, 20, aneS);
+    let a6 := Store.setU32(sp, 24, cLen);
+    let a7 := Store.setU32(sp, 28, 0);
+    let a8 := Store.setU64(sp, 32, key);
+    let b0 := Store.setU32(sp, 40, if tmpBufs6 != 0 then ld(tmpBufs6, 0) else 0);
+    let b1 := Store.setU32(sp, 44, if tmpBufs6 != 0 then ld(tmpBufs6, 1) else 0);
+    let b2 := Store.setU32(sp, 48, if tmpBufs6 != 0 then ld(tmpBufs6, 2) else 0);
+    let b3 := Store.setU32(sp, 52, if tmpBufs6 != 0 then ld(tmpBufs6, 3) else 0);
+    let b4 := Store.setU32(sp, 56, if tmpBufs6 != 0 then ld(tmpBufs6, 4) else 0);
+    let b5 := Store.setU32(sp, 60, if tmpBufs6 != 0 then ld(tmpBufs6, 5) else 0);
+    let c0 := Store.setU64(sp, 64, 0);
+    let c1 := Store.setU64(sp, 72, 0);
+    let c2 := Store.setU64(sp, 80, 0);
+    let c3 := Store.setU64(sp, 88, 0);
+    let c4 := Store.setU64(sp, 96, 0);
+    let c5 := Store.setU64(sp, 104, 0);
+    let r0 := Store.setU64(sp, 112, 0);
+    let r1 := Store.setU64(sp, 120, 0);
+    let cp := copySlice(sp, 128, cDir, 0, cLen);
+    chkAdd(128, cLen)
+
+-- Pass 0: parallel warm PRELOAD_BATCH (flags=17 = CACHE_ONLY | PRELOAD_BATCH) for O(1) claim in Pass 1.
+partial def aneFillPreloadKeysLoop(eng: u64, sp: u64, baseOff: u64, i: u64, nLayers: u64) : u64 uses [Store] :=
+  if i >= nLayers then 0
+  else
+    let w := Store.setU64(sp, chkAdd(baseOff, chkMul(i, 8)), aneLayerCacheKey(eng, i));
+    aneFillPreloadKeysLoop(eng, sp, baseOff, chkAdd(i, 1), nLayers)
+
+partial def anePreloadBatch(eng: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let baseLen := aneFillSpec(eng, 0, 17, 0);
+  let totalLen := chkAdd(baseLen, chkMul(nLayers, 8));
+  if nLayers = 0 || nLayers > 256 || totalLen > 2048 then 0
+  else
+    let sp := ld(eng, 171);
+    let wr := Store.setU32(sp, 28, nLayers);
+    let wk := aneFillPreloadKeysLoop(eng, sp, baseLen, 0, nLayers);
+    mAneLoad(ld(eng, 0), sp, 0, totalLen)
+
+-- Pass 1: try CACHE_ONLY (flags=1) for all layers, returning count of misses.
+partial def aneLoadCacheOnlyLoop(eng: u64, i: u64, nLayers: u64, misses: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nLayers then misses
+  else
+    let ctx := ld(eng, 0);
+    let models := ld(eng, 166);
+    let specLen := aneFillSpec(eng, i, 1, 0);
+    let h := mAneLoad(ctx, ld(eng, 171), 0, specLen);
+    let w := st(models, i, h);
+    let nMiss := if h = 0 then chkAdd(misses, 1) else misses;
+    aneLoadCacheOnlyLoop(eng, chkAdd(i, 1), nLayers, nMiss)
+
+-- GPU repack of layer i's trailing [F_gpu .. F_full) directly from Private MGLinearDesc -> 6 Shared buffers
+partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let hDim := ld(cfg, 0);
+  let ffnDim := ld(cfg, 1);
+  let aneF := ld(eng, 158);
+  let gpuF := ld(eng, 159);
+  let descBuf := ld(eng, 73);
+  let dBase := chkMul(layerIdx, 8);
+  let pRows := ld(eng, 164);
+  let pCols := ld(eng, 165);
+
+  -- gate_proj rows [gpuF .. ffnDim)
+  let g0 := mSetBuf(ctx, 0, descBuf, 0);
+  let g1 := mSetBuf(ctx, 1, ld(tmpBufs6, 0), 0);
+  let g2 := mSetBuf(ctx, 2, ld(tmpBufs6, 1), 0);
+  let gp0 := mSetParam(ctx, 0, chkAdd(dBase, 5));
+  let gp1 := mSetParam(ctx, 1, gpuF);
+  let gp2 := mSetParam(ctx, 2, aneF);
+  let gp3 := mSetParam(ctx, 3, hDim);
+  let gd := mDispatch(ctx, pRows, aneF, 1, 1, 256, 1, 1);
+
+  -- up_proj rows [gpuF .. ffnDim)
+  let u0 := mSetBuf(ctx, 0, descBuf, 0);
+  let u1 := mSetBuf(ctx, 1, ld(tmpBufs6, 2), 0);
+  let u2 := mSetBuf(ctx, 2, ld(tmpBufs6, 3), 0);
+  let up0 := mSetParam(ctx, 0, chkAdd(dBase, 6));
+  let up1 := mSetParam(ctx, 1, gpuF);
+  let up2 := mSetParam(ctx, 2, aneF);
+  let up3 := mSetParam(ctx, 3, hDim);
+  let ud := mDispatch(ctx, pRows, aneF, 1, 1, 256, 1, 1);
+
+  -- down_proj cols [gpuF .. ffnDim)
+  let d0 := mSetBuf(ctx, 0, descBuf, 0);
+  let d1 := mSetBuf(ctx, 1, ld(tmpBufs6, 4), 0);
+  let d2 := mSetBuf(ctx, 2, ld(tmpBufs6, 5), 0);
+  let dp0 := mSetParam(ctx, 0, chkAdd(dBase, 7));
+  let dp1 := mSetParam(ctx, 1, gpuF);
+  let dp2 := mSetParam(ctx, 2, aneF);
+  let dp3 := mSetParam(ctx, 3, ffnDim);
+  let dp4 := mSetParam(ctx, 4, hDim);
+  let dd := mDispatch(ctx, pCols, hDim, 1, 1, 256, 1, 1);
+  mSync(ctx)
+
+-- Pass 2: repack + compile & cache any missed layers using one shared set of 6 temp Metal.allocFast buffers.
+partial def aneCompileMissedLoop(eng: u64, i: u64, nLayers: u64, tmpBufs6: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nLayers then 0
+  else
+    let models := ld(eng, 166);
+    let cur := ld(models, i);
+    let u := if cur != 0 then 0
+    else
+      let ctx := ld(eng, 0);
+      let rp := aneRepackLayerWeights(eng, i, tmpBufs6);
+      let specLen := aneFillSpec(eng, i, aneMilFlags(), tmpBufs6);
+      let h := mAneLoad(ctx, ld(eng, 171), 0, specLen);
+      if h = 0 then dieMetal(ctx, Store.lit("Metal.aneLoad (cold compile)"))
+      else st(models, i, h);
+    aneCompileMissedLoop(eng, chkAdd(i, 1), nLayers, tmpBufs6)
+
+partial def aneLogInit(eng: u64, warmCnt: u64, coldCnt: u64, initNs: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(256);
+  let a0 := sbPushStr(sb, Store.lit("ANE_INIT F_ane="));
+  let a1 := sbPushU64(sb, ld(eng, 158));
+  let a2 := sbPushStr(sb, Store.lit(" F_gpu="));
+  let a3 := sbPushU64(sb, ld(eng, 159));
+  let a4 := sbPushStr(sb, Store.lit(" S="));
+  let a5 := sbPushU64(sb, ld(eng, 160));
+  let a6 := sbPushStr(sb, Store.lit(" warm="));
+  let a7 := sbPushU64(sb, warmCnt);
+  let a8 := sbPushStr(sb, Store.lit(" cold="));
+  let a9 := sbPushU64(sb, coldCnt);
+  let a10 := sbPushStr(sb, Store.lit(" init_ms="));
+  let a11 := sbPushFixed2(sb, chkDiv(initNs, 10000));
+  let a12 := sbPushByte(sb, 10);
+  let fl := sbFlushFd(2, sb);
+  sbFree(sb)
+
+partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 uses [Store] :=
+  let a0 := Store.setU32(binds, off, xBuf);
+  let a1 := Store.setU32(binds, chkAdd(off, 4), 0);
+  let a2 := Store.setU64(binds, chkAdd(off, 8), 0);
+  let b0 := Store.setU32(binds, chkAdd(off, 16), yBuf);
+  let b1 := Store.setU32(binds, chkAdd(off, 20), 1);
+  Store.setU64(binds, chkAdd(off, 24), 0)
+
+-- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= aneS and ANE enabled.
+-- Allocates double-buffered (X0,Y0) and (X1,Y1) IOSurfaces for 2-half H0/H1 cross-layer pipelining.
+-- Returns init duration in nanoseconds (0 when skipped or already loaded).
+partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let aneS := ld(eng, 160);
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < aneS then 0
+  else
+    let t0 := Clock.ns();
+    let ctx := ld(eng, 0);
+    let cfg := ld(eng, 1);
+    let hDim := ld(cfg, 0);
+    let nLayers := ld(cfg, 2);
+    let aneF := ld(eng, 158);
+
+    -- Zero-copy double-buffered IOSurface-backed FP16 [1, H, 1, S] buffers (H0 & H1)
+    let xBuf0 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let yBuf0 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let xBuf1 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let yBuf1 := mAneAllocBuf(ctx, aneS, hDim, 0);
+    let w161 := st(eng, 161, xBuf0);
+    let w162 := st(eng, 162, yBuf0);
+    let w176 := st(eng, 176, xBuf1);
+    let w177 := st(eng, 177, yBuf1);
+
+    let models := zalloc(chkMul(nLayers, 8));
+    let w166 := st(eng, 166, models);
+
+    -- 64 B binding table: off 0=(X0,Y0), 32=(X1,Y1)
+    let binds := Store.alloc(64);
+    let bp0 := aneWriteBindPair(binds, 0, xBuf0, yBuf0);
+    let bp1 := aneWriteBindPair(binds, 32, xBuf1, yBuf1);
+    let w167 := st(eng, 167, binds);
+
+    let specBuf := Store.alloc(2048);
+    let w171 := st(eng, 171, specBuf);
+
+    -- Pass 0 + 1: parallel warm PRELOAD_BATCH + O(1) CACHE_ONLY claim
+    let preCnt := anePreloadBatch(eng, nLayers);
+    let misses := aneLoadCacheOnlyLoop(eng, 0, nLayers, 0);
+    let warmCnt := chkSub(nLayers, misses);
+
+    -- Pass 2: if any misses, allocate 6 temp Shared buffers, repack & compile, then free!
+    let uCold := if misses = 0 then 0
+    else
+      let fhBytes := chkMul(aneF, hDim);
+      let sfBytes := chkMul(aneF, 2);
+      let shBytes := chkMul(hDim, 2);
+      let tmp6 := zalloc(48);
+      let tb0 := st(tmp6, 0, mAllocFast(ctx, fhBytes));
+      let tb1 := st(tmp6, 1, mAllocFast(ctx, sfBytes));
+      let tb2 := st(tmp6, 2, mAllocFast(ctx, fhBytes));
+      let tb3 := st(tmp6, 3, mAllocFast(ctx, sfBytes));
+      let tb4 := st(tmp6, 4, mAllocFast(ctx, fhBytes));
+      let tb5 := st(tmp6, 5, mAllocFast(ctx, shBytes));
+      let uc := aneCompileMissedLoop(eng, 0, nLayers, tmp6);
+      let f0 := mFreeBuf(ctx, ld(tmp6, 0));
+      let f1 := mFreeBuf(ctx, ld(tmp6, 1));
+      let f2 := mFreeBuf(ctx, ld(tmp6, 2));
+      let f3 := mFreeBuf(ctx, ld(tmp6, 3));
+      let f4 := mFreeBuf(ctx, ld(tmp6, 4));
+      let f5 := mFreeBuf(ctx, ld(tmp6, 5));
+      Store.free(tmp6);
+
+    let w168 := st(eng, 168, 1);
+    let initNs := chkSub(Clock.ns(), t0);
+    let w175 := st(eng, 175, initNs);
+    let uLog := aneLogInit(eng, warmCnt, misses, initNs);
+    initNs
+
+-- Verify & drain all ANE jobs from the just-completed chunk (called after mSync: 0-stall error check!)
+partial def aneCheckJobsLoop(ctx: u64, j: u64, lastJob: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if j > lastJob then 0
+  else
+    let ok := mAneWait(ctx, j, 0);
+    aneCheckJobsLoop(ctx, chkAdd(j, 1), lastJob)
+
+partial def aneCheckChunkJobs(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let firstJob := ld(eng, 174);
+  let lastJob := ld(eng, 173);
+  if firstJob = 0 || lastJob < firstJob then 0
+  else
+    let u := aneCheckJobsLoop(ld(eng, 0), firstJob, lastJob);
+    let z1 := st(eng, 174, 0);
+    st(eng, 173, 0)
+
+partial def aneFreeModelsLoop(ctx: u64, models: u64, i: u64, nLayers: u64) : u64 uses [Metal, Store] :=
+  if i >= nLayers then 0
+  else
+    let f := mAneFree(ctx, ld(models, i));
+    let z := st(models, i, 0);
+    aneFreeModelsLoop(ctx, models, chkAdd(i, 1), nLayers)
+
+partial def aneShutdown(eng: u64) : u64 uses [Metal, Store] :=
+  if ld(eng, 168) = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let nLayers := ld(ld(eng, 1), 2);
+    let u1 := aneFreeModelsLoop(ctx, ld(eng, 166), 0, nLayers);
+    let f1 := mFreeBuf(ctx, ld(eng, 161));
+    let f2 := mFreeBuf(ctx, ld(eng, 162));
+    let f3 := mFreeBuf(ctx, ld(eng, 176));
+    let f4 := mFreeBuf(ctx, ld(eng, 177));
+    st(eng, 168, 0)

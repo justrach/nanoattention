@@ -2,7 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-FIRELANG_ROOT=${FIRELANG_ROOT:-/Users/rachpradhan/firelang}
+FIRELANG_ROOT=${FIRELANG_ROOT:-$HOME/firelang}
 FIREC=${FIREC:-$FIRELANG_ROOT/.fire-build/firec}
 LINK_SH=${LINK_SH:-$FIRELANG_ROOT/bootstrap/link.sh}
 OUT_DIR=${OUT_DIR:-$ROOT/build/nemochonk}

@@ -1,0 +1,595 @@
+-- Pure checked Firelang HuggingFace tokenizer.json (o200k byte-level BPE + added_tokens).
+-- tok struct (24 u64 words = 192 bytes):
+--  0=vocabSize, 1=idToOff(u64[]), 2=idToLen(u32[]), 3=strPool, 4=strPoolLen, 5=strPoolCap,
+--  6=encOffs(u32[]), 7=encLens(u32[]), 8=encIds(u32[]), 9=encMask,
+--  10=mergeKeys(u64[]), 11=mergeRanks(u32[]), 12=mergeMask,
+--  13=byteToks(u32[256]), 14=specOffs(u32[]), 15=specLens(u32[]), 16=specIds(u32[]), 17=specMask,
+--  18=bosId, 19=eos1Id, 20=eos2Id, 21=ignoreMerges
+
+def tokPoolInitCap() : u64 := 8388608
+def tokEncCap() : u64 := 524288
+def tokMergeCap() : u64 := 1048576
+def tokSpecCap() : u64 := 8192
+
+-- Reverse GPT-2 ByteLevel UTF-8 string [0..inLen) into raw bytes in outBuf; returns rawLen.
+partial def gpt2ToRawLoop(inBuf: u64, pos: u64, inLen: u64, outBuf: u64, outPos: u64) : u64 uses [Store] :=
+  if pos >= inLen then outPos
+  else
+    let b0 := ld8(inBuf, pos);
+    if b0 < 128 then
+      let w := st8(outBuf, outPos, b0);
+      gpt2ToRawLoop(inBuf, chkAdd(pos, 1), inLen, outBuf, chkAdd(outPos, 1))
+    else if b0 >= 192 && b0 < 224 && chkAdd(pos, 1) < inLen then
+      let b1 := ld8(inBuf, chkAdd(pos, 1));
+      let cp := chkAdd(chkMul(chkSub(b0, 192), 64), chkSub(b1, 128));
+      let rawB :=
+        if cp >= 256 && cp <= 288 then chkSub(cp, 256)
+        else if cp >= 289 && cp <= 322 then chkAdd(chkSub(cp, 289), 127)
+        else if cp = 323 then 173
+        else cp;
+      let w := st8(outBuf, outPos, rawB);
+      gpt2ToRawLoop(inBuf, chkAdd(pos, 2), inLen, outBuf, chkAdd(outPos, 1))
+    else
+      let w := st8(outBuf, outPos, b0);
+      gpt2ToRawLoop(inBuf, chkAdd(pos, 1), inLen, outBuf, chkAdd(outPos, 1))
+
+partial def tokPoolAppend(tok: u64, srcBuf: u64, slen: u64) : u64 uses [Store] :=
+  let curLen := ld(tok, 4);
+  let curCap := ld(tok, 5);
+  let need := chkAdd(curLen, slen);
+  let grow := if need > curCap then
+    let nc0 := chkMul(curCap, 2);
+    let nc := if nc0 < need then chkAdd(need, 65536) else nc0;
+    let oldP := ld(tok, 3);
+    let newP := Store.alloc(nc);
+    let cp := copySlice(newP, 0, oldP, 0, curLen);
+    let fr := Store.free(oldP);
+    let w3 := st(tok, 3, newP);
+    st(tok, 5, nc)
+  else 0;
+  let pool := ld(tok, 3);
+  let cp2 := copySlice(pool, curLen, srcBuf, 0, slen);
+  let w4 := st(tok, 4, need);
+  curLen
+
+partial def tokEncPutProbe(tok: u64, off: u64, slen: u64, tid: u64, idx: u64) : u64 uses [Store] :=
+  let offs := ld(tok, 6);
+  let cur := ld32(offs, idx);
+  if cur = 0 then
+    let w0 := st32(offs, idx, chkAdd(off, 1));
+    let w1 := st32(ld(tok, 7), idx, slen);
+    let w2 := st32(ld(tok, 8), idx, tid);
+    1
+  else
+    let mask := ld(tok, 9);
+    tokEncPutProbe(tok, off, slen, tid, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokEncPut(tok: u64, off: u64, slen: u64, tid: u64) : u64 uses [Store] :=
+  let pool := ld(tok, 3);
+  let h := djb2Slice(pool, off, slen, 0, 5381);
+  let mask := ld(tok, 9);
+  tokEncPutProbe(tok, off, slen, tid, chkMod(h, chkAdd(mask, 1)))
+
+-- Returns tid + 1 if found, else 0.
+partial def tokEncGetProbe(tok: u64, buf: u64, off: u64, slen: u64, idx: u64) : u64 uses [Store] :=
+  let offs := ld(tok, 6);
+  let cur := ld32(offs, idx);
+  if cur = 0 then 0
+  else
+    let cOff := chkSub(cur, 1);
+    let cLen := ld32(ld(tok, 7), idx);
+    if sliceEq(ld(tok, 3), cOff, cLen, buf, off, slen) = 1 then chkAdd(ld32(ld(tok, 8), idx), 1)
+    else
+      let mask := ld(tok, 9);
+      tokEncGetProbe(tok, buf, off, slen, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokEncGet(tok: u64, buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  let h := djb2Slice(buf, off, slen, 0, 5381);
+  let mask := ld(tok, 9);
+  tokEncGetProbe(tok, buf, off, slen, chkMod(h, chkAdd(mask, 1)))
+
+partial def tokSpecPutProbe(tok: u64, off: u64, slen: u64, tid: u64, idx: u64) : u64 uses [Store] :=
+  let offs := ld(tok, 14);
+  let cur := ld32(offs, idx);
+  if cur = 0 then
+    let w0 := st32(offs, idx, chkAdd(off, 1));
+    let w1 := st32(ld(tok, 15), idx, slen);
+    let w2 := st32(ld(tok, 16), idx, tid);
+    1
+  else
+    let mask := ld(tok, 17);
+    tokSpecPutProbe(tok, off, slen, tid, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokSpecPut(tok: u64, off: u64, slen: u64, tid: u64) : u64 uses [Store] :=
+  let h := djb2Slice(ld(tok, 3), off, slen, 0, 5381);
+  let mask := ld(tok, 17);
+  tokSpecPutProbe(tok, off, slen, tid, chkMod(h, chkAdd(mask, 1)))
+
+partial def tokSpecGetProbe(tok: u64, buf: u64, off: u64, slen: u64, idx: u64) : u64 uses [Store] :=
+  let offs := ld(tok, 14);
+  let cur := ld32(offs, idx);
+  if cur = 0 then 0
+  else
+    let cOff := chkSub(cur, 1);
+    let cLen := ld32(ld(tok, 15), idx);
+    if sliceEq(ld(tok, 3), cOff, cLen, buf, off, slen) = 1 then chkAdd(ld32(ld(tok, 16), idx), 1)
+    else
+      let mask := ld(tok, 17);
+      tokSpecGetProbe(tok, buf, off, slen, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokSpecGet(tok: u64, buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  let h := djb2Slice(buf, off, slen, 0, 5381);
+  let mask := ld(tok, 17);
+  tokSpecGetProbe(tok, buf, off, slen, chkMod(h, chkAdd(mask, 1)))
+
+-- Merge table keyed by u64: key = (lId + 1) * 4294967296 + rId
+def mergeKey(lId: u64, rId: u64) : u64 := chkAdd(chkMul(chkAdd(lId, 1), 4294967296), rId)
+
+def mergeHash(lId: u64, rId: u64, mask: u64) : u64 :=
+  let h1 := chkMod(chkMul(lId % 4294967296, 2654435761), 4294967296);
+  let h2 := chkMod(chkMul(rId % 4294967296, 2246822519), 4294967296);
+  chkMod(chkAdd(h1, h2), chkAdd(mask, 1))
+
+partial def tokMergePutProbe(tok: u64, k: u64, rank: u64, idx: u64) : u64 uses [Store] :=
+  let keys := ld(tok, 10);
+  let cur := ld(keys, idx);
+  if cur = 0 then
+    let w0 := st(keys, idx, k);
+    let w1 := st32(ld(tok, 11), idx, rank);
+    1
+  else if cur = k then 0
+  else
+    let mask := ld(tok, 12);
+    tokMergePutProbe(tok, k, rank, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokMergePut(tok: u64, lId: u64, rId: u64, rank: u64) : u64 uses [Store] :=
+  let k := mergeKey(lId, rId);
+  tokMergePutProbe(tok, k, rank, mergeHash(lId, rId, ld(tok, 12)))
+
+-- Returns rank + 1 if found, else 0.
+partial def tokMergeGetProbe(tok: u64, k: u64, idx: u64) : u64 uses [Store] :=
+  let keys := ld(tok, 10);
+  let cur := ld(keys, idx);
+  if cur = 0 then 0
+  else if cur = k then chkAdd(ld32(ld(tok, 11), idx), 1)
+  else
+    let mask := ld(tok, 12);
+    tokMergeGetProbe(tok, k, chkMod(chkAdd(idx, 1), chkAdd(mask, 1)))
+
+partial def tokMergeGet(tok: u64, lId: u64, rId: u64) : u64 uses [Store] :=
+  let k := mergeKey(lId, rId);
+  tokMergeGetProbe(tok, k, mergeHash(lId, rId, ld(tok, 12)))
+
+-- Parse added_tokens array [ { "id": ..., "content": "..." }, ... ]
+partial def tokParseAddedLoop(tok: u64, buf: u64, n: u64, pos0: u64, tmpA: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then 0
+  else
+    let c := ld8(buf, pos);
+    if c = 93 then 0
+    else if c = 44 then tokParseAddedLoop(tok, buf, n, chkAdd(pos, 1), tmpA, span3)
+    else if c != 123 then 0
+    else
+      let idPos := jsonFindKey(buf, n, pos, Store.lit("id"));
+      let ctPos := jsonFindKey(buf, n, pos, Store.lit("content"));
+      let addOne := if idPos != 0 && ctPos != 0 then
+        let tid := jsonReadU64At(buf, n, idPos);
+        let ok := jsonReadStr(buf, n, ctPos, span3);
+        if ok = 1 && tid < ld(tok, 0) then
+          let uLen := jsonUnescape(buf, ld(span3, 0), ld(span3, 1), tmpA);
+          let pOff := tokPoolAppend(tok, tmpA, uLen);
+          let w1 := st(ld(tok, 1), tid, pOff);
+          let w2 := st32(ld(tok, 2), tid, uLen);
+          tokSpecPut(tok, pOff, uLen, tid)
+        else 0
+      else 0;
+      let nextPos := jsonSkipValue(buf, n, pos);
+      tokParseAddedLoop(tok, buf, n, nextPos, tmpA, span3)
+
+-- Parse model.vocab { "piece": id, ... }
+partial def tokParseVocabLoop(tok: u64, buf: u64, n: u64, pos0: u64, tmpA: u64, tmpB: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then 0
+  else
+    let c := ld8(buf, pos);
+    if c = 125 then 0
+    else if c = 44 then tokParseVocabLoop(tok, buf, n, chkAdd(pos, 1), tmpA, tmpB, span3)
+    else if c != 34 then 0
+    else
+      let ok := jsonReadStr(buf, n, pos, span3);
+      if ok = 0 then 0
+      else
+        let kOff := ld(span3, 0);
+        let kLen := ld(span3, 1);
+        let pCol := jsonSkipWs(buf, n, ld(span3, 2));
+        if pCol >= n || ld8(buf, pCol) != 58 then 0
+        else
+          let valPos := jsonSkipWs(buf, n, chkAdd(pCol, 1));
+          let tid := jsonReadU64At(buf, n, valPos);
+          let nextPos := jsonSkipPrim(buf, n, valPos);
+          let ins := if tid < ld(tok, 0) && kLen < 4096 then
+            let uLen := jsonUnescape(buf, kOff, kLen, tmpA);
+            let rLen := gpt2ToRawLoop(tmpA, 0, uLen, tmpB, 0);
+            let pOff := tokPoolAppend(tok, tmpB, rLen);
+            let w1 := st(ld(tok, 1), tid, pOff);
+            let w2 := st32(ld(tok, 2), tid, rLen);
+            let w3 := tokEncPut(tok, pOff, rLen, tid);
+            if rLen = 1 then st32(ld(tok, 13), ld8(tmpB, 0), tid) else 0
+          else 0;
+          tokParseVocabLoop(tok, buf, n, nextPos, tmpA, tmpB, span3)
+
+-- Parse model.merges [ ["left", "right"], ... ]
+partial def tokParseMergesLoop(tok: u64, buf: u64, n: u64, pos0: u64, rank: u64, tmpA: u64, tmpB: u64, span3: u64) : u64 uses [Store] :=
+  let pos := jsonSkipWs(buf, n, pos0);
+  if pos >= n then rank
+  else
+    let c := ld8(buf, pos);
+    if c = 93 then rank
+    else if c = 44 then tokParseMergesLoop(tok, buf, n, chkAdd(pos, 1), rank, tmpA, tmpB, span3)
+    else if c = 91 then
+      let p1 := jsonSkipWs(buf, n, chkAdd(pos, 1));
+      let ok1 := jsonReadStr(buf, n, p1, span3);
+      if ok1 = 0 then rank
+      else
+        let u1 := jsonUnescape(buf, ld(span3, 0), ld(span3, 1), tmpA);
+        let r1 := gpt2ToRawLoop(tmpA, 0, u1, tmpB, 0);
+        let lRes := tokEncGet(tok, tmpB, 0, r1);
+        let pComma := jsonSkipWs(buf, n, ld(span3, 2));
+        let p2 := if pComma < n && ld8(buf, pComma) = 44 then jsonSkipWs(buf, n, chkAdd(pComma, 1)) else pComma;
+        let ok2 := jsonReadStr(buf, n, p2, span3);
+        if ok2 = 0 then rank
+        else
+          let u2 := jsonUnescape(buf, ld(span3, 0), ld(span3, 1), tmpA);
+          let r2 := gpt2ToRawLoop(tmpA, 0, u2, tmpB, 0);
+          let rRes := tokEncGet(tok, tmpB, 0, r2);
+          let ins := if lRes != 0 && rRes != 0 then
+            tokMergePut(tok, chkSub(lRes, 1), chkSub(rRes, 1), rank)
+          else 0;
+          let pEnd := jsonSkipWs(buf, n, ld(span3, 2));
+          let nextP := if pEnd < n && ld8(buf, pEnd) = 93 then chkAdd(pEnd, 1) else pEnd;
+          tokParseMergesLoop(tok, buf, n, nextP, chkAdd(rank, 1), tmpA, tmpB, span3)
+    else
+      let nextP := jsonSkipValue(buf, n, pos);
+      tokParseMergesLoop(tok, buf, n, nextP, chkAdd(rank, 1), tmpA, tmpB, span3)
+
+partial def tokLoad(modelDir: u64, cfg: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let vSize := ld(cfg, 6);
+  let tok := zalloc(192);
+  let s0 := st(tok, 0, vSize);
+  let s1 := st(tok, 1, zalloc(chkMul(vSize, 8)));
+  let s2 := st(tok, 2, zalloc(chkMul(vSize, 4)));
+  let s3 := st(tok, 3, Store.alloc(tokPoolInitCap()));
+  let s4 := st(tok, 4, 0);
+  let s5 := st(tok, 5, tokPoolInitCap());
+  let s6 := st(tok, 6, zalloc(chkMul(tokEncCap(), 4)));
+  let s7 := st(tok, 7, zalloc(chkMul(tokEncCap(), 4)));
+  let s8 := st(tok, 8, zalloc(chkMul(tokEncCap(), 4)));
+  let s9 := st(tok, 9, chkSub(tokEncCap(), 1));
+  let s10 := st(tok, 10, zalloc(chkMul(tokMergeCap(), 8)));
+  let s11 := st(tok, 11, zalloc(chkMul(tokMergeCap(), 4)));
+  let s12 := st(tok, 12, chkSub(tokMergeCap(), 1));
+  let s13 := st(tok, 13, zalloc(1024));
+  let s14 := st(tok, 14, zalloc(chkMul(tokSpecCap(), 4)));
+  let s15 := st(tok, 15, zalloc(chkMul(tokSpecCap(), 4)));
+  let s16 := st(tok, 16, zalloc(chkMul(tokSpecCap(), 4)));
+  let s17 := st(tok, 17, chkSub(tokSpecCap(), 1));
+  let s18 := st(tok, 18, ld(cfg, 8));
+  let s19 := st(tok, 19, ld(cfg, 9));
+  let s20 := st(tok, 20, ld(cfg, 10));
+  let s21 := st(tok, 21, 1);
+
+  let pH := joinPath(modelDir, Store.lit("tokenizer.json"));
+  let buf := Files.readStore(pH, 0, Store.len(pH));
+  let fp := Store.free(pH);
+  if buf = 0 then die(Store.lit("Failed reading tokenizer.json"))
+  else
+    let n := Store.len(buf);
+    let tmpA := Store.alloc(8192);
+    let tmpB := Store.alloc(8192);
+    let span3 := zalloc(24);
+    let addPos := jsonFindKey(buf, n, 0, Store.lit("added_tokens"));
+    let u1 := if addPos != 0 then
+      let aStart := jsonSkipWs(buf, n, addPos);
+      if aStart < n && ld8(buf, aStart) = 91 then
+        tokParseAddedLoop(tok, buf, n, chkAdd(aStart, 1), tmpA, span3)
+      else 0
+    else 0;
+    let modPos := jsonFindKey(buf, n, 0, Store.lit("model"));
+    let u2 := if modPos != 0 then
+      let vocPos := jsonFindKey(buf, n, modPos, Store.lit("vocab"));
+      let pVoc := if vocPos != 0 then jsonSkipWs(buf, n, vocPos) else n;
+      let vDone := if pVoc < n && ld8(buf, pVoc) = 123 then
+        tokParseVocabLoop(tok, buf, n, chkAdd(pVoc, 1), tmpA, tmpB, span3)
+      else 0;
+      let mrgPos := jsonFindKey(buf, n, modPos, Store.lit("merges"));
+      let pMrg := if mrgPos != 0 then jsonSkipWs(buf, n, mrgPos) else n;
+      if pMrg < n && ld8(buf, pMrg) = 91 then
+        tokParseMergesLoop(tok, buf, n, chkAdd(pMrg, 1), 0, tmpA, tmpB, span3)
+      else 0
+    else 0;
+    let f1 := Store.free(span3);
+    let f2 := Store.free(tmpB);
+    let f3 := Store.free(tmpA);
+    let f4 := Store.free(buf);
+    tok
+
+-- UTF-8 codepoint decode & Unicode classes for o200k pre-tokenization
+partial def utf8Len(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then 0
+  else
+    let b0 := ld8(buf, pos);
+    if b0 < 128 then 1
+    else if b0 >= 192 && b0 < 224 && chkAdd(pos, 1) < n then 2
+    else if b0 >= 224 && b0 < 240 && chkAdd(pos, 2) < n then 3
+    else if b0 >= 240 && b0 < 248 && chkAdd(pos, 3) < n then 4
+    else 1
+
+partial def utf8Cp(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then 0
+  else
+    let b0 := ld8(buf, pos);
+    if b0 < 128 then b0
+    else if b0 >= 192 && b0 < 224 && chkAdd(pos, 1) < n then
+      chkAdd(chkMul(chkSub(b0, 192), 64), chkMod(ld8(buf, chkAdd(pos, 1)), 64))
+    else if b0 >= 224 && b0 < 240 && chkAdd(pos, 2) < n then
+      chkAdd(
+        chkAdd(chkMul(chkSub(b0, 224), 4096), chkMul(chkMod(ld8(buf, chkAdd(pos, 1)), 64), 64)),
+        chkMod(ld8(buf, chkAdd(pos, 2)), 64)
+      )
+    else if b0 >= 240 && b0 < 248 && chkAdd(pos, 3) < n then
+      chkAdd(
+        chkAdd(
+          chkAdd(chkMul(chkSub(b0, 240), 262144), chkMul(chkMod(ld8(buf, chkAdd(pos, 1)), 64), 4096)),
+          chkMul(chkMod(ld8(buf, chkAdd(pos, 2)), 64), 64)
+        ),
+        chkMod(ld8(buf, chkAdd(pos, 3)), 64)
+      )
+    else b0
+
+def isCpNl(cp: u64) : u64 := if cp = 10 || cp = 13 then 1 else 0
+def isCpWs(cp: u64) : u64 :=
+  if cp = 32 || cp = 9 || cp = 10 || cp = 13 || cp = 11 || cp = 12 || cp = 133 || cp = 160 || cp = 5760 || (cp >= 8192 && cp <= 8202) || cp = 8232 || cp = 8233 || cp = 8239 || cp = 8287 || cp = 12288 then 1 else 0
+def isCpNum(cp: u64) : u64 :=
+  if (cp >= 48 && cp <= 57) || cp = 178 || cp = 179 || cp = 185 || (cp >= 188 && cp <= 190) || cp = 8304 || (cp >= 8308 && cp <= 8313) || (cp >= 8320 && cp <= 8329) || (cp >= 8528 && cp <= 8585) || (cp >= 65296 && cp <= 65305) then 1 else 0
+def isCpUpper(cp: u64) : u64 :=
+  if (cp >= 65 && cp <= 90) || (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 222) || (cp >= 913 && cp <= 939) || (cp >= 1024 && cp <= 1071) then 1 else 0
+def isCpLetter(cp: u64) : u64 :=
+  if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp = 170 || cp = 181 || cp = 186 || (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 246) || (cp >= 248 && cp <= 255) || (cp >= 256 && cp <= 8191) || (cp >= 11264 && cp <= 12271) || (cp >= 12352 && cp <= 55295) || (cp >= 63744 && cp <= 65023) || (cp >= 65136 && cp <= 65279) || (cp >= 65313 && cp <= 65338) || (cp >= 65345 && cp <= 65370) || (cp >= 65382 && cp <= 65500) then 1 else 0
+def isCpLower(cp: u64) : u64 := if isCpLetter(cp) = 1 && isCpUpper(cp) = 0 then 1 else 0
+def toLowerAscii(c: u64) : u64 := if c >= 65 && c <= 90 then chkAdd(c, 32) else c
+
+-- Match optional English contraction (?i:'s|'t|'re|'ve|'m|'ll|'d) at pos
+partial def matchContraction(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if chkAdd(pos, 1) >= n || ld8(buf, pos) != 39 then pos
+  else
+    let c1 := toLowerAscii(ld8(buf, chkAdd(pos, 1)));
+    if c1 = 115 || c1 = 116 || c1 = 109 || c1 = 100 then chkAdd(pos, 2)
+    else if chkAdd(pos, 2) < n then
+      let c2 := toLowerAscii(ld8(buf, chkAdd(pos, 2)));
+      if (c1 = 114 && c2 = 101) || (c1 = 118 && c2 = 101) || (c1 = 108 && c2 = 108) then chkAdd(pos, 3)
+      else pos
+    else pos
+
+partial def scanUppers(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let cp := utf8Cp(buf, n, pos);
+    if isCpUpper(cp) = 1 then scanUppers(buf, n, chkAdd(pos, utf8Len(buf, n, pos)))
+    else pos
+
+partial def scanLowers(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let cp := utf8Cp(buf, n, pos);
+    if isCpLower(cp) = 1 then scanLowers(buf, n, chkAdd(pos, utf8Len(buf, n, pos)))
+    else pos
+
+partial def scanPunct(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let cp := utf8Cp(buf, n, pos);
+    if isCpWs(cp) = 0 && isCpLetter(cp) = 0 && isCpNum(cp) = 0 then
+      scanPunct(buf, n, chkAdd(pos, utf8Len(buf, n, pos)))
+    else pos
+
+partial def scanNlSlash(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let c := ld8(buf, pos);
+    if c = 10 || c = 13 || c = 47 then scanNlSlash(buf, n, chkAdd(pos, 1))
+    else pos
+
+partial def scanWsAll(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then pos
+  else
+    let cp := utf8Cp(buf, n, pos);
+    if isCpWs(cp) = 1 then scanWsAll(buf, n, chkAdd(pos, utf8Len(buf, n, pos)))
+    else pos
+
+partial def findLastNl(buf: u64, beg: u64, endP: u64, i: u64, lastPlus1: u64) : u64 uses [Store] :=
+  if i >= endP then lastPlus1
+  else
+    let c := ld8(buf, i);
+    let nl := if isCpNl(c) = 1 then chkAdd(i, 1) else lastPlus1;
+    findLastNl(buf, beg, endP, chkAdd(i, 1), nl)
+
+-- Return end offset of next o200k regex piece starting at pos (always > pos when pos < n)
+partial def nextPieceEnd(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  let cp0 := utf8Cp(buf, n, pos);
+  let l0 := utf8Len(buf, n, pos);
+  let p1 := chkAdd(pos, l0);
+  -- Rule 1 & 2: [^\r\n\p{L}\p{N}]? (upper* lower+ | upper+ lower*) contraction?
+  let hasPref := if isCpNl(cp0) = 0 && isCpLetter(cp0) = 0 && isCpNum(cp0) = 0 && p1 < n && isCpLetter(utf8Cp(buf, n, p1)) = 1 then 1 else 0;
+  if isCpLetter(cp0) = 1 || hasPref = 1 then
+    let lStart := if hasPref = 1 then p1 else pos;
+    let pU := scanUppers(buf, n, lStart);
+    let pL := scanLowers(buf, n, pU);
+    matchContraction(buf, n, pL)
+  -- Rule 3: \p{N}{1,3}
+  else if isCpNum(cp0) = 1 then
+    let p2 := if p1 < n && isCpNum(utf8Cp(buf, n, p1)) = 1 then chkAdd(p1, utf8Len(buf, n, p1)) else p1;
+    if p2 < n && isCpNum(utf8Cp(buf, n, p2)) = 1 then chkAdd(p2, utf8Len(buf, n, p2)) else p2
+  -- Rule 4: ' '? [^\s\p{L}\p{N}]+ [\r\n/]*
+  else if isCpWs(cp0) = 0 then
+    let pP := scanPunct(buf, n, pos);
+    scanNlSlash(buf, n, pP)
+  else if cp0 = 32 && p1 < n && isCpWs(utf8Cp(buf, n, p1)) = 0 && isCpLetter(utf8Cp(buf, n, p1)) = 0 && isCpNum(utf8Cp(buf, n, p1)) = 0 then
+    let pP := scanPunct(buf, n, p1);
+    scanNlSlash(buf, n, pP)
+  -- Rule 5, 6, 7: whitespace & newlines
+  else
+    let wEnd := scanWsAll(buf, n, pos);
+    let nlEnd := findLastNl(buf, pos, wEnd, pos, 0);
+    if nlEnd > 0 then nlEnd
+    else if wEnd < n && chkSub(wEnd, pos) > 1 then chkSub(wEnd, 1)
+    else wEnd
+
+-- Find best adjacent merge pair in ids[0..cnt-1]
+partial def bpeFindBest(tok: u64, ids: u64, cnt: u64, i: u64, bestRank: u64, bestIdx: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= cnt then bestIdx
+  else
+    let r1 := tokMergeGet(tok, ld32(ids, i), ld32(ids, chkAdd(i, 1)));
+    let better := if r1 != 0 && chkSub(r1, 1) < bestRank then 1 else 0;
+    let nr := if better = 1 then chkSub(r1, 1) else bestRank;
+    let ni := if better = 1 then i else bestIdx;
+    bpeFindBest(tok, ids, cnt, chkAdd(i, 1), nr, ni)
+
+partial def bpeShiftLeft(ids: u64, i: u64, cnt: u64) : u64 uses [Store] :=
+  if chkAdd(i, 1) >= cnt then 0
+  else
+    let w := st32(ids, i, ld32(ids, chkAdd(i, 1)));
+    bpeShiftLeft(ids, chkAdd(i, 1), cnt)
+
+partial def bpeMergeLoop(tok: u64, ids: u64, cnt: u64, tmpCat: u64) : u64 uses [Store] :=
+  if cnt < 2 then cnt
+  else
+    let bi := bpeFindBest(tok, ids, cnt, 0, u64Max(), u64Max());
+    if bi >= cnt then cnt
+    else
+      let idL := ld32(ids, bi);
+      let idR := ld32(ids, chkAdd(bi, 1));
+      let pool := ld(tok, 3);
+      let offL := ld(ld(tok, 1), idL);
+      let lenL := ld32(ld(tok, 2), idL);
+      let offR := ld(ld(tok, 1), idR);
+      let lenR := ld32(ld(tok, 2), idR);
+      let c1 := copySlice(tmpCat, 0, pool, offL, lenL);
+      let c2 := copySlice(tmpCat, lenL, pool, offR, lenR);
+      let mRes := tokEncGet(tok, tmpCat, 0, chkAdd(lenL, lenR));
+      if mRes = 0 then cnt
+      else
+        let w := st32(ids, bi, chkSub(mRes, 1));
+        let sh := bpeShiftLeft(ids, chkAdd(bi, 1), cnt);
+        bpeMergeLoop(tok, ids, chkSub(cnt, 1), tmpCat)
+
+partial def initByteToks(tok: u64, buf: u64, beg: u64, i: u64, slen: u64, ids: u64) : u64 uses [Store] :=
+  if i >= slen then 0
+  else
+    let b := ld8(buf, chkAdd(beg, i));
+    let w := st32(ids, i, ld32(ld(tok, 13), b));
+    initByteToks(tok, buf, beg, chkAdd(i, 1), slen, ids)
+
+-- outArr is a dynamic u32 array box: [0]=buf, [1]=len, [2]=cap
+partial def outPushTok(outBox: u64, tid: u64) : u64 uses [Store] :=
+  let n := ld(outBox, 1);
+  let cap := ld(outBox, 2);
+  let grow := if n >= cap then
+    let nc := chkMul(cap, 2);
+    let oldB := ld(outBox, 0);
+    let newB := Store.alloc(chkMul(nc, 4));
+    let cp := copySlice(newB, 0, oldB, 0, chkMul(n, 4));
+    let fr := Store.free(oldB);
+    let w0 := st(outBox, 0, newB);
+    st(outBox, 2, nc)
+  else 0;
+  let w := st32(ld(outBox, 0), n, tid);
+  st(outBox, 1, chkAdd(n, 1))
+
+partial def pushIdsLoop(outBox: u64, ids: u64, i: u64, cnt: u64) : u64 uses [Store] :=
+  if i >= cnt then 0
+  else
+    let u := outPushTok(outBox, ld32(ids, i));
+    pushIdsLoop(outBox, ids, chkAdd(i, 1), cnt)
+
+partial def encodePiece(tok: u64, buf: u64, beg: u64, slen: u64, outBox: u64, tmpCat: u64) : u64 uses [Store] :=
+  if slen = 0 then 0
+  else
+    let direct := if ld(tok, 21) = 1 then tokEncGet(tok, buf, beg, slen) else 0;
+    if direct != 0 then outPushTok(outBox, chkSub(direct, 1))
+    else
+      let ids := Store.alloc(chkMul(slen, 4));
+      let u1 := initByteToks(tok, buf, beg, 0, slen, ids);
+      let cnt := bpeMergeLoop(tok, ids, slen, tmpCat);
+      let u2 := pushIdsLoop(outBox, ids, 0, cnt);
+      Store.free(ids)
+
+-- Scan for special token <|...|> starting at pos; returns endPos if matched, else 0.
+partial def scanSpecialEnd(buf: u64, n: u64, pos: u64, lim: u64) : u64 uses [Store] :=
+  if chkAdd(pos, 1) >= lim then 0
+  else if ld8(buf, pos) = 124 && ld8(buf, chkAdd(pos, 1)) = 62 then chkAdd(pos, 2)
+  else scanSpecialEnd(buf, n, chkAdd(pos, 1), lim)
+
+-- Check if a valid special token starts at pos; returns endPos if yes, else 0.
+partial def matchSpecialAt(tok: u64, buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if chkAdd(pos, 3) >= n || ld8(buf, pos) != 60 || ld8(buf, chkAdd(pos, 1)) != 124 then 0
+  else
+    let lim := u64Min(n, chkAdd(pos, 64));
+    let sEnd := scanSpecialEnd(buf, n, chkAdd(pos, 2), lim);
+    if sEnd > pos && tokSpecGet(tok, buf, pos, chkSub(sEnd, pos)) != 0 then sEnd
+    else 0
+
+-- Find earliest index >= pos where a valid special token starts (or n if none).
+partial def findNextSpecial(tok: u64, buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if chkAdd(pos, 3) >= n then n
+  else if ld8(buf, pos) = 60 && ld8(buf, chkAdd(pos, 1)) = 124 && matchSpecialAt(tok, buf, n, pos) > pos then pos
+  else findNextSpecial(tok, buf, n, chkAdd(pos, 1))
+
+partial def tokEncodeSpan(tok: u64, buf: u64, pos: u64, endLim: u64, outBox: u64, tmpCat: u64) : u64 uses [Store] :=
+  if pos >= endLim then 0
+  else
+    let pEnd := nextPieceEnd(buf, endLim, pos);
+    let u := encodePiece(tok, buf, pos, chkSub(pEnd, pos), outBox, tmpCat);
+    tokEncodeSpan(tok, buf, pEnd, endLim, outBox, tmpCat)
+
+partial def tokEncodeLoop(tok: u64, buf: u64, n: u64, pos: u64, outBox: u64, tmpCat: u64) : u64 uses [Store] :=
+  if pos >= n then 0
+  else
+    let sPos := findNextSpecial(tok, buf, n, pos);
+    let u1 := if sPos > pos then tokEncodeSpan(tok, buf, pos, sPos, outBox, tmpCat) else 0;
+    if sPos >= n then 0
+    else
+      let sEnd := matchSpecialAt(tok, buf, n, sPos);
+      let sRes := tokSpecGet(tok, buf, sPos, chkSub(sEnd, sPos));
+      let p := if sRes != 0 then outPushTok(outBox, chkSub(sRes, 1)) else 0;
+      tokEncodeLoop(tok, buf, n, sEnd, outBox, tmpCat)
+
+-- Encode UTF-8 Store buffer into outBox ([0]=u32 buf, [1]=count, [2]=cap). Prepends BOS if not already present.
+partial def tokEncode(tok: u64, textH: u64, addBos: u64) : u64 uses [Store] :=
+  let outBox := zalloc(24);
+  let w0 := st(outBox, 0, Store.alloc(1024));
+  let w1 := st(outBox, 1, 0);
+  let w2 := st(outBox, 2, 256);
+  let tmpCat := Store.alloc(4096);
+  let n := Store.len(textH);
+  let startsBos := sliceHasPrefix(textH, 0, n, Store.lit("<|begin_of_text|>"));
+  let b := if addBos = 1 && startsBos = 0 then outPushTok(outBox, ld(tok, 18)) else 0;
+  let u := tokEncodeLoop(tok, textH, n, 0, outBox, tmpCat);
+  let f := Store.free(tmpCat);
+  outBox
+
+-- Decode u32 token array ids[0..cnt-1] into StringBuilder sb
+partial def tokDecodeLoop(tok: u64, ids: u64, i: u64, cnt: u64, sb: u64) : u64 uses [Store] :=
+  if i >= cnt then 0
+  else
+    let tid := ld32(ids, i);
+    let u := if tid < ld(tok, 0) then
+      let off := ld(ld(tok, 1), tid);
+      let slen := ld32(ld(tok, 2), tid);
+      sbPushBytes(sb, ld(tok, 3), off, slen)
+    else 0;
+    tokDecodeLoop(tok, ids, chkAdd(i, 1), cnt, sb)
+
+partial def tokDecode(tok: u64, ids: u64, cnt: u64) : u64 uses [Store] :=
+  let sb := sbNew(256);
+  let u := tokDecodeLoop(tok, ids, 0, cnt, sb);
+  sb
