@@ -98,6 +98,13 @@ fn cmdGenerate(init: std.process.Init, args: []const []const u8) !void {
         }
     }
 
+    if (pipe_cfg.min_image_side == 0) {
+        return fail("generate: --min-image-side must be > 0\n", .{});
+    }
+    if (!std.math.isFinite(opts.mu) or !std.math.isFinite(opts.std) or !std.math.isFinite(opts.alpha) or opts.std <= 0.0) {
+        return fail("generate: --mu/--std/--alpha must be finite and --std must be > 0\n", .{});
+    }
+
     const mdir = model_dir orelse return fail("generate: --model is required\n", .{});
     const pr = prompt orelse return fail("generate: --prompt is required\n", .{});
     if (opts.dump_dir) |dd| {
@@ -302,9 +309,12 @@ fn cmdBenchDit(init: std.process.Init, args: []const []const u8) !void {
         return fail("bench-dit: width and height must be multiples of 16\n", .{});
     }
 
-    const num_img: u32 = (width / 16) * (height / 16);
-    const cond_len: u32 = text_tokens + ref_tokens;
-    const seq_len: u32 = cond_len + num_img;
+    const num_img: u32 = std.math.mul(u32, width / 16, height / 16) catch
+        return fail("bench-dit: image grid dimensions overflow u32\n", .{});
+    const cond_len: u32 = std.math.add(u32, text_tokens, ref_tokens) catch
+        return fail("bench-dit: text_tokens + ref_tokens overflows u32\n", .{});
+    const seq_len: u32 = std.math.add(u32, cond_len, num_img) catch
+        return fail("bench-dit: sequence length overflows u32\n", .{});
 
     const ctx = try gpu.open();
     defer ctx.deinit();
@@ -344,6 +354,7 @@ fn cmdBenchDit(init: std.process.Init, args: []const []const u8) !void {
     defer ind_buf.deinit();
     const out_buf = try ctx.allocBytes(x_bytes);
     defer out_buf.deinit();
+    defer gpu.finish(ctx) catch {};
 
     try llm_buf.zero(ctx);
     try x_buf.zero(ctx);
@@ -403,7 +414,8 @@ fn cmdBenchDit(init: std.process.Init, args: []const []const u8) !void {
         );
     }
 
-    const img_elems: u32 = num_img * cfg.in_channels;
+    const img_elems: u32 = std.math.mul(u32, num_img, cfg.in_channels) catch
+        return fail("bench-dit: image element count overflows u32\n", .{});
     const cond_z_bytes: usize = @as(usize, cond_len) * @as(usize, cfg.in_channels) * 4;
     const step_groups: usize = (@as(usize, img_elems) + 255) / 256;
 
@@ -499,7 +511,8 @@ fn cmdBenchVae(init: std.process.Init, args: []const []const u8) !void {
     defer z_buf.deinit();
     try z_buf.zero(ctx);
 
-    const rgb = try gpa.alloc(u8, @as(usize, width) * @as(usize, height) * 3);
+    const rgb_len = try std.math.mul(usize, try std.math.mul(usize, width, height), 3);
+    const rgb = try gpa.alloc(u8, rgb_len);
     defer gpa.free(rgb);
 
     // Warmup + timed decode.

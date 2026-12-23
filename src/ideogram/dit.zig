@@ -309,6 +309,9 @@ pub const ForwardWorkspace = struct {
     final_scale: metal.Buffer,
     llm_masked: ?metal.Buffer = null,
     llm_masked_bytes: usize = 0,
+    cond_valid: bool = false,
+    cond_has_refs: bool = false,
+    cond_seq_len: u32 = 0,
 
     pub fn deinit(self: *ForwardWorkspace) void {
         gpu.finish(self.ctx) catch {};
@@ -467,10 +470,10 @@ pub const Ideogram4_6Transformer = struct {
                     return error.MissingWeight;
                 };
                 errdefer fused.deinit();
-                try owned_tensors.append(gpa, fused);
-                const lw: weights.LinearWeight = .{ .w = owned_tensors.items[owned_tensors.items.len - 1].ref() };
+                const lw: weights.LinearWeight = .{ .w = fused.ref() };
                 try validateLinear(lw, 3 * h, h, false);
-                break :blk lw;
+                owned_tensors.appendAssumeCapacity(fused);
+                break :blk .{ .w = owned_tensors.items[owned_tensors.items.len - 1].ref() };
             };
 
             const nq_key = std.fmt.bufPrint(&key_buf, "layers.{d}.attention.norm_q.weight", .{i}) catch return error.KeyTooLong;
@@ -610,8 +613,9 @@ pub const Ideogram4_6Transformer = struct {
         const g_fadaln_s = if (fp8) reserveBytes(&g_cur, @as(usize, h) * 4) else 0;
         const g_fadaln_b = reserveBytes(&g_cur, @as(usize, h) * 4);
 
+        try owned_bufs.ensureTotalCapacity(gpa, 1 + @as(usize, cfg.num_layers));
         const g_buf = try ctx.allocBytes(g_cur);
-        try owned_bufs.append(gpa, g_buf);
+        owned_bufs.appendAssumeCapacity(g_buf);
         if (!gpu.isMetal4(ctx)) try ctx.resident(g_buf);
         try g_buf.zero(ctx);
 
@@ -655,7 +659,7 @@ pub const Ideogram4_6Transformer = struct {
             const o_adaln_b = reserveBytes(&cur, @as(usize, 4 * h) * 4);
 
             const lbuf = try ctx.allocBytes(cur);
-            try owned_bufs.append(gpa, lbuf);
+            owned_bufs.appendAssumeCapacity(lbuf);
             if (!gpu.isMetal4(ctx)) try ctx.resident(lbuf);
             try lbuf.zero(ctx);
 
@@ -873,7 +877,11 @@ pub const Ideogram4_6Transformer = struct {
             .dummy_buf = self.dummy,
         });
 
-        if (!inputs.reuse_cond) {
+        if (inputs.reuse_cond) {
+            if (!ws.cond_valid or ws.cond_has_refs != inputs.has_refs or ws.cond_seq_len != l) {
+                return error.InvalidCondReuse;
+            }
+        } else {
             if (inputs.has_refs) {
                 try dispatchLinear(ctx, .{
                     .x_buf = inputs.ref_buf.?,
@@ -898,7 +906,6 @@ pub const Ideogram4_6Transformer = struct {
             if (inputs.mask_llm) {
                 const masked_buf = try ws.ensureLlmMasked(llm_sub_bytes);
                 try gpu.blitCopy(ctx, inputs.llm_buf, inputs.llm_off, masked_buf, 0, llm_sub_bytes);
-                const llm_elems = std.math.mul(usize, @as(usize, llm_rows), @as(usize, self.cfg.llm_features_dim)) catch return error.ShapeOverflow;
                 const mask_p: gpu.IdParams = .{
                     .a_off = 0,
                     .b_off = @intCast(inputs.ind_off),
@@ -907,7 +914,7 @@ pub const Ideogram4_6Transformer = struct {
                     .extra0 = @bitCast(config.LLM_TOKEN_INDICATOR),
                     .flags = if (inputs.inputs_bf16) 1 else 0,
                 };
-                try gpu.dispatch(ctx, "id_mask_rows", &.{ masked_buf, inputs.ind_buf }, &mask_p, try grid1d(llm_elems, 256), 256);
+                try gpu.dispatchGroups(ctx, "id_mask_rows", &.{ masked_buf, inputs.ind_buf }, &mask_p, llm_rows, 256);
                 llm_src_buf = masked_buf;
                 llm_src_off = 0;
             }
@@ -937,6 +944,9 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
             });
+            ws.cond_valid = true;
+            ws.cond_has_refs = inputs.has_refs;
+            ws.cond_seq_len = l;
         }
 
         const ind_pair = splitU64(@intCast(inputs.ind_off));
@@ -956,7 +966,8 @@ pub const Ideogram4_6Transformer = struct {
             .extra4 = ref_emb_pair.lo,
             .extra5 = ref_emb_pair.hi,
             .flags = (if (act_bf16) @as(u32, 1 | 2) else 0) |
-                (if (self.emb_bf16) @as(u32, 4) else 0),
+                (if (self.emb_bf16) @as(u32, 4) else 0) |
+                (if (inputs.has_refs) @as(u32, 8) else 0),
         };
         const ref_proj_buf = if (inputs.has_refs) ws.ref_proj else self.dummy;
         try gpu.dispatch(

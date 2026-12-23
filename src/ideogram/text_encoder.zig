@@ -448,7 +448,7 @@ pub const Qwen3VLTextEncoder = struct {
                 .extra0 = 1, // keep rows where attention_mask == 1
                 .flags = 0, // out_f32_buf is F32
             };
-            try gpu.dispatch(ctx, "id_mask_rows", &.{ out_f32_buf, mb }, &mask_p, try dit.grid1d(out_elems, 256), 256);
+            try gpu.dispatchGroups(ctx, "id_mask_rows", &.{ out_f32_buf, mb }, &mask_p, seq_len, 256);
         }
 
         try gpu.finish(ctx);

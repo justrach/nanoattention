@@ -860,7 +860,8 @@ kernel void id_m4_flash_attn_impl(
     }
 
     const float scale_log2 = p.scale * 1.4426950408889634f;
-    const uint kv_end = (causal && !use_seg && !use_mask) ? min(p.n, q0 + Q_rem) : p.n;
+    const uint q_pos_off = (p.n > p.m) ? (p.n - p.m) : 0u;
+    const uint kv_end = (causal && !use_seg && !use_mask) ? min(p.n, q_pos_off + q0 + Q_rem) : p.n;
     const bool aligned_kv =
         qkv_bf16 &&
         (((ulong(q_base) | ulong(k_base) | ulong(v_base)) & 3ul) == 0ul) &&
@@ -935,7 +936,7 @@ kernel void id_m4_flash_attn_impl(
                     bool any_k = false;
                     for (uint c = 0u; c < K_rem; ++c) {
                         const uint kp = k0 + c;
-                        if (causal && kp > q0 + Q_rem - 1u) break;
+                        if (causal && kp > q_pos_off + q0 + Q_rem - 1u) break;
                         bool ok;
                         if (use_seg) {
                             const int sk = seg_ptr[kp];
@@ -977,10 +978,10 @@ kernel void id_m4_flash_attn_impl(
                 const bool full_blk =
                     !use_seg && !use_mask &&
                     (Q_rem == 32u) && (K_rem == uint(BK)) &&
-                    (!causal || (k0 + uint(BK) <= q0));
+                    (!causal || (k0 + uint(BK) <= q_pos_off + q0));
                 id_m4_fa_softmax_32x32(
                     sS, sP, sM, sL, sAlpha, s_qseg, any_rescale, seg_ptr, mask_ptr,
-                    tid, q0, Q_rem, k0, K_rem, scale_log2,
+                    tid, q_pos_off + q0, Q_rem, k0, K_rem, scale_log2,
                     causal, use_seg, use_mask, full_blk, cur_pp);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1058,7 +1059,7 @@ kernel void id_m4_flash_attn_impl(
                     bool any_k = false;
                     for (uint c = 0u; c < K_rem; ++c) {
                         const uint kp = k0 + c;
-                        if (causal && kp > q0 + Q_rem - 1u) break;
+                        if (causal && kp > q_pos_off + q0 + Q_rem - 1u) break;
                         bool ok;
                         if (use_seg) {
                             const int sk = seg_ptr[kp];
@@ -1092,10 +1093,10 @@ kernel void id_m4_flash_attn_impl(
                 const bool full_blk =
                     !use_seg && !use_mask &&
                     (Q_rem == 32u) && (K_rem == uint(BK)) &&
-                    (!causal || (k0 + uint(BK) <= q0));
+                    (!causal || (k0 + uint(BK) <= q_pos_off + q0));
                 id_m4_fa_softmax_32x64(
                     sS, sP, sM, sL, sAlpha, s_qseg, any_rescale, seg_ptr, mask_ptr,
-                    tid, q0, Q_rem, k0, K_rem, scale_log2,
+                    tid, q_pos_off + q0, Q_rem, k0, K_rem, scale_log2,
                     causal, use_seg, use_mask, full_blk, cur_pp);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1167,7 +1168,7 @@ kernel void id_m4_flash_attn_impl(
     for (uint qb = 0u; qb < Q_rem; qb += 16u) {
         const uint q_sub_base = q0 + qb;
         const uint q_sub_rem = min(16u, Q_rem - qb);
-        const uint kv_sub_end = (causal && !use_seg && !use_mask) ? min(p.n, q_sub_base + q_sub_rem) : p.n;
+        const uint kv_sub_end = (causal && !use_seg && !use_mask) ? min(p.n, q_pos_off + q_sub_base + q_sub_rem) : p.n;
 
         if (tid < 16u) {
             sM[tid] = -INFINITY;
@@ -1206,7 +1207,7 @@ kernel void id_m4_flash_attn_impl(
 
                 id_m4_fa_softmax_16x32(
                     sS, sP, sM, sL, sAlpha, s_qseg, any_rescale, seg_ptr, mask_ptr,
-                    tid, q_sub_base, q_sub_rem, qb, k0, K_rem, scale_log2,
+                    tid, q_pos_off + q_sub_base, q_sub_rem, qb, k0, K_rem, scale_log2,
                     causal, use_seg, use_mask);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1292,7 +1293,7 @@ kernel void id_m4_flash_attn_impl(
 
                 id_m4_fa_softmax_16x32(
                     sS, sP, sM, sL, sAlpha, s_qseg, any_rescale, seg_ptr, mask_ptr,
-                    tid, q_sub_base, q_sub_rem, qb, k0, K_rem, scale_log2,
+                    tid, q_pos_off + q_sub_base, q_sub_rem, qb, k0, K_rem, scale_log2,
                     causal, use_seg, use_mask);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 

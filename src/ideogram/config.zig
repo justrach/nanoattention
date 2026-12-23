@@ -181,11 +181,25 @@ pub fn parseTransformerConfig(allocator: std.mem.Allocator, json_bytes: []const 
 
     if (try optU32(o, "num_layers")) |v| cfg.num_layers = v;
     if (try optU32(o, "intermediate_size")) |v| cfg.intermediate_size = v;
-    if (try optU32(o, "adanln_dim")) |v| cfg.adanln_dim = v;
+    if (try optU32(o, "adanln_dim")) |v| {
+        cfg.adanln_dim = v;
+    } else if (try optU32(o, "adaln_dim")) |v| {
+        cfg.adanln_dim = v;
+    }
     if (try optU32(o, "in_channels")) |v| cfg.in_channels = v;
     if (try optU32(o, "ref_in_channels")) |v| cfg.ref_in_channels = v;
     if (try optU32(o, "llm_features_dim")) |v| cfg.llm_features_dim = v;
-    if (try optF32(o, "rope_theta")) |v| cfg.rope_theta = v;
+    if (try optF32(o, "rope_theta")) |v| {
+        cfg.rope_theta = v;
+    } else if (o.get("rope_parameters")) |rp| {
+        if (rp == .object) if (try optF32(rp.object, "rope_theta")) |v| {
+            cfg.rope_theta = v;
+        };
+    } else if (o.get("rope_scaling")) |rs| {
+        if (rs == .object) if (try optF32(rs.object, "rope_theta")) |v| {
+            cfg.rope_theta = v;
+        };
+    }
     if (try optF32(o, "norm_eps")) |v| cfg.norm_eps = v;
     if (o.get("mrope_section")) |v| {
         if (v != .array or v.array.items.len != 3) return error.InvalidConfig;
@@ -266,7 +280,17 @@ pub fn parseQwen3VLTextConfig(allocator: std.mem.Allocator, json_bytes: []const 
     if (try optU32(o, "intermediate_size")) |v| cfg.intermediate_size = v;
     if (try optU32(o, "vocab_size")) |v| cfg.vocab_size = v;
     if (try optF32(o, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
-    if (try optF32(o, "rope_theta")) |v| cfg.rope_theta = v;
+    if (try optF32(o, "rope_theta")) |v| {
+        cfg.rope_theta = v;
+    } else if (o.get("rope_parameters")) |rp| {
+        if (rp == .object) if (try optF32(rp.object, "rope_theta")) |v| {
+            cfg.rope_theta = v;
+        };
+    } else if (o.get("rope_scaling")) |rs| {
+        if (rs == .object) if (try optF32(rs.object, "rope_theta")) |v| {
+            cfg.rope_theta = v;
+        };
+    }
 
     if (o.get("activation_layers")) |v| {
         if (v != .array or v.array.items.len != QWEN3_VL_ACTIVATION_LAYERS.len) return error.InvalidConfig;

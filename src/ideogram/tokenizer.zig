@@ -346,10 +346,15 @@ pub const Tokenizer = struct {
         if (!std.mem.eql(u8, model_ty, "BPE")) return error.UnsupportedTokenizerModel;
         if (m.get("dropout")) |v| if (v != .null) return error.UnsupportedTokenizerModel;
         if (m.get("unk_token")) |v| if (v != .null) return error.UnsupportedTokenizerModel;
-        if (m.get("byte_fallback")) |v| if (v != .bool or v.bool) return error.UnsupportedTokenizerModel;
+        if (m.get("byte_fallback")) |v| if (v != .null and (v != .bool or v.bool)) return error.UnsupportedTokenizerModel;
         if (m.get("ignore_merges")) |v| {
-            if (v != .bool) return error.InvalidTokenizerJson;
-            self.ignore_merges = v.bool;
+            if (v == .null) {
+                self.ignore_merges = false;
+            } else if (v == .bool) {
+                self.ignore_merges = v.bool;
+            } else {
+                return error.InvalidTokenizerJson;
+            }
         }
 
         const vocab_v = m.get("vocab") orelse return error.InvalidTokenizerJson;
@@ -455,7 +460,7 @@ pub const Tokenizer = struct {
             };
             try added_list.append(a, tok);
             try (if (is_normalized) &norm else &non_norm).append(a, tok);
-            self.pieces[id] = try byteLevelDecode(a, content);
+            self.pieces[id] = content;
             if (is_special) self.special[id] = true;
         }
 

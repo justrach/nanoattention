@@ -705,7 +705,7 @@ kernel void id_sinusoidal_t(
 //     0=h, 1=x_proj, 2=llm_proj, 3=ref_proj, 4=indicator (i32), 5=img_emb, 6=ref_emb, 8=IdParams
 //     a_off=h_off, b_off=x_proj_off, c_off=llm_proj_off, d_off=ref_proj_off
 //     extra0/1=ind_off, extra2/3=img_emb_off, extra4/5=ref_emb_off
-//     m=seq_len, n=hidden_size, flags: bit 0 h_bf16, bit 1 proj_bf16, bit 2 emb_bf16
+//     m=seq_len, n=hidden_size, flags: bit 0 h_bf16, bit 1 proj_bf16, bit 2 emb_bf16, bit 3 has_refs
 //     Grid: ((m * n + 255)/256) * 256, tg 256
 kernel void id_pack_dit_inputs(
     device uchar* h_buf [[buffer(0)]],
@@ -724,6 +724,7 @@ kernel void id_pack_dit_inputs(
     bool h_bf16 = (p.flags & 1u) != 0u;
     bool proj_bf16 = (p.flags & 2u) != 0u;
     bool emb_bf16 = (p.flags & 4u) != 0u;
+    bool has_refs = (p.flags & 8u) != 0u;
 
     ulong ind_off = id_u64_pair(p.extra0, p.extra1);
     ulong img_emb_off = id_u64_pair(p.extra2, p.extra3);
@@ -736,7 +737,7 @@ kernel void id_pack_dit_inputs(
     float val = 0.0f;
     if (ind == 2) val += id_load_val(x_proj_buf, p.b_off, ulong(gid), proj_bf16);
     if (ind == 3) val += id_load_val(llm_proj_buf, p.c_off, ulong(gid), proj_bf16);
-    if (ind == 5) val += id_load_val(ref_proj_buf, p.d_off, ulong(gid), proj_bf16);
+    if (ind == 5 && has_refs) val += id_load_val(ref_proj_buf, p.d_off, ulong(gid), proj_bf16);
 
     ulong img_idx = ulong(ind == 2 ? 1u : 0u) * ulong(p.n) + ulong(c);
     ulong ref_idx = ulong(ind == 5 ? 1u : 0u) * ulong(p.n) + ulong(c);
@@ -749,20 +750,21 @@ kernel void id_pack_dit_inputs(
 // 14. Zero rows where indicator[r] != int(extra0)
 //     0=x (inout), 1=indicator (i32), 8=IdParams
 //     a_off=x_off, b_off=ind_off, m=rows, n=dim, extra0=keep_indicator, flags: bit 0 x_bf16
-//     Grid: ((m * n + 255)/256) * 256, tg 256
+//     Grid: m TGs, 256 threads/TG (no 32-bit total-element grid overflow)
 kernel void id_mask_rows(
     device uchar* x_buf [[buffer(0)]],
     device const uchar* ind_buf [[buffer(1)]],
     constant IdParams& p [[buffer(8)]],
-    uint gid [[thread_position_in_grid]]
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    ulong total = ulong(p.m) * ulong(p.n);
-    if (p.n == 0u || ulong(gid) >= total) return;
-    uint r = uint(ulong(gid) / ulong(p.n));
-    int ind = id_cptr_i32(ind_buf, p.b_off)[ulong(r)];
-    if (ind != int(p.extra0)) {
-        bool x_bf16 = (p.flags & 1u) != 0u;
-        id_store_val(x_buf, p.a_off, ulong(gid), 0.0f, x_bf16);
+    if (row >= p.m || p.n == 0u) return;
+    int ind = id_cptr_i32(ind_buf, p.b_off)[ulong(row)];
+    if (ind == int(p.extra0)) return;
+    bool x_bf16 = (p.flags & 1u) != 0u;
+    ulong row_base = ulong(row) * ulong(p.n);
+    for (uint c = tid; c < p.n; c += 256u) {
+        id_store_val(x_buf, p.a_off, row_base + ulong(c), 0.0f, x_bf16);
     }
 }
 

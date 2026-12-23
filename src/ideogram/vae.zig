@@ -275,8 +275,9 @@ pub const Flux2VAE = struct {
 
         // First pass computes exact byte footprint; second pass assigns views.
         const total_bytes = try calcSynthBytes(cfg, eb);
+        try owned_bufs.ensureTotalCapacity(gpa, 1);
         const buf = try allocRes(ctx, total_bytes);
-        try owned_bufs.append(gpa, buf);
+        owned_bufs.appendAssumeCapacity(buf);
         try buf.zero(ctx);
 
         var cur: usize = 0;

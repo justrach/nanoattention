@@ -231,9 +231,10 @@ pub const Store = struct {
     }
 };
 
-fn isSafeShardName(name: []const u8) bool {
+pub fn isSafeShardName(name: []const u8) bool {
     return name.len > 0 and
         std.mem.indexOfAny(u8, name, "/\\") == null and
+        std.mem.indexOfScalar(u8, name, 0) == null and
         !std.mem.eql(u8, name, ".") and
         !std.mem.eql(u8, name, "..");
 }

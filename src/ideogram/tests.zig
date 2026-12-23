@@ -1096,7 +1096,7 @@ test "GPU norms, sinusoidal_t, packing, tap capture, and VAE kernels vs CPU ref"
         uploadF32(ie_b, &ie);
         uploadF32(re_b, &re);
 
-        const p: gpu.IdParams = .{ .m = seq, .n = hid };
+        const p: gpu.IdParams = .{ .m = seq, .n = hid, .flags = 8 };
         try gpu.dispatchGroups(ctx, "id_pack_dit_inputs", &.{ h_b, xp_b, lp_b, rp_b, ind_b, ie_b, re_b }, &p, 1, 256);
         try gpu.finish(ctx);
         const got_h = try readAsF32(gpa, h_b, total, false);
@@ -1349,4 +1349,39 @@ test "GPU norms, sinusoidal_t, packing, tap capture, and VAE kernels vs CPU ref"
 
         try std.testing.expectEqualSlices(u8, &src_rgb, d_b.structs(u8)[0..nbytes]);
     }
+}
+
+test "audit regression: config aliases, tokenizer null flags, weights NUL shard rejection" {
+    const gpa = std.testing.allocator;
+
+    // 1. parseTransformerConfig accepts diffusers `adaln_dim` alias.
+    const dit_cfg = try config.parseTransformerConfig(gpa, "{\"adaln_dim\":256}");
+    try std.testing.expectEqual(@as(u32, 256), dit_cfg.adanln_dim);
+
+    // 2. parseQwen3VLTextConfig falls back to `rope_parameters.rope_theta`.
+    const qwen_cfg = try config.parseQwen3VLTextConfig(gpa,
+        \\{"text_config":{"hidden_size":128,"num_hidden_layers":36,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":256,"rope_parameters":{"rope_theta":1234567}}}
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 1234567.0), qwen_cfg.rope_theta, 0.5);
+
+    // 3. Tokenizer accepts null `byte_fallback` / `ignore_merges` and preserves raw added_token text.
+    const tok_json =
+        \\{
+        \\  "normalizer": null,
+        \\  "pre_tokenizer": {"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated"},{"type":"ByteLevel"}]},
+        \\  "model": {"type":"BPE","byte_fallback":null,"ignore_merges":null,"vocab":{"a":0,"b":1},"merges":[]},
+        \\  "added_tokens": [{"id":2,"content":"<|tok|>","special":true}]
+        \\}
+    ;
+    var tok = try tokenizer.Tokenizer.init(gpa, tok_json);
+    defer tok.deinit();
+    const dec = try tok.decode(gpa, &.{2});
+    defer gpa.free(dec);
+    try std.testing.expectEqualStrings("<|tok|>", dec);
+
+    // 4. weights.isSafeShardName rejects embedded NUL, slashes, dot-segments.
+    try std.testing.expect(weights.isSafeShardName("model-00001-of-00002.safetensors"));
+    try std.testing.expect(!weights.isSafeShardName("bad\x00name.safetensors"));
+    try std.testing.expect(!weights.isSafeShardName("../evil.safetensors"));
+    try std.testing.expect(!weights.isSafeShardName("a/b.safetensors"));
 }

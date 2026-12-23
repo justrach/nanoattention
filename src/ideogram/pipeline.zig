@@ -182,6 +182,9 @@ pub const Ideogram4_6Pipeline = struct {
         opts: Options,
     ) !Result {
         if (opts.num_steps == 0) return error.InvalidNumSteps;
+        if (!std.math.isFinite(opts.mu) or !std.math.isFinite(opts.std) or !std.math.isFinite(opts.alpha) or opts.std <= 0.0) {
+            return error.InvalidSamplerParams;
+        }
         if (opts.dump_dir) |dd| try ensureDirExists(gpa, dd);
 
         const t_total0 = monoMs();
