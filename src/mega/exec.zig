@@ -59,6 +59,20 @@ pub const EmbedOverride = struct {
     mrope_rel: ?[]const [4]u32 = null,
 };
 
+pub const D1MaskSpec = struct {
+    state_len: u32,
+    /// Null => `state` mode: (kv <= q) || (q < s && kv < s).
+    /// Non-null (len == tokens.len) => `set` mode: (q < s) || (kv < s) || (g[q] == g[kv]).
+    question_ids: ?[]const i32 = null,
+};
+
+pub const TreeVerifySpec = struct {
+    parent: metal.Buffer,
+    depth: metal.Buffer,
+    anc_mask: metal.Buffer,
+    nodes: u32,
+};
+
 /// Chunk-aware multimodal prefill helper: binds visual embeddings to `token_id`
 /// positions across chunked `Engine.forward` calls.
 pub const VisionStream = struct {
@@ -267,6 +281,16 @@ pub const Engine = struct {
     capture: ?*const Capture = null,
     /// Optional multimodal embedding override scattered right after embed_norm (trace 0).
     embed_override: ?*const EmbedOverride = null,
+    /// Optional single-pass System One attention mask (active only during forwardD1).
+    d1_mask: ?D1MaskSpec = null,
+    d1_qids_buf: ?metal.Buffer = null,
+    /// Optional dynamic Tree-DFlash2 verification state (active only during forwardTree).
+    tree_spec: ?TreeVerifySpec = null,
+    tree_valid: bool = false,
+    tree_pos0: u32 = 0,
+    tree_conv_gated: ?[]?metal.Buffer = null,
+    tree_conv_u_view: ?[]?ir.View = null,
+    tree_path_buf: ?metal.Buffer = null,
     /// knobs.relative_bias16: the distance-bias states one grouped projection writes
     /// and one staged-tile attention reads, and the rows of the one written 16-bit
     /// in this forward until its attention has read them.
@@ -1894,6 +1918,13 @@ pub const Engine = struct {
         }
         if (self.mrope_pos_buf) |mb| mb.deinit();
         if (self.mrope_after) |ma| self.gpa.free(ma);
+        if (self.d1_qids_buf) |b| b.deinit();
+        if (self.tree_conv_gated) |gs| {
+            for (gs) |mb| if (mb) |b| b.deinit();
+            self.gpa.free(gs);
+        }
+        if (self.tree_conv_u_view) |uv| self.gpa.free(uv);
+        if (self.tree_path_buf) |b| b.deinit();
     }
 
     /// Enable 3D interleaved M-RoPE tracking for multimodal turns, backfilling prior text positions.
@@ -2075,6 +2106,7 @@ pub const Engine = struct {
         self.d2_slow_streak = 0;
         self.d2_ungated_s = 0;
         self.position = 0;
+        self.tree_valid = false;
         self.failed = false;
         self.out_first = 0;
         self.out_end = 0;
@@ -2370,6 +2402,880 @@ pub const Engine = struct {
         return self.forwardTracedImpl(tokens, 0, null, true, slot_positions);
     }
 
+    /// Single-pass System One forward: runs all layers under `mask` (full-attention layers use
+    /// exact Sees.rows mask; sliding-window attention and short-conv stay standard causal),
+    /// applies `embedding_norm`, skips full T x V lm_head, and writes ONLY:
+    /// - `out_code_logits`: flattened [total_opts] f32 where slot s reads `code_opt_counts[s]`
+    ///   rows from `code_opt_ids[code_opt_offsets[s]..]` dotted against `norm_h[code_slot_pos[s]]`.
+    /// - `out_ptr_logits`: flattened [ptr_query_pos.len * ptr_state_len] f32 where
+    ///   `out_ptr_logits[p * ptr_state_len + t] = dot(norm_h[ptr_query_pos[p]], norm_h[t]) / sqrt(H)`.
+    pub fn forwardD1(
+        self: *Engine,
+        tokens: []const u32,
+        mask: D1MaskSpec,
+        embed_override: ?*const EmbedOverride,
+        code_slot_pos: []const u32,
+        code_opt_ids: []const u32,
+        code_opt_offsets: []const u32,
+        code_opt_counts: []const u32,
+        ptr_query_pos: []const u32,
+        ptr_state_len: u32,
+        out_code_logits: []f32,
+        out_ptr_logits: []f32,
+    ) !void {
+        if (@import("builtin").os.tag == .ios) return error.UnsupportedOnIos;
+        self.tree_valid = false;
+        if (self.failed) return error.EngineNeedsReset;
+        if (tokens.len == 0 or tokens.len > self.batch) return error.InvalidBatchLength;
+        const T: u32 = @intCast(tokens.len);
+        if (T > self.context) return error.ContextExhausted;
+        for (tokens) |t| if (t >= self.program.meta.vocab) return error.InvalidToken;
+        if (mask.state_len > T) return error.InvalidMaskStateLen;
+        if (mask.question_ids) |qids| {
+            if (qids.len != tokens.len) return error.InvalidMaskQuestionIds;
+        }
+        if (code_slot_pos.len != code_opt_offsets.len or code_opt_offsets.len != code_opt_counts.len) {
+            return error.InvalidCodeSlots;
+        }
+        var total_opts: u64 = 0;
+        for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+            if (sp >= T) return error.InvalidCodeSlotPos;
+            if (@as(u64, off) + cnt > code_opt_ids.len) return error.InvalidCodeOptRange;
+            for (code_opt_ids[off..][0..cnt]) |oid| {
+                if (oid >= self.program.meta.vocab) return error.InvalidCodeOptId;
+            }
+            total_opts += cnt;
+        }
+        if (total_opts != out_code_logits.len or total_opts > std.math.maxInt(u32)) {
+            return error.InvalidCodeLogitsLen;
+        }
+        if (ptr_state_len > T) return error.InvalidPtrStateLen;
+        for (ptr_query_pos) |qp| {
+            if (qp >= T) return error.InvalidPtrQueryPos;
+        }
+        const total_ptr: u64 = @as(u64, ptr_query_pos.len) * ptr_state_len;
+        if (total_ptr != out_ptr_logits.len or total_ptr > std.math.maxInt(u32)) {
+            return error.InvalidPtrLogitsLen;
+        }
+        if (embed_override) |ov| {
+            const hook = self.program.embed_hook orelse if (self.program.traces.len > 0) self.program.traces[0] else return error.MissingEmbedTrace;
+            if (ov.width != hook.view.width) return error.InvalidEmbedOverrideWidth;
+            if (ov.row_map.len < @as(usize, T) * @sizeOf(i32)) return error.InvalidEmbedOverrideMap;
+        }
+        const head = self.program.head_start;
+        if (head + 1 >= self.program.ops.len) return error.InvalidD1Program;
+        const norm_op = self.program.ops[head];
+        const lm_op = self.program.ops[head + 1];
+        if (norm_op != .rmsnorm or lm_op != .linear) return error.InvalidD1Program;
+        const norm_out = norm_op.rmsnorm.out;
+        const H = norm_out.width;
+        if (H == 0 or lm_op.linear.x.width != H) return error.InvalidD1Program;
+        const embed_w = self.bound[lm_op.linear.w];
+
+        errdefer self.failed = true;
+        if (self.d2_ahead != null) try self.d2Release();
+        self.d2_last = null;
+        if (metal.is_cuda) self.ctx.clearSlotMode();
+        try self.ensureSequenceCapacity(T);
+
+        const prev_nano_flags = self.ctx.nano_dispatch_flags;
+        self.ctx.nano_dispatch_flags = null;
+        self.d1_mask = mask;
+        self.embed_override = embed_override;
+        self.position = 0;
+        self.cur_T = T;
+        self.cur_out_first = 0;
+        self.cur_traced = false;
+        if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        self.prep_key = null;
+        self.x2_key = null;
+        self.expert_routes = null;
+        self.expert_up_bf16 = null;
+        self.bias16 = null;
+        self.inline_bias = null;
+        self.force_barrier = false;
+        self.moe_group_ready = null;
+        self.moe_prefill64_active = false;
+        self.moe_down_deferred = null;
+        self.moe_defer_reduce = false;
+        self.m1_sh_down_defer = null;
+        self.m1_sh_glu_defer = null;
+        self.m1_sh_route_defer = null;
+        self.m1_sh_already_combined = false;
+        self.m1_skip_shared_gate_add = false;
+        self.m1_skip_gdn_norm_gate = false;
+        defer {
+            self.ctx.nano_dispatch_flags = prev_nano_flags;
+            self.d1_mask = null;
+            self.embed_override = null;
+            self.position = 0;
+            self.prep_key = null;
+            self.x2_key = null;
+            self.m1_sh_down_defer = null;
+            self.m1_sh_glu_defer = null;
+            self.m1_sh_route_defer = null;
+            self.m1_sh_already_combined = false;
+            self.m1_skip_shared_gate_add = false;
+            self.m1_skip_gdn_norm_gate = false;
+        }
+
+        const tok = self.words(self.program.tokens);
+        if (metal.is_cuda) {
+            try self.ctx.uploadTokens(self.arena, tok.off, tok.stride, tokens);
+        } else {
+            const words_ = self.arena.structs(u32);
+            for (tokens, 0..) |t, i| words_[tok.off + i * tok.stride] = t;
+        }
+
+        if (mask.question_ids) |qids| {
+            const need_bytes = qids.len * @sizeOf(i32);
+            if (self.d1_qids_buf == null or self.d1_qids_buf.?.len < need_bytes) {
+                const new_buf = try self.ctx.alloc(qids.len);
+                if (self.d1_qids_buf) |old| old.deinit();
+                self.d1_qids_buf = new_buf;
+            }
+            const qb = self.d1_qids_buf.?;
+            if (metal.is_cuda) {
+                try qb.upload(self.ctx, 0, std.mem.sliceAsBytes(qids));
+            } else {
+                @memcpy(qb.structs(i32)[0..qids.len], qids);
+            }
+        }
+
+        var embed_override_done = false;
+        for (self.program.ops[0..head], 0..) |op, op_i| {
+            if (op != .linear) {
+                self.prep_key = null;
+                self.x2_key = null;
+            }
+            try self.encode(op, 0, T);
+            if (embed_override) |ov| {
+                const hook = self.program.embed_hook orelse self.program.traces[0];
+                if (!embed_override_done and hook.after_op == op_i) {
+                    embed_override_done = true;
+                    const v = hook.view;
+                    const dst = self.words(v);
+                    var sp: gpu.Params = .{
+                        .rows = T,
+                        .row0 = 0,
+                        .x = 0,
+                        .xs = ov.width,
+                        .y = dst.off,
+                        .ys = dst.stride,
+                        .n = ov.width,
+                        .flags = gpu.flag_round_out,
+                    };
+                    try gpu.dispatch(self.ctx, "mk_scatter_embeds", &.{ self.arena, ov.buffer, ov.row_map }, &sp, @as(usize, T) * ov.width, 256);
+                }
+            }
+        }
+
+        // Run embedding_norm on ALL T rows (skip full T x V lm_head and argmax).
+        self.prep_key = null;
+        self.x2_key = null;
+        try self.encode(norm_op, 0, T);
+
+        const norm_v = self.words(norm_out);
+        var code_meta_buf: ?metal.Buffer = null;
+        defer if (code_meta_buf) |b| b.deinit();
+        var code_out_buf: ?metal.Buffer = null;
+        defer if (code_out_buf) |b| b.deinit();
+        if (total_opts > 0) {
+            const n_opts: u32 = @intCast(total_opts);
+            const meta_buf = try self.ctx.alloc(@as(usize, n_opts) * 2);
+            code_meta_buf = meta_buf;
+            const out_buf = try self.ctx.alloc(@as(usize, n_opts));
+            code_out_buf = out_buf;
+            if (metal.is_cuda) {
+                const tmp = try self.gpa.alloc(u32, @as(usize, n_opts) * 2);
+                defer self.gpa.free(tmp);
+                var cursor: usize = 0;
+                for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+                    for (code_opt_ids[off..][0..cnt]) |oid| {
+                        tmp[cursor * 2 + 0] = sp;
+                        tmp[cursor * 2 + 1] = oid;
+                        cursor += 1;
+                    }
+                }
+                try meta_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(tmp));
+            } else {
+                const dst = meta_buf.structs(u32);
+                var cursor: usize = 0;
+                for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+                    for (code_opt_ids[off..][0..cnt]) |oid| {
+                        dst[cursor * 2 + 0] = sp;
+                        dst[cursor * 2 + 1] = oid;
+                        cursor += 1;
+                    }
+                }
+            }
+            var cp: gpu.Params = .{
+                .x = norm_v.off,
+                .xs = norm_v.stride,
+                .n = H,
+                .m = n_opts,
+            };
+            quantParams(&cp, embed_w);
+            const qb = quantBuffers(embed_w);
+            const threads = ((@as(usize, n_opts) + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_d1_code_slot_logits", &.{ qb[0], qb[1], qb[2], self.arena, meta_buf, out_buf }, &cp, threads, 128);
+        }
+
+        var ptr_qpos_buf: ?metal.Buffer = null;
+        defer if (ptr_qpos_buf) |b| b.deinit();
+        var ptr_out_buf: ?metal.Buffer = null;
+        defer if (ptr_out_buf) |b| b.deinit();
+        if (ptr_query_pos.len > 0 and ptr_state_len > 0) {
+            const n_ptr: u32 = @intCast(total_ptr);
+            const qpos_buf = try self.ctx.alloc(ptr_query_pos.len);
+            ptr_qpos_buf = qpos_buf;
+            const out_buf = try self.ctx.alloc(@as(usize, n_ptr));
+            ptr_out_buf = out_buf;
+            if (metal.is_cuda) {
+                try qpos_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(ptr_query_pos));
+            } else {
+                @memcpy(qpos_buf.structs(u32)[0..ptr_query_pos.len], ptr_query_pos);
+            }
+            var pp: gpu.Params = .{
+                .x = norm_v.off,
+                .xs = norm_v.stride,
+                .n = H,
+                .m = @intCast(ptr_query_pos.len),
+                .pad_r = ptr_state_len,
+                .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(H))),
+            };
+            const threads = ((@as(usize, n_ptr) + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_d1_pointer_logits", &.{ self.arena, qpos_buf, out_buf }, &pp, threads, 128);
+        }
+
+        try self.ctx.finish();
+        if (code_out_buf) |b| {
+            if (metal.is_cuda) {
+                try b.download(self.ctx, 0, std.mem.sliceAsBytes(out_code_logits));
+            } else {
+                @memcpy(out_code_logits, b.floats()[0..out_code_logits.len]);
+            }
+        }
+        if (ptr_out_buf) |b| {
+            if (metal.is_cuda) {
+                try b.download(self.ctx, 0, std.mem.sliceAsBytes(out_ptr_logits));
+            } else {
+                @memcpy(out_ptr_logits, b.floats()[0..out_ptr_logits.len]);
+            }
+        }
+        self.out_first = 0;
+        self.out_end = 0;
+    }
+
+    /// Dynamic Tree-DFlash2 verification forward over `M = 1 + spec.nodes` tokens (`M <= 32`).
+    /// Runs every op via `encode` directly with no fusion/head_trim/tail_trim so every tree row
+    /// `0..M-1` receives logits and argmax. Leaves `self.position = self.tree_pos0` so a subsequent
+    /// `commitTreePath` advances it to `tree_pos0 + kept`.
+    pub fn supportsTree(self: *const Engine) bool {
+        if (@import("builtin").os.tag == .ios) return false;
+        if (self.slots > 1) return false;
+        const mt = self.program.meta.model_type;
+        if (std.mem.eql(u8, mt, "lfm2") or
+            std.mem.eql(u8, mt, "qwen3_5") or
+            std.mem.eql(u8, mt, "qwen3_5_text")) return false;
+        for (self.program.states) |st| {
+            if (st.kind == .recurrent) return false;
+        }
+        if (self.lsa_layers) |layers| {
+            for (layers) |lf| {
+                if (lf != null) return false;
+            }
+        }
+        for (self.program.ops) |op| switch (op) {
+            .gated_delta_net,
+            .inkling_short_conv,
+            .inkling_dynamic_conv,
+            .ple_hash,
+            .ple_gate_conv,
+            .ple_gather_cuda,
+            .qsa_attention,
+            .relative_attention,
+            => return false,
+            .attention => |att| if (att.qsa != null) return false,
+            .conv => |c| if (c.dilation != 1) return false,
+            else => {},
+        };
+        return true;
+    }
+
+    pub fn forwardTree(
+        self: *Engine,
+        tokens: []const u32,
+        spec: TreeVerifySpec,
+        trace: ?Trace,
+        wait_finish: bool,
+    ) !void {
+        if (@import("builtin").os.tag == .ios) return error.UnsupportedOnIos;
+        if (metal.is_cuda) {
+            self.ctx.setTargetQuant(self.target_quant);
+            self.ctx.setKvDtype(self.kv_dtype);
+        }
+        if (self.failed) return error.EngineNeedsReset;
+        self.tree_valid = false;
+        if (!self.supportsTree()) return error.UnsupportedTreeModel;
+        if (tokens.len != @as(usize, 1) + spec.nodes) return error.InvalidTreeSize;
+        if (tokens.len > 32 or tokens.len > self.batch) return error.InvalidBatchLength;
+        const M: u32 = @intCast(tokens.len);
+        for (self.program.ops) |op| switch (op) {
+            .conv => |c| {
+                const cap = if (metal.is_cuda) self.slot_caps[c.src] else self.stateCapacity(c.src);
+                if (cap < M) return error.InvalidConvCapacity;
+            },
+            else => {},
+        };
+        if (@as(u64, self.position) + M > self.context) return error.ContextExhausted;
+        const need_meta_bytes = @as(usize, M) * @sizeOf(u32);
+        if (spec.parent.len < need_meta_bytes or spec.depth.len < need_meta_bytes or spec.anc_mask.len < need_meta_bytes) {
+            return error.InvalidTreeMetadata;
+        }
+        for (tokens) |t| if (t >= self.program.meta.vocab) return error.InvalidToken;
+        if (trace) |t| if (t.data.len < self.program.traces.len * @as(usize, M) * t.width) return error.TraceTooSmall;
+        if (self.capture) |cap| {
+            if (cap.rows == 0 or @as(u64, cap.row0) + cap.rows > M) return error.InvalidCaptureRange;
+            if (trace != null) return error.CaptureWithTraceUnsupported;
+            if (cap.stream_count == 0) return error.InvalidCaptureWidth;
+            for (cap.trace_indices) |ti| {
+                if (ti >= self.program.traces.len) return error.InvalidTrace;
+                if (self.program.traces[ti].view.width != cap.width * cap.stream_count) return error.InvalidCaptureWidth;
+            }
+            if (cap.include_final_norm) {
+                const dfn = self.program.draft_final_norm orelse return error.MissingDraftFinalNorm;
+                if (dfn.view.width != cap.width * cap.stream_count) return error.InvalidCaptureWidth;
+            }
+            const cap_slots: u32 = @intCast(cap.trace_indices.len + @intFromBool(cap.include_final_norm));
+            if (@as(u64, cap_slots) * cap.width > cap.stride) return error.InvalidCaptureStride;
+            const end_row = std.math.add(u64, cap.dst_row0, cap.rows) catch return error.InvalidCaptureRange;
+            const need_elems = std.math.mul(u64, end_row, cap.stride) catch return error.InvalidCaptureRange;
+            const need_bytes = std.math.mul(u64, need_elems, @sizeOf(f32)) catch return error.InvalidCaptureRange;
+            if (need_bytes > cap.dest.len) return error.InvalidCaptureRange;
+        }
+
+        // Lazily allocate tree conv scratch and path buffer.
+        if (self.tree_conv_gated == null) {
+            const gs = try self.gpa.alloc(?metal.Buffer, self.program.states.len);
+            @memset(gs, null);
+            self.tree_conv_gated = gs;
+        }
+        if (self.tree_conv_u_view == null) {
+            const uv = try self.gpa.alloc(?ir.View, self.program.states.len);
+            @memset(uv, null);
+            self.tree_conv_u_view = uv;
+        }
+        if (self.tree_path_buf == null) {
+            self.tree_path_buf = try self.ctx.alloc(32);
+        }
+        {
+            const gs = self.tree_conv_gated.?;
+            for (self.program.ops) |op| switch (op) {
+                .conv => |c| {
+                    if (gs[c.src] == null) {
+                        const width = self.program.states[c.src].width;
+                        gs[c.src] = try self.ctx.alloc(@as(usize, 32) * width);
+                    }
+                },
+                else => {},
+            };
+        }
+
+        errdefer self.failed = true;
+        if (self.d2_ahead != null) try self.d2Release();
+        if (self.gdn_tape_active) try self.flushGdnTape();
+        self.d2_last = null;
+        if (metal.is_cuda) self.ctx.clearSlotMode();
+        try self.ensureSequenceCapacity(self.position + M);
+        if (self.compact_logits and M > self.logits_cap) {
+            const new_cap: u32 = @min(self.batch, @max(M, @max(self.logits_cap, 1) * 2));
+            const lw = self.program.states[self.program.logits.state].width;
+            const new_total = self.logits_base_words + (@as(usize, new_cap) * lw + 63) / 64 * 64;
+            if (new_total > std.math.maxInt(u32)) return error.ArenaTooLarge;
+            try self.d2Settle();
+            const new_arena = try self.ctx.alloc(@max(new_total, 1));
+            self.arena.deinit();
+            self.arena = new_arena;
+            self.logits_cap = new_cap;
+        }
+
+        const prev_nano_flags = self.ctx.nano_dispatch_flags;
+        self.ctx.nano_dispatch_flags = null;
+        self.tree_pos0 = self.position;
+        self.tree_spec = spec;
+        self.cur_T = M;
+        self.cur_out_first = 0;
+        self.cur_traced = trace != null;
+        if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        @memset(self.tree_conv_u_view.?, null);
+        self.prep_key = null;
+        self.x2_key = null;
+        self.expert_routes = null;
+        self.expert_up_bf16 = null;
+        self.bias16 = null;
+        self.inline_bias = null;
+        self.force_barrier = false;
+        self.moe_group_ready = null;
+        self.moe_prefill64_active = false;
+        self.moe_down_deferred = null;
+        self.moe_defer_reduce = false;
+        self.m1_sh_down_defer = null;
+        self.m1_sh_glu_defer = null;
+        self.m1_sh_route_defer = null;
+        self.m1_sh_already_combined = false;
+        self.m1_skip_shared_gate_add = false;
+        self.m1_skip_gdn_norm_gate = false;
+        defer {
+            self.ctx.nano_dispatch_flags = prev_nano_flags;
+            self.tree_spec = null;
+            self.position = self.tree_pos0;
+            self.prep_key = null;
+            self.x2_key = null;
+            if (self.tree_conv_u_view) |uv| @memset(uv, null);
+            self.m1_sh_down_defer = null;
+            self.m1_sh_glu_defer = null;
+            self.m1_sh_route_defer = null;
+            self.m1_sh_already_combined = false;
+            self.m1_skip_shared_gate_add = false;
+            self.m1_skip_gdn_norm_gate = false;
+        }
+
+        const tok = self.words(self.program.tokens);
+        if (metal.is_cuda) {
+            try self.ctx.uploadTokens(self.arena, tok.off, tok.stride, tokens);
+        } else {
+            const words_ = self.arena.structs(u32);
+            for (tokens, 0..) |t, i| words_[tok.off + i * tok.stride] = t;
+        }
+
+        const before = self.ctx.stats();
+        const t_begin = io.now() catch 0;
+        var next_trace: usize = 0;
+        var op_i: usize = 0;
+        while (op_i < self.program.ops.len) {
+            const op = self.program.ops[op_i];
+            if (op != .linear) {
+                self.prep_key = null;
+                self.x2_key = null;
+            }
+            if (!metal.is_cuda and @import("builtin").os.tag != .ios and trace == null) {
+                if (try self.tryEncodeTreeAddNorm(op_i, M)) {
+                    for (op_i..op_i + 3) |ci| try self.emitCaptureForOp(ci);
+                    self.prep_key = null;
+                    self.x2_key = null;
+                    op_i += 3;
+                    continue;
+                }
+                if (try self.tryEncodeTreeSwiglu(op_i, M)) {
+                    for (op_i..op_i + 3) |ci| try self.emitCaptureForOp(ci);
+                    self.prep_key = null;
+                    self.x2_key = null;
+                    op_i += 3;
+                    continue;
+                }
+            }
+            try self.encode(op, 0, M);
+            try self.emitCaptureForOp(op_i);
+            if (trace) |t| while (next_trace < self.program.traces.len and self.program.traces[next_trace].after_op == op_i) : (next_trace += 1) {
+                try self.ctx.finish();
+                const v = self.program.traces[next_trace].view;
+                const w = self.words(v);
+                if (metal.is_cuda) {
+                    for (0..M) |r| {
+                        const dst = t.data[(next_trace * M + r) * t.width ..][0..v.width];
+                        try self.arena.download(self.ctx, (@as(usize, w.off) + r * w.stride) * @sizeOf(f32), std.mem.sliceAsBytes(dst));
+                    }
+                } else {
+                    const floats = self.arena.floats();
+                    for (0..M) |r| {
+                        const dst = t.data[(next_trace * M + r) * t.width ..][0..t.width];
+                        @memcpy(dst[0..v.width], floats[w.off + r * w.stride ..][0..v.width]);
+                    }
+                }
+            };
+            op_i += 1;
+        }
+
+        const t_encoded = io.now() catch 0;
+        if (wait_finish or trace != null) {
+            try self.ctx.finish();
+        } else {
+            try gpu.flushAsync(self.ctx);
+        }
+        const t_done = io.now() catch 0;
+        const after = self.ctx.stats();
+        self.last = .{
+            .dispatches = after.dispatches - before.dispatches,
+            .submissions = after.submissions - before.submissions,
+            .gpu_seconds = after.gpu_seconds - before.gpu_seconds,
+            .encode_seconds = t_encoded - t_begin,
+            .wait_seconds = t_done - t_encoded,
+        };
+        if (self.tap) |tap| tap.forwards += 1;
+        self.out_first = 0;
+        self.out_end = M;
+        self.tree_valid = true;
+    }
+
+    fn emitCaptureForOp(self: *Engine, op_i: usize) !void {
+        const cap = self.capture orelse return;
+        for (cap.trace_indices, 0..) |ti, slot| {
+            const tr = self.program.traces[ti];
+            if (tr.after_op == op_i) {
+                const w = self.words(tr.view);
+                if (cap.stream_count > 1) {
+                    var cp: gpu.Params = .{
+                        .rows = cap.rows,
+                        .row0 = cap.dst_row0,
+                        .pos = cap.row0,
+                        .x = w.off,
+                        .xs = w.stride,
+                        .y = @intCast(slot * cap.width),
+                        .ys = cap.stride,
+                        .n = cap.width,
+                        .heads = cap.stream_count,
+                    };
+                    try gpu.dispatch(self.ctx, "mk_stream_mean_capture", &.{ self.arena, cap.dest }, &cp, @as(usize, cap.rows) * cap.width, 256);
+                } else {
+                    const vec4_ok = !metal.is_cuda and (tr.view.width % 4 == 0 and w.off % 4 == 0 and w.stride % 4 == 0 and (slot * cap.width) % 4 == 0 and cap.stride % 4 == 0);
+                    const unit_n: u32 = if (vec4_ok) tr.view.width / 4 else tr.view.width;
+                    var cp: gpu.Params = .{
+                        .rows = cap.rows,
+                        .row0 = cap.dst_row0,
+                        .pos = cap.row0,
+                        .x = w.off,
+                        .xs = w.stride,
+                        .y = @intCast(slot * cap.width),
+                        .ys = cap.stride,
+                        .n = unit_n,
+                    };
+                    try gpu.dispatch(self.ctx, if (vec4_ok) "mk_capture_vec4" else "mk_copy_slot", &.{ self.arena, cap.dest }, &cp, @as(usize, cap.rows) * unit_n, 256);
+                }
+            }
+        }
+        if (cap.include_final_norm) {
+            const dfn = self.program.draft_final_norm.?;
+            if (dfn.after_op == op_i) {
+                const w = self.words(dfn.view);
+                const slot = cap.trace_indices.len;
+                const vec4_ok = !metal.is_cuda and (dfn.view.width % 4 == 0 and w.off % 4 == 0 and w.stride % 4 == 0 and (slot * cap.width) % 4 == 0 and cap.stride % 4 == 0);
+                const unit_n: u32 = if (vec4_ok) dfn.view.width / 4 else dfn.view.width;
+                var cp: gpu.Params = .{
+                    .rows = cap.rows,
+                    .row0 = cap.dst_row0,
+                    .pos = cap.row0,
+                    .x = w.off,
+                    .xs = w.stride,
+                    .y = @intCast(slot * cap.width),
+                    .ys = cap.stride,
+                    .n = unit_n,
+                };
+                try gpu.dispatch(self.ctx, if (vec4_ok) "mk_capture_vec4" else "mk_copy_slot", &.{ self.arena, cap.dest }, &cp, @as(usize, cap.rows) * unit_n, 256);
+            }
+        }
+    }
+
+    fn viewsEqual(a: ir.View, b: ir.View) bool {
+        return a.state == b.state and a.col == b.col and a.width == b.width;
+    }
+
+    fn captureTouchesRange(self: *const Engine, lo: usize, hi: usize, st: ir.StateId) bool {
+        const cap = self.capture orelse return false;
+        for (cap.trace_indices) |ti| {
+            const tr = self.program.traces[ti];
+            if (tr.after_op >= lo and tr.after_op < hi and tr.view.state == st) return true;
+        }
+        if (cap.include_final_norm) {
+            if (self.program.draft_final_norm) |dfn| {
+                if (dfn.after_op >= lo and dfn.after_op < hi and dfn.view.state == st) return true;
+            }
+        }
+        return false;
+    }
+
+    fn treeStateDead(self: *const Engine, start: usize, st: ir.StateId) bool {
+        const state_w = self.program.states[st].width;
+        for (self.program.ops[start..]) |op| switch (op) {
+            .rmsnorm => |n| {
+                if (n.x.state == st) return false;
+                if (n.out.state == st and n.out.col == 0 and n.out.width == state_w) return true;
+            },
+            .linear => |l| {
+                if (l.x.state == st) return false;
+                if (l.out.state == st and l.out.col == 0 and l.out.width == state_w) return true;
+            },
+            .binary => |b| {
+                if (b.a.state == st or b.b.state == st) return false;
+                if (b.out.state == st and b.out.col == 0 and b.out.width == state_w) return true;
+            },
+            .store => |s| {
+                if (s.src.state == st) return false;
+            },
+            .conv => |c| {
+                if (c.out.state == st and c.out.col == 0 and c.out.width == state_w) return true;
+            },
+            .rope => |r| {
+                if (r.x.state == st) return false;
+            },
+            .attention => |a| {
+                if (a.q.state == st) return false;
+                if (a.out.state == st and a.out.col == 0 and a.out.width == state_w) return true;
+            },
+            .argmax => |a| {
+                if (a.x.state == st) return false;
+                if (a.out.state == st and a.out.col == 0 and a.out.width == state_w) return true;
+            },
+            else => return false,
+        };
+        return true;
+    }
+
+    fn tryEncodeTreeAddNorm(self: *Engine, op_i: usize, rows: u32) !bool {
+        const ops = self.program.ops;
+        if (op_i + 2 >= ops.len or rows == 0 or rows > 32) return false;
+        const n1 = switch (ops[op_i]) {
+            .rmsnorm => |x| x,
+            else => return false,
+        };
+        const add = switch (ops[op_i + 1]) {
+            .binary => |x| x,
+            else => return false,
+        };
+        const n2 = switch (ops[op_i + 2]) {
+            .rmsnorm => |x| x,
+            else => return false,
+        };
+        if (n1.weight == null or n2.weight == null) return false;
+        if (n1.group != 2048 or n2.group != 2048 or n1.x.width != 2048 or add.out.width != 2048 or n2.out.width != 2048) return false;
+        if (n1.eps != n2.eps) return false;
+        if (n1.add_one or n2.add_one or n1.per_channel or n2.per_channel or n1.per_group_weight or n2.per_group_weight) return false;
+        if (n1.round_normalized != .none or n2.round_normalized != .none) return false;
+        if (add.kind != .add or add.a_act != .identity or add.b_act != .identity or add.b_every != 1) return false;
+        const post_left = viewsEqual(add.a, n1.out);
+        const post_right = viewsEqual(add.b, n1.out);
+        if (post_left == post_right) return false;
+        const res_view = if (post_left) add.b else add.a;
+        if (!viewsEqual(res_view, add.out) or !viewsEqual(n2.x, add.out)) return false;
+        const post_st = n1.out.state;
+        if (post_st == add.out.state or post_st == n2.out.state or post_st == n1.x.state) return false;
+        if (self.captureTouchesRange(op_i, op_i + 3, post_st)) return false;
+        if (self.captureTouchesRange(op_i, op_i + 2, n2.out.state)) return false;
+        if (self.captureTouchesRange(op_i, op_i + 1, add.out.state)) return false;
+        if (!self.treeStateDead(op_i + 3, post_st)) return false;
+
+        const xv = self.words(n1.x);
+        const rv = self.words(add.out);
+        const ov = self.words(n2.out);
+        if (xv.off % 4 != 0 or xv.stride % 4 != 0 or rv.off % 4 != 0 or rv.stride % 4 != 0 or ov.off % 4 != 0 or ov.stride % 4 != 0) return false;
+
+        const w1 = self.bound[n1.weight.?];
+        const w2 = self.bound[n2.weight.?];
+        if (w1.quant != null or w2.quant != null or !w1.tensor.dtype.isFloat() or !w2.tensor.dtype.isFloat()) return false;
+        var p: gpu.Params = .{
+            .rows = rows,
+            .row0 = 0,
+            .x = xv.off,
+            .xs = xv.stride,
+            .y = rv.off,
+            .ys = rv.stride,
+            .z = ov.off,
+            .zs = ov.stride,
+            .n = 2048,
+            .eps = n1.eps,
+            .w = w1.tensor.offset,
+            .dtype = @backingInt(w1.tensor.dtype),
+            .s = w2.tensor.offset,
+            .sdtype = @backingInt(w2.tensor.dtype),
+        };
+        try gpu.dispatch(self.ctx, "mk_lfm3_tree_add_norm", &.{ w1.buffer, w2.buffer, self.arena }, &p, @as(usize, rows) * 256, 256);
+        return true;
+    }
+
+    fn tryEncodeTreeSwiglu(self: *Engine, op_i: usize, rows: u32) !bool {
+        const ops = self.program.ops;
+        if (op_i + 2 >= ops.len or rows < 2 or rows > 16) return false;
+        const l0 = switch (ops[op_i]) {
+            .linear => |x| x,
+            else => return false,
+        };
+        const l1 = switch (ops[op_i + 1]) {
+            .linear => |x| x,
+            else => return false,
+        };
+        const b = switch (ops[op_i + 2]) {
+            .binary => |x| x,
+            else => return false,
+        };
+        if (l0.input_bf16 or l1.input_bf16) return false;
+        if (b.kind != .mul or b.a_act != .silu or b.b_act != .identity or b.b_every != 1) return false;
+        if (!viewsEqual(l0.x, l1.x) or l0.out.width != l1.out.width or l0.out.width != b.out.width or l0.out.width <= 1) return false;
+        if (!viewsEqual(b.a, l0.out) or !viewsEqual(b.b, l1.out)) return false;
+        if (l0.out.state == l1.out.state or l0.out.state == b.out.state or l1.out.state == b.out.state) return false;
+        if (l0.out.state == l0.x.state or l1.out.state == l0.x.state or b.out.state == l0.x.state) return false;
+        if (self.captureTouchesRange(op_i, op_i + 3, l0.out.state) or self.captureTouchesRange(op_i, op_i + 3, l1.out.state)) return false;
+        if (self.captureTouchesRange(op_i, op_i + 2, b.out.state)) return false;
+        if (!self.treeStateDead(op_i + 3, l0.out.state) or !self.treeStateDead(op_i + 3, l1.out.state)) return false;
+
+        const w0 = self.bound[l0.w];
+        const w1 = self.bound[l1.w];
+        const q0 = w0.quant orelse return false;
+        const q1 = w1.quant orelse return false;
+        if (q0.bits != 4 or q1.bits != 4 or q0.group_size != 64 or q1.group_size != 64 or l0.x.width % 64 != 0) return false;
+        if (q0.scale_dtype != q0.bias_dtype or q1.scale_dtype != q1.bias_dtype or q0.scale_dtype != q1.scale_dtype) return false;
+        if (q0.scale_dtype != 1 and q0.scale_dtype != 2) return false;
+        if (@intFromPtr(q0.scales.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q0.biases.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(w1.buffer.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q1.scales.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q1.biases.handle) != @intFromPtr(w0.buffer.handle)) return false;
+
+        const xv = self.words(l0.x);
+        const ov = self.words(b.out);
+        if (xv.off % 4 != 0 or xv.stride % 4 != 0) return false;
+        const m0 = mat(self, w0, l0.out);
+        const m1 = mat(self, w1, l1.out);
+        if (m0.w % 4 != 0 or m0.s % 2 != 0 or m0.b % 2 != 0 or m1.w % 4 != 0 or m1.s % 2 != 0 or m1.b % 2 != 0) return false;
+
+        var x: gpu.ParamsX = .{
+            .p = .{
+                .rows = rows,
+                .row0 = 0,
+                .x = xv.off,
+                .xs = xv.stride,
+                .y = ov.off,
+                .ys = ov.stride,
+                .n = l0.x.width,
+                .group = 64,
+            },
+            .count = 2,
+            .act_a = @backingInt(b.a_act),
+            .act_b = @backingInt(b.b_act),
+            .kind = @backingInt(b.kind),
+        };
+        x.mat[0] = m0;
+        x.mat[1] = m1;
+        if (rows <= 8 and q0.scale_dtype == 2 and m0.w % 16 == 0 and m1.w % 16 == 0) {
+            try gpu.dispatch(self.ctx, "mk_m1_glu_q4_verify_dspark_nt1_s8", &.{ w0.buffer, self.arena }, &x, ((@as(usize, l0.out.width) + 7) / 8) * 256, 256);
+        } else {
+            const kn: [:0]const u8 = if (q0.scale_dtype == 2) "mk_lfm3_glu_q4_dspark_m16_bf16_nt1_s4" else "mk_lfm3_glu_q4_dspark_m16_f16_nt1_s4";
+            try gpu.dispatch(self.ctx, kn, &.{ w0.buffer, self.arena }, &x, ((@as(usize, l0.out.width) + 7) / 8) * 128, 128);
+        }
+        self.x2Written(b.out);
+        self.prepWritten(b.out);
+        return true;
+    }
+
+    /// Commit an accepted ascending tree path (`path_nodes[0] == 0`, strictly increasing, `path_nodes[d] >= d`)
+    /// from the most recent `forwardTree` call: writes conv rings from `tree_conv_gated`, compacts KV caches
+    /// and optional `tap_buf` in-place when any `path_nodes[d] != d`, syncs, and advances `self.position`.
+    pub fn commitTreePath(
+        self: *Engine,
+        path_nodes: []const u32,
+        tap_buf: ?metal.Buffer,
+        tap_stride: u32,
+    ) !void {
+        return self.commitTreePathEx(path_nodes, tap_buf, tap_stride, true);
+    }
+
+    pub fn commitTreePathEx(
+        self: *Engine,
+        path_nodes: []const u32,
+        tap_buf: ?metal.Buffer,
+        tap_stride: u32,
+        wait_finish: bool,
+    ) !void {
+        if (self.failed) return error.EngineNeedsReset;
+        if (!self.tree_valid) return error.NoPendingTree;
+        self.tree_valid = false;
+        if (path_nodes.len == 0 or path_nodes.len > 32) return error.InvalidTreePath;
+        if (path_nodes[0] != 0) return error.InvalidTreePath;
+        if (self.out_end == 0) return error.InvalidTreePath;
+        var need_compact = false;
+        for (path_nodes, 0..) |pn, d| {
+            if (pn < d or pn >= self.out_end) return error.InvalidTreePath;
+            if (d > 0 and pn <= path_nodes[d - 1]) return error.InvalidTreePath;
+            if (pn != d) need_compact = true;
+        }
+        const kept: u32 = @intCast(path_nodes.len);
+        if (@as(u64, self.tree_pos0) + kept > self.context) return error.ContextExhausted;
+        if (tap_buf != null and tap_stride == 0) return error.InvalidCaptureStride;
+
+        errdefer self.failed = true;
+        if (self.tree_path_buf == null) {
+            self.tree_path_buf = try self.ctx.alloc(32);
+        }
+        const path_buf = self.tree_path_buf.?;
+        if (metal.is_cuda) {
+            try path_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(path_nodes));
+        } else {
+            @memcpy(path_buf.structs(u32)[0..path_nodes.len], path_nodes);
+        }
+
+        // Always commit conv rings: forwardTree skipped mutating conv_ring.
+        if (self.tree_conv_gated) |gs| {
+            for (gs, 0..) |mg, s| {
+                const gated = mg orelse continue;
+                const width = self.program.states[s].width;
+                const cap = if (metal.is_cuda) self.slot_caps[s] else self.stateCapacity(@intCast(s));
+                var cp: gpu.Params = .{
+                    .rows = kept,
+                    .pos = self.tree_pos0,
+                    .n = width,
+                    .capacity = cap,
+                };
+                try gpu.dispatch(self.ctx, "mk_lfm3_conv_tree_commit", &.{ self.caches[s].?, gated, path_buf }, &cp, @as(usize, kept) * width, 256);
+            }
+        }
+
+        if (need_compact) {
+            for (self.program.ops, 0..) |op, op_i| {
+                const a = switch (op) {
+                    .attention => |at| at,
+                    else => continue,
+                };
+                var dup = false;
+                for (self.program.ops[0..op_i]) |prev| switch (prev) {
+                    .attention => |pa| if (pa.keys == a.keys) {
+                        dup = true;
+                        break;
+                    },
+                    else => {},
+                };
+                if (dup) continue;
+                const k_buf = self.caches[a.keys] orelse continue;
+                const v_buf = self.caches[a.values] orelse continue;
+                const kv_dim = a.kv_heads * a.dim;
+                const kv_cap = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
+                const is_ring: u32 = @intFromBool(self.program.states[a.keys].kind == .ring);
+                var kp: gpu.Params = .{
+                    .rows = kept,
+                    .pos = self.tree_pos0,
+                    .n = kv_dim,
+                    .capacity = kv_cap,
+                    .pad_r = is_ring,
+                };
+                try gpu.dispatch(self.ctx, "mk_lfm3_kv_tree_commit", &.{ k_buf, v_buf, path_buf }, &kp, kv_dim, @min(kv_dim, 256));
+            }
+            if (tap_buf) |tb| {
+                var tp: gpu.Params = .{
+                    .rows = kept,
+                    .n = tap_stride,
+                };
+                try gpu.dispatch(self.ctx, "mk_lfm3_tap_tree_commit", &.{ tb, path_buf }, &tp, tap_stride, @min(tap_stride, 256));
+            }
+        }
+
+        if (wait_finish) try self.ctx.finish();
+        self.last_batch_start = self.tree_pos0;
+        self.last_batch_rows = kept;
+        self.position = self.tree_pos0 + kept;
+        self.prep_key = null;
+        self.x2_key = null;
+        self.d2_last = null;
+        if (self.tree_conv_u_view) |uv| @memset(uv, null);
+    }
+
     fn captureNeedsInline(self: *const Engine, cap: *const Capture) bool {
         if (cap.stream_count > 1) return true;
         for (cap.trace_indices) |ti| {
@@ -2388,6 +3294,7 @@ pub const Engine = struct {
         }
         const T: u32 = @intCast(tokens.len);
         if (self.failed) return error.EngineNeedsReset;
+        self.tree_valid = false;
         if (T == 0 or T > self.batch) return error.InvalidBatchLength;
         if (out_first > T) return error.InvalidOutputRows;
         var max_slot_pos: u32 = 0;
@@ -3847,7 +4754,33 @@ pub const Engine = struct {
                 p.m = l.out.width;
                 if (metal.is_cuda and l.input_bf16) p.flags |= gpu.flag_round_bf16;
                 const qb = quantBuffers(w);
-                if (!metal.is_cuda and self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and verifyQ4MmaWeight(w, p.n) and p.x % 4 == 0 and p.xs % 4 == 0) {
+                const lfm3_or_d1 = self.tree_spec != null or self.d1_mask != null or
+                    std.mem.eql(u8, self.program.meta.model_type, "lfm3") or
+                    std.mem.eql(u8, self.program.meta.model_type, "lfm3_vl");
+                if (!metal.is_cuda and @import("builtin").os.tag != .ios and self.knobs.q4_verify_mma and lfm3_or_d1 and
+                    p.group == 64 and p.bits == 4 and p.m > 1 and
+                    p.n % 64 == 0 and p.w % 4 == 0 and p.s % 2 == 0 and p.b % 2 == 0 and
+                    (p.sdtype == 1 or p.sdtype == 2) and p.sdtype == p.bdtype and
+                    !l.input_bf16 and (p.flags & (gpu.flag_round_bf16 | gpu.flag_round_out)) == 0 and
+                    p.x % 4 == 0 and p.xs % 4 == 0 and
+                    ((rows >= 9 and rows <= 16) or
+                        (rows >= 2 and rows <= 8 and (p.sdtype == 1 or (p.m > 2048 and p.m < 32768)))))
+                {
+                    p.pad_k = 0;
+                    const is_bf16 = (p.sdtype == 2);
+                    if (p.m <= 512) {
+                        const kn: [:0]const u8 = if (is_bf16) "mk_lfm3_q4_dspark_m16_bf16_nt1_s8" else "mk_lfm3_q4_dspark_m16_f16_nt1_s8";
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena, self.arena }, &p, ((@as(usize, p.m) + 7) / 8) * 256, 256);
+                    } else if (p.m <= 2048) {
+                        const kn: [:0]const u8 = if (is_bf16) "mk_lfm3_q4_dspark_m16_bf16_nt2_s8" else "mk_lfm3_q4_dspark_m16_f16_nt2_s8";
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena, self.arena }, &p, ((@as(usize, p.m) + 15) / 16) * 256, 256);
+                    } else {
+                        const kn: [:0]const u8 = if (is_bf16) "mk_lfm3_q4_dspark_m16_bf16_nt4_s4" else "mk_lfm3_q4_dspark_m16_f16_nt4_s4";
+                        try gpu.dispatch(self.ctx, kn, &.{ qb[0], qb[1], qb[2], self.arena, self.arena }, &p, ((@as(usize, p.m) + 31) / 32) * 128, 128);
+                    }
+                    self.x2Written(l.out);
+                    self.prepWritten(l.out);
+                } else if (!metal.is_cuda and self.knobs.q4_verify_mma and rows >= 2 and rows <= 8 and verifyQ4MmaWeight(w, p.n) and p.x % 4 == 0 and p.xs % 4 == 0) {
                     p.pad_k = 0;
                     if (l.input_bf16) p.flags |= gpu.flag_round_bf16;
                     p.flags |= rows8PadFlag(self, l.x, orig_row0, l.input_bf16);
@@ -4524,6 +5457,14 @@ pub const Engine = struct {
                 }
             },
             .store => |s| {
+                if (self.tree_spec != null and self.program.states[s.dst].kind == .ring) {
+                    if (self.tree_conv_gated) |cg| {
+                        if (cg[s.dst] != null) {
+                            self.tree_conv_u_view.?[s.dst] = s.src;
+                            return;
+                        }
+                    }
+                }
                 const x = self.words(s.src);
                 p.x = x.off;
                 p.xs = x.stride;
@@ -4537,16 +5478,16 @@ pub const Engine = struct {
                 if (self.relative_half) |hs| if (hs[s.dst]) |half| {
                     if (self.knobs.store_pack_bf16) {
                         try gpu.dispatch(self.ctx, "mk_store_pack_bf16", &.{ self.arena, self.caches[s.dst].?, half }, &p, @as(usize, rows) * p.n, 256);
-                        try self.encodeLsaPool(s.dst, row0, rows);
+                        if (self.tree_spec == null) try self.encodeLsaPool(s.dst, row0, rows);
                         return;
                     }
                     try gpu.dispatch(self.ctx, "mk_store", &.{ self.arena, self.caches[s.dst].? }, &p, @as(usize, rows) * p.n, 256);
                     try gpu.dispatch(self.ctx, "mk_pack_bf16", &.{ self.arena, half }, &p, @as(usize, rows) * p.n, 256);
-                    try self.encodeLsaPool(s.dst, row0, rows);
+                    if (self.tree_spec == null) try self.encodeLsaPool(s.dst, row0, rows);
                     return;
                 };
                 try gpu.dispatch(self.ctx, "mk_store", &.{ self.arena, self.caches[s.dst].? }, &p, @as(usize, rows) * p.n, 256);
-                try self.encodeLsaPool(s.dst, row0, rows);
+                if (self.tree_spec == null) try self.encodeLsaPool(s.dst, row0, rows);
             },
             .conv => |c| {
                 const w = self.bound[c.weight];
@@ -4559,6 +5500,16 @@ pub const Engine = struct {
                 p.taps = c.taps;
                 p.every = c.dilation;
                 p.capacity = if (metal.is_cuda) self.slot_caps[c.src] else self.stateCapacity(c.src);
+                if (self.tree_spec) |spec| {
+                    const u_view = self.tree_conv_u_view.?[c.src] orelse return error.MissingConvTreeInput;
+                    const gated = self.tree_conv_gated.?[c.src] orelse return error.MissingConvTreeGated;
+                    const u = self.words(u_view);
+                    p.pos = self.tree_pos0;
+                    p.x = u.off;
+                    p.xs = u.stride;
+                    try gpu.dispatch(self.ctx, "mk_lfm3_conv_tree_verify", &.{ self.caches[c.src].?, w.buffer, self.arena, spec.parent, spec.depth, gated }, &p, @as(usize, rows) * p.n, 256);
+                    return;
+                }
                 try gpu.dispatch(self.ctx, "mk_conv", &.{ self.caches[c.src].?, w.buffer, self.arena }, &p, @as(usize, rows) * p.n, 256);
             },
             .inkling_short_conv => |c| {
@@ -4627,9 +5578,58 @@ pub const Engine = struct {
                 p.dim = r.dim;
                 p.rot = r.rot;
                 if (r.fast_trig) p.flags |= gpu.flag_fast_trig;
+                if (self.tree_spec) |spec| {
+                    p.pos = self.tree_pos0;
+                    try gpu.dispatch(self.ctx, "mk_lfm3_rope_tree", &.{ self.arena, self.tables, spec.depth }, &p, @as(usize, rows) * r.heads * (r.rot / 2), 64);
+                    return;
+                }
                 try gpu.dispatch(self.ctx, "mk_rope", &.{ self.arena, self.tables }, &p, @as(usize, rows) * r.heads * (r.rot / 2), 64);
             },
             .attention => |a| {
+                if (self.tree_spec) |spec| {
+                    const q = self.words(a.q);
+                    const o = self.words(a.out);
+                    p.pos = self.tree_pos0;
+                    p.x = q.off;
+                    p.xs = q.stride;
+                    p.y = o.off;
+                    p.ys = o.stride;
+                    p.heads = a.heads;
+                    p.kv_heads = a.kv_heads;
+                    p.dim = a.dim;
+                    p.window = a.window;
+                    p.scale = a.scale;
+                    if (metal.is_cuda) p.dtype = self.kv_dtype;
+                    p.capacity = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
+                    try gpu.dispatch(self.ctx, "mk_lfm3_attn_tree_verify", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, spec.anc_mask, spec.depth }, &p, @as(usize, rows) * a.heads * 256, 256);
+                    return;
+                }
+                if (a.window == 0 and self.d1_mask != null) {
+                    const mask = self.d1_mask.?;
+                    if (a.dim > 256) return error.InvalidAttentionDim;
+                    const q = self.words(a.q);
+                    const o = self.words(a.out);
+                    p.x = q.off;
+                    p.xs = q.stride;
+                    p.y = o.off;
+                    p.ys = o.stride;
+                    p.pad_r = mask.state_len;
+                    p.heads = a.heads;
+                    p.kv_heads = a.kv_heads;
+                    p.dim = a.dim;
+                    p.window = 0;
+                    p.scale = a.scale;
+                    p.flags = if (mask.question_ids != null) 1 else 0;
+                    if (metal.is_cuda) p.dtype = self.kv_dtype;
+                    p.capacity = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
+                    const qids_buf = if (mask.question_ids != null) self.d1_qids_buf.? else self.arena;
+                    if (a.dim == 128 and !metal.is_cuda and p.capacity > 0 and a.kv_heads > 0 and (a.heads % a.kv_heads) == 0) {
+                        try gpu.dispatch(self.ctx, "mk_d1_full_attn_flash128", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, qids_buf }, &p, ((@as(usize, rows) + 31) / 32) * a.heads * 128, 128);
+                    } else {
+                        try gpu.dispatch(self.ctx, "mk_d1_full_attn_masked", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, qids_buf }, &p, @as(usize, rows) * a.heads * 256, 256);
+                    }
+                    return;
+                }
                 if (a.qsa) |qsa| if (self.qsa_layers) |qls| if (qls[a.keys]) |ql| {
                     const k_norm_w = self.bound[qsa.k_norm];
                     if (k_norm_w.quant != null or !k_norm_w.tensor.dtype.isFloat()) return error.InvalidNormWeight;
