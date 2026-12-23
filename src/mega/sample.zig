@@ -32,12 +32,12 @@ pub const Params = struct {
     dry_penalty_last_n: u32 = 512,
     /// Token IDs that break DRY n-gram matching and are never DRY-penalized.
     dry_breakers: []const u32 = &.{},
-    /// 0 = off; >= 2 bans the token starting repeat #N of a generated periodic cycle (period <= 64).
+    /// 0 = off; >= 3 bans the token starting repeat #N of a generated periodic cycle (period <= 64).
     loop_breaker_repeats: u32 = 0,
     seed: u64 = 0,
 
     pub fn hasPenalties(self: Params) bool {
-        return self.repetition_penalty != 1 or self.presence_penalty != 0 or self.frequency_penalty != 0 or self.dry_multiplier > 0 or self.loop_breaker_repeats >= 2;
+        return self.repetition_penalty != 1 or self.presence_penalty != 0 or self.frequency_penalty != 0 or self.dry_multiplier > 0 or self.loop_breaker_repeats >= 3;
     }
 
     pub fn greedy(self: Params) bool {
@@ -54,7 +54,7 @@ pub const Params = struct {
         if (!(self.dry_multiplier >= 0) or !std.math.isFinite(self.dry_multiplier)) return error.InvalidDryMultiplier;
         if (!(self.dry_base >= 1.0) or !std.math.isFinite(self.dry_base)) return error.InvalidDryBase;
         if (self.dry_multiplier > 0 and self.dry_allowed_length < 1) return error.InvalidDryAllowedLength;
-        if (self.loop_breaker_repeats == 1) return error.InvalidLoopBreakerRepeats;
+        if (self.loop_breaker_repeats == 1 or self.loop_breaker_repeats == 2) return error.InvalidLoopBreakerRepeats;
     }
 
     /// Fields of a generation_config.json (do_sample false means greedy).
@@ -258,12 +258,14 @@ pub const Sampler = struct {
                     }
                 }
                 for (0..dry_n) |k| {
-                    const exp_i: f32 = @floatFromInt(@min(dry_lens[k] - p.dry_allowed_length, 20));
-                    out[dry_ids[k]] -= p.dry_multiplier * std.math.pow(f32, p.dry_base, exp_i);
+                    const exp_u = @min(dry_lens[k] - p.dry_allowed_length, 20);
+                    const pen_f64 = @as(f64, p.dry_multiplier) * std.math.pow(f64, @as(f64, p.dry_base), @as(f64, @floatFromInt(exp_u)));
+                    const pen: f32 = if (std.math.isFinite(pen_f64)) @floatCast(@min(pen_f64, 1e6)) else 1e6;
+                    out[dry_ids[k]] -= pen;
                 }
             }
         }
-        if (p.loop_breaker_repeats >= 2) {
+        if (p.loop_breaker_repeats >= 3) {
             const r: usize = p.loop_breaker_repeats;
             if (self.gen_len >= r - 1) {
                 const max_period = @min(@as(usize, 64), self.gen_len / (r - 1));
@@ -819,6 +821,7 @@ test "DRY leaves non-repeating logits untouched" {
     try std.testing.expectError(error.InvalidDryBase, (Params{ .dry_base = 0.99 }).validate());
     try std.testing.expectError(error.InvalidDryAllowedLength, (Params{ .dry_multiplier = 0.5, .dry_allowed_length = 0 }).validate());
     try std.testing.expectError(error.InvalidLoopBreakerRepeats, (Params{ .loop_breaker_repeats = 1 }).validate());
+    try std.testing.expectError(error.InvalidLoopBreakerRepeats, (Params{ .loop_breaker_repeats = 2 }).validate());
 
     var s = try Sampler.init(gpa, p, 32);
     defer s.deinit(gpa);
@@ -926,4 +929,47 @@ test "loop_breaker_repeats crushes copy #4 of a 5-token period and leaves copy #
     try std.testing.expectApproxEqAbs(@as(f32, 5.0 - 50.0), out[10], 1e-5);
     try std.testing.expectEqual(@as(f32, 1.0), out[22]);
     try std.testing.expectEqual(@as(u32, 22), try s.sample(gpa, &logits));
+
+    // loop_breaker_repeats = 3 leaves non-repeating tokens untouched and crushes copy #3.
+    const p3: Params = .{ .temperature = 0, .loop_breaker_repeats = 3 };
+    try std.testing.expect(p3.hasPenalties());
+    try p3.validate();
+    var s3 = try Sampler.init(gpa, p3, 32);
+    defer s3.deinit(gpa);
+    s3.observeGenerated(&.{ 10, 11, 12 });
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+    s3.reset();
+    s3.observeGenerated(&period);
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectEqualSlices(f32, &logits, &out);
+    s3.observeGenerated(&period);
+    try s3.applyPenalties(&logits, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 - 50.0), out[10], 1e-5);
+    try std.testing.expectEqual(@as(f32, 1.0), out[22]);
+}
+
+test "DRY clamps huge exponential penalties to finite 1e6" {
+    const gpa = std.testing.allocator;
+    var suffix: [22]u32 = undefined;
+    for (&suffix, 0..) |*t, idx| t.* = @intCast(idx + 1);
+
+    var s = try Sampler.init(gpa, .{
+        .temperature = 0,
+        .dry_multiplier = 1.0,
+        .dry_base = 100.0,
+        .dry_allowed_length = 2,
+    }, 32);
+    defer s.deinit(gpa);
+    s.observe(&suffix);
+    s.observe(&.{ 25, 30 });
+    s.observe(&suffix);
+
+    var logits: [32]f32 = @splat(0.5);
+    logits[25] = 4.0;
+    var out: [32]f32 = undefined;
+    try s.applyPenalties(&logits, &out);
+    try std.testing.expect(std.math.isFinite(out[25]));
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 - 1e6), out[25], 1.0);
+    try std.testing.expectEqual(@as(f32, 0.5), out[26]);
 }

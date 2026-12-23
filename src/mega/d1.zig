@@ -4882,7 +4882,10 @@ fn serveOneLine(
         line,
     ) catch |err| {
         var err_buf: [256]u8 = undefined;
-        const err_line = std.fmt.bufPrint(&err_buf, "{{\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "{\"error\":\"ErrorNameTooLong\"}\n";
+        const err_line = if (engine.failed)
+            std.fmt.bufPrint(&err_buf, "{{\"error\":\"{s}\",\"fatal\":true}}\n", .{@errorName(err)}) catch "{\"error\":\"ErrorNameTooLong\",\"fatal\":true}\n"
+        else
+            std.fmt.bufPrint(&err_buf, "{{\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "{\"error\":\"ErrorNameTooLong\"}\n";
         try io.out(err_line);
         if (engine.failed) return false;
         return true;
@@ -4904,7 +4907,7 @@ fn runServe(
     score_readout_override: ?ScoreReadout,
     abstain_below_override: ?f64,
 ) !void {
-    const context: u32 = context_override orelse 8192;
+    const context: u32 = context_override orelse 4096;
 
     const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
     const cfg_bytes = try loader.readFile(a, cfg_path);
@@ -4952,7 +4955,7 @@ fn runServe(
         const preset_name = presets.defaultNameForModel(d1_cfg.model_type);
         knobs = try Knobs.parseJson(a, presets.byName(preset_name).?);
     }
-    knobs.batch = context;
+    knobs.batch = @min(context, 4096);
     try knobs.validate();
 
     var program = try loader.buildProgram(gpa, a, directory, &store, .{});
@@ -4970,8 +4973,9 @@ fn runServe(
     var ready_buf: std.ArrayList(u8) = .empty;
     try ready_buf.appendSlice(a, "{\"event\":\"ready\",\"model\":\"d1-2B\",\"model_type\":");
     try appendJsonStringUtf8(a, &ready_buf, d1_cfg.model_type);
-    const ready_tail = try std.fmt.allocPrint(a, ",\"context\":{d},\"attention\":\"{s}\",\"prefix_cache\":{s}}}\n", .{
+    const ready_tail = try std.fmt.allocPrint(a, ",\"context\":{d},\"max_batch\":{d},\"attention\":\"{s}\",\"prefix_cache\":{s}}}\n", .{
         context,
+        knobs.batch,
         @tagName(d1_cfg.d1_attention),
         if (use_prefix_cache) "true" else "false",
     });

@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,10 +31,11 @@ import urllib.request
 import uuid
 
 MAX_BODY = 32 * 1024 * 1024
+MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 READY_TIMEOUT = 300.0
 DEFAULT_REQUEST_TIMEOUT = 120.0
-DEFAULT_CONTEXT = 8192
+DEFAULT_CONTEXT = 4096
 STDERR_RING_BYTES = 16384
 ALLOWED_ATTENTION = ("state", "set", "causal", "prompt")
 ALLOWED_SCORE_READOUT = ("median", "mean", "argmax")
@@ -58,6 +60,8 @@ _CLIENT_ERROR_TOKENS = (
     "Duplicate",
     "BoxRequires",
     "ContextExhausted",
+    "SequenceExceedsBatch",
+    "TooManyVisualTokens",
     "Unknown",
 )
 
@@ -393,21 +397,40 @@ class D1SubprocessWorker:
                 raise _WorkerDeadError("d1 worker exited before responding")
             self._buf.extend(chunk)
 
-    def _write_line_locked(self, payload):
+    def _write_line_locked(self, payload, deadline=None):
         proc = self._proc
         if proc is None or proc.stdin is None:
             raise _WorkerDeadError("d1 worker is not running")
+        data = (json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        if len(data) > MAX_WORKER_LINE_BYTES:
+            raise AdapterError("worker request line exceeds 16 MiB", 413)
         try:
             fd = proc.stdin.fileno()
         except (OSError, ValueError) as exc:
             raise _WorkerDeadError(f"d1 worker stdin closed: {exc}") from exc
-        data = (json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        if deadline is None:
+            deadline = time.monotonic() + self.request_timeout
+        try:
+            os.set_blocking(fd, False)
+        except OSError as exc:
+            raise _WorkerDeadError(f"d1 worker stdin non-blocking failed: {exc}") from exc
         view = memoryview(data)
         sent = 0
         while sent < len(data):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _WorkerTimeoutError("d1 worker write timed out")
+            try:
+                _, writable, _ = select.select([], [fd], [], remaining)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError) as exc:
+                raise _WorkerDeadError(f"d1 worker stdin select failed: {exc}") from exc
+            if not writable:
+                raise _WorkerTimeoutError("d1 worker write timed out")
             try:
                 n = os.write(fd, view[sent:])
-            except InterruptedError:
+            except (BlockingIOError, InterruptedError):
                 continue
             except (BrokenPipeError, OSError) as exc:
                 raise _WorkerDeadError(f"d1 worker write failed: {exc}") from exc
@@ -426,8 +449,8 @@ class D1SubprocessWorker:
         if graceful and proc.poll() is None and proc.stdin is not None:
             try:
                 self._proc = proc
-                self._write_line_locked({"cmd": "quit"})
-            except _WorkerDeadError:
+                self._write_line_locked({"cmd": "quit"}, deadline=time.monotonic() + 2.0)
+            except (_WorkerDeadError, _WorkerTimeoutError):
                 pass
             finally:
                 self._proc = None
@@ -524,7 +547,7 @@ class D1SubprocessWorker:
                     raise AdapterError(str(exc), 502) from exc
             deadline = time.monotonic() + self.request_timeout
             try:
-                self._write_line_locked(payload)
+                self._write_line_locked(payload, deadline=deadline)
                 raw = self._read_line_locked(deadline)
             except _WorkerTimeoutError:
                 self._stop_locked(graceful=False)
@@ -542,7 +565,10 @@ class D1SubprocessWorker:
                 raise AdapterError("d1 worker returned non-object response", 502)
             if "error" in obj and obj["error"] is not None:
                 err_msg = str(obj["error"])
-                raise AdapterError(err_msg, _classify_worker_error(err_msg))
+                status = _classify_worker_error(err_msg)
+                if obj.get("fatal"):
+                    self._stop_locked(graceful=False)
+                raise AdapterError(err_msg, status)
             if not isinstance(obj.get("answers"), dict):
                 raise AdapterError("d1 worker response missing answers object", 502)
             return obj
@@ -710,6 +736,7 @@ class D1AdapterServer(ThreadingHTTPServer):
         self.attention = attention
         self.prefix_cache = bool(prefix_cache)
         self.max_body = int(max_body)
+        self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         super().__init__(address, D1Handler)
 
 
@@ -864,6 +891,7 @@ def self_test():
     )
     assert proc.returncode == 2, f"expected rc=2, got {proc.returncode}: {proc.stderr!r}"
 
+    assert DEFAULT_CONTEXT == 4096
     # 2. Command builder & model aliases.
     cmd = build_native_command(
         "/bin/nano", "/models/d1-2B-MLX-4bit", 8192, attention="state", no_prefix_cache=True, knobs="d1"
@@ -924,8 +952,13 @@ def self_test():
         act = mode["action"]
         if act == "bad_req":
             return {"error": "BadRequest: invalid question"}
+        if act == "seq_exceeds":
+            return {"error": "SequenceExceedsBatch: too long"}
         if act == "internal_err":
             return {"error": "InternalFailure: boom"}
+        if act == "fatal_err":
+            mode["action"] = "ok"
+            return {"error": "GpuBoom", "fatal": True}
         if act == "crash":
             mode["action"] = "ok"
             return None
@@ -1092,6 +1125,17 @@ def self_test():
         assert worker.start_count == 1
         assert len(seen_media) == 1 and not os.path.exists(seen_media[0][0])
 
+        mode["action"] = "seq_exceeds"
+        st, err_body = _http_call(
+            port,
+            "POST",
+            "/v1/systemone",
+            headers=auth,
+            body={"questions": {"q": {"type": "noul", "instructions": "ok?"}}},
+        )
+        assert st == 400 and "SequenceExceedsBatch" in err_body["error"]["message"]
+        assert worker.start_count == 1
+
         mode["action"] = "internal_err"
         st, err_body = _http_call(
             port,
@@ -1101,6 +1145,20 @@ def self_test():
             body={"questions": {"q": {"type": "noul", "instructions": "ok?"}}},
         )
         assert st == 500 and worker.start_count == 1
+
+        # Serialized worker NDJSON line > 16 MiB returns 413 without killing healthy worker.
+        mode["action"] = "ok"
+        st, err_body = _http_call(
+            port,
+            "POST",
+            "/v1/systemone",
+            headers=auth,
+            body={
+                "state": "x" * (MAX_WORKER_LINE_BYTES + 16),
+                "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+            },
+        )
+        assert st == 413 and worker.start_count == 1
 
         # Security/validation rejections
         mode["action"] = "ok"
@@ -1144,6 +1202,27 @@ def self_test():
             body={"questions": {"q": {"type": "noul", "instructions": "ok?"}}},
         )
         assert st == 200 and worker.start_count == 2 and res["answers"]["q"]["noul"] == 0.9
+
+        # Fatal worker error tears down worker immediately and next request spawns a fresh one.
+        mode["action"] = "fatal_err"
+        st, err_body = _http_call(
+            port,
+            "POST",
+            "/v1/systemone",
+            headers=auth,
+            body={"questions": {"q": {"type": "noul", "instructions": "ok?"}}},
+        )
+        assert st == 500 and "GpuBoom" in err_body["error"]["message"]
+        assert worker._proc is None and worker.start_count == 2
+
+        st, res = _http_call(
+            port,
+            "POST",
+            "/v1/systemone",
+            headers=auth,
+            body={"questions": {"q": {"type": "noul", "instructions": "ok?"}}},
+        )
+        assert st == 200 and worker.start_count == 3 and res["answers"]["q"]["noul"] == 0.9
     finally:
         server.shutdown()
         server.server_close()

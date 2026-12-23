@@ -1153,14 +1153,19 @@ def extract_thinking_options(payload, default_enable_thinking=False):
 DEFAULT_DRY_BREAKERS = ("\n", ":", '"', "*")
 
 
-def resolve_dry_breakers(tokenizer, breakers=None):
-    """Encode DRY sequence breaker strings into sorted deduplicated token IDs."""
+def resolve_dry_breakers(tokenizer, breakers=None, vocab_size=None):
+    """Encode single-token DRY sequence breaker strings into sorted deduplicated token IDs."""
     items = DEFAULT_DRY_BREAKERS if breakers is None else breakers
     ids = set()
     for s in items:
-        for tid in tokenizer.encode(s, add_special_tokens=False):
-            if type(tid) is int and tid >= 0:
-                ids.add(tid)
+        tids = tokenizer.encode(s, add_special_tokens=False)
+        if (
+            len(tids) == 1
+            and type(tids[0]) is int
+            and tids[0] >= 0
+            and (vocab_size is None or tids[0] < vocab_size)
+        ):
+            ids.add(tids[0])
     return sorted(ids)
 
 
@@ -1620,7 +1625,7 @@ class LFM3Backend(q4.Qwen4Backend):
         generated = []
         smp = plan.get("sampling") or {}
         lbr = smp.get("loop_breaker_repeats", 0)
-        cycle_threshold = max(6, lbr + 2) if lbr >= 2 else 0
+        cycle_threshold = max(6, lbr + 2) if lbr >= 3 else 0
         can_stream = (on_delta is not None or cycle_threshold > 0) and hasattr(
             self.worker, "request_stream"
         )
@@ -1716,7 +1721,9 @@ class LFM3Backend(q4.Qwen4Backend):
                 dry_mult = smp.get("dry_multiplier", 0.0)
                 if dry_mult > 0:
                     breakers = resolve_dry_breakers(
-                        self.tokenizer, smp.get("dry_sequence_breakers")
+                        self.tokenizer,
+                        smp.get("dry_sequence_breakers"),
+                        vocab_size=self.vocab_size,
                     )
                     req["dry_multiplier"] = dry_mult
                     req["dry_base"] = smp.get("dry_base", 1.75)
@@ -1724,7 +1731,7 @@ class LFM3Backend(q4.Qwen4Backend):
                     req["dry_penalty_last_n"] = smp.get("dry_penalty_last_n", 512)
                     req["dry_breakers"] = breakers
                     plan["dry_breakers"] = breakers
-                if lbr >= 2:
+                if lbr >= 3:
                     req["loop_breaker_repeats"] = lbr
                 mt = smp.get("max_thinking_tokens", 0)
                 if mt and plan.get("thinking_prefilled"):
@@ -1767,6 +1774,7 @@ class LFM3Backend(q4.Qwen4Backend):
             )
             actual_ids.extend(expanded_chunk)
             if plan.get("cycle_broken"):
+                plan.pop("committed_ids", None)
                 self.cached_ids = []
                 self.cached_images = []
                 self.needs_reset = True
@@ -1880,6 +1888,8 @@ class LFM3Backend(q4.Qwen4Backend):
                 and smp.get("presence_penalty", 0) == 0
                 and smp.get("frequency_penalty", 0) == 0
                 and smp.get("repetition_penalty", 1) == 1
+                and smp.get("dry_multiplier", 0) == 0
+                and smp.get("loop_breaker_repeats", 0) < 3
             )
             else "sampled"
         )
@@ -2762,17 +2772,21 @@ def self_test():
             {"dry_allowed_length": -1},
             {"dry_allowed_length": 1.5},
             {"dry_allowed_length": True},
+            {"dry_allowed_length": 0x100000000},
             {"dry_penalty_last_n": -1},
             {"dry_penalty_last_n": 1.5},
             {"dry_penalty_last_n": False},
+            {"dry_penalty_last_n": 0x100000000},
             {"dry_sequence_breakers": "\n"},
             {"dry_sequence_breakers": [""]},
             {"dry_sequence_breakers": ["\n", 123]},
             {"dry_sequence_breakers": ["a"] * 65},
             {"loop_breaker_repeats": 1},
+            {"loop_breaker_repeats": 2},
             {"loop_breaker_repeats": -2},
             {"loop_breaker_repeats": True},
             {"loop_breaker_repeats": 2.0},
+            {"loop_breaker_repeats": 0x100000000},
         ):
             try:
                 q4.extract_sampling_options(bad_smp)
@@ -2781,16 +2795,34 @@ def self_test():
             else:
                 raise AssertionError(f"expected AdapterError for sampling {bad_smp!r}")
 
+        # Qwen4 validator fails loud on non-default DRY / loop-breaker options.
+        for q4_bad in (
+            {"model": "flint", "messages": [{"role": "user", "content": "hi"}], "extra_body": {"dry_multiplier": 0.8}},
+            {"model": "flint", "messages": [{"role": "user", "content": "hi"}], "loop_breaker_repeats": 4},
+        ):
+            try:
+                q4.validate_qwen4_options(q4_bad, 256)
+            except AdapterError:
+                pass
+            else:
+                raise AssertionError(f"expected q4 AdapterError for {q4_bad!r}")
+
         expected_default_breakers = sorted({
-            tid
+            tids[0]
             for s in DEFAULT_DRY_BREAKERS
-            for tid in tok.encode(s, add_special_tokens=False)
+            for tids in (tok.encode(s, add_special_tokens=False),)
+            if len(tids) == 1
         })
-        assert resolve_dry_breakers(tok) == expected_default_breakers
+        assert resolve_dry_breakers(tok, vocab_size=128000) == expected_default_breakers
         assert resolve_dry_breakers(tok, ["\n", "\n", ":"]) == sorted(
             set(tok.encode("\n", add_special_tokens=False))
             | set(tok.encode(":", add_special_tokens=False))
         )
+        # Multi-token breaker ": " must NOT explode into bare space " ".
+        multi_ids = resolve_dry_breakers(tok, [": ", "\n"], vocab_size=128000)
+        assert multi_ids == [ord("\n")]
+        assert ord(" ") not in multi_ids
+        assert resolve_dry_breakers(tok, ["\n"], vocab_size=ord("\n")) == []
 
         # Default greedy request omits DRY & loop_breaker_repeats from native JSON.
         dry_backend = LFM3Backend(
@@ -2854,6 +2886,7 @@ def self_test():
         assert sp_meta["dry_sequence_breakers"] == ["\n", ":"]
         assert sp_meta["dry_breakers"] == expected_custom_breakers
         assert sp_meta["loop_breaker_repeats"] == 4
+        assert r_dry["nanoattention"]["sampling"] != "greedy"
 
         # detect_tail_cycle positive (5-token period x 6) and negative cases.
         cyc5 = [10, 20, 30, 40, 50]
@@ -2879,6 +2912,8 @@ def self_test():
         assert dry_backend.cached_ids == []
         assert r_cyc["choices"][0]["finish_reason"] == "stop"
         assert r_cyc["nanoattention"]["cycle_broken"] is True
+        assert r_cyc["nanoattention"]["sampling"] != "greedy"
+        assert "committed_ids" not in p_cyc
         assert len(dry_backend.records) == rec_before
 
         p_cyc_s = dry_backend.prepare({

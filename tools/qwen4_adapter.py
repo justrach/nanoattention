@@ -258,7 +258,7 @@ def extract_sampling_options(payload, effort=None):
     if dal is None:
         out["dry_allowed_length"] = defaults["dry_allowed_length"]
     else:
-        if type(dal) is not int or dal < 1:
+        if type(dal) is not int or dal < 1 or dal > 0xFFFFFFFF:
             raise AdapterError("invalid dry_allowed_length")
         out["dry_allowed_length"] = dal
 
@@ -266,7 +266,7 @@ def extract_sampling_options(payload, effort=None):
     if dpln is None:
         out["dry_penalty_last_n"] = defaults["dry_penalty_last_n"]
     else:
-        if type(dpln) is not int or dpln < 0:
+        if type(dpln) is not int or dpln < 0 or dpln > 0xFFFFFFFF:
             raise AdapterError("invalid dry_penalty_last_n")
         out["dry_penalty_last_n"] = dpln
 
@@ -286,8 +286,8 @@ def extract_sampling_options(payload, effort=None):
     if lbr is None:
         out["loop_breaker_repeats"] = defaults["loop_breaker_repeats"]
     else:
-        if type(lbr) is not int or lbr < 0 or lbr == 1:
-            raise AdapterError("loop_breaker_repeats must be 0 or >= 2")
+        if type(lbr) is not int or (lbr != 0 and not (3 <= lbr <= 0xFFFFFFFF)):
+            raise AdapterError("loop_breaker_repeats must be 0 or in 3..4294967295")
         out["loop_breaker_repeats"] = lbr
 
     # Optional thinking-token budget (vLLM / Qwen / Pi aliases)
@@ -358,12 +358,23 @@ def validate_qwen4_options(payload, maximum, default_effort=DEFAULT_EFFORT):
             else:
                 cleaned_msgs.append(msg)
         forwarded["messages"] = cleaned_msgs
+    # Fail loud on DRY / loop-breaker options since Qwen4Backend does not forward them.
+    smp = extract_sampling_options(payload, effort)
+    if (
+        smp["dry_multiplier"] > 0
+        or smp["dry_base"] != 1.75
+        or smp["dry_allowed_length"] != 2
+        or smp["dry_penalty_last_n"] != 512
+        or smp["dry_sequence_breakers"] is not None
+        or smp["loop_breaker_repeats"] != 0
+    ):
+        raise AdapterError("DRY and loop_breaker_repeats options are not supported by qwen4_adapter")
     # Sampling parameters are validated by extract_sampling_options and executed natively by nano session.
     forwarded["temperature"] = 0
     forwarded["top_p"] = 1
     forwarded["presence_penalty"] = 0
     forwarded["frequency_penalty"] = 0
-    for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body") + THINKING_BUDGET_FIELDS:
+    for k in ("top_k", "min_p", "repetition_penalty", "seed", "extra_body") + THINKING_BUDGET_FIELDS + DRY_FIELDS:
         forwarded.pop(k, None)
     requested_budget = forwarded.get("max_completion_tokens", forwarded.get("max_tokens"))
     effective_cap = maximum if type(requested_budget) is not int or requested_budget <= 0 else max(maximum, requested_budget)
