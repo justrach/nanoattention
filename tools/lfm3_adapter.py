@@ -1150,6 +1150,39 @@ def extract_thinking_options(payload, default_enable_thinking=False):
     return enable_thinking, preserve_thinking, effort_label
 
 
+DEFAULT_DRY_BREAKERS = ("\n", ":", '"', "*")
+
+
+def resolve_dry_breakers(tokenizer, breakers=None):
+    """Encode DRY sequence breaker strings into sorted deduplicated token IDs."""
+    items = DEFAULT_DRY_BREAKERS if breakers is None else breakers
+    ids = set()
+    for s in items:
+        for tid in tokenizer.encode(s, add_special_tokens=False):
+            if type(tid) is int and tid >= 0:
+                ids.add(tid)
+    return sorted(ids)
+
+
+def detect_tail_cycle(tokens, min_repeats):
+    """Return repeating tail period in 1..64 if last `min_repeats * period` tokens repeat identically."""
+    if type(min_repeats) is not int or min_repeats < 2:
+        return None
+    n = len(tokens)
+    max_period = min(64, n // min_repeats)
+    for period in range(1, max_period + 1):
+        tail = tokens[n - period :]
+        matched = True
+        for rep in range(2, min_repeats + 1):
+            start = n - rep * period
+            if tokens[start : start + period] != tail:
+                matched = False
+                break
+        if matched:
+            return period
+    return None
+
+
 def validate_lfm3_options(payload, maximum, accepted_models, default_enable_thinking=False):
     if not isinstance(payload, dict):
         raise AdapterError("request payload must be a JSON object")
@@ -1189,7 +1222,7 @@ def validate_lfm3_options(payload, maximum, accepted_models, default_enable_thin
         "seed",
         "extra_body",
         "max_image_tokens",
-    ) + q4.THINKING_BUDGET_FIELDS:
+    ) + q4.THINKING_BUDGET_FIELDS + q4.DRY_FIELDS:
         forwarded.pop(k, None)
     for nullable in (
         "stream_options",
@@ -1585,7 +1618,35 @@ class LFM3Backend(q4.Qwen4Backend):
         img_cursor = 0
         response = None
         generated = []
-        can_stream = on_delta is not None and hasattr(self.worker, "request_stream")
+        smp = plan.get("sampling") or {}
+        lbr = smp.get("loop_breaker_repeats", 0)
+        cycle_threshold = max(6, lbr + 2) if lbr >= 2 else 0
+        can_stream = (on_delta is not None or cycle_threshold > 0) and hasattr(
+            self.worker, "request_stream"
+        )
+        streamed_ids = []
+        cycle_broken = [False]
+
+        def cycle_on_delta(tok, is_eos):
+            if plan.get("cancelled") or plan["epoch"] != self.epoch or self.closed:
+                return
+            if cycle_broken[0]:
+                return
+            if not is_eos and type(tok) is int:
+                streamed_ids.append(tok)
+                period = detect_tail_cycle(streamed_ids, cycle_threshold)
+                if period is not None:
+                    cycle_broken[0] = True
+                    plan["cycle_broken"] = True
+                    plan["cycle_period"] = period
+                    self.needs_reset = True
+                    if hasattr(self.worker, "cancel"):
+                        self.worker.cancel()
+                    return
+            if on_delta is not None:
+                on_delta(tok, is_eos)
+
+        stream_cb = cycle_on_delta if cycle_threshold > 0 else on_delta
 
         chunks = [
             suffix[start : start + base.NATIVE_CHUNK]
@@ -1652,6 +1713,19 @@ class LFM3Backend(q4.Qwen4Backend):
                         req[key] = smp[key]
                 if "seed" in smp:
                     req["seed"] = smp["seed"]
+                dry_mult = smp.get("dry_multiplier", 0.0)
+                if dry_mult > 0:
+                    breakers = resolve_dry_breakers(
+                        self.tokenizer, smp.get("dry_sequence_breakers")
+                    )
+                    req["dry_multiplier"] = dry_mult
+                    req["dry_base"] = smp.get("dry_base", 1.75)
+                    req["dry_allowed_length"] = smp.get("dry_allowed_length", 2)
+                    req["dry_penalty_last_n"] = smp.get("dry_penalty_last_n", 512)
+                    req["dry_breakers"] = breakers
+                    plan["dry_breakers"] = breakers
+                if lbr >= 2:
+                    req["loop_breaker_repeats"] = lbr
                 mt = smp.get("max_thinking_tokens", 0)
                 if mt and plan.get("thinking_prefilled"):
                     end_id = self.tokenizer.convert_tokens_to_ids(THINK_CLOSE)
@@ -1660,7 +1734,7 @@ class LFM3Backend(q4.Qwen4Backend):
                         req["think_end_token"] = end_id
 
             if req.get("stream"):
-                response = self.worker.request_stream(req, on_delta=on_delta)
+                response = self.worker.request_stream(req, on_delta=stream_cb)
             else:
                 response = self.worker.request(req)
 
@@ -1692,9 +1766,14 @@ class LFM3Backend(q4.Qwen4Backend):
                 response, req, before, expected_prefill=len(expanded_chunk)
             )
             actual_ids.extend(expanded_chunk)
-            committed = actual_ids + generated
-            plan["committed_ids"] = committed
-            self.cached_images = list(actual_images)
+            if plan.get("cycle_broken"):
+                self.cached_ids = []
+                self.cached_images = []
+                self.needs_reset = True
+            else:
+                committed = actual_ids + generated
+                plan["committed_ids"] = committed
+                self.cached_images = list(actual_images)
             before = response["cache_after"]
             prefill_seconds += response["prefill_seconds"]
             decode_seconds += response["decode_seconds"]
@@ -1708,8 +1787,14 @@ class LFM3Backend(q4.Qwen4Backend):
     def _finalize_turn(
         self, plan, response, generated, prefill_seconds, decode_seconds, flush_seconds, request_id
     ):
-        self.cached_ids = plan["ids"] + generated
-        self.needs_reset = False
+        cycle_was_broken = bool(plan.get("cycle_broken"))
+        if cycle_was_broken:
+            self.cached_ids = []
+            self.cached_images = []
+            self.needs_reset = True
+        else:
+            self.cached_ids = plan["ids"] + generated
+            self.needs_reset = False
         raw = self.tokenizer.decode(
             generated, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
@@ -1736,9 +1821,12 @@ class LFM3Backend(q4.Qwen4Backend):
                 parsed["tool_calls"] = []
                 parsed["finish_reason"] = "stop"
                 stopped_by_seq = True
+        if cycle_was_broken:
+            parsed["finish_reason"] = "stop"
         if (
             response["eos"]
             and not stopped_by_seq
+            and not cycle_was_broken
             and plan["payload"].get("tool_choice") == "required"
             and not parsed["tool_calls"]
         ):
@@ -1755,7 +1843,9 @@ class LFM3Backend(q4.Qwen4Backend):
 
         normalized = normalize_lfm3_messages([message, dict(role="user", content="")])[0]
         close_suffix = None
-        if response["eos"] and not stopped_by_seq and raw.endswith(IM_END):
+        if cycle_was_broken:
+            close_suffix = None
+        elif response["eos"] and not stopped_by_seq and raw.endswith(IM_END):
             close_suffix = ""
         elif not response["eos"] and not stopped_by_seq and generated and not parsed["tool_calls"]:
             close_suffix = (
@@ -1780,6 +1870,9 @@ class LFM3Backend(q4.Qwen4Backend):
             self.records = self.records[-1024:]
 
         smp = plan.get("sampling") or {}
+        smp_meta = dict(smp)
+        if plan.get("dry_breakers") is not None:
+            smp_meta["dry_breakers"] = list(plan["dry_breakers"])
         sampling_label = (
             "greedy"
             if (
@@ -1790,6 +1883,30 @@ class LFM3Backend(q4.Qwen4Backend):
             )
             else "sampled"
         )
+        nano_meta = dict(
+            cache_reset=plan["reset"],
+            reused_prefix_tokens=plan["reused"],
+            new_prefill_tokens=len(plan["suffix"]),
+            cache_after=response["cache_after"],
+            prefill_seconds=prefill_seconds,
+            decode_seconds=decode_seconds,
+            cache_source=plan.get("cache_source", "cold"),
+            cache_flush_seconds=flush_seconds,
+            kv_allocated_bytes=response["kv_allocated_bytes"],
+            kv_valid_bytes=response["kv_valid_bytes"],
+            kv_storage=response.get("kv_storage", "fp32"),
+            dispatches=response.get("dispatches", 0),
+            speculative_batches=response.get("speculative_batches", 0),
+            speculative_proposed=response.get("speculative_proposed", 0),
+            speculative_accepted=response.get("speculative_accepted", 0),
+            effective_max_tokens=plan["budget"],
+            sampling=sampling_label,
+            sampling_params=smp_meta,
+            tree=self.draft_enabled,
+            tree_nodes=self.tree_nodes,
+        )
+        if cycle_was_broken:
+            nano_meta["cycle_broken"] = True
         model_name = plan["payload"].get("model", self.model_id)
         result = dict(
             id=request_id,
@@ -1803,28 +1920,7 @@ class LFM3Backend(q4.Qwen4Backend):
                 total_tokens=len(plan["ids"]) + len(visible_ids),
                 prompt_tokens_details=dict(cached_tokens=plan["reused"]),
             ),
-            nanoattention=dict(
-                cache_reset=plan["reset"],
-                reused_prefix_tokens=plan["reused"],
-                new_prefill_tokens=len(plan["suffix"]),
-                cache_after=response["cache_after"],
-                prefill_seconds=prefill_seconds,
-                decode_seconds=decode_seconds,
-                cache_source=plan.get("cache_source", "cold"),
-                cache_flush_seconds=flush_seconds,
-                kv_allocated_bytes=response["kv_allocated_bytes"],
-                kv_valid_bytes=response["kv_valid_bytes"],
-                kv_storage=response.get("kv_storage", "fp32"),
-                dispatches=response.get("dispatches", 0),
-                speculative_batches=response.get("speculative_batches", 0),
-                speculative_proposed=response.get("speculative_proposed", 0),
-                speculative_accepted=response.get("speculative_accepted", 0),
-                effective_max_tokens=plan["budget"],
-                sampling=sampling_label,
-                sampling_params=smp,
-                tree=self.draft_enabled,
-                tree_nodes=self.tree_nodes,
-            ),
+            nanoattention=nano_meta,
         )
         self.metrics.append(
             dict(
@@ -2622,6 +2718,185 @@ def self_test():
             pass
         else:
             raise AssertionError("expected AdapterError for unknown model")
+
+        # 8. DRY + loop-breaker sampling validation, breaker resolution, forwarding, and cycle breaker.
+        default_smp = q4.extract_sampling_options({})
+        assert default_smp["dry_multiplier"] == 0.0
+        assert default_smp["dry_base"] == 1.75
+        assert default_smp["dry_allowed_length"] == 2
+        assert default_smp["dry_penalty_last_n"] == 512
+        assert default_smp["dry_sequence_breakers"] is None
+        assert default_smp["loop_breaker_repeats"] == 0
+
+        extra_smp = q4.extract_sampling_options({
+            "dry_multiplier": 0.9,
+            "extra_body": {
+                "dry_multiplier": 0.2,
+                "dry_base": 2.0,
+                "dry_allowed_length": 3,
+                "dry_penalty_last_n": 256,
+                "dry_sequence_breakers": ["\n", ":"],
+                "loop_breaker_repeats": 4,
+            },
+        })
+        assert extra_smp["dry_multiplier"] == 0.9  # top-level overrides extra_body
+        assert extra_smp["dry_base"] == 2.0
+        assert extra_smp["dry_allowed_length"] == 3
+        assert extra_smp["dry_penalty_last_n"] == 256
+        assert extra_smp["dry_sequence_breakers"] == ["\n", ":"]
+        assert extra_smp["loop_breaker_repeats"] == 4
+        assert q4.extract_sampling_options({"dry_sequence_breakers": []})["dry_sequence_breakers"] == []
+        assert q4.extract_sampling_options({"dry_penalty_last_n": 0})["dry_penalty_last_n"] == 0
+
+        for bad_smp in (
+            {"dry_multiplier": -0.1},
+            {"dry_multiplier": float("nan")},
+            {"dry_multiplier": float("inf")},
+            {"dry_multiplier": True},
+            {"dry_multiplier": "0.8"},
+            {"dry_base": 0.99},
+            {"dry_base": 0},
+            {"dry_base": float("inf")},
+            {"dry_base": False},
+            {"dry_allowed_length": 0},
+            {"dry_allowed_length": -1},
+            {"dry_allowed_length": 1.5},
+            {"dry_allowed_length": True},
+            {"dry_penalty_last_n": -1},
+            {"dry_penalty_last_n": 1.5},
+            {"dry_penalty_last_n": False},
+            {"dry_sequence_breakers": "\n"},
+            {"dry_sequence_breakers": [""]},
+            {"dry_sequence_breakers": ["\n", 123]},
+            {"dry_sequence_breakers": ["a"] * 65},
+            {"loop_breaker_repeats": 1},
+            {"loop_breaker_repeats": -2},
+            {"loop_breaker_repeats": True},
+            {"loop_breaker_repeats": 2.0},
+        ):
+            try:
+                q4.extract_sampling_options(bad_smp)
+            except AdapterError:
+                pass
+            else:
+                raise AssertionError(f"expected AdapterError for sampling {bad_smp!r}")
+
+        expected_default_breakers = sorted({
+            tid
+            for s in DEFAULT_DRY_BREAKERS
+            for tid in tok.encode(s, add_special_tokens=False)
+        })
+        assert resolve_dry_breakers(tok) == expected_default_breakers
+        assert resolve_dry_breakers(tok, ["\n", "\n", ":"]) == sorted(
+            set(tok.encode("\n", add_special_tokens=False))
+            | set(tok.encode(":", add_special_tokens=False))
+        )
+
+        # Default greedy request omits DRY & loop_breaker_repeats from native JSON.
+        dry_backend = LFM3Backend(
+            tok,
+            cmd,
+            context=2048,
+            eos=[124900],
+            vocab_size=128000,
+            maximum=256,
+            worker_factory=_FakeSession,
+            model_id=text_aliases[0],
+            model_aliases=text_aliases,
+            has_vision=False,
+            warm_tokens=0,
+        )
+        dry_backend.worker = _FakeSession(cmd)
+        p_def = dry_backend.prepare({
+            "model": "lfm3-1.7b",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        dry_backend.worker.script.append((tok.encode("ok") + [124900], True, None))
+        dry_backend.execute(p_def)
+        for dry_key in (
+            "dry_multiplier",
+            "dry_base",
+            "dry_allowed_length",
+            "dry_penalty_last_n",
+            "dry_breakers",
+            "loop_breaker_repeats",
+        ):
+            assert dry_key not in dry_backend.worker.requests[-1]
+
+        # Non-default DRY + loop_breaker_repeats forwarded into native JSON and sampling_params.
+        p_dry = dry_backend.prepare({
+            "model": "lfm3-1.7b",
+            "max_tokens": 64,
+            "dry_multiplier": 0.8,
+            "dry_base": 2.0,
+            "dry_allowed_length": 3,
+            "dry_penalty_last_n": 128,
+            "dry_sequence_breakers": ["\n", ":"],
+            "loop_breaker_repeats": 4,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        dry_backend.worker.script.append((tok.encode("ok") + [124900], True, None))
+        r_dry = dry_backend.execute(p_dry)
+        sent_dry = dry_backend.worker.requests[-1]
+        expected_custom_breakers = resolve_dry_breakers(tok, ["\n", ":"])
+        assert sent_dry["dry_multiplier"] == 0.8
+        assert sent_dry["dry_base"] == 2.0
+        assert sent_dry["dry_allowed_length"] == 3
+        assert sent_dry["dry_penalty_last_n"] == 128
+        assert sent_dry["dry_breakers"] == expected_custom_breakers
+        assert sent_dry["loop_breaker_repeats"] == 4
+        sp_meta = r_dry["nanoattention"]["sampling_params"]
+        assert sp_meta["dry_multiplier"] == 0.8
+        assert sp_meta["dry_base"] == 2.0
+        assert sp_meta["dry_allowed_length"] == 3
+        assert sp_meta["dry_penalty_last_n"] == 128
+        assert sp_meta["dry_sequence_breakers"] == ["\n", ":"]
+        assert sp_meta["dry_breakers"] == expected_custom_breakers
+        assert sp_meta["loop_breaker_repeats"] == 4
+
+        # detect_tail_cycle positive (5-token period x 6) and negative cases.
+        cyc5 = [10, 20, 30, 40, 50]
+        assert detect_tail_cycle(cyc5 * 6, 6) == 5
+        assert detect_tail_cycle([99, 98] + cyc5 * 6, 6) == 5
+        assert detect_tail_cycle(cyc5 * 5, 6) is None
+        assert detect_tail_cycle(cyc5 * 5 + [10, 20, 30, 40, 99], 6) is None
+        assert detect_tail_cycle(cyc5 * 6, 1) is None
+
+        # Hard circuit breaker cancels worker, poisons KV reset flag, stops cleanly (sync + stream).
+        p_cyc = dry_backend.prepare({
+            "model": "lfm3-1.7b",
+            "max_tokens": 64,
+            "loop_breaker_repeats": 4,
+            "messages": [{"role": "user", "content": "repeat"}],
+        })
+        dry_backend.worker = _FakeSession(cmd)
+        dry_backend.worker.script.append((cyc5 * 6 + [124900], True, None))
+        rec_before = len(dry_backend.records)
+        r_cyc = dry_backend.execute(p_cyc)
+        assert dry_backend.worker.cancelled is True
+        assert dry_backend.needs_reset is True
+        assert dry_backend.cached_ids == []
+        assert r_cyc["choices"][0]["finish_reason"] == "stop"
+        assert r_cyc["nanoattention"]["cycle_broken"] is True
+        assert len(dry_backend.records) == rec_before
+
+        p_cyc_s = dry_backend.prepare({
+            "model": "lfm3-1.7b",
+            "stream": True,
+            "max_tokens": 64,
+            "loop_breaker_repeats": 4,
+            "messages": [{"role": "user", "content": "repeat stream"}],
+        })
+        dry_backend.worker = _FakeSession(cmd)
+        dry_backend.worker.script.append((cyc5 * 6 + [124900], True, None))
+        cyc_events = []
+        r_cyc_s = dry_backend.execute_stream(p_cyc_s, cyc_events.append)
+        assert dry_backend.worker.cancelled is True
+        assert dry_backend.needs_reset is True
+        assert r_cyc_s["choices"][0]["finish_reason"] == "stop"
+        assert r_cyc_s["nanoattention"]["cycle_broken"] is True
+        assert cyc_events[-1][0] == "done"
     finally:
         try:
             os.unlink(local_img)
@@ -2630,7 +2905,8 @@ def self_test():
 
     print(
         "SELF-TEST PASS: tokenizer, chat template, <think>/<tool_call> (sync+stream), "
-        "multimodal extraction/fingerprint, stop sequences, SSE framing, prefix reuse"
+        "multimodal extraction/fingerprint, stop sequences, SSE framing, prefix reuse, "
+        "DRY sampling, loop breaker"
     )
     return 0
 

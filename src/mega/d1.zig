@@ -4516,6 +4516,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     var context_override: ?u32 = null;
     var knobs_arg: ?[]const u8 = null;
     var no_prefix_cache = false;
+    var serve_mode = false;
     var attention_override: ?D1Attention = null;
 
     var i: usize = 1;
@@ -4523,6 +4524,10 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--no-prefix-cache")) {
             no_prefix_cache = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--serve")) {
+            serve_mode = true;
             continue;
         }
         if (i + 1 >= args.len) return error.MissingArgumentValue;
@@ -4562,6 +4567,25 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
             std.debug.print("nano decide: unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
         }
+    }
+
+    if (serve_mode) {
+        if (request_arg != null) return error.ServeDoesNotAcceptRequest;
+        if (bench_iters != null) return error.ServeDoesNotAcceptBench;
+        if (cli_images.items.len > 0) return error.ServeDoesNotAcceptCliImage;
+        return runServe(
+            gpa,
+            a,
+            directory,
+            attention_override,
+            context_override,
+            knobs_arg,
+            !no_prefix_cache,
+            max_pixels_override,
+            set_size_override,
+            score_readout_override,
+            abstain_below_override,
+        );
     }
 
     const req_spec = request_arg orelse return error.MissingRequest;
@@ -4715,6 +4739,311 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
         dt_ms,
     });
     return io.out(out);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent NDJSON server mode: `nano decide CHECKPOINT --serve ...`
+// ---------------------------------------------------------------------------
+
+extern "c" fn read(c_int, [*]u8, usize) isize;
+
+pub const serve_max_line_bytes: usize = 16 * 1024 * 1024;
+
+pub const ServeLineKind = enum {
+    empty,
+    quit,
+    request,
+};
+
+pub fn classifyServeLine(ra: Allocator, line: []const u8) ServeLineKind {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return .empty;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ra, trimmed, .{}) catch return .request;
+    const obj = switch (parsed) {
+        .object => |o| o,
+        else => return .request,
+    };
+    if (obj.get("questions") != null) return .request;
+    const cmd = obj.get("cmd") orelse return .request;
+    if (cmd == .string and std.mem.eql(u8, cmd.string, "quit")) return .quit;
+    return .request;
+}
+
+fn handleServeRequest(
+    gpa: Allocator,
+    ra: Allocator,
+    ctx: metal.Context,
+    store: *const weights.Store,
+    cfg_bytes: []const u8,
+    d1_cfg: D1Config,
+    cal_ptr: ?*const Calibration,
+    tok: *const tokenizer_mod.Tokenizer,
+    engine: *exec.Engine,
+    vis_encoder: *?lfm3_vision.VisionEncoder,
+    pc_ptr: ?*PrefixCache,
+    max_pixels_override: ?u64,
+    set_size_override: ?u32,
+    score_readout_override: ?ScoreReadout,
+    abstain_below_override: ?f64,
+    line: []const u8,
+) ![]const u8 {
+    const req = try parseRequestJson(ra, line, d1_cfg);
+    for (req.questions) |q| {
+        if ((q.qtype == .box or q.qtype == .boxes) and req.media_paths.len != 1) {
+            return error.BoxRequiresExactlyOneImage;
+        }
+    }
+
+    var enc_batch: ?lfm3_vision.EncodedBatch = null;
+    defer if (enc_batch) |*eb| eb.deinit(gpa);
+    if (req.media_paths.len > 0) {
+        if (vis_encoder.* == null) {
+            vis_encoder.* = try lfm3_vision.VisionEncoder.init(gpa, ctx, store, cfg_bytes);
+        }
+        if (vis_encoder.*) |*vis| {
+            const inputs = try ra.alloc(vision_mod.ImageInput, req.media_paths.len);
+            for (req.media_paths, inputs) |p, *dst| dst.* = .{ .source = p };
+            const eff_max_pixels = max_pixels_override orelse d1_cfg.d1_vision_max_pixels;
+            enc_batch = try vis.encodeInputsWithMaxPixels(ra, inputs, 0, eff_max_pixels);
+        }
+    }
+
+    const image_counts: []const u32 = if (enc_batch) |eb| eb.counts else &.{};
+    const prep = try prepareRequest(
+        ra,
+        tok,
+        d1_cfg,
+        req,
+        image_counts,
+        set_size_override,
+        score_readout_override,
+        abstain_below_override,
+    );
+    if (prep.max_seq_len > engine.batch) return error.SequenceExceedsBatch;
+    if (prep.max_seq_len > engine.context) return error.ContextExhausted;
+
+    const enc_ptr: ?*const lfm3_vision.EncodedBatch = if (enc_batch) |*eb| eb else null;
+    const t0 = try io.now();
+    const answers = try executePreparedWithCache(ra, engine, cal_ptr, &prep, enc_ptr, pc_ptr);
+    const dt_ms = (try io.now() - t0) * 1000.0;
+    return std.fmt.allocPrint(ra, "{{\"answers\":{s},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}},\"latency_ms\":{d:.3}}}\n", .{
+        answers,
+        prep.total_input_tokens,
+        dt_ms,
+    });
+}
+
+fn serveOneLine(
+    gpa: Allocator,
+    ctx: metal.Context,
+    store: *const weights.Store,
+    cfg_bytes: []const u8,
+    d1_cfg: D1Config,
+    cal_ptr: ?*const Calibration,
+    tok: *const tokenizer_mod.Tokenizer,
+    engine: *exec.Engine,
+    vis_encoder: *?lfm3_vision.VisionEncoder,
+    pc_ptr: ?*PrefixCache,
+    max_pixels_override: ?u64,
+    set_size_override: ?u32,
+    score_readout_override: ?ScoreReadout,
+    abstain_below_override: ?f64,
+    line: []const u8,
+) !bool {
+    var req_arena = std.heap.ArenaAllocator.init(gpa);
+    defer req_arena.deinit();
+    const ra = req_arena.allocator();
+
+    switch (classifyServeLine(ra, line)) {
+        .empty => return true,
+        .quit => {
+            try io.out("{\"event\":\"bye\"}\n");
+            return false;
+        },
+        .request => {},
+    }
+
+    const resp = handleServeRequest(
+        gpa,
+        ra,
+        ctx,
+        store,
+        cfg_bytes,
+        d1_cfg,
+        cal_ptr,
+        tok,
+        engine,
+        vis_encoder,
+        pc_ptr,
+        max_pixels_override,
+        set_size_override,
+        score_readout_override,
+        abstain_below_override,
+        line,
+    ) catch |err| {
+        var err_buf: [256]u8 = undefined;
+        const err_line = std.fmt.bufPrint(&err_buf, "{{\"error\":\"{s}\"}}\n", .{@errorName(err)}) catch "{\"error\":\"ErrorNameTooLong\"}\n";
+        try io.out(err_line);
+        if (engine.failed) return false;
+        return true;
+    };
+    try io.out(resp);
+    return true;
+}
+
+fn runServe(
+    gpa: Allocator,
+    a: Allocator,
+    directory: []const u8,
+    attention_override: ?D1Attention,
+    context_override: ?u32,
+    knobs_arg: ?[]const u8,
+    use_prefix_cache: bool,
+    max_pixels_override: ?u64,
+    set_size_override: ?u32,
+    score_readout_override: ?ScoreReadout,
+    abstain_below_override: ?f64,
+) !void {
+    const context: u32 = context_override orelse 8192;
+
+    const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
+    const cfg_bytes = try loader.readFile(a, cfg_path);
+    var d1_cfg = try D1Config.parseJson(a, cfg_bytes);
+    if (attention_override) |att| d1_cfg.d1_attention = att;
+
+    var cal: ?Calibration = null;
+    const cal_path = try std.fs.path.join(a, &.{ directory, "calibration.json" });
+    const cal_path_z = try a.alloc(u8, cal_path.len + 1);
+    @memcpy(cal_path_z[0..cal_path.len], cal_path);
+    cal_path_z[cal_path.len] = 0;
+    const cal_fd = std.c.open(@ptrCast(cal_path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (cal_fd >= 0) {
+        _ = std.c.close(cal_fd);
+        const cal_bytes = try loader.readFile(a, cal_path);
+        cal = try Calibration.parseJson(a, cal_bytes);
+    } else if (std.c._errno().* != @intFromEnum(std.c.E.NOENT)) {
+        return error.CalibrationOpenFailed;
+    }
+
+    const tok_path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
+    const tok_map = try metal.Mapping.open(a, tok_path);
+    defer tok_map.deinit();
+    var diag: tokenizer_mod.Diagnostic = .{};
+    var tok = tokenizer_mod.Tokenizer.init(gpa, tok_map.bytes, &diag) catch |err| switch (err) {
+        error.UnsupportedTokenizer => {
+            std.debug.print("nano decide: tokenizer error: {s}\n", .{diag.message()});
+            return err;
+        },
+        else => return err,
+    };
+    defer tok.deinit();
+
+    if (@import("builtin").os.tag == .ios) return error.UnsupportedOnIos;
+    const ctx = try gpu.openHybrid();
+    defer ctx.deinit();
+    var store = try weights.Store.init(a, ctx, directory, try exec.quantGroup(a, cfg_bytes));
+    defer store.deinit();
+
+    var knobs: Knobs = .{};
+    if (knobs_arg) |arg| {
+        const kb = presets.byName(arg) orelse try loader.readFile(a, arg);
+        knobs = try Knobs.parseJson(a, kb);
+    } else {
+        const preset_name = presets.defaultNameForModel(d1_cfg.model_type);
+        knobs = try Knobs.parseJson(a, presets.byName(preset_name).?);
+    }
+    knobs.batch = context;
+    try knobs.validate();
+
+    var program = try loader.buildProgram(gpa, a, directory, &store, .{});
+    defer program.deinit();
+    var engine = try exec.Engine.initWithSlots(gpa, &program, ctx, &store, knobs, context, 1);
+    defer engine.deinit();
+    var prefix_cache = PrefixCache.init(gpa);
+    defer prefix_cache.deinit();
+    const pc_ptr: ?*PrefixCache = if (use_prefix_cache) &prefix_cache else null;
+    const cal_ptr: ?*const Calibration = if (cal) |*c| c else null;
+
+    var vis_encoder: ?lfm3_vision.VisionEncoder = null;
+    defer if (vis_encoder) |*v| v.deinit();
+
+    var ready_buf: std.ArrayList(u8) = .empty;
+    try ready_buf.appendSlice(a, "{\"event\":\"ready\",\"model\":\"d1-2B\",\"model_type\":");
+    try appendJsonStringUtf8(a, &ready_buf, d1_cfg.model_type);
+    const ready_tail = try std.fmt.allocPrint(a, ",\"context\":{d},\"attention\":\"{s}\",\"prefix_cache\":{s}}}\n", .{
+        context,
+        @tagName(d1_cfg.d1_attention),
+        if (use_prefix_cache) "true" else "false",
+    });
+    try ready_buf.appendSlice(a, ready_tail);
+    try io.out(ready_buf.items);
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(gpa);
+    try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
+    var chunk: [65536]u8 = undefined;
+    while (true) {
+        const n = read(0, &chunk, chunk.len);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.InputFailed;
+        }
+        if (n == 0) {
+            if (line_buf.items.len > 0) {
+                _ = try serveOneLine(
+                    gpa,
+                    ctx,
+                    &store,
+                    cfg_bytes,
+                    d1_cfg,
+                    cal_ptr,
+                    &tok,
+                    &engine,
+                    &vis_encoder,
+                    pc_ptr,
+                    max_pixels_override,
+                    set_size_override,
+                    score_readout_override,
+                    abstain_below_override,
+                    line_buf.items,
+                );
+                line_buf.clearRetainingCapacity();
+            }
+            return;
+        }
+        const data = chunk[0..@intCast(n)];
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, data, start, '\n')) |nl| {
+            const part = data[start..nl];
+            if (part.len > serve_max_line_bytes - line_buf.items.len) return error.LineTooLong;
+            try line_buf.appendSlice(gpa, part);
+            const keep_going = try serveOneLine(
+                gpa,
+                ctx,
+                &store,
+                cfg_bytes,
+                d1_cfg,
+                cal_ptr,
+                &tok,
+                &engine,
+                &vis_encoder,
+                pc_ptr,
+                max_pixels_override,
+                set_size_override,
+                score_readout_override,
+                abstain_below_override,
+                line_buf.items,
+            );
+            line_buf.clearRetainingCapacity();
+            if (!keep_going) return;
+            start = nl + 1;
+        }
+        const tail = data[start..];
+        if (tail.len > 0) {
+            if (tail.len > serve_max_line_bytes - line_buf.items.len) return error.LineTooLong;
+            try line_buf.appendSlice(gpa, tail);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5077,4 +5406,21 @@ test "d1 validation hardening: fmtG, optionCodes, estimateGrid, Calibration, D1C
     try std.testing.expectError(error.InvalidCalibration, Calibration.parseJson(a, "{\"default\":0}"));
     try std.testing.expectError(error.InvalidCalibration, Calibration.parseJson(a, "{\"temperatures\":{\"noul\":-1}}"));
     try std.testing.expectError(error.InvalidD1Config, D1Config.parseJson(a, "{\"model_type\":123}"));
+}
+
+test "classifyServeLine handles empty, quit, requests, and malformed JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqual(ServeLineKind.empty, classifyServeLine(a, ""));
+    try std.testing.expectEqual(ServeLineKind.empty, classifyServeLine(a, "   \t\r\n  "));
+    try std.testing.expectEqual(ServeLineKind.quit, classifyServeLine(a, "{\"cmd\":\"quit\"}"));
+    try std.testing.expectEqual(ServeLineKind.quit, classifyServeLine(a, "  { \"cmd\" : \"quit\" } \r\n"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "{\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"ok?\"}}}"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "{\"cmd\":\"quit\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"ok?\"}}}"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "{\"cmd\":\"ping\"}"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "{\"cmd\":123}"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "{not valid json"));
+    try std.testing.expectEqual(ServeLineKind.request, classifyServeLine(a, "[]"));
 }

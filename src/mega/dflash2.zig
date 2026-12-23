@@ -3476,7 +3476,7 @@ pub const Draft = struct {
             return .{ .reject = tok };
         }
 
-        const has_penalty = p.repetition_penalty != 1 or p.presence_penalty != 0 or p.frequency_penalty != 0;
+        const has_penalty = p.hasPenalties();
         var max_raw: f32 = -std.math.inf(f32);
         var best_idx: u32 = 0;
         const x: []const f32 = if (!has_penalty) blk: {
@@ -3490,25 +3490,7 @@ pub const Draft = struct {
             break :blk logits;
         } else blk: {
             const xm = smp.scratch[0..logits.len];
-            for (logits, 0..) |v, i| {
-                if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-                xm[i] = v;
-            }
-            if (p.repetition_penalty != 1) {
-                var it = smp.seen.iterator(.{});
-                while (it.next()) |id| {
-                    if (id >= xm.len) break;
-                    xm[id] = if (xm[id] < 0) xm[id] * p.repetition_penalty else xm[id] / p.repetition_penalty;
-                }
-            }
-            if (p.presence_penalty != 0 or p.frequency_penalty != 0) {
-                var it = smp.gen_seen.iterator(.{});
-                while (it.next()) |id| {
-                    if (id >= xm.len) break;
-                    if (p.presence_penalty != 0) xm[id] -= p.presence_penalty;
-                    if (p.frequency_penalty != 0) xm[id] -= p.frequency_penalty * @as(f32, @floatFromInt(smp.gen_counts[id]));
-                }
-            }
+            try smp.applyPenalties(logits, xm);
             for (xm, 0..) |v, i| {
                 if (v > max_raw) {
                     max_raw = v;
