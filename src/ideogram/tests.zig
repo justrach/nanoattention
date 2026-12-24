@@ -12,6 +12,8 @@ const vae = @import("vae.zig");
 const weights = @import("weights.zig");
 const metal = weights.metal;
 
+extern "c" fn unlink([*:0]const u8) c_int;
+
 test {
     _ = config;
     _ = dit;
@@ -322,6 +324,7 @@ test "image PNG round-trip, bicubic resize, and diffSnapback" {
     }
 
     const tmp_path = "/tmp/nano_ideogram_test.png";
+    defer _ = unlink(tmp_path);
     try image.savePng(gpa, tmp_path, img);
     var loaded = try image.loadRgb(gpa, tmp_path);
     defer loaded.deinit(gpa);
@@ -360,6 +363,39 @@ test "image PNG round-trip, bicubic resize, and diffSnapback" {
     try std.testing.expectEqual(@as(u8, 220), snapped.pixels[center + 0]);
     try std.testing.expectEqual(@as(u8, 20), snapped.pixels[center + 1]);
     try std.testing.expectEqual(@as(u8, 30), snapped.pixels[center + 2]);
+}
+
+test "image encodePngMemory and decodeMemory round-trip" {
+    const gpa = std.testing.allocator;
+    const w: u32 = 37;
+    const h: u32 = 29;
+    const pixels = try gpa.alloc(u8, w * h * 3);
+    var img: image.ImageRGB = .{ .width = w, .height = h, .pixels = pixels };
+    defer img.deinit(gpa);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const o = (y * w + x) * 3;
+            img.pixels[o + 0] = @intCast((x * 7 + 13) & 255);
+            img.pixels[o + 1] = @intCast((y * 9 + 41) & 255);
+            img.pixels[o + 2] = @intCast(((x ^ y) * 11 + 5) & 255);
+        }
+    }
+
+    const png = try image.encodePngMemory(gpa, img);
+    defer gpa.free(png);
+    const png_sig = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    try std.testing.expect(png.len > png_sig.len);
+    try std.testing.expectEqualSlices(u8, &png_sig, png[0..png_sig.len]);
+
+    var decoded = try image.decodeMemory(gpa, png);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqual(w, decoded.width);
+    try std.testing.expectEqual(h, decoded.height);
+    try std.testing.expectEqualSlices(u8, img.pixels, decoded.pixels);
+
+    try std.testing.expectError(error.ImageLoadFailed, image.decodeMemory(gpa, &.{}));
+    try std.testing.expectError(error.InvalidImage, image.encodePngMemory(gpa, .{ .width = 0, .height = 4, .pixels = &.{} }));
+    try std.testing.expectError(error.InvalidImage, image.encodePngMemory(gpa, .{ .width = 2, .height = 2, .pixels = img.pixels[0..3] }));
 }
 
 test "weights rewriteDiffusersVaeKey mappings" {

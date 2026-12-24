@@ -4,8 +4,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 extern fn fm_load_image_rgba(path: [*:0]const u8, out_rgba: *?[*]u8, out_w: *u32, out_h: *u32) c_int;
+extern fn fm_load_image_rgba_bytes(data: [*]const u8, len: usize, out_rgba: *?[*]u8, out_w: *u32, out_h: *u32) c_int;
 extern fn fm_free_image(pixels: [*]u8) void;
 extern fn fm_write_png_rgb(path: [*:0]const u8, rgb: [*]const u8, width: usize, height: usize) c_int;
+extern fn fm_encode_png_rgb(rgb: [*]const u8, width: u32, height: u32, out_len: *usize) ?[*]u8;
+extern fn fm_free_bytes(ptr: [*]u8) void;
 
 pub const ImageRGB = struct {
     width: u32,
@@ -34,18 +37,8 @@ pub const SnapbackOptions = struct {
     change_reference: ?ImageRGB = null,
 };
 
-pub fn loadRgb(gpa: Allocator, path: []const u8) !ImageRGB {
-    const z = try gpa.dupeSentinel(u8, path, 0);
-    defer gpa.free(z);
-
-    var raw_opt: ?[*]u8 = null;
-    var w: u32 = 0;
-    var h: u32 = 0;
-    if (fm_load_image_rgba(z, &raw_opt, &w, &h) == 0) return error.ImageLoadFailed;
-    const raw = raw_opt orelse return error.ImageLoadFailed;
-    defer fm_free_image(raw);
+fn rgbaToRgb(gpa: Allocator, raw: [*]u8, w: u32, h: u32) !ImageRGB {
     if (w == 0 or h == 0) return error.ImageLoadFailed;
-
     const count = try std.math.mul(usize, w, h);
     const rgb_len = try std.math.mul(usize, count, 3);
     const pixels = try gpa.alloc(u8, rgb_len);
@@ -57,6 +50,31 @@ pub fn loadRgb(gpa: Allocator, path: []const u8) !ImageRGB {
     return .{ .width = w, .height = h, .pixels = pixels };
 }
 
+pub fn loadRgb(gpa: Allocator, path: []const u8) !ImageRGB {
+    const z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(z);
+
+    var raw_opt: ?[*]u8 = null;
+    var w: u32 = 0;
+    var h: u32 = 0;
+    if (fm_load_image_rgba(z, &raw_opt, &w, &h) == 0) return error.ImageLoadFailed;
+    const raw = raw_opt orelse return error.ImageLoadFailed;
+    defer fm_free_image(raw);
+    return rgbaToRgb(gpa, raw, w, h);
+}
+
+pub fn decodeMemory(gpa: Allocator, bytes: []const u8) !ImageRGB {
+    if (bytes.len == 0) return error.ImageLoadFailed;
+
+    var raw_opt: ?[*]u8 = null;
+    var w: u32 = 0;
+    var h: u32 = 0;
+    if (fm_load_image_rgba_bytes(bytes.ptr, bytes.len, &raw_opt, &w, &h) == 0) return error.ImageLoadFailed;
+    const raw = raw_opt orelse return error.ImageLoadFailed;
+    defer fm_free_image(raw);
+    return rgbaToRgb(gpa, raw, w, h);
+}
+
 pub fn savePng(gpa: Allocator, path: []const u8, img: ImageRGB) !void {
     if (img.width == 0 or img.height == 0) return error.InvalidImage;
     const expected = try std.math.mul(usize, try std.math.mul(usize, img.width, img.height), 3);
@@ -65,6 +83,18 @@ pub fn savePng(gpa: Allocator, path: []const u8, img: ImageRGB) !void {
     const z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(z);
     if (fm_write_png_rgb(z, img.pixels.ptr, img.width, img.height) == 0) return error.ImageWriteFailed;
+}
+
+pub fn encodePngMemory(gpa: Allocator, img: ImageRGB) ![]u8 {
+    if (img.width == 0 or img.height == 0) return error.InvalidImage;
+    const expected = try std.math.mul(usize, try std.math.mul(usize, img.width, img.height), 3);
+    if (img.pixels.len != expected) return error.InvalidImage;
+
+    var out_len: usize = 0;
+    const raw = fm_encode_png_rgb(img.pixels.ptr, img.width, img.height, &out_len) orelse return error.ImageWriteFailed;
+    defer fm_free_bytes(raw);
+    if (out_len == 0) return error.ImageWriteFailed;
+    return try gpa.dupe(u8, raw[0..out_len]);
 }
 
 const ResampleFilter = enum { bicubic, lanczos };
