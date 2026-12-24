@@ -2318,3 +2318,140 @@ kernel void id_conv3x3_nhwc_to_rgb_u8(
     dst[out_base + 1ul] = uchar(clamp(rint((clamp(acc1, -1.0f, 1.0f) + 1.0f) * 127.5f), 0.0f, 255.0f));
     dst[out_base + 2ul] = uchar(clamp(rint((clamp(acc2, -1.0f, 1.0f) + 1.0f) * 127.5f), 0.0f, 255.0f));
 }
+
+// 40. Normalize VAE mean moments from NHWC [lh, lw, 2*ae_c] -> 2x2 patched [gh*gw, 4*ae_c] F32.
+//     Exact inverse of id_unpatch_denorm_nhwc.
+//     0=moments (NHWC), 1=shift (128 f32), 2=scale (128 f32), 3=z_out (f32), 8=IdParams
+//     a_off=moments_off, b_off=shift_off, c_off=scale_off, d_off=z_out_off
+//     m=lh, n=lw, k=ae_c (32), extra0=src_c (0=>2*k), flags: bit 0 moments_bf16
+//     Grid: ((lh * lw * ae_c + 255)/256) * 256, tg 256
+kernel void id_norm_patch2_nhwc(
+    device const uchar* moments_buf [[buffer(0)]],
+    device const uchar* shift_buf [[buffer(1)]],
+    device const uchar* scale_buf [[buffer(2)]],
+    device uchar* z_out_buf [[buffer(3)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u || (p.m & 1u) != 0u || (p.n & 1u) != 0u) return;
+    ulong total = ulong(p.m) * ulong(p.n) * ulong(p.k);
+    if (ulong(gid) >= total) return;
+
+    bool moments_bf16 = (p.flags & 1u) != 0u;
+    uint src_c = p.extra0 ? p.extra0 : (2u * p.k);
+
+    ulong pix = ulong(gid) / ulong(p.k);
+    uint c = uint(ulong(gid) % ulong(p.k));
+    uint x = uint(pix % ulong(p.n));
+    uint y = uint(pix / ulong(p.n));
+
+    uint gy = y >> 1;
+    uint gx = x >> 1;
+    uint pr = y & 1u;
+    uint pc = x & 1u;
+    uint d = (pr * 2u + pc) * p.k + c;
+
+    float val = id_load_val(moments_buf, p.a_off, pix * ulong(src_c) + ulong(c), moments_bf16);
+    float normed = (val - id_cptr_f32(shift_buf, p.b_off)[ulong(d)])
+                 / id_cptr_f32(scale_buf, p.c_off)[ulong(d)];
+
+    uint gw = p.n >> 1;
+    ulong out_row = ulong(gy) * ulong(gw) + ulong(gx);
+    id_ptr_f32(z_out_buf, p.d_off)[out_row * ulong(4u * p.k) + ulong(d)] = normed;
+}
+
+// 41. Elementwise subtraction: dst[i] = a[i] - b[i]
+//     0=a, 1=b, 2=dst, 8=IdParams
+//     a_off=a_off, b_off=b_off, c_off=dst_off, m=count, flags: bit 0 is_bf16
+//     Grid: ((count + 255)/256) * 256, tg 256
+kernel void id_buf_sub(
+    device const uchar* a_buf [[buffer(0)]],
+    device const uchar* b_buf [[buffer(1)]],
+    device uchar* dst_buf [[buffer(2)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.m) return;
+    bool is_bf16 = (p.flags & 1u) != 0u;
+    float a = id_load_val(a_buf, p.a_off, ulong(gid), is_bf16);
+    float b = id_load_val(b_buf, p.b_off, ulong(gid), is_bf16);
+    id_store_val(dst_buf, p.c_off, ulong(gid), a - b, is_bf16);
+}
+
+// 42a. Relative-L1 norm pass 1: partial sum(|a[i] - b[i]|) and sum(|b[i]|) per TG.
+//      0=a, 1=b, 2=partials_f32 ([chunks * 2]), 8=IdParams
+//      a_off=a_off, b_off=b_off, c_off=partials_off, m=count, extra0=chunks (1..64)
+//      flags: bit 0 is_bf16
+//      Grid: chunks TGs, 256 threads/TG
+kernel void id_rel_l1_partials(
+    device const uchar* a_buf [[buffer(0)]],
+    device const uchar* b_buf [[buffer(1)]],
+    device uchar* partials_buf [[buffer(2)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint chunks = p.extra0;
+    if (p.m == 0u || chunks == 0u || tgid >= chunks) return;
+
+    bool is_bf16 = (p.flags & 1u) != 0u;
+    ulong count = ulong(p.m);
+    ulong start = (count * ulong(tgid)) / ulong(chunks);
+    ulong end = (count * ulong(tgid + 1u)) / ulong(chunks);
+
+    float sum_diff = 0.0f;
+    float sum_ref = 0.0f;
+    for (ulong i = start + ulong(tid); i < end; i += 256ul) {
+        float av = id_load_val(a_buf, p.a_off, i, is_bf16);
+        float bv = id_load_val(b_buf, p.b_off, i, is_bf16);
+        sum_diff += fabs(av - bv);
+        sum_ref += fabs(bv);
+    }
+
+    threadgroup float smem[8];
+    float total_diff = id_tg_sum_256(sum_diff, tid, smem);
+    float total_ref = id_tg_sum_256(sum_ref, tid, smem);
+    if (tid == 0u) {
+        device float* partials = id_ptr_f32(partials_buf, p.c_off);
+        partials[ulong(tgid) * 2ul + 0ul] = total_diff;
+        partials[ulong(tgid) * 2ul + 1ul] = total_ref;
+    }
+}
+
+// 42b. Relative-L1 norm pass 2: merge `chunks` partials -> out_f32[0] = sum_diff / max(sum_ref, 1e-6f).
+//      0=partials_f32 ([chunks * 2]), 1=out_f32 ([1]), 8=IdParams
+//      a_off=partials_off, b_off=out_off, extra0=chunks (1..64)
+//      Grid: 1 TG, 64 threads/TG
+kernel void id_rel_l1_finalize(
+    device const uchar* partials_buf [[buffer(0)]],
+    device uchar* out_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint chunks = p.extra0;
+    device const float* partials = id_cptr_f32(partials_buf, p.a_off);
+
+    float d = 0.0f;
+    float r = 0.0f;
+    for (uint i = tid; i < chunks; i += 64u) {
+        d += partials[ulong(i) * 2ul + 0ul];
+        r += partials[ulong(i) * 2ul + 1ul];
+    }
+
+    float sd = simd_sum(d);
+    float sr = simd_sum(r);
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    threadgroup float sm_d[2];
+    threadgroup float sm_r[2];
+    if (lane == 0u) {
+        sm_d[sg] = sd;
+        sm_r[sg] = sr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total_d = sm_d[0] + sm_d[1];
+        float total_r = sm_r[0] + sm_r[1];
+        id_ptr_f32(out_buf, p.b_off)[0] = total_d / max(total_r, 1e-6f);
+    }
+}

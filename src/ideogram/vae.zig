@@ -480,30 +480,19 @@ pub const Flux2VAE = struct {
         try rgb_buf.download(ctx, 0, out_rgb_u8);
     }
 
-    /// Encodes interleaved RGB u8 `[height * width * 3]` (multiples of 32) to normalized 4x4-patched
-    /// reference latents `[(lh/4)*(lw/4), 16*z_channels]` F32 at `out_ref_buf + out_ref_off_bytes`.
-    pub fn encode(
+    const PatchMode = enum { patch2, patch4 };
+
+    fn encodeMoments(
         self: *const Flux2VAE,
         ctx: metal.Context,
         rgb_u8: []const u8,
         height: u32,
         width: u32,
-        out_ref_buf: metal.Buffer,
-        out_ref_off_bytes: usize,
+        mode: PatchMode,
+        out_buf: metal.Buffer,
+        out_off_bytes: usize,
     ) !void {
-        if (height == 0 or width == 0 or (height % 32) != 0 or (width % 32) != 0) {
-            return error.InvalidSpatialSize;
-        }
-        const expected_rgb = try dit.checkedMulBytes(&.{ height, width, self.cfg.in_channels });
-        if (rgb_u8.len != expected_rgb) return error.InvalidInputSize;
-
-        const lh = height / 8;
-        const lw = width / 8;
-        const gh = lh / 4;
-        const gw = lw / 4;
-        const ref_bytes = try dit.checkedMulBytes(&.{ gh, gw, 16 * self.cfg.z_channels, 4 });
-        try dit.checkedEndOffset(out_ref_off_bytes, ref_bytes, out_ref_buf.len);
-
+        const expected_rgb = rgb_u8.len;
         const eb = dit.elemBytes(self.act_bf16);
         const max_nchw_bytes = try maxEncodeNchwBytes(self.cfg, height, width, eb);
 
@@ -557,7 +546,7 @@ pub const Flux2VAE = struct {
         try attnBlock(&sc, &self.encoder.mid_attn_1, cur_x, h, w);
         try resnetBlock(&sc, &self.encoder.mid_block_2, &cur_x, &cur_alt, h, w);
 
-        // norm_out + silu -> conv_out (3x3) -> quant_conv (1x1) -> norm + patch4
+        // norm_out + silu -> conv_out (3x3) -> quant_conv (1x1) -> norm + patch
         try groupNorm(&sc, cur_x, self.encoder.norm_out, cur_alt, self.encoder.conv_out.in_c, h * w, true);
         try conv3x3(&sc, cur_alt, self.encoder.conv_out, cur_x, h, w, 1, 0, false);
         try conv1x1(&sc, cur_x, self.encoder.quant_conv, cur_alt, h, w);
@@ -567,16 +556,72 @@ pub const Flux2VAE = struct {
             .a_off = 0,
             .b_off = 0,
             .c_off = 0,
-            .d_off = @intCast(out_ref_off_bytes),
+            .d_off = @intCast(out_off_bytes),
             .m = h,
             .n = w,
             .k = self.cfg.z_channels,
             .extra0 = 2 * self.cfg.z_channels,
             .flags = if (self.act_bf16) 1 else 0,
         };
-        try gpu.dispatch(ctx, "id_norm_patch4_nhwc", &.{ cur_alt, self.shift_buf, self.scale_buf, out_ref_buf }, &norm_p, try dit.grid1d(norm_total, 256), 256);
+        const kernel_name: [:0]const u8 = switch (mode) {
+            .patch2 => "id_norm_patch2_nhwc",
+            .patch4 => "id_norm_patch4_nhwc",
+        };
+        try gpu.dispatch(ctx, kernel_name, &.{ cur_alt, self.shift_buf, self.scale_buf, out_buf }, &norm_p, try dit.grid1d(norm_total, 256), 256);
 
         try gpu.finish(ctx);
+    }
+
+    /// Encodes interleaved RGB u8 `[height * width * 3]` (multiples of 32) to normalized 4x4-patched
+    /// reference latents `[(lh/4)*(lw/4), 16*z_channels]` F32 at `out_ref_buf + out_ref_off_bytes`.
+    pub fn encode(
+        self: *const Flux2VAE,
+        ctx: metal.Context,
+        rgb_u8: []const u8,
+        height: u32,
+        width: u32,
+        out_ref_buf: metal.Buffer,
+        out_ref_off_bytes: usize,
+    ) !void {
+        if (height == 0 or width == 0 or (height % 32) != 0 or (width % 32) != 0) {
+            return error.InvalidSpatialSize;
+        }
+        const expected_rgb = try dit.checkedMulBytes(&.{ height, width, self.cfg.in_channels });
+        if (rgb_u8.len != expected_rgb) return error.InvalidInputSize;
+
+        const lh = height / 8;
+        const lw = width / 8;
+        const gh = lh / 4;
+        const gw = lw / 4;
+        const ref_bytes = try dit.checkedMulBytes(&.{ gh, gw, 16 * self.cfg.z_channels, 4 });
+        try dit.checkedEndOffset(out_ref_off_bytes, ref_bytes, out_ref_buf.len);
+
+        try self.encodeMoments(ctx, rgb_u8, height, width, .patch4, out_ref_buf, out_ref_off_bytes);
+    }
+
+    /// Encodes interleaved RGB u8 `[height * width * 3]` (multiples of 16) to normalized 2x2-patched
+    /// init latents `[(height/16)*(width/16), 4*z_channels]` F32 at `out_z_buf + out_z_off_bytes`.
+    pub fn encodeInitLatent(
+        self: *const Flux2VAE,
+        ctx: metal.Context,
+        rgb_u8: []const u8,
+        height: u32,
+        width: u32,
+        out_z_buf: metal.Buffer,
+        out_z_off_bytes: usize,
+    ) !void {
+        if (height == 0 or width == 0 or (height % 16) != 0 or (width % 16) != 0) {
+            return error.InvalidSpatialSize;
+        }
+        const expected_rgb = try dit.checkedMulBytes(&.{ height, width, self.cfg.in_channels });
+        if (rgb_u8.len != expected_rgb) return error.InvalidInputSize;
+
+        const gh = height / 16;
+        const gw = width / 16;
+        const z_bytes = try dit.checkedMulBytes(&.{ gh, gw, 4 * self.cfg.z_channels, 4 });
+        try dit.checkedEndOffset(out_z_off_bytes, z_bytes, out_z_buf.len);
+
+        try self.encodeMoments(ctx, rgb_u8, height, width, .patch2, out_z_buf, out_z_off_bytes);
     }
 };
 

@@ -348,6 +348,14 @@ pub const ForwardInputs = struct {
     text_rows: u32 = 0,
     /// When true, reuses `ws.llm_proj` and `ws.ref_proj` populated by an earlier step with identical conditioning.
     reuse_cond: bool = false,
+    /// When > 0, `FinalLayer` (`id_layernorm_scale` + `final_linear`) only computes rows `[out_row_start..seq_len)`.
+    out_row_start: u32 = 0,
+    /// Residual TeaCache threshold (`<= 0.0` disables TeaCache completely).
+    teacache_thresh: f32 = 0.0,
+    /// Caller sets `false` on first & last step; when `false`, always runs all layers and resets `tc_accum = 0`.
+    teacache_allow_skip: bool = false,
+    /// Caller sets `true` on step 0 of a new generation to invalidate previous cache state.
+    teacache_reset: bool = false,
 };
 
 pub const LayerWeights = struct {
@@ -400,9 +408,24 @@ pub const ForwardWorkspace = struct {
     cond_has_refs: bool = false,
     cond_seq_len: u32 = 0,
     cond_text_rows: u32 = 0,
+    tc_prev_in: ?metal.Buffer = null,
+    tc_h_in: ?metal.Buffer = null,
+    tc_residual: ?metal.Buffer = null,
+    tc_partials: ?metal.Buffer = null,
+    tc_result: ?metal.Buffer = null,
+    tc_buf_bytes: usize = 0,
+    tc_valid: bool = false,
+    tc_seq_len: u32 = 0,
+    tc_accum: f32 = 0.0,
+    tc_skipped_steps: u32 = 0,
 
     pub fn deinit(self: *ForwardWorkspace) void {
         gpu.finish(self.ctx) catch {};
+        if (self.tc_result) |b| b.deinit();
+        if (self.tc_partials) |b| b.deinit();
+        if (self.tc_residual) |b| b.deinit();
+        if (self.tc_h_in) |b| b.deinit();
+        if (self.tc_prev_in) |b| b.deinit();
         if (self.llm_masked) |b| b.deinit();
         if (self.llm_norm) |b| b.deinit();
         self.final_scale.deinit();
@@ -456,6 +479,44 @@ pub const ForwardWorkspace = struct {
         self.llm_masked_bytes = bytes;
         return buf;
     }
+
+    fn ensureTeaCache(self: *ForwardWorkspace, h_bytes: usize) !void {
+        if (self.tc_prev_in != null and self.tc_h_in != null and self.tc_residual != null and
+            self.tc_partials != null and self.tc_result != null and self.tc_buf_bytes >= h_bytes)
+        {
+            return;
+        }
+        try gpu.finish(self.ctx);
+        if (self.tc_buf_bytes < h_bytes) {
+            if (self.tc_prev_in) |b| b.deinit();
+            if (self.tc_h_in) |b| b.deinit();
+            if (self.tc_residual) |b| b.deinit();
+            self.tc_prev_in = null;
+            self.tc_h_in = null;
+            self.tc_residual = null;
+            self.tc_buf_bytes = 0;
+            self.tc_valid = false;
+            self.tc_accum = 0.0;
+        }
+        if (self.tc_prev_in == null) {
+            const prev_in = try allocRes(self.ctx, h_bytes);
+            errdefer prev_in.deinit();
+            const h_in = try allocRes(self.ctx, h_bytes);
+            errdefer h_in.deinit();
+            const residual = try allocRes(self.ctx, h_bytes);
+            errdefer residual.deinit();
+            self.tc_prev_in = prev_in;
+            self.tc_h_in = h_in;
+            self.tc_residual = residual;
+            self.tc_buf_bytes = h_bytes;
+        }
+        if (self.tc_partials == null) {
+            self.tc_partials = try allocRes(self.ctx, 64 * 2 * 4);
+        }
+        if (self.tc_result == null) {
+            self.tc_result = try allocRes(self.ctx, 4);
+        }
+    }
 };
 
 pub fn buildInvFreqBuf(
@@ -479,12 +540,17 @@ pub fn buildInvFreqBuf(
     return buf;
 }
 
+pub const LoadOptions = struct {
+    unpack_fp8: ?bool = null,
+};
+
 pub const Ideogram4_6Transformer = struct {
     allocator: std.mem.Allocator,
     ctx: metal.Context,
     cfg: config.Ideogram4_6Config,
     act_bf16: bool,
     emb_bf16: bool,
+    unpacked_fp8: bool = false,
     t_hidden_dim: u32,
     t_cond_dim: u32,
     input_proj: weights.LinearWeight,
@@ -509,6 +575,16 @@ pub const Ideogram4_6Transformer = struct {
         ctx: metal.Context,
         cfg: config.Ideogram4_6Config,
         store: *const weights.Store,
+    ) !Ideogram4_6Transformer {
+        return loadWithOptions(gpa, ctx, cfg, store, .{});
+    }
+
+    pub fn loadWithOptions(
+        gpa: std.mem.Allocator,
+        ctx: metal.Context,
+        cfg: config.Ideogram4_6Config,
+        store: *const weights.Store,
+        opts: LoadOptions,
     ) !Ideogram4_6Transformer {
         try cfg.validate();
         const h = cfg.emb_dim;
@@ -554,7 +630,8 @@ pub const Ideogram4_6Transformer = struct {
         // Reserve upfront so `OwnedTensor.ref().shape` slices into `shape_buf` never invalidate on append.
         // Up to 1 fused QKV + 5 unpacked FP8->BF16 weights per layer.
         try owned_tensors.ensureTotalCapacity(gpa, cfg.num_layers * 6);
-        const unpack_fp8 = shouldUnpackFp8(ctx) and act_bf16;
+        const unpack_fp8 = (opts.unpack_fp8 orelse shouldUnpackFp8(ctx)) and gpu.useM4(ctx) and act_bf16;
+        var unpacked_fp8 = false;
 
         var key_buf: [256]u8 = undefined;
         var kq_buf: [256]u8 = undefined;
@@ -616,6 +693,7 @@ pub const Ideogram4_6Transformer = struct {
             const adaln_key = std.fmt.bufPrint(&key_buf, "layers.{d}.adaln_modulation", .{i}) catch return error.KeyTooLong;
             const adaln_modulation = try requireLinear(store, adaln_key, 4 * h, cfg.adanln_dim, true);
 
+            const before_unpack = owned_tensors.items.len;
             layers[i] = .{
                 .qkv = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, qkv, &owned_tensors) else qkv,
                 .norm_q = norm_q,
@@ -630,6 +708,7 @@ pub const Ideogram4_6Transformer = struct {
                 .ffn_norm2 = ffn_norm2,
                 .adaln_modulation = adaln_modulation,
             };
+            if (owned_tensors.items.len > before_unpack) unpacked_fp8 = true;
         }
         if (unpack_fp8 and owned_tensors.items.len > 0) try gpu.finish(ctx);
 
@@ -642,6 +721,7 @@ pub const Ideogram4_6Transformer = struct {
             .cfg = cfg,
             .act_bf16 = act_bf16,
             .emb_bf16 = emb_bf16,
+            .unpacked_fp8 = unpacked_fp8,
             .t_hidden_dim = t_mlp_in.outFeatures(),
             .t_cond_dim = t_mlp_out.outFeatures(),
             .input_proj = input_proj,
@@ -948,6 +1028,7 @@ pub const Ideogram4_6Transformer = struct {
 
         // Bounds-check caller buffers before encoding dispatches.
         if (inputs.text_rows > l) return error.InvalidSequenceLength;
+        if (inputs.out_row_start >= l) return error.InvalidSequenceLength;
         const llm_rows: u32 = if (inputs.text_rows > 0) inputs.text_rows else l;
         try checkedEndOffset(inputs.x_off, try checkedMulBytes(&.{ l, self.cfg.in_channels, in_eb }), inputs.x_buf.len);
         const llm_sub_bytes = try checkedMulBytes(&.{ llm_rows, self.cfg.llm_features_dim, in_eb });
@@ -1186,7 +1267,58 @@ pub const Ideogram4_6Transformer = struct {
             try gpu.dispatchGroups(ctx, "id_rmsnorm_scale", &.{ ws.h, self.layers[0].attention_norm1.buffer, cur_mod, ws.x_norm }, &rms_an1_0_p, l, 256);
         }
 
-        for (self.layers, 0..) |layer, li| {
+        const tc_enabled = inputs.teacache_thresh > 0.0 and self.layers.len > 0;
+        var tc_skip = false;
+        if (tc_enabled) {
+            const h_elems_u32 = std.math.cast(u32, h_elems) orelse return error.ShapeOverflow;
+            const h_bytes = try checkedMulBytes(&.{ h_elems, eb });
+            try ws.ensureTeaCache(h_bytes);
+            if (inputs.teacache_reset or ws.tc_seq_len != l) {
+                ws.tc_valid = false;
+                ws.tc_accum = 0.0;
+                ws.tc_skipped_steps = 0;
+                ws.tc_seq_len = l;
+            }
+            if (inputs.teacache_allow_skip and ws.tc_valid) {
+                const tc_chunks: u32 = @min(@as(u32, 64), @max(@as(u32, 1), @as(u32, @intCast((h_elems + 1023) / 1024))));
+                const rel_p: gpu.IdParams = .{
+                    .a_off = 0,
+                    .b_off = 0,
+                    .c_off = 0,
+                    .m = h_elems_u32,
+                    .extra0 = tc_chunks,
+                    .flags = act_bit,
+                };
+                try gpu.dispatchGroups(ctx, "id_rel_l1_partials", &.{ ws.x_norm, ws.tc_prev_in.?, ws.tc_partials.? }, &rel_p, tc_chunks, 256);
+                const fin_p: gpu.IdParams = .{
+                    .a_off = 0,
+                    .b_off = 0,
+                    .extra0 = tc_chunks,
+                };
+                try gpu.dispatchGroups(ctx, "id_rel_l1_finalize", &.{ ws.tc_partials.?, ws.tc_result.? }, &fin_p, 1, 64);
+                try gpu.finish(ctx);
+                const rel_l1: f32 = ws.tc_result.?.structs(f32)[0];
+                if (std.math.isFinite(rel_l1) and ws.tc_accum + rel_l1 < inputs.teacache_thresh) {
+                    ws.tc_accum += rel_l1;
+                    ws.tc_skipped_steps += 1;
+                    tc_skip = true;
+                    const add_p: gpu.IdParams = .{
+                        .a_off = 0,
+                        .b_off = 0,
+                        .m = h_elems_u32,
+                        .flags = if (act_bf16) 1 | 2 else 0,
+                    };
+                    try gpu.dispatch(ctx, "id_residual_add", &.{ ws.h, ws.tc_residual.? }, &add_p, try grid1d(h_elems, 256), 256);
+                }
+            }
+            if (!tc_skip) {
+                try gpu.blitCopy(ctx, ws.h, 0, ws.tc_h_in.?, 0, h_bytes);
+                try gpu.blitCopy(ctx, ws.x_norm, 0, ws.tc_prev_in.?, 0, h_bytes);
+            }
+        }
+
+        if (!tc_skip) {
+            for (self.layers, 0..) |layer, li| {
             try dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
                 .x_bf16 = act_bf16,
@@ -1408,6 +1540,21 @@ pub const Ideogram4_6Transformer = struct {
                 pf.mlp_ms += nsToMs(t1 - stage_t0);
                 stage_t0 = t1;
             }
+            }
+        }
+
+        if (!tc_skip and tc_enabled) {
+            const h_elems_u32 = std.math.cast(u32, h_elems) orelse return error.ShapeOverflow;
+            const sub_p: gpu.IdParams = .{
+                .a_off = 0,
+                .b_off = 0,
+                .c_off = 0,
+                .m = h_elems_u32,
+                .flags = act_bit,
+            };
+            try gpu.dispatch(ctx, "id_buf_sub", &.{ ws.h, ws.tc_h_in.?, ws.tc_residual.? }, &sub_p, try grid1d(h_elems, 256), 256);
+            ws.tc_accum = 0.0;
+            ws.tc_valid = true;
         }
 
         // 4. FinalLayer: scale = 1 + final_adaln_modulation(silu(adaln_in)), LayerNorm(eps=1e-6), linear -> F32.
@@ -1425,26 +1572,33 @@ pub const Ideogram4_6Transformer = struct {
             .dummy_buf = self.dummy,
         });
 
+        const out_rows: u32 = l - inputs.out_row_start;
+        const h_out_off: usize = try checkedMulBytes(&.{ inputs.out_row_start, h, eb });
+        const out_dst_off: usize = std.math.add(
+            usize,
+            inputs.out_f32_off,
+            try checkedMulBytes(&.{ inputs.out_row_start, self.cfg.in_channels, 4 }),
+        ) catch return error.BufferTooSmall;
         const ln_p: gpu.IdParams = .{
-            .a_off = 0,
+            .a_off = @intCast(h_out_off),
             .b_off = 0,
             .c_off = 0,
-            .m = l,
+            .m = out_rows,
             .n = h,
             .eps = 1e-6,
             .flags = if (act_bf16) 1 | 2 | 4 else 0,
         };
-        try gpu.dispatchGroups(ctx, "id_layernorm_scale", &.{ ws.h, ws.final_scale, ws.x_norm }, &ln_p, l, 256);
+        try gpu.dispatchGroups(ctx, "id_layernorm_scale", &.{ ws.h, ws.final_scale, ws.x_norm }, &ln_p, out_rows, 256);
 
         try dispatchLinear(ctx, .{
             .x_buf = ws.x_norm,
             .x_bf16 = act_bf16,
             .w = self.final_linear,
-            .m = l,
+            .m = out_rows,
             .n = self.cfg.in_channels,
             .k = h,
             .dst_buf = inputs.out_f32_buf,
-            .dst_off = inputs.out_f32_off,
+            .dst_off = out_dst_off,
             .dst_bf16 = false,
             .dummy_buf = self.dummy,
         });
@@ -1656,8 +1810,21 @@ extern "c" fn sysctlbyname(
 pub fn shouldUnpackFp8(ctx: metal.Context) bool {
     if (!gpu.useM4(ctx)) return false;
     if (std.c.getenv("NANO_IDEOGRAM_UNPACK_FP8")) |raw| {
-        const s = std.mem.span(raw);
-        return !std.mem.eql(u8, s, "0");
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "0") or
+            std.ascii.eqlIgnoreCase(s, "false") or
+            std.ascii.eqlIgnoreCase(s, "no") or
+            std.ascii.eqlIgnoreCase(s, "off"))
+        {
+            return false;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "1") or
+            std.ascii.eqlIgnoreCase(s, "true") or
+            std.ascii.eqlIgnoreCase(s, "yes") or
+            std.ascii.eqlIgnoreCase(s, "on"))
+        {
+            return true;
+        }
     }
     var mem_bytes: u64 = 0;
     var len: usize = @sizeOf(u64);
