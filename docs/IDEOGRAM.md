@@ -48,6 +48,7 @@ Pass `--reference-image` to edit an input image. If `--width` and `--height` are
 ./zig-out/bin/nano-ideogram generate \
   --model /path/to/ideogram-4.6 \
   --reference-image input.png \
+  --mask mask.png \
   --prompt "Replace the ceramic mug with a green glass tumbler" \
   --snapback \
   --output edited.png
@@ -95,35 +96,42 @@ Output dimensions must satisfy:
 
 ## TeaCache (`--teacache`)
 
-Enable `--teacache` to skip redundant DiT residual evaluations on denoising steps where hidden-state change stays below the reuse threshold, trading a small output drift for lower sampling latency.
+Enable `--teacache <threshold>` to skip redundant DiT residual evaluations on denoising steps where hidden-state change stays below the reuse threshold, trading a small output drift for lower sampling latency.
 
 ```sh
 ./zig-out/bin/nano-ideogram generate \
   --model /path/to/ideogram-4.6 \
   --prompt "Minimalist architectural courtyard at noon" \
-  --width 1024 --height 1024 --teacache \
+  --width 1024 --height 1024 --teacache 0.15 \
   --output courtyard.png
 ```
 
-## Img2img and 2-stage hires (`--strength`)
+## Img2img and 2-stage hires (`--strength`, `--hires-size`)
 
-Use `--strength` (in `(0, 1]`) with a reference/init image to start denoising partway along the schedule instead of from pure noise:
+Use `--init-image` with `--strength` (in `(0, 1]`) to start denoising partway along the schedule instead of from pure noise, or `--hires-size WxH` (`--hires-steps`, `--hires-strength`) to run both stages in one call:
 
 - **img2img**: edit or restyle an existing image while preserving layout at lower strength.
-- **2-stage hires**: generate a fast base image (for example `1024×1024`), then refine it at target resolution (for example `1536×1536` or `2048×2048`) with a lower `--strength`.
+- **2-stage hires**: generate a fast base image (for example `1024×1024`), then refine it at target resolution (for example `1536×1536` or `2048×2048`) with a lower strength.
 
 ```sh
 ./zig-out/bin/nano-ideogram generate \
   --model /path/to/ideogram-4.6 \
-  --reference-image stage1_1024.png \
+  --init-image stage1_1024.png \
   --prompt "Studio product shot of a matte black camera on oak" \
   --width 2048 --height 2048 --strength 0.4 \
   --output stage2_2048.png
+
+./zig-out/bin/nano-ideogram generate \
+  --model /path/to/ideogram-4.6 \
+  --prompt "Studio product shot of a matte black camera on oak" \
+  --width 1024 --height 1024 \
+  --hires-size 2048x2048 --hires-steps 6 --hires-strength 0.45 \
+  --output hires_2048.png
 ```
 
 ## Batching (`--num-images`)
 
-Pass `--num-images N` to generate multiple variations in one process without reloading weights or re-encoding the prompt.
+Pass `--num-images N` (`1..4`) to generate multiple variations in one packed batch without reloading weights or re-encoding conditioning. Output files are named `<stem>_<i><ext>` (for example `botanical_0.png`..`botanical_3.png`).
 
 ```sh
 ./zig-out/bin/nano-ideogram generate \
@@ -138,16 +146,16 @@ Pass `--num-images N` to generate multiple variations in one process without rel
 Use `serve` to keep the transformer, VAE, Qwen3-VL encoder, and tokenizer resident in memory across requests, eliminating per-call load time. Drive it from Python with `tools/ideogram_adapter.py` (which uses in-memory PNG encode/decode without writing temp files when serving image payloads).
 
 ```sh
-./zig-out/bin/nano-ideogram serve --model /path/to/ideogram-4.6
+./zig-out/bin/nano-ideogram serve --model /path/to/ideogram-4.6 [--unpack-fp8 | --no-unpack-fp8] [--min-image-side 256]
 ```
 
-## FP8 weight unpacking (`NANO_IDEOGRAM_UNPACK_FP8` / `--no-unpack-fp8`)
+## FP8 weight unpacking (`NANO_IDEOGRAM_UNPACK_FP8` / `--unpack-fp8` / `--no-unpack-fp8`)
 
 On Metal 4.0 GPUs, `nano-ideogram` promotes per-row scaled FP8 (`e4m3fn`) transformer weights to BF16 on the GPU while keeping the exact F32 per-row scale in the epilogue (0 ULP loss) so GEMMs hit the fast NAX BF16 path.
 
 - Auto-enabled on Metal 4.0 machines with `>= 48 GiB` unified memory.
 - Override with `NANO_IDEOGRAM_UNPACK_FP8=1` (force on) or `NANO_IDEOGRAM_UNPACK_FP8=0` (force off).
-- CLI equivalent to disable unpacking for a run: `--no-unpack-fp8` (reduces resident weight memory at the cost of slower FP8 GEMMs).
+- CLI overrides: `--unpack-fp8` (force on) or `--no-unpack-fp8` (force off; reduces resident weight memory at the cost of slower FP8 GEMMs).
 
 ## Inspection and microbenchmarks
 

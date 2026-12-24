@@ -1768,14 +1768,24 @@ def self_test():
         # Transfer-Encoding rejected, invalid JSON rejected
         st, _ = _http_call(port, "POST", "/v1/images/generations", headers=auth, raw_body=b"{bad")
         assert st == 400
-        st, _ = _http_call(
-            port,
-            "POST",
-            "/v1/images/generations",
-            headers=dict(auth, **{"Transfer-Encoding": "chunked"}),
-            raw_body=b"0\r\n\r\n",
-        )
-        assert st == 400
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                (
+                    "POST /v1/images/generations HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Authorization: {auth['Authorization']}\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                    "0\r\n\r\n"
+                ).encode("ascii")
+            )
+            raw_resp = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                raw_resp += chunk
+        assert raw_resp.startswith(b"HTTP/1.0 400") or raw_resp.startswith(b"HTTP/1.1 400"), raw_resp[:64]
 
         # Non-fatal worker errors keep worker alive (start_count stays 1)
         assert worker.start_count == 1

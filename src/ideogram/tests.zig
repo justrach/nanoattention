@@ -1884,3 +1884,482 @@ test "tier1 perf kernels: fp8 unpack, gemv m1, fast NAX gemms, flash_attn d512, 
         }
     }
 }
+
+test "T27 kernels: unpatch/norm_patch2 NHWC round-trip, buf_sub, and rel_l1 CPU f64 parity" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var rng: Rng = .{ .state = 0x2700_0001 };
+
+    // 1. id_unpatch_denorm_nhwc <-> id_norm_patch2_nhwc exact round-trip (with ignored logvar channels).
+    {
+        const gh: u32 = 3;
+        const gw: u32 = 4;
+        const ae_c: u32 = 32;
+        const d_dim: u32 = 4 * ae_c; // 128
+        const lh: u32 = gh * 2;
+        const lw: u32 = gw * 2;
+        const z_elems: usize = @as(usize, gh) * gw * d_dim;
+        const z_in = try gpa.alloc(f32, z_elems);
+        defer gpa.free(z_in);
+        for (z_in) |*v| v.* = rng.uniform(-2.5, 2.5);
+
+        const zi_b = try ctx.allocBytes(z_elems * 4);
+        defer zi_b.deinit();
+        const sh_b = try ctx.allocBytes(d_dim * 4);
+        defer sh_b.deinit();
+        const sc_b = try ctx.allocBytes(d_dim * 4);
+        defer sc_b.deinit();
+        const nhwc_b = try ctx.allocBytes(z_elems * 4);
+        defer nhwc_b.deinit();
+        const moments_b = try ctx.allocBytes(@as(usize, lh) * lw * 2 * ae_c * 4);
+        defer moments_b.deinit();
+        const z_out_b = try ctx.allocBytes(z_elems * 4);
+        defer z_out_b.deinit();
+
+        uploadF32(zi_b, z_in);
+        uploadF32(sh_b, &config.LATENT_SHIFT);
+        uploadF32(sc_b, &config.LATENT_SCALE);
+
+        const pu: gpu.IdParams = .{ .m = gh, .n = gw, .k = ae_c, .extra0 = 2, .flags = 0 };
+        try gpu.dispatch(ctx, "id_unpatch_denorm_nhwc", &.{ zi_b, sh_b, sc_b, nhwc_b }, &pu, try dit.grid1d(z_elems, 256), 256);
+        try gpu.finish(ctx);
+
+        // Interleave mean with sentinel logvar channels to prove logvar channels are ignored.
+        const nhwc = nhwc_b.structs(f32);
+        const mom = moments_b.structs(f32);
+        for (0..(@as(usize, lh) * lw)) |pix| {
+            @memcpy(mom[pix * 2 * ae_c ..][0..ae_c], nhwc[pix * ae_c ..][0..ae_c]);
+            @memset(mom[pix * 2 * ae_c + ae_c ..][0..ae_c], 999.0);
+        }
+
+        const pn: gpu.IdParams = .{ .m = lh, .n = lw, .k = ae_c, .extra0 = 2 * ae_c, .flags = 0 };
+        try gpu.dispatch(ctx, "id_norm_patch2_nhwc", &.{ moments_b, sh_b, sc_b, z_out_b }, &pn, try dit.grid1d(z_elems, 256), 256);
+        try gpu.finish(ctx);
+
+        const got = try readAsF32(gpa, z_out_b, z_elems, false);
+        defer gpa.free(got);
+        try std.testing.expect(maxAbsDiff(z_in, got) < 1e-5);
+    }
+
+    // 2. id_buf_sub + id_rel_l1_partials + id_rel_l1_finalize vs CPU f64 (F32 & BF16, plus zero-ref floor).
+    for ([_]bool{ false, true }) |is_bf16| {
+        const count: u32 = 4099;
+        const eb: usize = dit.elemBytes(is_bf16);
+        const chunks: u32 = 17;
+
+        const a_h = try gpa.alloc(f32, count);
+        defer gpa.free(a_h);
+        const b_h = try gpa.alloc(f32, count);
+        defer gpa.free(b_h);
+        for (a_h) |*v| v.* = if (is_bf16) gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-3.0, 3.0))) else rng.uniform(-3.0, 3.0);
+        for (b_h) |*v| v.* = if (is_bf16) gpu.bf16ToF32(gpu.f32ToBf16(rng.uniform(-3.0, 3.0))) else rng.uniform(-3.0, 3.0);
+
+        const a_b = try ctx.allocBytes(@as(usize, count) * eb);
+        defer a_b.deinit();
+        const b_b = try ctx.allocBytes(@as(usize, count) * eb);
+        defer b_b.deinit();
+        const sub_b = try ctx.allocBytes(@as(usize, count) * eb);
+        defer sub_b.deinit();
+        const part_b = try ctx.allocBytes(@as(usize, chunks) * 2 * 4);
+        defer part_b.deinit();
+        const res_b = try ctx.allocBytes(4);
+        defer res_b.deinit();
+
+        if (is_bf16) {
+            uploadBf16FromF32(a_b, a_h);
+            uploadBf16FromF32(b_b, b_h);
+        } else {
+            uploadF32(a_b, a_h);
+            uploadF32(b_b, b_h);
+        }
+
+        const flag: u32 = if (is_bf16) 1 else 0;
+        try gpu.dispatch(ctx, "id_buf_sub", &.{ a_b, b_b, sub_b }, &.{ .m = count, .flags = flag }, try dit.grid1d(count, 256), 256);
+        try gpu.dispatchGroups(ctx, "id_rel_l1_partials", &.{ a_b, b_b, part_b }, &.{ .m = count, .extra0 = chunks, .flags = flag }, chunks, 256);
+        try gpu.dispatchGroups(ctx, "id_rel_l1_finalize", &.{ part_b, res_b }, &.{ .extra0 = chunks }, 1, 64);
+        try gpu.finish(ctx);
+
+        const got_sub = try readAsF32(gpa, sub_b, count, is_bf16);
+        defer gpa.free(got_sub);
+        var sum_diff: f64 = 0.0;
+        var sum_ref: f64 = 0.0;
+        for (a_h, b_h, got_sub) |av, bv, sv| {
+            const exp_sub: f32 = if (is_bf16) gpu.bf16ToF32(gpu.f32ToBf16(av - bv)) else av - bv;
+            try std.testing.expectEqual(exp_sub, sv);
+            sum_diff += @abs(@as(f64, av) - @as(f64, bv));
+            sum_ref += @abs(@as(f64, bv));
+        }
+        const exp_rel: f32 = @floatCast(sum_diff / @max(sum_ref, 1e-6));
+        try std.testing.expectApproxEqAbs(exp_rel, res_b.structs(f32)[0], 1e-4);
+
+        // Zero-reference floor check: sum_ref == 0 clamps denominator to 1e-6.
+        try b_b.zero(ctx);
+        try gpu.dispatchGroups(ctx, "id_rel_l1_partials", &.{ a_b, b_b, part_b }, &.{ .m = count, .extra0 = chunks, .flags = flag }, chunks, 256);
+        try gpu.dispatchGroups(ctx, "id_rel_l1_finalize", &.{ part_b, res_b }, &.{ .extra0 = chunks }, 1, 64);
+        try gpu.finish(ctx);
+        var sum_abs_a: f64 = 0.0;
+        for (a_h) |av| sum_abs_a += @abs(@as(f64, av));
+        const exp_zero_ref: f32 = @floatCast(sum_abs_a / 1e-6);
+        const rel_zero = res_b.structs(f32)[0];
+        try std.testing.expectApproxEqRel(exp_zero_ref, rel_zero, 1e-4);
+    }
+}
+
+test "T27 DiT: out_row_start parity, TeaCache skip semantics, and B=2 segment_ids batching" {
+    const gpa = std.testing.allocator;
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var rng: Rng = .{ .state = 0x2700_0002 };
+
+    const cfg: config.Ideogram4_6Config = .{
+        .emb_dim = 512,
+        .num_layers = 2,
+        .num_heads = 2,
+        .intermediate_size = 512,
+        .adanln_dim = 128,
+        .in_channels = 128,
+        .ref_in_channels = 512,
+        .llm_features_dim = 256,
+        .mrope_section = .{ 24, 20, 20 },
+    };
+    var model = try dit.Ideogram4_6Transformer.initSynthetic(gpa, ctx, cfg, false);
+    defer {
+        gpu.finish(ctx) catch {};
+        model.deinit();
+    }
+
+    const num_text: u32 = 8;
+    const num_ref: u32 = 4;
+    const num_img: u32 = 16;
+    const cond_len: u32 = num_text + num_ref;
+    const seq1: u32 = cond_len + num_img;
+    const seq2: u32 = seq1 * 2;
+
+    var ws = try model.createWorkspace(ctx, seq2);
+    defer ws.deinit();
+
+    // Randomize synthetic projection weights so LayerNorm outputs are non-trivial and distinct across segments.
+    const randomizeBf16 = struct {
+        fn run(r: *Rng, lw: weights.LinearWeight, scale: f32) void {
+            const dst: [*]u16 = @ptrCast(@alignCast(lw.w.buffer.structs(u8)[lw.w.offset..].ptr));
+            const count = lw.w.len / 2;
+            for (0..count) |i| dst[i] = gpu.f32ToBf16(r.uniform(-scale, scale));
+        }
+    }.run;
+    randomizeBf16(&rng, model.input_proj, 0.12);
+    randomizeBf16(&rng, model.ref_latent_proj, 0.08);
+    randomizeBf16(&rng, model.llm_cond_proj, 0.08);
+    for (model.layers) |ly| {
+        randomizeBf16(&rng, ly.qkv, 0.06);
+        randomizeBf16(&rng, ly.o, 0.06);
+        randomizeBf16(&rng, ly.w1, 0.06);
+        randomizeBf16(&rng, ly.w2, 0.06);
+        randomizeBf16(&rng, ly.w3, 0.06);
+    }
+    randomizeBf16(&rng, model.final_linear, 0.12);
+
+    const in_ch: usize = cfg.in_channels;
+    const ref_ch: usize = cfg.ref_in_channels;
+    const llm_dim: usize = cfg.llm_features_dim;
+
+    // Build two distinct single-request inputs (b = 0, b = 1).
+    const x_sep = [2][]f32{
+        try gpa.alloc(f32, @as(usize, seq1) * in_ch),
+        try gpa.alloc(f32, @as(usize, seq1) * in_ch),
+    };
+    defer gpa.free(x_sep[0]);
+    defer gpa.free(x_sep[1]);
+    const llm_sep = [2][]f32{
+        try gpa.alloc(f32, @as(usize, num_text) * llm_dim),
+        try gpa.alloc(f32, @as(usize, num_text) * llm_dim),
+    };
+    defer gpa.free(llm_sep[0]);
+    defer gpa.free(llm_sep[1]);
+    const ref_sep = [2][]f32{
+        try gpa.alloc(f32, @as(usize, seq1) * ref_ch),
+        try gpa.alloc(f32, @as(usize, seq1) * ref_ch),
+    };
+    defer gpa.free(ref_sep[0]);
+    defer gpa.free(ref_sep[1]);
+
+    for (0..2) |b| {
+        const bias: f32 = if (b == 0) 0.6 else -0.6;
+        @memset(x_sep[b], 0.0);
+        @memset(ref_sep[b], 0.0);
+        for (x_sep[b][@as(usize, cond_len) * in_ch ..]) |*v| v.* = bias + rng.uniform(-0.8, 0.8);
+        for (llm_sep[b]) |*v| v.* = bias + rng.uniform(-0.8, 0.8);
+        for (ref_sep[b][@as(usize, num_text) * ref_ch ..][0 .. @as(usize, num_ref) * ref_ch]) |*v| v.* = bias + rng.uniform(-0.8, 0.8);
+    }
+
+    const pos1 = try gpa.alloc(i32, @as(usize, seq1) * 3);
+    defer gpa.free(pos1);
+    const ind1 = try gpa.alloc(i32, seq1);
+    defer gpa.free(ind1);
+    for (0..num_text) |i| {
+        const pi: i32 = @intCast(i);
+        pos1[i * 3 + 0] = pi;
+        pos1[i * 3 + 1] = pi;
+        pos1[i * 3 + 2] = pi;
+        ind1[i] = config.LLM_TOKEN_INDICATOR;
+    }
+    for (0..num_ref) |i| {
+        const row = num_text + i;
+        pos1[row * 3 + 0] = @intCast(num_text);
+        pos1[row * 3 + 1] = @intCast(num_text + i / 2);
+        pos1[row * 3 + 2] = @intCast(num_text + i % 2);
+        ind1[row] = config.INPUT_IMAGE_LATENT_INDICATOR;
+    }
+    for (0..num_img) |i| {
+        const row = cond_len + i;
+        pos1[row * 3 + 0] = config.IMAGE_POSITION_OFFSET;
+        pos1[row * 3 + 1] = config.IMAGE_POSITION_OFFSET + @as(i32, @intCast(i / 4));
+        pos1[row * 3 + 2] = config.IMAGE_POSITION_OFFSET + @as(i32, @intCast(i % 4));
+        ind1[row] = config.OUTPUT_IMAGE_INDICATOR;
+    }
+
+    const x_b0 = try ctx.allocBytes(x_sep[0].len * 4);
+    defer x_b0.deinit();
+    const llm_b0 = try ctx.allocBytes(llm_sep[0].len * 4);
+    defer llm_b0.deinit();
+    const ref_b0 = try ctx.allocBytes(ref_sep[0].len * 4);
+    defer ref_b0.deinit();
+    const pos_b1 = try ctx.allocBytes(pos1.len * 4);
+    defer pos_b1.deinit();
+    const ind_b1 = try ctx.allocBytes(ind1.len * 4);
+    defer ind_b1.deinit();
+    const out_full = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_full.deinit();
+    const out_sliced = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_sliced.deinit();
+    const out_sep1 = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_sep1.deinit();
+    defer gpu.finish(ctx) catch {};
+
+    uploadF32(x_b0, x_sep[0]);
+    uploadF32(llm_b0, llm_sep[0]);
+    uploadF32(ref_b0, ref_sep[0]);
+    uploadI32(pos_b1, pos1);
+    uploadI32(ind_b1, ind1);
+
+    // 1. out_row_start == cond_len matches out_row_start == 0 bit-for-bit on image rows, leaving cond rows untouched.
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b0,
+        .llm_buf = llm_b0,
+        .ref_buf = ref_b0,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_full,
+        .seq_len = seq1,
+        .t_val = 0.7,
+        .has_refs = true,
+        .text_rows = num_text,
+        .out_row_start = 0,
+    });
+    @memset(out_sliced.structs(f32), -999.0);
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b0,
+        .llm_buf = llm_b0,
+        .ref_buf = ref_b0,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_sliced,
+        .seq_len = seq1,
+        .t_val = 0.7,
+        .has_refs = true,
+        .text_rows = num_text,
+        .out_row_start = cond_len,
+    });
+    try gpu.finish(ctx);
+
+    const cond_elems: usize = @as(usize, cond_len) * in_ch;
+    for (out_sliced.structs(f32)[0..cond_elems]) |sv| {
+        try std.testing.expectEqual(@as(f32, -999.0), sv);
+    }
+    try std.testing.expectEqualSlices(
+        u32,
+        out_full.structs(u32)[cond_elems..],
+        out_sliced.structs(u32)[cond_elems..],
+    );
+
+    // 2. TeaCache skip semantics: allow_skip=false never skips; allow_skip=true skips on identical input and preserves output.
+    const out_tc0 = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_tc0.deinit();
+    const out_tc_noskip = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_tc_noskip.deinit();
+    const out_tc_skip = try ctx.allocBytes(x_sep[0].len * 4);
+    defer out_tc_skip.deinit();
+
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b0,
+        .llm_buf = llm_b0,
+        .ref_buf = ref_b0,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_tc0,
+        .seq_len = seq1,
+        .t_val = 0.5,
+        .has_refs = true,
+        .text_rows = num_text,
+        .out_row_start = cond_len,
+        .teacache_thresh = 0.5,
+        .teacache_allow_skip = false,
+        .teacache_reset = true,
+    });
+    try gpu.finish(ctx);
+    try std.testing.expectEqual(@as(u32, 0), ws.tc_skipped_steps);
+    try std.testing.expect(ws.tc_valid);
+
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b0,
+        .llm_buf = llm_b0,
+        .ref_buf = ref_b0,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_tc_noskip,
+        .seq_len = seq1,
+        .t_val = 0.5,
+        .has_refs = true,
+        .text_rows = num_text,
+        .reuse_cond = true,
+        .out_row_start = cond_len,
+        .teacache_thresh = 0.5,
+        .teacache_allow_skip = false,
+        .teacache_reset = false,
+    });
+    try gpu.finish(ctx);
+    try std.testing.expectEqual(@as(u32, 0), ws.tc_skipped_steps);
+
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b0,
+        .llm_buf = llm_b0,
+        .ref_buf = ref_b0,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_tc_skip,
+        .seq_len = seq1,
+        .t_val = 0.5,
+        .has_refs = true,
+        .text_rows = num_text,
+        .reuse_cond = true,
+        .out_row_start = cond_len,
+        .teacache_thresh = 0.5,
+        .teacache_allow_skip = true,
+        .teacache_reset = false,
+    });
+    try gpu.finish(ctx);
+    try std.testing.expectEqual(@as(u32, 1), ws.tc_skipped_steps);
+    // act_bf16=true: noskip is bit-exact; skip h_in + bf16(h_out - h_in) matches h_out within BF16 rounding (~0.5% rel).
+    try std.testing.expectEqual(@as(f32, 0.0), maxAbsDiff(
+        out_tc0.structs(f32)[cond_elems..],
+        out_tc_noskip.structs(f32)[cond_elems..],
+    ));
+    try std.testing.expect(maxAbsDiff(
+        out_tc0.structs(f32)[cond_elems..],
+        out_tc_skip.structs(f32)[cond_elems..],
+    ) < 1e-1);
+
+    // 3. Separate B=1 forward for segment 1, then packed text-first B=2 forward with segment_ids_buf.
+    const x_b1 = try ctx.allocBytes(x_sep[1].len * 4);
+    defer x_b1.deinit();
+    const llm_b1 = try ctx.allocBytes(llm_sep[1].len * 4);
+    defer llm_b1.deinit();
+    const ref_b1 = try ctx.allocBytes(ref_sep[1].len * 4);
+    defer ref_b1.deinit();
+    uploadF32(x_b1, x_sep[1]);
+    uploadF32(llm_b1, llm_sep[1]);
+    uploadF32(ref_b1, ref_sep[1]);
+
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_b1,
+        .llm_buf = llm_b1,
+        .ref_buf = ref_b1,
+        .ind_buf = ind_b1,
+        .pos_buf = pos_b1,
+        .out_f32_buf = out_sep1,
+        .seq_len = seq1,
+        .t_val = 0.7,
+        .has_refs = true,
+        .text_rows = num_text,
+        .out_row_start = cond_len,
+    });
+    try gpu.finish(ctx);
+
+    const sum_text: usize = 2 * num_text;
+    const sum_ref: usize = 2 * num_ref;
+    const cond2: usize = sum_text + sum_ref;
+    const x_pack = try ctx.allocBytes(@as(usize, seq2) * in_ch * 4);
+    defer x_pack.deinit();
+    const llm_pack = try ctx.allocBytes(sum_text * llm_dim * 4);
+    defer llm_pack.deinit();
+    const ref_pack = try ctx.allocBytes(@as(usize, seq2) * ref_ch * 4);
+    defer ref_pack.deinit();
+    const pos_pack = try ctx.allocBytes(@as(usize, seq2) * 3 * 4);
+    defer pos_pack.deinit();
+    const ind_pack = try ctx.allocBytes(@as(usize, seq2) * 4);
+    defer ind_pack.deinit();
+    const seg_pack = try ctx.allocBytes(@as(usize, seq2) * 4);
+    defer seg_pack.deinit();
+    const out_pack = try ctx.allocBytes(@as(usize, seq2) * in_ch * 4);
+    defer out_pack.deinit();
+
+    try x_pack.zero(ctx);
+    try ref_pack.zero(ctx);
+    const xp = x_pack.structs(f32);
+    const lp = llm_pack.structs(f32);
+    const rp = ref_pack.structs(f32);
+    const pp = pos_pack.structs(i32);
+    const ip = ind_pack.structs(i32);
+    const sp = seg_pack.structs(i32);
+
+    for (0..2) |b| {
+        const bi: i32 = @intCast(b);
+        @memcpy(lp[b * num_text * llm_dim ..][0 .. num_text * llm_dim], llm_sep[b]);
+        @memcpy(
+            rp[(sum_text + b * num_ref) * ref_ch ..][0 .. num_ref * ref_ch],
+            ref_sep[b][@as(usize, num_text) * ref_ch ..][0 .. num_ref * ref_ch],
+        );
+        @memcpy(
+            xp[(cond2 + b * num_img) * in_ch ..][0 .. num_img * in_ch],
+            x_sep[b][@as(usize, cond_len) * in_ch ..][0 .. num_img * in_ch],
+        );
+
+        @memcpy(pp[b * num_text * 3 ..][0 .. num_text * 3], pos1[0 .. num_text * 3]);
+        @memcpy(pp[(sum_text + b * num_ref) * 3 ..][0 .. num_ref * 3], pos1[num_text * 3 ..][0 .. num_ref * 3]);
+        @memcpy(pp[(cond2 + b * num_img) * 3 ..][0 .. num_img * 3], pos1[cond_len * 3 ..][0 .. num_img * 3]);
+
+        @memcpy(ip[b * num_text ..][0..num_text], ind1[0..num_text]);
+        @memcpy(ip[sum_text + b * num_ref ..][0..num_ref], ind1[num_text..][0..num_ref]);
+        @memcpy(ip[cond2 + b * num_img ..][0..num_img], ind1[cond_len..][0..num_img]);
+
+        @memset(sp[b * num_text ..][0..num_text], bi);
+        @memset(sp[sum_text + b * num_ref ..][0..num_ref], bi);
+        @memset(sp[cond2 + b * num_img ..][0..num_img], bi);
+    }
+
+    try model.forward(ctx, &ws, .{
+        .x_buf = x_pack,
+        .llm_buf = llm_pack,
+        .ref_buf = ref_pack,
+        .ind_buf = ind_pack,
+        .pos_buf = pos_pack,
+        .segment_ids_buf = seg_pack,
+        .out_f32_buf = out_pack,
+        .seq_len = seq2,
+        .t_val = 0.7,
+        .has_refs = true,
+        .text_rows = @intCast(sum_text),
+        .out_row_start = @intCast(cond2),
+    });
+    try gpu.finish(ctx);
+
+    const img_elems: usize = @as(usize, num_img) * in_ch;
+    const sep0_img = out_full.structs(f32)[cond_elems..][0..img_elems];
+    const sep1_img = out_sep1.structs(f32)[cond_elems..][0..img_elems];
+    const pack0_img = out_pack.structs(f32)[cond2 * in_ch ..][0..img_elems];
+    const pack1_img = out_pack.structs(f32)[(cond2 + num_img) * in_ch ..][0..img_elems];
+
+    try std.testing.expect(maxAbsDiff(pack0_img, sep0_img) < 2e-2);
+    try std.testing.expect(maxAbsDiff(pack1_img, sep1_img) < 2e-2);
+    try std.testing.expect(maxAbsDiff(sep0_img, sep1_img) > 1e-3);
+}
