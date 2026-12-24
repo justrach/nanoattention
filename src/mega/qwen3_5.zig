@@ -3,8 +3,53 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const liquid = @import("lfm3.zig");
+const chat = @import("chat.zig");
 
 pub const Checkpoint = liquid.Checkpoint;
+
+pub const chat_template: chat.Template = .{
+    .render = renderChat,
+    .next_turn = nextTurn,
+    .think_open = "<think>",
+    .think_close = "</think>",
+    .starts_in_think = true,
+};
+
+fn renderChat(a: std.mem.Allocator, messages: []const chat.Message, options: chat.Options) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (messages, 0..) |m, i| {
+        switch (m.role) {
+            .system => {
+                if (i != 0) return error.InvalidMessageOrder;
+                try out.print(a, "<|im_start|>system\n{s}<|im_end|>\n", .{m.content});
+            },
+            .user => try out.print(a, "<|im_start|>user\n{s}<|im_end|>\n", .{m.content}),
+            .assistant => {
+                var content = m.content;
+                if (std.mem.lastIndexOf(u8, content, "</think>")) |p| {
+                    content = std.mem.trimStart(u8, content[p + "</think>".len ..], "\n");
+                }
+                try out.print(a, "<|im_start|>assistant\n{s}<|im_end|>\n", .{content});
+            },
+        }
+    }
+    if (options.generate) {
+        if (options.thinking) {
+            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n");
+        } else {
+            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        }
+    }
+    return out.items;
+}
+
+fn nextTurn(a: std.mem.Allocator, closed: bool, user: []const u8, options: chat.Options) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}\n<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
+        if (closed) "" else "<|im_end|>",
+        user,
+        if (options.thinking) "<think>\n" else "<think>\n\n</think>\n\n",
+    });
+}
 
 pub const LayerType = enum {
     linear_attention,
