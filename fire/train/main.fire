@@ -1,0 +1,104 @@
+partial def validateModel(e: u64, i: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let sb := sbNew(256);
+  let start := Clock.ns();
+  let data := validationBatch(e);
+  let fwd := forwardPass(e);
+  let sync := mSync(ld(e, 0));
+  let a := sbStr(sb, Store.lit("validation"));
+  let b := field(sb, i);
+  let c := field(sb, readLoss(e));
+  let d := field(sb, chkSub(Clock.ns(), start));
+  emitLine(sb)
+
+partial def trainSteps(e: u64, i: u64, stop: u64, horizon: u64) : u64
+  uses [Clock, Console.Write, Metal, Store]
+  requires i <= stop && stop <= horizon && horizon <= 1000000 :=
+  if i >= stop then 0 else
+  let start := Clock.ns();
+  let sft := ld(e, 290) = 1;
+  let rate := stepRate(i, horizon, if compactModel() then (if sft then 100000 else 600000) else (if sft then 20000 else 80000));
+  let t0 := phase(e, 0);
+  let data := if sft then sftBatch(e, i) else batch(e, 43);
+  let fwd := forwardPass(e);
+  let t1 := phase(e, 1);
+  let rev := backwardPass(e, i);
+  let t2 := phase(e, 2);
+  let opt := optStep(e, i + 1, rate);
+  let t3 := phase(e, 3);
+  let encoded := Clock.ns();
+  let sync := mSync(ld(e, 0));
+  let done := Clock.ns();
+  let log := logStep(e, i + 1, rate, chkSub(done, start), if ld(e, 7) = 2 then 0 else chkSub(encoded, start));
+  trainSteps(e, i + 1, stop, horizon)
+
+partial def runTrainer(e: u64, start: u64, stop: u64, horizon: u64) : u64
+  uses [Clock, Console.Write, Metal, Store] :=
+  if start >= stop || stop > horizon || horizon > 1000000 then die(Store.lit("invalid step range")) else
+  let ctx := ld(e, 0);
+  let setup := sbNew(256);
+  let tag := sbStr(setup, Store.lit("model"));
+  let count := field(setup, ld(e, 5));
+  let bytes := field(setup, Metal.stat(ctx, 4));
+  let policy := field(setup, ld(e, 6));
+  let h := field(setup, horizon);
+  let stage := field(setup, ld(e, 290));
+  let flow := field(setup, ld(e, 304));
+  let pre := emitLine(setup);
+  let first := validateModel(e, start);
+  let seek := tokensSeek(e, start);
+  let begin := Clock.ns();
+  let loop := trainSteps(e, start, stop, horizon);
+  let elapsed := chkSub(Clock.ns(), begin);
+  let sb := sbNew(256);
+  let a := sbStr(sb, Store.lit("complete"));
+  let b := field(sb, (stop - start) * 1024);
+  let c := field(sb, elapsed);
+  let d := field(sb, Metal.stat(ctx, 1));
+  let f := field(sb, Metal.stat(ctx, 2));
+  let g := field(sb, Metal.stat(ctx, 3));
+  let done := emitLine(sb);
+  validateModel(e, stop)
+
+partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write, Metal, Store] :=
+  let argc := Cli.argc();
+  if argc != 8 && argc != 10 && argc != 11 && argc != 12 then die(Store.lit("usage: fire-train SHADER TRAIN VAL STOP HORIZON POLICY PROFILE [OUT FULL [INPUT [STAGE]]]")) else
+  let stop := parseU64Strict(Cli.argStore(4));
+  let horizon := parseU64Strict(Cli.argStore(5));
+  let mode := parseU64Strict(Cli.argStore(6));
+  let profile := parseU64Strict(Cli.argStore(7));
+  let full := if argc >= 10 then parseU64Strict(Cli.argStore(9)) else 0;
+  let stage := if argc = 12 then parseU64Strict(Cli.argStore(11)) else 0;
+  if stage = 3 && (horizon > 65536 || full != 0 || stop != horizon) then die(Store.lit("flow requires a full pass and BF16 export")) else
+  if stage > 3 || mode > 2 || profile > 2 || full > 1 || stop = 0 || stop > horizon || horizon > 1000000 then die(Store.lit("invalid training configuration")) else
+  if argc >= 10 && Files.exists(Cli.argStore(8), 0, Store.len(Cli.argStore(8))) != 0 then die(Store.lit("checkpoint already exists")) else
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let e := zalloc(2560);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
+  let s := st(e, 6, mode);
+  let t := st(e, 7, profile);
+  let resume := st(e, 8, if argc >= 11 && stage != 1 && stage != 3 then 1 else 0);
+  let sft := st(e, 290, if stage = 0 then 0 else 1);
+  let paired := st(e, 304, if stage = 3 then 1 else 0);
+  let g := gemmInit(e);
+  let elem := elemInit(e);
+  let att := attnInit(e);
+  let opt := optInit(e);
+  let train := tokensInit(e, Cli.argStore(2));
+  if stage != 0 && horizon != ld(e, 291) then die(Store.lit("expected one SFT pass")) else
+  let val := validationInit(e, Cli.argStore(3));
+  let model := buildModel(e);
+  let sync := mSync(ctx);
+  let start := if stage = 1 || stage = 3 then checkpointParent(e, Cli.argStore(10)) else
+               if argc >= 11 then checkpointLoad(e, Cli.argStore(10), horizon) else 0;
+  let targets := if stage = 3 then prepareTargets(e, horizon) else 0;
+  let predictor := if stage = 3 then flowInit(e) else 0;
+  let run := runTrainer(e, start, stop, horizon);
+  -- The decoder checkpoint needs no velocity head or frozen targets.
+  let discard := if stage = 3 then st(e, 3, 2 + 9 * modelDepth()) else 0;
+  let save := if argc >= 10 then checkpointSave(e, Cli.argStore(8), stop, full, horizon) else 0;
+  let close := Metal.close(ctx);
+  let files := tokensClose(e);
+  0

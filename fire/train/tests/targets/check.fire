@@ -1,0 +1,40 @@
+partial def testWeight(ctx: u64, path: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let source := Files.readStore(path, 0, Store.len(path));
+  let n := Store.len(source);
+  let gpu := mAlloc(ctx, n);
+  let cp := mUpload(ctx, gpu, 0, source, 0, n);
+  let del := Store.free(source);
+  let param := zalloc(8);
+  let value := st(param, 0, gpu);
+  param
+
+partial def dump(ctx: u64, gpu: u64, n: u64, path: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  let data := Store.alloc(n);
+  let cp := mDownload(ctx, data, 0, gpu, 0, n);
+  let fd := Disk.openWrite(path, 0, Store.len(path));
+  let out := Disk.writeStore(fd, data, 0, n);
+  let close := Disk.closeWrite(fd);
+  Store.free(data)
+
+partial def main() : u64 uses [Console.Write, Files.Read, Disk.Write, Metal, Store] :=
+  let ctx := Metal.open();
+  let e := zalloc(2560);
+  let c := st(e, 0, ctx);
+  let lib := st(e, 1, mLoadLib(ctx, Store.lit("check.metal"), 4));
+  let sft := st(e, 290, 1);
+  let t := tokensInit(e, Store.lit("sft.bin"));
+  let elements := elemInit(e);
+  let embed := st(e, 67, testWeight(ctx, Store.lit("embed.bin")));
+  let norm := st(e, 66, testWeight(ctx, Store.lit("norm.bin")));
+  let x := st(e, 60, mAlloc(ctx, elemWidth() * 2048));
+  let passthrough := st(e, 61, ld(e, 60));
+  let y := st(e, 62, mAlloc(ctx, elemWidth() * 2048));
+  let count := ld(e, 291);
+  if count < 1 || count > 65536 then die(Store.lit("Invalid test horizon")) else
+  let cache := prepareTargets(e, count);
+  let targets := dump(ctx, ld(e, 305), targetBytes(count, compactModel()), Store.lit("targets.bin"));
+  let rows := dump(ctx, ld(e, 306), count * 16, Store.lit("rows.bin"));
+  let xy := dump(ctx, ld(e, 283), 4096, Store.lit("xy.bin"));
+  let close := Metal.close(ctx);
+  let files := tokensClose(e);
+  0

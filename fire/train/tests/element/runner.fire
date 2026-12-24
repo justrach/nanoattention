@@ -1,0 +1,84 @@
+-- x, up and dy are FFN-width. RMS and residual operations read the first
+-- 1024 * elemWidth() values of those same buffers.
+partial def runElement(e: u64, op: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if n = 0 then 0 else
+  let x := ld(e, 8);
+  let u := ld(e, 9);
+  let w := ld(e, 10);
+  let dy := ld(e, 11);
+  let a := ld(e, 18);
+  let r :=
+    if op = 1 then rmsF(e, x, w, ld(e, 12)) else
+    if op = 2 then rmsB(e, x, w, dy, ld(e, 13), ld(e, 14)) else
+    if op = 3 then swigluF(e, x, u, ld(e, 15)) else
+    if op = 4 then swigluB(e, x, u, dy, ld(e, 16), ld(e, 17)) else
+    if op = 5 then addAct(e, x, u, a) else
+    if op = 6 then addAct(e, x, a, a) else
+    addAct(e, a, u, a);
+  runElement(e, op, n - 1)
+
+partial def timeElement(e: u64, op: u64, n: u64) : u64 uses [Console.Write, Metal, Store, Clock] :=
+  let start := Clock.ns();
+  let b := runElement(e, op, n);
+  let s := mSync(ld(e, 0));
+  let dt := chkSub(Clock.ns(), start);
+  let sb := sbNew(256);
+  let d := sbU64(sb, chkDiv(dt, n));
+  let l := sbNl(sb);
+  let f := sbFlush(sb, 2);
+  sbFree(sb)
+
+partial def timing(e: u64, n: u64) : u64 uses [Console.Write, Metal, Store, Clock] :=
+  if n = 0 then 0 else
+  let rf := timeElement(e, 1, 64);
+  let rb := timeElement(e, 2, 64);
+  let sf := timeElement(e, 3, 64);
+  let b := timeElement(e, 4, 64);
+  let a := timeElement(e, 5, 64);
+  timing(e, n - 1)
+
+partial def dump(e: u64, slot: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let scratch := ld(e, 5);
+  let r := mDownload(ld(e, 0), scratch, 0, ld(e, slot), 0, n);
+  writeSliceFd(1, scratch, 0, n)
+
+partial def allocTest(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= 19 then 0 else
+  let p := st(e, i, mAlloc(ld(e, 0), 2048 * elemFfnWidth()));
+  allocTest(e, i + 1)
+
+partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store, Clock] :=
+  let ctx := Metal.open();
+  let e := zalloc(2048);
+  let c := st(e, 0, ctx);
+  let lib := mLoadLib(ctx, Store.lit("element.metal"), 4);
+  let l := st(e, 1, lib);
+  let init := elemInit(e);
+  let allocs := allocTest(e, 8);
+  let path := Store.lit("data.bin");
+  let data := Files.readStore(path, 0, Store.len(path));
+  let ff := 2048 * elemFfnWidth();
+  let res := 2048 * elemWidth();
+  let wt := 2 * elemWidth();
+  if data = 0 || Store.len(data) != 3 * ff + wt then die(Store.lit("bad element fixture")) else
+  let scratch := st(e, 5, data);
+  let xu := mUpload(ctx, ld(e, 8), 0, data, 0, ff);
+  let uu := mUpload(ctx, ld(e, 9), 0, data, ff, ff);
+  let du := mUpload(ctx, ld(e, 11), 0, data, 2 * ff, ff);
+  let wu := mUpload(ctx, ld(e, 10), 0, data, 3 * ff, wt);
+  let times := timing(e, 6);
+  let y := dump(e, 12, res);
+  let dx := dump(e, 13, res);
+  let dw := dump(e, 14, 2 * wt);
+  let gate := dump(e, 15, ff);
+  let dg := dump(e, 16, ff);
+  let dup := dump(e, 17, ff);
+  let add := dump(e, 18, res);
+  let accR := runElement(e, 6, 1);
+  let syncR := mSync(ctx);
+  let outR := dump(e, 18, res);
+  let accL := runElement(e, 7, 1);
+  let syncL := mSync(ctx);
+  let outL := dump(e, 18, res);
+  let cl := Metal.close(ctx);
+  0

@@ -1,0 +1,5 @@
+partial def requireShape(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let name := if studyMode() then Store.lit("na_shape_20m_8") else
+    if compactModel() then Store.lit("na_shape_20m_256") else Store.lit("na_shape_3b_256");
+  let p := Metal.pipeline(ld(e, 0), ld(e, 1), name, 0, Store.len(name));
+  if p = 0 then die(Store.lit("incompatible model and Metal shader")) else 0

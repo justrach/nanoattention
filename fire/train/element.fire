@@ -1,0 +1,80 @@
+-- The selected shapes match element.metal. Only addAct may reuse an input as output.
+def elemWidth() : u64
+  ensures result = 512 || result = 3072
+:= if compactModel() then 512 else 3072
+
+def elemFfnWidth() : u64
+  ensures result = 1280 || result = 7680
+:= if compactModel() then 1280 else 7680
+
+-- 1024 rows * width BF16 values, 4 values per lane, 256 lanes per group.
+def elemGroups(width: u64) : u64
+  requires width = 512 || width = 1280 || width = 3072 || width = 7680
+  ensures 0 < result && result <= 7680
+  ensures result * 256 * 4 = 1024 * width
+:= width
+
+partial def elemInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let f := trainPso(e, 220, Store.lit("train_rms_f"));
+  let d := trainPso(e, 221, Store.lit("train_rms_dx"));
+  let p := trainPso(e, 222, Store.lit("train_rms_dw_partial"));
+  let w := trainPso(e, 223, Store.lit("train_rms_dw"));
+  let g := trainPso(e, 224, Store.lit("train_swiglu_f"));
+  let b := trainPso(e, 225, Store.lit("train_swiglu_b"));
+  let a := trainPso(e, 226, Store.lit("train_add"));
+  let c := trainPso(e, 227, Store.lit("train_accumulate"));
+  let s := st(e, 228, mAlloc(ld(e, 0), 1024 * 4));
+  st(e, 229, mAlloc(ld(e, 0), elemWidth() * 32 * 4))
+
+partial def elemBind3(ctx: u64, x: u64, y: u64, z: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let b0 := mSetBuf(ctx, 0, x, 0);
+  let b1 := mSetBuf(ctx, 1, y, 0);
+  mSetBuf(ctx, 2, z, 0)
+
+partial def elemDispatch(e: u64, slot: u64, groups: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires 220 <= slot && slot <= 227
+  requires groups > 0 && groups <= 7680 :=
+  let ctx := ld(e, 0);
+  let d := mDisp1(ctx, ld(e, slot), groups, 256);
+  mBarrier(ctx)
+
+partial def rmsF(e: u64, x: u64, w: u64, y: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let b := elemBind3(ld(e, 0), x, w, y);
+  elemDispatch(e, 220, 1024)
+
+-- The parameter gradient overwrites dw in FP32, while dx is BF16.
+partial def rmsB(e: u64, x: u64, w: u64, dy: u64, dx: u64, dw: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let scales := ld(e, 228);
+  let parts := ld(e, 229);
+  let b := elemBind3(ctx, x, w, dy);
+  let b3 := mSetBuf(ctx, 3, dx, 0);
+  let b4 := mSetBuf(ctx, 4, scales, 0);
+  let d := elemDispatch(e, 221, 1024);
+  let a := elemBind3(ctx, x, dy, scales);
+  let a3 := mSetBuf(ctx, 3, parts, 0);
+  let p := elemDispatch(e, 222, elemWidth() * 32 / 256);
+  let c0 := mSetBuf(ctx, 0, parts, 0);
+  let c1 := mSetBuf(ctx, 1, dw, 0);
+  elemDispatch(e, 223, elemWidth() / 256)
+
+partial def swigluF(e: u64, gate: u64, up: u64, y: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let b := elemBind3(ld(e, 0), gate, up, y);
+  elemDispatch(e, 224, elemGroups(elemFfnWidth()))
+
+partial def swigluB(e: u64, gate: u64, up: u64, dy: u64, dgate: u64, dup: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let b := elemBind3(ctx, gate, up, dy);
+  let b3 := mSetBuf(ctx, 3, dgate, 0);
+  let b4 := mSetBuf(ctx, 4, dup, 0);
+  elemDispatch(e, 225, elemGroups(elemFfnWidth()))
+
+partial def addAct(e: u64, x: u64, y: u64, out: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  if x = out || y = out then (
+    let b0 := mSetBuf(ctx, 0, out, 0);
+    let b1 := mSetBuf(ctx, 1, if x = out then y else x, 0);
+    elemDispatch(e, 227, elemGroups(elemWidth()))) else
+  let b := elemBind3(ctx, x, y, out);
+  elemDispatch(e, 226, elemGroups(elemWidth()))

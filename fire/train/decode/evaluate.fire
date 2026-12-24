@@ -1,0 +1,26 @@
+-- Accumulate loss in token-micronats. Both the total number of supervised
+-- tokens and each batch mean are below 2^32, so the weighted sum fits u64.
+partial def evalLoop(e: u64, i: u64, count: u64, total: u64) : u64
+  uses [Console.Write, Metal, Store] :=
+  if i >= ld(e, 291) then (
+    let sb := sbNew(128);
+    let a := sbU64(sb, i);
+    let b := field(sb, count);
+    let c := field(sb, total);
+    emitLine(sb))
+  else
+    let data := sftBatch(e, i);
+    let fwd := forwardPass(e);
+    let sync := mSync(ld(e, 0));
+    let n := supervisedCount(e);
+    let loss := readLoss(e);
+    evalLoop(e, chkAdd(i, 1), chkAdd(count, n), chkAdd(total, chkMul(n, loss)))
+
+partial def main() : u64 uses [Cli, Console.Write, Files.Read, Metal, Store] :=
+  if Cli.argc() != 4 then die(Store.lit("usage: evaluate SHADER WEIGHTS PACKED")) else
+  let e := zalloc(2560);
+  let setup := evalSetup(e, true);
+  let score := evalLoop(e, 0, 0, 0);
+  let close := Metal.close(ld(e, 0));
+  let files := tokensClose(e);
+  0
