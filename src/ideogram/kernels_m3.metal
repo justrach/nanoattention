@@ -1698,3 +1698,620 @@ kernel void id_unpack_fp8_to_bf16(
         d[base + j] = id_f32_to_bf16(id_e4m3_to_f32(s[base + j]));
     }
 }
+
+// ============================================================================
+// F. NHWC-Native Flux2 KL VAE Kernels ([H, W, C]) — Pure MSL 3.2
+// ============================================================================
+
+static inline void id_welford_merge(
+    thread float& cnt_a, thread float& mean_a, thread float& m2_a,
+    float cnt_b, float mean_b, float m2_b
+) {
+    if (cnt_b <= 0.0f) return;
+    if (cnt_a <= 0.0f) {
+        cnt_a = cnt_b;
+        mean_a = mean_b;
+        m2_a = m2_b;
+        return;
+    }
+    float total = cnt_a + cnt_b;
+    float delta = mean_b - mean_a;
+    mean_a = mean_a + delta * (cnt_b / total);
+    m2_a = m2_a + m2_b + delta * delta * (cnt_a * (cnt_b / total));
+    cnt_a = total;
+}
+
+// 31. Repack Conv3x3 weights from OIHW [O, I, 9] -> OHWI [O, col_k] (zero-padded to col_k >= I*9).
+//     0=src, 1=dst, 8=IdParams
+//     a_off=src_off, b_off=dst_off, m=O, n=I, k=col_k, flags: bit 0 is_bf16
+//     Grid: ((O * col_k + 255)/256) * 256, tg 256
+kernel void id_repack_conv3x3_oihw_to_ohwi(
+    device const uchar* src_buf [[buffer(0)]],
+    device uchar* dst_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+    ulong total = ulong(p.m) * ulong(p.k);
+    if (ulong(gid) >= total) return;
+
+    bool is_bf16 = (p.flags & 1u) != 0u;
+    uint o = uint(ulong(gid) / ulong(p.k));
+    uint col = uint(ulong(gid) % ulong(p.k));
+    uint k9_valid = p.n * 9u;
+    float v = 0.0f;
+    if (col < k9_valid) {
+        uint k9 = col / p.n;
+        uint ic = col % p.n;
+        ulong src_idx = (ulong(o) * ulong(p.n) + ulong(ic)) * 9ul + ulong(k9);
+        v = id_load_val(src_buf, p.a_off, src_idx, is_bf16);
+    }
+    id_store_val(dst_buf, p.b_off, ulong(gid), v, is_bf16);
+}
+
+// 32a. Parallel GroupNorm Pass 1 (NHWC [spatial, C]): per-(group, chunk) shifted Welford stats.
+//      0=x, 1=stats_f32 ([num_groups * chunks * 3]), 8=IdParams
+//      a_off=x_off, b_off=stats_off, m=spatial, n=C, extra0=num_groups, extra1=chunks (1..64)
+//      flags: bit 0 x_bf16
+//      Grid: (num_groups * chunks) TGs, 256 threads/TG
+kernel void id_groupnorm_nhwc_stats(
+    device const uchar* x_buf [[buffer(0)]],
+    device uchar* stats_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (p.m == 0u || p.n == 0u || p.extra0 == 0u || p.extra1 == 0u) return;
+    uint chunks = p.extra1;
+    uint g = tgid / chunks;
+    uint ch_id = tgid % chunks;
+    if (g >= p.extra0) return;
+
+    uint g_ch = p.n / p.extra0;
+    if (g_ch == 0u) return;
+    uint c0 = g * g_ch;
+
+    ulong spatial = ulong(p.m);
+    ulong s0 = (spatial * ulong(ch_id)) / ulong(chunks);
+    ulong s1 = (spatial * ulong(ch_id + 1u)) / ulong(chunks);
+    ulong s_cnt = s1 - s0;
+
+    bool x_bf16 = (p.flags & 1u) != 0u;
+    float cnt = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    if (s_cnt > 0ul) {
+        bool vec4_ok = x_bf16 && ((g_ch & 3u) == 0u) && ((p.n & 3u) == 0u) && (((ulong(x_buf + p.a_off)) & 7ul) == 0ul);
+        float x0 = 0.0f;
+        bool has_x0 = false;
+        float s1_acc = 0.0f;
+        float s2_acc = 0.0f;
+
+        if (vec4_ok) {
+            uint g_ch4 = g_ch >> 2;
+            ulong c4_stride = ulong(p.n >> 2);
+            ulong c0_4 = ulong(c0 >> 2);
+            ulong quads = s_cnt * ulong(g_ch4);
+            device const ushort4* x4 = (device const ushort4*)(x_buf + p.a_off);
+            for (ulong q = ulong(tid); q < quads; q += 256ul) {
+                ulong s = s0 + q / ulong(g_ch4);
+                ulong lc4 = q % ulong(g_ch4);
+                ushort4 raw = x4[s * c4_stride + c0_4 + lc4];
+                float v0 = id_bf16_to_f32(raw.x);
+                float v1 = id_bf16_to_f32(raw.y);
+                float v2 = id_bf16_to_f32(raw.z);
+                float v3 = id_bf16_to_f32(raw.w);
+                if (!has_x0) { x0 = v0; has_x0 = true; }
+                float d0 = v0 - x0; s1_acc += d0; s2_acc = fma(d0, d0, s2_acc);
+                float d1 = v1 - x0; s1_acc += d1; s2_acc = fma(d1, d1, s2_acc);
+                float d2 = v2 - x0; s1_acc += d2; s2_acc = fma(d2, d2, s2_acc);
+                float d3 = v3 - x0; s1_acc += d3; s2_acc = fma(d3, d3, s2_acc);
+                cnt += 4.0f;
+            }
+        } else {
+            ulong elems = s_cnt * ulong(g_ch);
+            for (ulong idx = ulong(tid); idx < elems; idx += 256ul) {
+                ulong s = s0 + idx / ulong(g_ch);
+                uint lc = uint(idx % ulong(g_ch));
+                float v = id_load_val(x_buf, p.a_off, s * ulong(p.n) + ulong(c0 + lc), x_bf16);
+                if (!has_x0) { x0 = v; has_x0 = true; }
+                float d = v - x0;
+                s1_acc += d;
+                s2_acc = fma(d, d, s2_acc);
+                cnt += 1.0f;
+            }
+        }
+        if (cnt > 0.0f) {
+            float dm = s1_acc / cnt;
+            mean = x0 + dm;
+            m2 = max(0.0f, s2_acc - s1_acc * dm);
+        }
+    }
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    for (ushort off = 16u; off > 0u; off >>= 1) {
+        float c_b = simd_shuffle_down(cnt, off);
+        float m_b = simd_shuffle_down(mean, off);
+        float s_b = simd_shuffle_down(m2, off);
+        id_welford_merge(cnt, mean, m2, c_b, m_b, s_b);
+    }
+
+    threadgroup float sm_cnt[8];
+    threadgroup float sm_mean[8];
+    threadgroup float sm_m2[8];
+    if (lane == 0u) {
+        sm_cnt[sg] = cnt;
+        sm_mean[sg] = mean;
+        sm_m2[sg] = m2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        cnt = (lane < 8u) ? sm_cnt[lane] : 0.0f;
+        mean = (lane < 8u) ? sm_mean[lane] : 0.0f;
+        m2 = (lane < 8u) ? sm_m2[lane] : 0.0f;
+        for (ushort off = 4u; off > 0u; off >>= 1) {
+            float c_b = simd_shuffle_down(cnt, off);
+            float m_b = simd_shuffle_down(mean, off);
+            float s_b = simd_shuffle_down(m2, off);
+            id_welford_merge(cnt, mean, m2, c_b, m_b, s_b);
+        }
+        if (lane == 0u) {
+            device float* dst = id_ptr_f32(stats_buf, p.b_off);
+            ulong base = ulong(tgid) * 3ul;
+            dst[base + 0ul] = cnt;
+            dst[base + 1ul] = mean;
+            dst[base + 2ul] = m2;
+        }
+    }
+}
+
+// 32b. Parallel GroupNorm Pass 2: merge `chunks` (1..64) Welford stats per group -> [mean, inv_std].
+//      0=stats_f32, 1=mean_inv_f32 ([num_groups * 2]), 8=IdParams
+//      a_off=stats_off, b_off=mean_inv_off, extra0=num_groups, extra1=chunks (1..64), eps=eps
+//      Grid: num_groups TGs, 64 threads/TG
+kernel void id_groupnorm_nhwc_reduce(
+    device const uchar* stats_buf [[buffer(0)]],
+    device uchar* mean_inv_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (g >= p.extra0) return;
+    uint chunks = p.extra1;
+    float cnt = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    if (tid < chunks) {
+        device const float* src = id_cptr_f32(stats_buf, p.a_off);
+        ulong base = (ulong(g) * ulong(chunks) + ulong(tid)) * 3ul;
+        cnt = src[base + 0ul];
+        mean = src[base + 1ul];
+        m2 = src[base + 2ul];
+    }
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    for (ushort off = 16u; off > 0u; off >>= 1) {
+        float c_b = simd_shuffle_down(cnt, off);
+        float m_b = simd_shuffle_down(mean, off);
+        float s_b = simd_shuffle_down(m2, off);
+        id_welford_merge(cnt, mean, m2, c_b, m_b, s_b);
+    }
+
+    threadgroup float sm_cnt[2];
+    threadgroup float sm_mean[2];
+    threadgroup float sm_m2[2];
+    if (lane == 0u) {
+        sm_cnt[sg] = cnt;
+        sm_mean[sg] = mean;
+        sm_m2[sg] = m2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float c0 = sm_cnt[0], m0 = sm_mean[0], s0 = sm_m2[0];
+        id_welford_merge(c0, m0, s0, sm_cnt[1], sm_mean[1], sm_m2[1]);
+        float var = (c0 > 0.0f) ? max(0.0f, s0 / c0) : 0.0f;
+        float inv = 1.0f / metal::precise::sqrt(var + p.eps);
+        device float* dst = id_ptr_f32(mean_inv_buf, p.b_off);
+        dst[ulong(g) * 2ul + 0ul] = m0;
+        dst[ulong(g) * 2ul + 1ul] = inv;
+    }
+}
+
+// 32c. Parallel GroupNorm Pass 3 (NHWC [spatial, C]): normalize + optional SiLU (coalesced ushort4 fast path).
+//      0=x, 1=gamma, 2=beta, 3=mean_inv, 4=out, 8=IdParams
+//      a_off=x_off, b_off=gamma_off, c_off=beta_off, d_off=out_off, extra1/extra2=mean_inv_off (lo/hi)
+//      m=spatial, n=C, extra0=num_groups
+//      flags: bit 0 x_bf16, bit 1 wb_bf16, bit 2 out_bf16, bit 3 apply_silu
+//      Grid: ((spatial * (C/4) + 255)/256)*256 when vec4_ok, else ((spatial * C + 255)/256)*256, tg 256
+kernel void id_groupnorm_nhwc_apply(
+    device const uchar* x_buf [[buffer(0)]],
+    device const uchar* gamma_buf [[buffer(1)]],
+    device const uchar* beta_buf [[buffer(2)]],
+    device const uchar* mean_inv_buf [[buffer(3)]],
+    device uchar* out_buf [[buffer(4)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.extra0 == 0u) return;
+    uint g_ch = p.n / p.extra0;
+    if (g_ch == 0u) return;
+
+    bool x_bf16 = (p.flags & 1u) != 0u;
+    bool wb_bf16 = (p.flags & 2u) != 0u;
+    bool out_bf16 = (p.flags & 4u) != 0u;
+    bool apply_silu = (p.flags & 8u) != 0u;
+    bool vec4_mode = (p.flags & 16u) != 0u;
+    device const float* mi = id_cptr_f32(mean_inv_buf, id_u64_pair(p.extra1, p.extra2));
+
+    if (vec4_mode) {
+        uint c4 = p.n >> 2;
+        ulong total4 = ulong(p.m) * ulong(c4);
+        if (ulong(gid) >= total4) return;
+        uint lc4 = uint(ulong(gid) % ulong(c4));
+        uint c = lc4 << 2;
+        uint g = c / g_ch;
+        float mean = mi[g * 2u + 0u];
+        float inv = mi[g * 2u + 1u];
+
+        ushort4 x4 = ((device const ushort4*)(x_buf + p.a_off))[ulong(gid)];
+        float4 xf = float4(id_bf16_to_f32(x4.x), id_bf16_to_f32(x4.y), id_bf16_to_f32(x4.z), id_bf16_to_f32(x4.w));
+        float4 gf, bf;
+        if (wb_bf16 && (((ulong(gamma_buf + p.b_off) | ulong(beta_buf + p.c_off)) & 7ul) == 0ul)) {
+            ushort4 g4 = ((device const ushort4*)(gamma_buf + p.b_off))[lc4];
+            ushort4 b4 = ((device const ushort4*)(beta_buf + p.c_off))[lc4];
+            gf = float4(id_bf16_to_f32(g4.x), id_bf16_to_f32(g4.y), id_bf16_to_f32(g4.z), id_bf16_to_f32(g4.w));
+            bf = float4(id_bf16_to_f32(b4.x), id_bf16_to_f32(b4.y), id_bf16_to_f32(b4.z), id_bf16_to_f32(b4.w));
+        } else {
+            gf = float4(
+                id_load_val(gamma_buf, p.b_off, ulong(c + 0u), wb_bf16),
+                id_load_val(gamma_buf, p.b_off, ulong(c + 1u), wb_bf16),
+                id_load_val(gamma_buf, p.b_off, ulong(c + 2u), wb_bf16),
+                id_load_val(gamma_buf, p.b_off, ulong(c + 3u), wb_bf16));
+            bf = float4(
+                id_load_val(beta_buf, p.c_off, ulong(c + 0u), wb_bf16),
+                id_load_val(beta_buf, p.c_off, ulong(c + 1u), wb_bf16),
+                id_load_val(beta_buf, p.c_off, ulong(c + 2u), wb_bf16),
+                id_load_val(beta_buf, p.c_off, ulong(c + 3u), wb_bf16));
+        }
+        float4 vf = fma((xf - mean) * inv, gf, bf);
+        if (apply_silu) {
+            vf = float4(id_silu(vf.x), id_silu(vf.y), id_silu(vf.z), id_silu(vf.w));
+        }
+        ((device ushort4*)(out_buf + p.d_off))[ulong(gid)] = ushort4(
+            id_f32_to_bf16(vf.x), id_f32_to_bf16(vf.y), id_f32_to_bf16(vf.z), id_f32_to_bf16(vf.w));
+        return;
+    }
+
+    ulong total = ulong(p.m) * ulong(p.n);
+    if (ulong(gid) >= total) return;
+    uint c = uint(ulong(gid) % ulong(p.n));
+    uint g = c / g_ch;
+    float mean = mi[g * 2u + 0u];
+    float inv = mi[g * 2u + 1u];
+    float x = id_load_val(x_buf, p.a_off, ulong(gid), x_bf16);
+    float gamma = id_load_val(gamma_buf, p.b_off, ulong(c), wb_bf16);
+    float beta = id_load_val(beta_buf, p.c_off, ulong(c), wb_bf16);
+    float v = fma((x - mean) * inv, gamma, beta);
+    if (apply_silu) v = id_silu(v);
+    id_store_val(out_buf, p.d_off, ulong(gid), v, out_bf16);
+}
+
+// 33. Coalesced strip-tiled im2col 3x3 for NHWC [H, W, C] -> [out_pix_count, col_k] (OHWI tap order).
+//     0=src (NHWC), 1=col, 8=IdParams
+//     a_off=src_off, b_off=col_off
+//     m=C, n=H, k=W, extra0=stride (1 or 2),
+//     extra1=pad_mode (0=sym pad 1, 1=asym pad L=0 R=1 T=0 B=1),
+//     extra2=out_h, extra3=out_w, extra4=out_pix_start, extra5=out_pix_count, extra6=col_k (>= C*9)
+//     flags: bit 0 src_bf16, bit 1 col_bf16, bit 2 vec4_mode (bf16, C%4==0, col_k==C*9)
+//     Grid: vec4_mode => ((out_pix_count * (col_k/4) + 255)/256)*256, else ((out_pix_count * col_k + 255)/256)*256
+kernel void id_im2col_3x3_nhwc(
+    device const uchar* src_buf [[buffer(0)]],
+    device uchar* col_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u || p.extra2 == 0u || p.extra3 == 0u || p.extra5 == 0u) return;
+    uint col_k = p.extra6 ? p.extra6 : (p.m * 9u);
+    int pad = (p.extra1 == 1u) ? 0 : 1;
+
+    if ((p.flags & 4u) != 0u) {
+        uint c4 = p.m >> 2;
+        uint col_k4 = col_k >> 2;
+        ulong total4 = ulong(p.extra5) * ulong(col_k4);
+        if (ulong(gid) >= total4) return;
+
+        ulong local_pix = ulong(gid) / ulong(col_k4);
+        uint kk4 = uint(ulong(gid) % ulong(col_k4));
+        uint k9 = kk4 / c4;
+        uint ic4 = kk4 % c4;
+        uint ky = k9 / 3u;
+        uint kx = k9 % 3u;
+
+        uint global_pix = p.extra4 + uint(local_pix);
+        uint oy = global_pix / p.extra3;
+        uint ox = global_pix % p.extra3;
+        int iy = int(oy * p.extra0 + ky) - pad;
+        int ix = int(ox * p.extra0 + kx) - pad;
+
+        ushort4 out4 = ushort4(0u);
+        if (oy < p.extra2 && iy >= 0 && iy < int(p.n) && ix >= 0 && ix < int(p.k)) {
+            ulong src_q = (ulong(iy) * ulong(p.k) + ulong(ix)) * ulong(c4) + ulong(ic4);
+            out4 = ((device const ushort4*)(src_buf + p.a_off))[src_q];
+        }
+        ((device ushort4*)(col_buf + p.b_off))[ulong(gid)] = out4;
+        return;
+    }
+
+    ulong total = ulong(p.extra5) * ulong(col_k);
+    if (ulong(gid) >= total) return;
+
+    bool src_bf16 = (p.flags & 1u) != 0u;
+    bool col_bf16 = (p.flags & 2u) != 0u;
+
+    ulong local_pix = ulong(gid) / ulong(col_k);
+    uint kk = uint(ulong(gid) % ulong(col_k));
+    uint valid_k = p.m * 9u;
+    float v = 0.0f;
+    if (kk < valid_k) {
+        uint k9 = kk / p.m;
+        uint ic = kk % p.m;
+        uint ky = k9 / 3u;
+        uint kx = k9 % 3u;
+
+        uint global_pix = p.extra4 + uint(local_pix);
+        uint oy = global_pix / p.extra3;
+        uint ox = global_pix % p.extra3;
+        int iy = int(oy * p.extra0 + ky) - pad;
+        int ix = int(ox * p.extra0 + kx) - pad;
+
+        if (oy < p.extra2 && iy >= 0 && iy < int(p.n) && ix >= 0 && ix < int(p.k)) {
+            ulong src_idx = (ulong(iy) * ulong(p.k) + ulong(ix)) * ulong(p.m) + ulong(ic);
+            v = id_load_val(src_buf, p.a_off, src_idx, src_bf16);
+        }
+    }
+    id_store_val(col_buf, p.b_off, ulong(gid), v, col_bf16);
+}
+
+// 34. Nearest-neighbor 2x upsample on NHWC [H, W, C] -> [2H, 2W, C] (coalesced ushort4 fast path).
+//     0=src, 1=dst, 8=IdParams
+//     a_off=src_off, b_off=dst_off, m=C, n=H, k=W, flags: bit 0 src_bf16, bit 1 dst_bf16, bit 2 vec4_mode
+kernel void id_upsample2x_nearest_nhwc(
+    device const uchar* src_buf [[buffer(0)]],
+    device uchar* dst_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+    uint oh = p.n * 2u;
+    uint ow = p.k * 2u;
+
+    if ((p.flags & 4u) != 0u) {
+        uint c4 = p.m >> 2;
+        ulong total4 = ulong(oh) * ulong(ow) * ulong(c4);
+        if (ulong(gid) >= total4) return;
+        ulong pix = ulong(gid) / ulong(c4);
+        uint ic4 = uint(ulong(gid) % ulong(c4));
+        uint ox = uint(pix % ulong(ow));
+        uint oy = uint(pix / ulong(ow));
+        ulong src_q = (ulong(oy >> 1) * ulong(p.k) + ulong(ox >> 1)) * ulong(c4) + ulong(ic4);
+        ((device ushort4*)(dst_buf + p.b_off))[ulong(gid)] = ((device const ushort4*)(src_buf + p.a_off))[src_q];
+        return;
+    }
+
+    ulong total = ulong(oh) * ulong(ow) * ulong(p.m);
+    if (ulong(gid) >= total) return;
+    bool src_bf16 = (p.flags & 1u) != 0u;
+    bool dst_bf16 = (p.flags & 2u) != 0u;
+
+    ulong pix = ulong(gid) / ulong(p.m);
+    uint c = uint(ulong(gid) % ulong(p.m));
+    uint ox = uint(pix % ulong(ow));
+    uint oy = uint(pix / ulong(ow));
+    ulong src_idx = (ulong(oy >> 1) * ulong(p.k) + ulong(ox >> 1)) * ulong(p.m) + ulong(c);
+    float v = id_load_val(src_buf, p.a_off, src_idx, src_bf16);
+    id_store_val(dst_buf, p.b_off, ulong(gid), v, dst_bf16);
+}
+
+// 35. Unpatch + denormalize DiT latents: [gh*gw, ps*ps*ae_c] F32 -> NHWC [gh*ps, gw*ps, ae_c]
+//     0=z_in (f32), 1=shift (f32), 2=scale (f32), 3=z_out (NHWC), 8=IdParams
+kernel void id_unpatch_denorm_nhwc(
+    device const uchar* z_in_buf [[buffer(0)]],
+    device const uchar* shift_buf [[buffer(1)]],
+    device const uchar* scale_buf [[buffer(2)]],
+    device uchar* z_out_buf [[buffer(3)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+    uint ps = p.extra0 ? p.extra0 : 2u;
+    uint d_dim = ps * ps * p.k;
+    ulong total = ulong(p.m) * ulong(p.n) * ulong(d_dim);
+    if (ulong(gid) >= total) return;
+
+    bool out_bf16 = (p.flags & 1u) != 0u;
+
+    uint d = uint(ulong(gid) % ulong(d_dim));
+    uint tok = uint(ulong(gid) / ulong(d_dim));
+    uint gx = tok % p.n;
+    uint gy = tok / p.n;
+
+    uint c = d % p.k;
+    uint p_idx = d / p.k;
+    uint pc = p_idx % ps;
+    uint pr = p_idx / ps;
+
+    uint ow = p.n * ps;
+    uint oy = gy * ps + pr;
+    uint ox = gx * ps + pc;
+
+    float v = id_cptr_f32(z_in_buf, p.a_off)[ulong(gid)]
+            * id_cptr_f32(scale_buf, p.c_off)[ulong(d)]
+            + id_cptr_f32(shift_buf, p.b_off)[ulong(d)];
+    ulong out_idx = (ulong(oy) * ulong(ow) + ulong(ox)) * ulong(p.k) + ulong(c);
+    id_store_val(z_out_buf, p.d_off, out_idx, v, out_bf16);
+}
+
+// 36. Normalize VAE mean moments from NHWC [lh, lw, 2*ae_c] -> 4x4 patched [gh*gw, 16*ae_c] F32.
+//     0=moments (NHWC), 1=shift (128 f32), 2=scale (128 f32), 3=ref_out (f32), 8=IdParams
+//     m=lh, n=lw, k=ae_c (32), extra0=src_c (2*ae_c), flags: bit 0 moments_bf16
+kernel void id_norm_patch4_nhwc(
+    device const uchar* moments_buf [[buffer(0)]],
+    device const uchar* shift_buf [[buffer(1)]],
+    device const uchar* scale_buf [[buffer(2)]],
+    device uchar* ref_out_buf [[buffer(3)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u || (p.m & 3u) != 0u || (p.n & 3u) != 0u) return;
+    ulong total = ulong(p.m) * ulong(p.n) * ulong(p.k);
+    if (ulong(gid) >= total) return;
+
+    bool moments_bf16 = (p.flags & 1u) != 0u;
+    uint src_c = p.extra0 ? p.extra0 : (2u * p.k);
+
+    ulong pix = ulong(gid) / ulong(p.k);
+    uint c = uint(ulong(gid) % ulong(p.k));
+    uint x = uint(pix % ulong(p.n));
+    uint y = uint(pix / ulong(p.n));
+
+    uint s_idx = ((y & 1u) * 2u + (x & 1u)) * p.k + c;
+    float val = id_load_val(moments_buf, p.a_off, pix * ulong(src_c) + ulong(c), moments_bf16);
+    float normed = (val - id_cptr_f32(shift_buf, p.b_off)[ulong(s_idx)])
+                 / id_cptr_f32(scale_buf, p.c_off)[ulong(s_idx)];
+
+    uint gw = p.n >> 2;
+    uint gy = y >> 2;
+    uint pr = y & 3u;
+    uint gx = x >> 2;
+    uint pc = x & 3u;
+    uint out_row = gy * gw + gx;
+    uint out_col = (pr * 4u + pc) * p.k + c;
+
+    id_ptr_f32(ref_out_buf, p.d_off)[ulong(out_row) * ulong(16u * p.k) + ulong(out_col)] = normed;
+}
+
+// 37. RGB u8 [H, W, 3] -> NHWC [H, W, 3] in [-1, 1] (zero transpose!).
+kernel void id_rgb_u8_to_nhwc(
+    device const uchar* rgb_buf [[buffer(0)]],
+    device uchar* dst_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.m) * ulong(p.n) * 3ul;
+    if (ulong(gid) >= total) return;
+    bool dst_bf16 = (p.flags & 1u) != 0u;
+    uchar u = id_cptr_u8(rgb_buf, p.a_off)[ulong(gid)];
+    id_store_val(dst_buf, p.b_off, ulong(gid), float(u) / 127.5f - 1.0f, dst_bf16);
+}
+
+// 38. NHWC [H, W, 3] in [-1, 1] -> RGB u8 [H, W, 3] (zero transpose!).
+kernel void id_nhwc_to_rgb_u8(
+    device const uchar* src_buf [[buffer(0)]],
+    device uchar* rgb_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.m) * ulong(p.n) * 3ul;
+    if (ulong(gid) >= total) return;
+    bool src_bf16 = (p.flags & 1u) != 0u;
+    float val = clamp(id_load_val(src_buf, p.a_off, ulong(gid), src_bf16), -1.0f, 1.0f);
+    uint u = uint(clamp(rint((val + 1.0f) * 127.5f), 0.0f, 255.0f));
+    id_ptr_u8(rgb_buf, p.b_off)[ulong(gid)] = uchar(u);
+}
+
+// 39. Fused direct Conv3x3 (out_c = 3, stride 1, sym pad 1) + clamp/rint -> RGB u8.
+//     Eliminates 2.4 GB im2col write/read + GEMM + RGB pass for decoder.conv_out!
+//     0=x (NHWC [H, W, in_c]), 1=w_ohwi ([3, col_k]), 2=bias ([3]), 3=rgb_u8 ([H, W, 3]), 8=IdParams
+//     a_off=x_off, b_off=w_off, c_off=bias_off, d_off=rgb_off
+//     m=H, n=W, k=in_c, extra0=col_k (>= in_c*9)
+//     flags: bit 0 x_bf16, bit 1 w_bf16, bit 2 has_bias, bit 3 bias_bf16
+//     Grid: (((W+15)/16) * ((H+15)/16)) TGs, 256 threads/TG (16x16 spatial tiles for L1 reuse)
+kernel void id_conv3x3_nhwc_to_rgb_u8(
+    device const uchar* x_buf [[buffer(0)]],
+    device const uchar* w_buf [[buffer(1)]],
+    device const uchar* bias_buf [[buffer(2)]],
+    device uchar* rgb_buf [[buffer(3)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+    uint tiles_x = (p.n + 15u) >> 4;
+    uint ty = tgid / tiles_x;
+    uint tx = tgid % tiles_x;
+    uint oy = ty * 16u + (tid >> 4);
+    uint ox = tx * 16u + (tid & 15u);
+    if (oy >= p.m || ox >= p.n) return;
+
+    bool x_bf16 = (p.flags & 1u) != 0u;
+    bool w_bf16 = (p.flags & 2u) != 0u;
+    bool has_bias = (p.flags & 4u) != 0u;
+    bool bias_bf16 = (p.flags & 8u) != 0u;
+    uint in_c = p.k;
+    ulong col_k = ulong(p.extra0 ? p.extra0 : (in_c * 9u));
+
+    float acc0 = has_bias ? id_load_val(bias_buf, p.c_off, 0ul, bias_bf16) : 0.0f;
+    float acc1 = has_bias ? id_load_val(bias_buf, p.c_off, 1ul, bias_bf16) : 0.0f;
+    float acc2 = has_bias ? id_load_val(bias_buf, p.c_off, 2ul, bias_bf16) : 0.0f;
+
+    bool vec4_ok = x_bf16 && w_bf16 && ((in_c & 3u) == 0u) && ((col_k & 3ul) == 0ul) &&
+        (((ulong(x_buf + p.a_off) | ulong(w_buf + p.b_off)) & 7ul) == 0ul);
+
+    if (vec4_ok) {
+        uint c4 = in_c >> 2;
+        ulong col_k4 = col_k >> 2;
+        device const ushort4* x4 = (device const ushort4*)(x_buf + p.a_off);
+        device const ushort4* w4 = (device const ushort4*)(w_buf + p.b_off);
+        for (int ky = 0; ky < 3; ++ky) {
+            int iy = int(oy) + ky - 1;
+            if (iy < 0 || iy >= int(p.m)) continue;
+            for (int kx = 0; kx < 3; ++kx) {
+                int ix = int(ox) + kx - 1;
+                if (ix < 0 || ix >= int(p.n)) continue;
+                ulong x_base = (ulong(iy) * ulong(p.n) + ulong(ix)) * ulong(c4);
+                ulong tap_off = ulong(ky * 3 + kx) * ulong(c4);
+                device const ushort4* w0 = w4 + 0ul * col_k4 + tap_off;
+                device const ushort4* w1 = w4 + 1ul * col_k4 + tap_off;
+                device const ushort4* w2 = w4 + 2ul * col_k4 + tap_off;
+                for (uint j = 0u; j < c4; ++j) {
+                    ushort4 xv = x4[x_base + ulong(j)];
+                    float4 xf = float4(id_bf16_to_f32(xv.x), id_bf16_to_f32(xv.y), id_bf16_to_f32(xv.z), id_bf16_to_f32(xv.w));
+                    ushort4 v0 = w0[j];
+                    ushort4 v1 = w1[j];
+                    ushort4 v2 = w2[j];
+                    acc0 += dot(xf, float4(id_bf16_to_f32(v0.x), id_bf16_to_f32(v0.y), id_bf16_to_f32(v0.z), id_bf16_to_f32(v0.w)));
+                    acc1 += dot(xf, float4(id_bf16_to_f32(v1.x), id_bf16_to_f32(v1.y), id_bf16_to_f32(v1.z), id_bf16_to_f32(v1.w)));
+                    acc2 += dot(xf, float4(id_bf16_to_f32(v2.x), id_bf16_to_f32(v2.y), id_bf16_to_f32(v2.z), id_bf16_to_f32(v2.w)));
+                }
+            }
+        }
+    } else {
+        for (int ky = 0; ky < 3; ++ky) {
+            int iy = int(oy) + ky - 1;
+            if (iy < 0 || iy >= int(p.m)) continue;
+            for (int kx = 0; kx < 3; ++kx) {
+                int ix = int(ox) + kx - 1;
+                if (ix < 0 || ix >= int(p.n)) continue;
+                ulong x_base = (ulong(iy) * ulong(p.n) + ulong(ix)) * ulong(in_c);
+                ulong tap_off = ulong(ky * 3 + kx) * ulong(in_c);
+                for (uint c = 0u; c < in_c; ++c) {
+                    float xv = id_load_val(x_buf, p.a_off, x_base + ulong(c), x_bf16);
+                    acc0 = fma(xv, id_load_val(w_buf, p.b_off, 0ul * col_k + tap_off + ulong(c), w_bf16), acc0);
+                    acc1 = fma(xv, id_load_val(w_buf, p.b_off, 1ul * col_k + tap_off + ulong(c), w_bf16), acc1);
+                    acc2 = fma(xv, id_load_val(w_buf, p.b_off, 2ul * col_k + tap_off + ulong(c), w_bf16), acc2);
+                }
+            }
+        }
+    }
+
+    ulong out_base = (ulong(oy) * ulong(p.n) + ulong(ox)) * 3ul;
+    device uchar* dst = id_ptr_u8(rgb_buf, p.d_off);
+    dst[out_base + 0ul] = uchar(clamp(rint((clamp(acc0, -1.0f, 1.0f) + 1.0f) * 127.5f), 0.0f, 255.0f));
+    dst[out_base + 1ul] = uchar(clamp(rint((clamp(acc1, -1.0f, 1.0f) + 1.0f) * 127.5f), 0.0f, 255.0f));
+    dst[out_base + 2ul] = uchar(clamp(rint((clamp(acc2, -1.0f, 1.0f) + 1.0f) * 127.5f), 0.0f, 255.0f));
+}

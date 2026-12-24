@@ -11,8 +11,15 @@ pub const st = weights.st;
 
 const num_groups: u32 = 32;
 const gn_eps: f32 = 1e-6;
-const max_col_bytes: usize = 64 * 1024 * 1024;
+const gn_max_chunks: u32 = 64;
+const max_col_bytes: usize = 128 * 1024 * 1024;
 const num_resolutions: usize = 4;
+
+fn convColK(in_c: u32, k: u32) u32 {
+    if (k == 1) return in_c;
+    const raw = in_c * k * k;
+    return (raw + 31) & ~@as(u32, 31);
+}
 
 pub const ConvWeight = struct {
     w: weights.TensorRef,
@@ -20,6 +27,7 @@ pub const ConvWeight = struct {
     out_c: u32,
     in_c: u32,
     k: u32,
+    col_k: u32,
 
     fn asLinear(self: ConvWeight) weights.LinearWeight {
         return .{
@@ -108,50 +116,50 @@ const Scratch = struct {
     act_bf16: bool,
     dummy: metal.Buffer,
     col_buf: metal.Buffer,
-    strip_buf: metal.Buffer,
     tmp1: metal.Buffer,
     tmp2: metal.Buffer,
+    gn_stats: metal.Buffer,
+    gn_mean_inv: metal.Buffer,
     col_cap_bytes: usize,
-    strip_cap_bytes: usize,
 
-    fn init(ctx: metal.Context, act_bf16: bool, dummy: metal.Buffer, max_nchw_bytes: usize) !Scratch {
+    fn init(ctx: metal.Context, act_bf16: bool, dummy: metal.Buffer, max_act_bytes: usize) !Scratch {
         const col_buf = try allocRes(ctx, max_col_bytes);
         errdefer col_buf.deinit();
-        const strip_buf = try allocRes(ctx, max_col_bytes);
-        errdefer strip_buf.deinit();
-        const tmp1 = try allocRes(ctx, @max(max_nchw_bytes, 16));
+        const tmp1 = try allocRes(ctx, @max(max_act_bytes, 16));
         errdefer tmp1.deinit();
-        const tmp2 = try allocRes(ctx, @max(max_nchw_bytes, 16));
+        const tmp2 = try allocRes(ctx, @max(max_act_bytes, 16));
         errdefer tmp2.deinit();
+        const gn_stats = try allocRes(ctx, @as(usize, num_groups) * @as(usize, gn_max_chunks) * 3 * 4);
+        errdefer gn_stats.deinit();
+        const gn_mean_inv = try allocRes(ctx, @as(usize, num_groups) * 2 * 4);
+        errdefer gn_mean_inv.deinit();
         return .{
             .ctx = ctx,
             .act_bf16 = act_bf16,
             .dummy = dummy,
             .col_buf = col_buf,
-            .strip_buf = strip_buf,
             .tmp1 = tmp1,
             .tmp2 = tmp2,
+            .gn_stats = gn_stats,
+            .gn_mean_inv = gn_mean_inv,
             .col_cap_bytes = max_col_bytes,
-            .strip_cap_bytes = max_col_bytes,
         };
     }
 
     fn deinit(self: *Scratch) void {
         gpu.finish(self.ctx) catch {};
+        self.gn_mean_inv.deinit();
+        self.gn_stats.deinit();
         self.tmp2.deinit();
         self.tmp1.deinit();
-        self.strip_buf.deinit();
         self.col_buf.deinit();
         self.* = undefined;
     }
 
-    fn stripPixels(self: *const Scratch, out_pixels: u32, in_c: u32, out_c: u32) !u32 {
+    fn stripPixels(self: *const Scratch, out_pixels: u32, col_k: u32) !u32 {
         const eb = dit.elemBytes(self.act_bf16);
-        const col_row_bytes = try dit.checkedMulBytes(&.{ @as(usize, in_c), 9, eb });
-        const out_row_bytes = try dit.checkedMulBytes(&.{ @as(usize, out_c), eb });
-        const max_by_col = self.col_cap_bytes / col_row_bytes;
-        const max_by_out = self.strip_cap_bytes / out_row_bytes;
-        const cap = @min(max_by_col, max_by_out);
+        const col_row_bytes = try dit.checkedMulBytes(&.{ @as(usize, col_k), eb });
+        const cap = self.col_cap_bytes / col_row_bytes;
         if (cap == 0) return error.ScratchBufferTooSmall;
         return @intCast(@min(@as(usize, out_pixels), cap));
     }
@@ -223,10 +231,29 @@ pub const Flux2VAE = struct {
         const dec_conv_in_w = try km.require("decoder.conv_in.weight");
         const act_bf16 = try dit.checkDtype(dec_conv_in_w.dtype);
 
-        const encoder = try loadEncoder(gpa, cfg, &km);
+        var encoder = try loadEncoder(gpa, cfg, &km);
         errdefer freeEncoder(gpa, &encoder);
-        const decoder = try loadDecoder(gpa, cfg, &km);
+        var decoder = try loadDecoder(gpa, cfg, &km);
         errdefer freeDecoder(gpa, &decoder);
+
+        // Repack all 3x3 conv weights OIHW [O, I, 3, 3] -> OHWI [O, align32(I*9)] into one contiguous buffer
+        // so NHWC im2col reads contiguous channels and even encoder.conv_in (K=27->32) hits Metal 4 NAX.
+        var owned_bufs: std.ArrayList(metal.Buffer) = .empty;
+        errdefer {
+            gpu.finish(ctx) catch {};
+            for (owned_bufs.items) |b| b.deinit();
+            owned_bufs.deinit(gpa);
+        }
+        const repack_bytes = try calcRepackBytes(&encoder, &decoder);
+        if (repack_bytes > 0) {
+            try owned_bufs.ensureTotalCapacity(gpa, 1);
+            const rbuf = try allocRes(ctx, repack_bytes);
+            owned_bufs.appendAssumeCapacity(rbuf);
+            var cur: usize = 0;
+            try repackEncoder(ctx, &encoder, rbuf, &cur);
+            try repackDecoder(ctx, &decoder, rbuf, &cur);
+            try gpu.finish(ctx);
+        }
 
         return .{
             .allocator = gpa,
@@ -238,6 +265,7 @@ pub const Flux2VAE = struct {
             .shift_buf = shift_buf,
             .scale_buf = scale_buf,
             .dummy = dummy,
+            .owned_bufs = owned_bufs,
         };
     }
 
@@ -354,7 +382,7 @@ pub const Flux2VAE = struct {
         var h = lh;
         var w = lw;
 
-        // Unpatch + denormalize -> [z_channels, lh, lw] into cur_alt.
+        // Unpatch + denormalize -> NHWC [lh, lw, z_channels] into cur_alt.
         const unpatch_total = try dit.checkedMulBytes(&.{ grid_h, grid_w, 4 * self.cfg.z_channels });
         const unpatch_p: gpu.IdParams = .{
             .a_off = @intCast(z_in_off_bytes),
@@ -367,18 +395,17 @@ pub const Flux2VAE = struct {
             .extra0 = 2,
             .flags = if (self.act_bf16) 1 else 0,
         };
-        try gpu.dispatch(ctx, "id_unpatch_denorm", &.{ z_in_buf, self.shift_buf, self.scale_buf, cur_alt }, &unpatch_p, try dit.grid1d(unpatch_total, 256), 256);
+        try gpu.dispatch(ctx, "id_unpatch_denorm_nhwc", &.{ z_in_buf, self.shift_buf, self.scale_buf, cur_alt }, &unpatch_p, try dit.grid1d(unpatch_total, 256), 256);
 
-        // post_quant_conv (1x1): cur_alt -> cur_x.
+        // post_quant_conv (1x1 NHWC): cur_alt -> cur_x.
         try conv1x1(&sc, cur_alt, self.decoder.post_quant_conv, cur_x, h, w);
-        // conv_in (3x3): cur_x -> cur_alt.
+        // conv_in (3x3 NHWC): cur_x -> cur_alt.
         try conv3x3(&sc, cur_x, self.decoder.conv_in, cur_alt, h, w, 1, 0, false);
         std.mem.swap(metal.Buffer, &cur_x, &cur_alt);
 
         // mid: block_1 -> attn_1 -> block_2
         try resnetBlock(&sc, &self.decoder.mid_block_1, &cur_x, &cur_alt, h, w);
-        try attnBlock(&sc, &self.decoder.mid_attn_1, cur_x, cur_alt, h, w);
-        std.mem.swap(metal.Buffer, &cur_x, &cur_alt);
+        try attnBlock(&sc, &self.decoder.mid_attn_1, cur_x, h, w);
         try resnetBlock(&sc, &self.decoder.mid_block_2, &cur_x, &cur_alt, h, w);
 
         // up levels: 3, 2, 1, 0
@@ -390,34 +417,64 @@ pub const Flux2VAE = struct {
                 try resnetBlock(&sc, blk, &cur_x, &cur_alt, h, w);
             }
             if (ul.upsample) |up_conv| {
-                const up_total = try dit.checkedMulBytes(&.{ up_conv.in_c, h * 2, w * 2 });
+                const vec4_ok = self.act_bf16 and (up_conv.in_c & 3) == 0;
+                const up_threads = if (vec4_ok)
+                    try dit.checkedMulBytes(&.{ up_conv.in_c / 4, h * 2, w * 2 })
+                else
+                    try dit.checkedMulBytes(&.{ up_conv.in_c, h * 2, w * 2 });
                 const up_p: gpu.IdParams = .{
                     .a_off = 0,
                     .b_off = 0,
                     .m = up_conv.in_c,
                     .n = h,
                     .k = w,
-                    .flags = if (self.act_bf16) 1 | 2 else 0,
+                    .flags = (if (self.act_bf16) @as(u32, 1 | 2) else 0) | (if (vec4_ok) @as(u32, 4) else 0),
                 };
-                try gpu.dispatch(ctx, "id_upsample2x_nearest", &.{ cur_x, cur_alt }, &up_p, try dit.grid1d(up_total, 256), 256);
+                try gpu.dispatch(ctx, "id_upsample2x_nearest_nhwc", &.{ cur_x, cur_alt }, &up_p, try dit.grid1d(up_threads, 256), 256);
                 h = std.math.mul(u32, h, 2) catch return error.ShapeOverflow;
                 w = std.math.mul(u32, w, 2) catch return error.ShapeOverflow;
                 try conv3x3(&sc, cur_alt, up_conv, cur_x, h, w, 1, 0, false);
             }
         }
 
-        // norm_out + silu -> conv_out (3x3) -> rgb u8
+        // norm_out + silu -> fused conv_out (3x3) -> rgb u8 (skips 2.4 GB im2col at 1024x1024!)
         try groupNorm(&sc, cur_x, self.decoder.norm_out, cur_alt, self.decoder.conv_out.in_c, h * w, true);
-        try conv3x3(&sc, cur_alt, self.decoder.conv_out, cur_x, h, w, 1, 0, false);
-
-        const rgb_p: gpu.IdParams = .{
-            .a_off = 0,
-            .b_off = 0,
-            .m = h,
-            .n = w,
-            .flags = if (self.act_bf16) 1 else 0,
-        };
-        try gpu.dispatch(ctx, "id_nchw_to_rgb_u8", &.{ cur_x, rgb_buf }, &rgb_p, try dit.grid1d(expected_rgb, 256), 256);
+        if (self.cfg.out_ch == 3) {
+            const cw = self.decoder.conv_out;
+            const w_bf16 = try dit.checkDtype(cw.w.dtype);
+            const bias_buf = if (cw.bias) |b| b.buffer else self.dummy;
+            const bias_off: u64 = if (cw.bias) |b| @intCast(b.offset) else 0;
+            const bias_bf16 = if (cw.bias) |b| try dit.checkDtype(b.dtype) else false;
+            const flags: u32 = (if (self.act_bf16) @as(u32, 1) else 0) |
+                (if (w_bf16) @as(u32, 2) else 0) |
+                (if (cw.bias != null) @as(u32, 4) else 0) |
+                (if (bias_bf16) @as(u32, 8) else 0);
+            const conv_rgb_p: gpu.IdParams = .{
+                .a_off = 0,
+                .b_off = @intCast(cw.w.offset),
+                .c_off = bias_off,
+                .d_off = 0,
+                .m = h,
+                .n = w,
+                .k = cw.in_c,
+                .extra0 = cw.col_k,
+                .flags = flags,
+            };
+            const tiles_x: usize = (@as(usize, w) + 15) / 16;
+            const tiles_y: usize = (@as(usize, h) + 15) / 16;
+            const groups = std.math.mul(usize, tiles_x, tiles_y) catch return error.InvalidDispatch;
+            try gpu.dispatchGroups(ctx, "id_conv3x3_nhwc_to_rgb_u8", &.{ cur_alt, cw.w.buffer, bias_buf, rgb_buf }, &conv_rgb_p, groups, 256);
+        } else {
+            try conv3x3(&sc, cur_alt, self.decoder.conv_out, cur_x, h, w, 1, 0, false);
+            const rgb_p: gpu.IdParams = .{
+                .a_off = 0,
+                .b_off = 0,
+                .m = h,
+                .n = w,
+                .flags = if (self.act_bf16) 1 else 0,
+            };
+            try gpu.dispatch(ctx, "id_nhwc_to_rgb_u8", &.{ cur_x, rgb_buf }, &rgb_p, try dit.grid1d(expected_rgb, 256), 256);
+        }
 
         try gpu.finish(ctx);
         try rgb_buf.download(ctx, 0, out_rgb_u8);
@@ -468,7 +525,7 @@ pub const Flux2VAE = struct {
         var h = height;
         var w = width;
 
-        // RGB u8 -> NCHW [3, H, W] in [-1, 1]
+        // RGB u8 -> NHWC [H, W, 3] in [-1, 1] (zero transpose!)
         const in_p: gpu.IdParams = .{
             .a_off = 0,
             .b_off = 0,
@@ -476,9 +533,9 @@ pub const Flux2VAE = struct {
             .n = w,
             .flags = if (self.act_bf16) 1 else 0,
         };
-        try gpu.dispatch(ctx, "id_rgb_u8_to_nchw", &.{ rgb_buf, cur_alt }, &in_p, try dit.grid1d(expected_rgb, 256), 256);
+        try gpu.dispatch(ctx, "id_rgb_u8_to_nhwc", &.{ rgb_buf, cur_alt }, &in_p, try dit.grid1d(expected_rgb, 256), 256);
 
-        // conv_in (3x3): cur_alt -> cur_x
+        // conv_in (3x3 NHWC): cur_alt -> cur_x
         try conv3x3(&sc, cur_alt, self.encoder.conv_in, cur_x, h, w, 1, 0, false);
 
         // down levels: 0, 1, 2, 3
@@ -497,8 +554,7 @@ pub const Flux2VAE = struct {
 
         // mid: block_1 -> attn_1 -> block_2
         try resnetBlock(&sc, &self.encoder.mid_block_1, &cur_x, &cur_alt, h, w);
-        try attnBlock(&sc, &self.encoder.mid_attn_1, cur_x, cur_alt, h, w);
-        std.mem.swap(metal.Buffer, &cur_x, &cur_alt);
+        try attnBlock(&sc, &self.encoder.mid_attn_1, cur_x, h, w);
         try resnetBlock(&sc, &self.encoder.mid_block_2, &cur_x, &cur_alt, h, w);
 
         // norm_out + silu -> conv_out (3x3) -> quant_conv (1x1) -> norm + patch4
@@ -515,9 +571,10 @@ pub const Flux2VAE = struct {
             .m = h,
             .n = w,
             .k = self.cfg.z_channels,
+            .extra0 = 2 * self.cfg.z_channels,
             .flags = if (self.act_bf16) 1 else 0,
         };
-        try gpu.dispatch(ctx, "id_norm_patch4", &.{ cur_alt, self.shift_buf, self.scale_buf, out_ref_buf }, &norm_p, try dit.grid1d(norm_total, 256), 256);
+        try gpu.dispatch(ctx, "id_norm_patch4_nhwc", &.{ cur_alt, self.shift_buf, self.scale_buf, out_ref_buf }, &norm_p, try dit.grid1d(norm_total, 256), 256);
 
         try gpu.finish(ctx);
     }
@@ -525,10 +582,35 @@ pub const Flux2VAE = struct {
 
 fn groupNorm(sc: *const Scratch, x: metal.Buffer, gn: GroupNormWeight, out: metal.Buffer, c: u32, spatial: u32, apply_silu: bool) !void {
     if (c == 0 or (c % num_groups) != 0) return error.InvalidChannelCount;
+    const chunks: u32 = @min(gn_max_chunks, @max(@as(u32, 1), (spatial + 1023) / 1024));
+    const stats_p: gpu.IdParams = .{
+        .a_off = 0,
+        .b_off = 0,
+        .m = spatial,
+        .n = c,
+        .extra0 = num_groups,
+        .extra1 = chunks,
+        .flags = if (sc.act_bf16) 1 else 0,
+    };
+    const stat_groups = std.math.mul(usize, @as(usize, num_groups), @as(usize, chunks)) catch return error.InvalidDispatch;
+    try gpu.dispatchGroups(sc.ctx, "id_groupnorm_nhwc_stats", &.{ x, sc.gn_stats }, &stats_p, stat_groups, 256);
+
+    const red_p: gpu.IdParams = .{
+        .a_off = 0,
+        .b_off = 0,
+        .extra0 = num_groups,
+        .extra1 = chunks,
+        .eps = gn_eps,
+    };
+    try gpu.dispatchGroups(sc.ctx, "id_groupnorm_nhwc_reduce", &.{ sc.gn_stats, sc.gn_mean_inv }, &red_p, num_groups, 64);
+
+    const g_ch = c / num_groups;
+    const vec4_ok = sc.act_bf16 and (g_ch & 3) == 0 and (c & 3) == 0;
     const flags: u32 = (if (sc.act_bf16) @as(u32, 1 | 4) else 0) |
         (if (gn.bf16) @as(u32, 2) else 0) |
-        (if (apply_silu) @as(u32, 8) else 0);
-    const p: gpu.IdParams = .{
+        (if (apply_silu) @as(u32, 8) else 0) |
+        (if (vec4_ok) @as(u32, 16) else 0);
+    const apply_p: gpu.IdParams = .{
         .a_off = 0,
         .b_off = @intCast(gn.gamma.offset),
         .c_off = @intCast(gn.beta.offset),
@@ -536,38 +618,30 @@ fn groupNorm(sc: *const Scratch, x: metal.Buffer, gn: GroupNormWeight, out: meta
         .m = spatial,
         .n = c,
         .extra0 = num_groups,
-        .eps = gn_eps,
+        .extra1 = 0,
+        .extra2 = 0,
         .flags = flags,
     };
-    try gpu.dispatchGroups(sc.ctx, "id_groupnorm_silu", &.{ x, gn.gamma.buffer, gn.beta.buffer, out }, &p, num_groups, 256);
+    const apply_threads = if (vec4_ok)
+        try dit.checkedMulBytes(&.{ spatial, c / 4 })
+    else
+        try dit.checkedMulBytes(&.{ spatial, c });
+    try gpu.dispatch(sc.ctx, "id_groupnorm_nhwc_apply", &.{ x, gn.gamma.buffer, gn.beta.buffer, sc.gn_mean_inv, out }, &apply_p, try dit.grid1d(apply_threads, 256), 256);
 }
 
 fn conv1x1(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffer, h: u32, w: u32) !void {
     const spatial = std.math.mul(u32, h, w) catch return error.ShapeOverflow;
-    const in_total = try dit.checkedMulBytes(&.{ cw.in_c, spatial });
-    const out_total = try dit.checkedMulBytes(&.{ cw.out_c, spatial });
-    const bf16_pair: u32 = if (sc.act_bf16) 1 | 2 else 0;
-
-    // `sc.tmp1` and `sc.tmp2` are sized >= max NCHW activation, so reuse them for NHWC intermediates.
-    try gpu.dispatch(sc.ctx, "id_nchw_to_nhwc", &.{ x, sc.tmp1 }, &.{ .m = cw.in_c, .n = spatial, .flags = bf16_pair }, try dit.grid1d(in_total, 256), 256);
     try dit.dispatchLinear(sc.ctx, .{
-        .x_buf = sc.tmp1,
+        .x_buf = x,
         .x_bf16 = sc.act_bf16,
         .w = cw.asLinear(),
         .m = spatial,
         .n = cw.out_c,
         .k = cw.in_c,
-        .dst_buf = sc.tmp2,
+        .dst_buf = out,
         .dst_bf16 = sc.act_bf16,
         .dummy_buf = sc.dummy,
     });
-    try gpu.dispatch(sc.ctx, "id_col_to_nchw", &.{ sc.tmp2, out }, &.{
-        .m = cw.out_c,
-        .n = spatial,
-        .extra0 = 0,
-        .extra1 = spatial,
-        .flags = bf16_pair,
-    }, try dit.grid1d(out_total, 256), 256);
 }
 
 fn conv3x3(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffer, h: u32, w: u32, stride: u32, pad_mode: u32, add_dst: bool) !void {
@@ -581,16 +655,19 @@ fn conv3x3(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffe
     } else return error.InvalidConvParams;
 
     const out_pixels = std.math.mul(u32, out_h, out_w) catch return error.ShapeOverflow;
-    const strip_pix = try sc.stripPixels(out_pixels, cw.in_c, cw.out_c);
-    const col_k = std.math.mul(u32, cw.in_c, 9) catch return error.ShapeOverflow;
-    const bf16_pair: u32 = if (sc.act_bf16) 1 | 2 else 0;
-    const col_flags: u32 = bf16_pair | (if (add_dst) @as(u32, 4) else 0);
+    const col_k = cw.col_k;
+    const strip_pix = try sc.stripPixels(out_pixels, col_k);
+    const eb = dit.elemBytes(sc.act_bf16);
+    const vec4_ok = sc.act_bf16 and (cw.in_c & 3) == 0 and col_k == cw.in_c * 9;
+    const im2col_flags: u32 = (if (sc.act_bf16) @as(u32, 1 | 2) else 0) | (if (vec4_ok) @as(u32, 4) else 0);
 
     var pix_start: u32 = 0;
     while (pix_start < out_pixels) {
         const pix_count = @min(strip_pix, out_pixels - pix_start);
-        const im2col_elems = try dit.checkedMulBytes(&.{ pix_count, col_k });
-        const out_strip_elems = try dit.checkedMulBytes(&.{ pix_count, cw.out_c });
+        const im2col_threads = if (vec4_ok)
+            try dit.checkedMulBytes(&.{ pix_count, col_k / 4 })
+        else
+            try dit.checkedMulBytes(&.{ pix_count, col_k });
 
         const im2col_p: gpu.IdParams = .{
             .a_off = 0,
@@ -604,10 +681,12 @@ fn conv3x3(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffe
             .extra3 = out_w,
             .extra4 = pix_start,
             .extra5 = pix_count,
-            .flags = bf16_pair,
+            .extra6 = col_k,
+            .flags = im2col_flags,
         };
-        try gpu.dispatch(sc.ctx, "id_im2col_3x3", &.{ x, sc.col_buf }, &im2col_p, try dit.grid1d(im2col_elems, 256), 256);
+        try gpu.dispatch(sc.ctx, "id_im2col_3x3_nhwc", &.{ x, sc.col_buf }, &im2col_p, try dit.grid1d(im2col_threads, 256), 256);
 
+        const dst_off = try dit.checkedMulBytes(&.{ pix_start, cw.out_c, eb });
         try dit.dispatchLinear(sc.ctx, .{
             .x_buf = sc.col_buf,
             .x_bf16 = sc.act_bf16,
@@ -615,32 +694,22 @@ fn conv3x3(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffe
             .m = pix_count,
             .n = cw.out_c,
             .k = col_k,
-            .dst_buf = sc.strip_buf,
+            .dst_buf = out,
+            .dst_off = dst_off,
             .dst_bf16 = sc.act_bf16,
+            .add_dst = add_dst,
             .dummy_buf = sc.dummy,
         });
-
-        const scatter_p: gpu.IdParams = .{
-            .a_off = 0,
-            .b_off = 0,
-            .m = cw.out_c,
-            .n = out_pixels,
-            .extra0 = pix_start,
-            .extra1 = pix_count,
-            .flags = col_flags,
-        };
-        try gpu.dispatch(sc.ctx, "id_col_to_nchw", &.{ sc.strip_buf, out }, &scatter_p, try dit.grid1d(out_strip_elems, 256), 256);
 
         pix_start += pix_count;
     }
 }
 
-/// Runs a ResnetBlock updating `cur_x` (and swapping with `cur_alt` when `in_c != out_c`).
+/// Runs an NHWC ResnetBlock updating `cur_x` (and swapping with `cur_alt` when `in_c != out_c`).
+/// Fuses the residual add directly into `conv2` (`add_dst = true`), eliminating `id_residual_add`.
 fn resnetBlock(sc: *const Scratch, blk: *const ResnetBlock, cur_x: *metal.Buffer, cur_alt: *metal.Buffer, h: u32, w: u32) !void {
     const spatial = std.math.mul(u32, h, w) catch return error.ShapeOverflow;
-    const out_elems = try dit.checkedMulBytes(&.{ blk.out_c, spatial });
 
-    // Compute skip projection into `cur_alt` first so `tmp1`/`tmp2` remain free for conv1/conv2.
     if (blk.nin_shortcut) |skip| {
         try conv1x1(sc, cur_x.*, skip, cur_alt.*, h, w);
     }
@@ -648,51 +717,56 @@ fn resnetBlock(sc: *const Scratch, blk: *const ResnetBlock, cur_x: *metal.Buffer
     try groupNorm(sc, cur_x.*, blk.norm1, sc.tmp1, blk.in_c, spatial, true);
     try conv3x3(sc, sc.tmp1, blk.conv1, sc.tmp2, h, w, 1, 0, false);
     try groupNorm(sc, sc.tmp2, blk.norm2, sc.tmp1, blk.out_c, spatial, true);
-    try conv3x3(sc, sc.tmp1, blk.conv2, sc.tmp2, h, w, 1, 0, false);
-
-    const add_flags: u32 = if (sc.act_bf16) 1 | 2 else 0;
-    const out_m = std.math.cast(u32, out_elems) orelse return error.ShapeOverflow;
     if (blk.nin_shortcut != null) {
-        try gpu.dispatch(sc.ctx, "id_residual_add", &.{ cur_alt.*, sc.tmp2 }, &.{ .m = out_m, .flags = add_flags }, try dit.grid1d(out_elems, 256), 256);
+        try conv3x3(sc, sc.tmp1, blk.conv2, cur_alt.*, h, w, 1, 0, true);
         std.mem.swap(metal.Buffer, cur_x, cur_alt);
     } else {
-        try gpu.dispatch(sc.ctx, "id_residual_add", &.{ cur_x.*, sc.tmp2 }, &.{ .m = out_m, .flags = add_flags }, try dit.grid1d(out_elems, 256), 256);
+        try conv3x3(sc, sc.tmp1, blk.conv2, cur_x.*, h, w, 1, 0, true);
     }
 }
 
-/// Runs single-head mid-block spatial self-attention with online-softmax `id_flash_attn_m3`.
-/// Reads `x`, writes `out` (must be distinct buffers).
-fn attnBlock(sc: *const Scratch, attn: *const AttnBlock, x: metal.Buffer, out: metal.Buffer, h: u32, w: u32) !void {
+/// Runs single-head mid-block spatial self-attention in-place on NHWC `x` (`x += proj_out(attn(norm(x)))`).
+/// Reuses `sc.col_buf` for Q/K/V/attn_out when <= 128 MB, avoiding per-call allocs and mid-decode `gpu.finish`.
+fn attnBlock(sc: *const Scratch, attn: *const AttnBlock, x: metal.Buffer, h: u32, w: u32) !void {
     const c = attn.c;
     const spatial = std.math.mul(u32, h, w) catch return error.ShapeOverflow;
     const total = try dit.checkedMulBytes(&.{ c, spatial });
     const eb = dit.elemBytes(sc.act_bf16);
     const nhwc_bytes = try dit.checkedMulBytes(&.{ total, eb });
-    const bf16_pair: u32 = if (sc.act_bf16) 1 | 2 else 0;
+    const stride_bytes = alignUp(nhwc_bytes, 256);
 
-    // `norm(x)` -> `tmp1`, NHWC -> `tmp2`.
     try groupNorm(sc, x, attn.norm, sc.tmp1, c, spatial, false);
-    try gpu.dispatch(sc.ctx, "id_nchw_to_nhwc", &.{ sc.tmp1, sc.tmp2 }, &.{ .m = c, .n = spatial, .flags = bf16_pair }, try dit.grid1d(total, 256), 256);
 
-    const q_buf = try allocRes(sc.ctx, nhwc_bytes);
-    defer q_buf.deinit();
-    const k_buf = try allocRes(sc.ctx, nhwc_bytes);
-    defer k_buf.deinit();
-    const v_buf = try allocRes(sc.ctx, nhwc_bytes);
-    defer v_buf.deinit();
-    const attn_out = try allocRes(sc.ctx, nhwc_bytes);
-    defer attn_out.deinit();
-    defer gpu.finish(sc.ctx) catch {};
+    const fits_col = (stride_bytes <= sc.col_cap_bytes / 4);
+    var own_qkv: ?metal.Buffer = null;
+    defer if (own_qkv) |b| {
+        gpu.finish(sc.ctx) catch {};
+        b.deinit();
+    };
+    const work_buf: metal.Buffer = if (fits_col) sc.col_buf else blk: {
+        const b = try allocRes(sc.ctx, try dit.checkedMulBytes(&.{ stride_bytes, 4 }));
+        own_qkv = b;
+        break :blk b;
+    };
 
-    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp2, .x_bf16 = sc.act_bf16, .w = attn.q.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = q_buf, .dst_bf16 = sc.act_bf16, .dummy_buf = sc.dummy });
-    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp2, .x_bf16 = sc.act_bf16, .w = attn.k.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = k_buf, .dst_bf16 = sc.act_bf16, .dummy_buf = sc.dummy });
-    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp2, .x_bf16 = sc.act_bf16, .w = attn.v.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = v_buf, .dst_bf16 = sc.act_bf16, .dummy_buf = sc.dummy });
+    const q_off: usize = 0;
+    const k_off: usize = stride_bytes;
+    const v_off: usize = stride_bytes * 2;
+    const o_off: usize = stride_bytes * 3;
+
+    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp1, .x_bf16 = sc.act_bf16, .w = attn.q.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = work_buf, .dst_off = q_off, .dst_bf16 = sc.act_bf16, .dummy_buf = sc.dummy });
+    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp1, .x_bf16 = sc.act_bf16, .w = attn.k.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = work_buf, .dst_off = k_off, .dst_bf16 = sc.act_bf16, .no_barrier = true, .dummy_buf = sc.dummy });
+    try dit.dispatchLinear(sc.ctx, .{ .x_buf = sc.tmp1, .x_bf16 = sc.act_bf16, .w = attn.v.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = work_buf, .dst_off = v_off, .dst_bf16 = sc.act_bf16, .no_barrier = true, .dummy_buf = sc.dummy });
 
     try dit.dispatchAttention(sc.ctx, .{
-        .q_buf = q_buf,
-        .k_buf = k_buf,
-        .v_buf = v_buf,
-        .out_buf = attn_out,
+        .q_buf = work_buf,
+        .q_off = q_off,
+        .k_buf = work_buf,
+        .k_off = k_off,
+        .v_buf = work_buf,
+        .v_off = v_off,
+        .out_buf = work_buf,
+        .out_off = o_off,
         .m = spatial,
         .n = spatial,
         .heads = 1,
@@ -704,17 +778,19 @@ fn attnBlock(sc: *const Scratch, attn: *const AttnBlock, x: metal.Buffer, out: m
         .dummy_buf = sc.dummy,
     });
 
-    try dit.dispatchLinear(sc.ctx, .{ .x_buf = attn_out, .x_bf16 = sc.act_bf16, .w = attn.proj_out.asLinear(), .m = spatial, .n = c, .k = c, .dst_buf = sc.tmp2, .dst_bf16 = sc.act_bf16, .dummy_buf = sc.dummy });
-    try gpu.dispatch(sc.ctx, "id_col_to_nchw", &.{ sc.tmp2, out }, &.{
-        .m = c,
-        .n = spatial,
-        .extra0 = 0,
-        .extra1 = spatial,
-        .flags = bf16_pair,
-    }, try dit.grid1d(total, 256), 256);
-    const total_m = std.math.cast(u32, total) orelse return error.ShapeOverflow;
-    try gpu.dispatch(sc.ctx, "id_residual_add", &.{ out, x }, &.{ .m = total_m, .flags = bf16_pair }, try dit.grid1d(total, 256), 256);
-    try gpu.finish(sc.ctx);
+    try dit.dispatchLinear(sc.ctx, .{
+        .x_buf = work_buf,
+        .x_off = o_off,
+        .x_bf16 = sc.act_bf16,
+        .w = attn.proj_out.asLinear(),
+        .m = spatial,
+        .n = c,
+        .k = c,
+        .dst_buf = x,
+        .dst_bf16 = sc.act_bf16,
+        .add_dst = true,
+        .dummy_buf = sc.dummy,
+    });
 }
 
 fn loadEncoder(gpa: std.mem.Allocator, cfg: config.AutoEncoderParams, km: *const KeyMap) !EncoderWeights {
@@ -855,7 +931,97 @@ fn loadConv(km: *const KeyMap, prefix: []const u8, out_c: u32, in_c: u32, k: u32
         if (b.shape.len != 1 or b.shape[0] != out_c) return error.WeightShapeMismatch;
         _ = try dit.checkDtype(b.dtype);
     }
-    return .{ .w = w, .bias = bias, .out_c = out_c, .in_c = in_c, .k = k };
+    return .{ .w = w, .bias = bias, .out_c = out_c, .in_c = in_c, .k = k, .col_k = convColK(in_c, k) };
+}
+
+fn addRepackConvBytes(cur: *usize, cw: ConvWeight) !void {
+    if (cw.k != 3) return;
+    const eb = dit.elemBytes(try dit.checkDtype(cw.w.dtype));
+    cur.* = alignUp(cur.*, 16);
+    cur.* = std.math.add(usize, cur.*, try dit.checkedMulBytes(&.{ cw.out_c, cw.col_k, eb })) catch return error.ShapeOverflow;
+}
+
+fn addRepackResnetBytes(cur: *usize, blk: ResnetBlock) !void {
+    try addRepackConvBytes(cur, blk.conv1);
+    try addRepackConvBytes(cur, blk.conv2);
+}
+
+fn calcRepackBytes(enc: *const EncoderWeights, dec: *const DecoderWeights) !usize {
+    var cur: usize = 0;
+    try addRepackConvBytes(&cur, enc.conv_in);
+    for (enc.down) |dl| {
+        for (dl.blocks) |blk| try addRepackResnetBytes(&cur, blk);
+        if (dl.downsample) |ds| try addRepackConvBytes(&cur, ds);
+    }
+    try addRepackResnetBytes(&cur, enc.mid_block_1);
+    try addRepackResnetBytes(&cur, enc.mid_block_2);
+    try addRepackConvBytes(&cur, enc.conv_out);
+
+    try addRepackConvBytes(&cur, dec.conv_in);
+    try addRepackResnetBytes(&cur, dec.mid_block_1);
+    try addRepackResnetBytes(&cur, dec.mid_block_2);
+    for (dec.up) |ul| {
+        for (ul.blocks) |blk| try addRepackResnetBytes(&cur, blk);
+        if (ul.upsample) |up| try addRepackConvBytes(&cur, up);
+    }
+    try addRepackConvBytes(&cur, dec.conv_out);
+    return cur;
+}
+
+fn repackConv3x3(ctx: metal.Context, cw: *ConvWeight, dst_buf: metal.Buffer, cur: *usize) !void {
+    if (cw.k != 3) return;
+    const is_bf16 = try dit.checkDtype(cw.w.dtype);
+    const eb = dit.elemBytes(is_bf16);
+    const off = alignUp(cur.*, 16);
+    const len = try dit.checkedMulBytes(&.{ cw.out_c, cw.col_k, eb });
+    cur.* = off + len;
+
+    const total = try dit.checkedMulBytes(&.{ cw.out_c, cw.col_k });
+    const p: gpu.IdParams = .{
+        .a_off = @intCast(cw.w.offset),
+        .b_off = @intCast(off),
+        .m = cw.out_c,
+        .n = cw.in_c,
+        .k = cw.col_k,
+        .flags = if (is_bf16) 1 else 0,
+    };
+    try gpu.dispatch(ctx, "id_repack_conv3x3_oihw_to_ohwi", &.{ cw.w.buffer, dst_buf }, &p, try dit.grid1d(total, 256), 256);
+
+    cw.w = .{
+        .buffer = dst_buf,
+        .host_bytes = dst_buf.structs(u8),
+        .offset = off,
+        .len = len,
+        .dtype = cw.w.dtype,
+        .shape = cw.w.shape,
+    };
+}
+
+fn repackResnet(ctx: metal.Context, blk: *ResnetBlock, dst_buf: metal.Buffer, cur: *usize) !void {
+    try repackConv3x3(ctx, &blk.conv1, dst_buf, cur);
+    try repackConv3x3(ctx, &blk.conv2, dst_buf, cur);
+}
+
+fn repackEncoder(ctx: metal.Context, enc: *EncoderWeights, dst_buf: metal.Buffer, cur: *usize) !void {
+    try repackConv3x3(ctx, &enc.conv_in, dst_buf, cur);
+    for (&enc.down) |*dl| {
+        for (dl.blocks) |*blk| try repackResnet(ctx, blk, dst_buf, cur);
+        if (dl.downsample) |*ds| try repackConv3x3(ctx, ds, dst_buf, cur);
+    }
+    try repackResnet(ctx, &enc.mid_block_1, dst_buf, cur);
+    try repackResnet(ctx, &enc.mid_block_2, dst_buf, cur);
+    try repackConv3x3(ctx, &enc.conv_out, dst_buf, cur);
+}
+
+fn repackDecoder(ctx: metal.Context, dec: *DecoderWeights, dst_buf: metal.Buffer, cur: *usize) !void {
+    try repackConv3x3(ctx, &dec.conv_in, dst_buf, cur);
+    try repackResnet(ctx, &dec.mid_block_1, dst_buf, cur);
+    try repackResnet(ctx, &dec.mid_block_2, dst_buf, cur);
+    for (&dec.up) |*ul| {
+        for (ul.blocks) |*blk| try repackResnet(ctx, blk, dst_buf, cur);
+        if (ul.upsample) |*up| try repackConv3x3(ctx, up, dst_buf, cur);
+    }
+    try repackConv3x3(ctx, &dec.conv_out, dst_buf, cur);
 }
 
 fn loadResnet(km: *const KeyMap, prefix: []const u8, in_c: u32, out_c: u32) !ResnetBlock {
@@ -963,8 +1129,9 @@ fn alignUp(v: usize, a: usize) usize {
 }
 
 fn addConvBytes(cur: *usize, out_c: u32, in_c: u32, k: u32, eb: usize) !void {
+    const col_k = convColK(in_c, k);
     cur.* = alignUp(cur.*, 16);
-    cur.* = std.math.add(usize, cur.*, try dit.checkedMulBytes(&.{ out_c, in_c, k, k, eb })) catch return error.ShapeOverflow;
+    cur.* = std.math.add(usize, cur.*, try dit.checkedMulBytes(&.{ out_c, col_k, eb })) catch return error.ShapeOverflow;
     cur.* = alignUp(cur.*, 16);
     cur.* = std.math.add(usize, cur.*, try dit.checkedMulBytes(&.{ out_c, eb })) catch return error.ShapeOverflow;
 }
@@ -1062,9 +1229,10 @@ fn fillRef(buf: metal.Buffer, cur: *usize, count: usize, dtype: st.DType, val: f
 }
 
 fn synthConv(buf: metal.Buffer, cur: *usize, out_c: u32, in_c: u32, k: u32, dtype: st.DType, w_val: f32) ConvWeight {
-    const w = fillRef(buf, cur, @as(usize, out_c) * @as(usize, in_c) * k * k, dtype, w_val);
+    const col_k = convColK(in_c, k);
+    const w = fillRef(buf, cur, @as(usize, out_c) * @as(usize, col_k), dtype, w_val);
     const bias = fillRef(buf, cur, out_c, dtype, 0.0);
-    return .{ .w = w, .bias = bias, .out_c = out_c, .in_c = in_c, .k = k };
+    return .{ .w = w, .bias = bias, .out_c = out_c, .in_c = in_c, .k = k, .col_k = col_k };
 }
 
 fn synthGn(buf: metal.Buffer, cur: *usize, c: u32, dtype: st.DType, g_val: f32) GroupNormWeight {
