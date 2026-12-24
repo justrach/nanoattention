@@ -9,6 +9,8 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 | `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
 | `./build/glimmer/nano-glimmer` | Run Muse-Glimmer-1.5-30B-INT4 (with optional DFlash2 speculative decoding) using a pure checked Firelang (`v0.0.3.12`) + Metal 3.2/4.0 + public CoreML/IOSurface runtime. |
 
+The [experimental training path](training/README.md) runs a randomly initialized decoder on Apple Silicon with checked Firelang programs and MLX. It is separate from the released CLI.
+
 ## Transcribe a WAV file
 
 For English with punctuated, cased output, download the self-hosted [Parakeet Q8_0 GGUF](https://codegraff.com/parakeet) (mirrored from [`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) under the NVIDIA Open Model License) into the directory containing `nano`. Convert the weights once, then transcribe a clip.
