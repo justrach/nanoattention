@@ -61,11 +61,26 @@ pub const LinearArgs = struct {
     dst_bf16: bool,
     dst_stride: u32 = 0,
     add_dst: bool = false,
+    swiglu_dst: bool = false,
+    no_barrier: bool = false,
     dummy_buf: metal.Buffer,
 };
 
+fn dispatchLin(
+    ctx: metal.Context,
+    kname: [:0]const u8,
+    bufs: []const metal.Buffer,
+    p: *const gpu.IdParams,
+    groups: usize,
+    group_size: usize,
+    no_barrier: bool,
+) !void {
+    if (no_barrier) return gpu.dispatchGroupsNoBarrier(ctx, kname, bufs, p, groups, group_size);
+    return gpu.dispatchGroups(ctx, kname, bufs, p, groups, group_size);
+}
+
 /// Dispatches dense BF16/F32 or per-row scaled FP8 (`e4m3fn`) GEMM: `dst = x @ w^T (+ bias) (+ dst)`.
-/// Selects Metal 4 NAX kernels (`64x64` for `m >= 48`, `32x64` for `m >= 2`) when available and weight is BF16/FP8.
+/// Selects zero-TG Metal 4 NAX fast kernels when aligned, `id_gemv_*_m1` for M=1, and M3/staged fallback otherwise.
 pub fn dispatchLinear(ctx: metal.Context, args: LinearArgs) !void {
     if (args.m == 0 or args.n == 0 or args.k == 0) return;
 
@@ -73,6 +88,7 @@ pub fn dispatchLinear(ctx: metal.Context, args: LinearArgs) !void {
     if (args.x_bf16) flags |= gpu.gemm_x_bf16;
     if (args.dst_bf16) flags |= gpu.gemm_out_bf16;
     if (args.add_dst) flags |= gpu.gemm_add_dst;
+    if (args.swiglu_dst) flags |= gpu.gemm_swiglu_dst;
 
     const bias_buf = if (args.w.bias) |b| b.buffer else args.dummy_buf;
     const bias_off: u64 = if (args.w.bias) |b| blk: {
@@ -83,6 +99,7 @@ pub fn dispatchLinear(ctx: metal.Context, args: LinearArgs) !void {
     } else 0;
 
     const use_m4_hw = gpu.useM4(ctx);
+    const eff_x_stride: u32 = if (args.x_stride != 0) args.x_stride else args.k;
 
     if (args.w.isFp8()) {
         const scale = args.w.scale orelse return error.MissingWeightScale;
@@ -104,22 +121,41 @@ pub fn dispatchLinear(ctx: metal.Context, args: LinearArgs) !void {
             .extra4 = bias_pair.hi,
         };
         const bufs = [_]metal.Buffer{ args.x_buf, args.w.w.buffer, scale.buffer, bias_buf, args.dst_buf };
+        if (args.m == 1) {
+            const groups: usize = (@as(usize, args.n) + 3) / 4;
+            return dispatchLin(ctx, "id_gemv_fp8_m1", &bufs, &p, groups, 128, args.no_barrier);
+        }
         if (use_m4_hw and args.m >= 2 and args.k >= 64) {
+            const direct_x = args.x_bf16 and (args.k & 63) == 0 and (eff_x_stride & 15) == 0 and (args.x_off & 3) == 0;
+            if (direct_x) {
+                const bm: usize = if (args.m >= 64) 64 else 32;
+                const n_tiles: usize = (@as(usize, args.n) + 63) / 64;
+                const m_tiles: usize = (@as(usize, args.m) + bm - 1) / bm;
+                const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
+                const kname: [:0]const u8 = if (bm == 64) "id_m4_gemm_fp8_fast_64x64" else "id_m4_gemm_fp8_fast_32x64";
+                return dispatchLin(ctx, kname, &bufs, &p, groups, 128, args.no_barrier);
+            }
             const bm: usize = if (args.m >= 48) 64 else 32;
             const n_tiles: usize = (@as(usize, args.n) + 63) / 64;
             const m_tiles: usize = (@as(usize, args.m) + bm - 1) / bm;
             const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
             const kname: [:0]const u8 = if (bm == 64) "id_m4_gemm_fp8_64x64" else "id_m4_gemm_fp8_32x64";
-            return gpu.dispatchGroups(ctx, kname, &bufs, &p, groups, 128);
+            return dispatchLin(ctx, kname, &bufs, &p, groups, 128, args.no_barrier);
         }
         const n_tiles: usize = (@as(usize, args.n) + 31) / 32;
         const m_tiles: usize = (@as(usize, args.m) + 31) / 32;
         const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
-        return gpu.dispatchGroups(ctx, "id_gemm_fp8_m3", &bufs, &p, groups, 128);
+        return dispatchLin(ctx, "id_gemm_fp8_m3", &bufs, &p, groups, 128, args.no_barrier);
     }
 
     const w_bf16 = try checkDtype(args.w.w.dtype);
     if (!w_bf16) flags |= gpu.gemm_w_f32;
+    const scale_buf = if (args.w.scale) |sc| blk: {
+        if (sc.dtype != .f32) return error.WeightDTypeMismatch;
+        flags |= gpu.gemm_has_scale;
+        break :blk sc.buffer;
+    } else args.dummy_buf;
+    const scale_pair = splitU64(if (args.w.scale) |sc| @intCast(sc.offset) else 0);
 
     const p: gpu.IdParams = .{
         .a_off = @intCast(args.x_off),
@@ -133,21 +169,52 @@ pub fn dispatchLinear(ctx: metal.Context, args: LinearArgs) !void {
         .extra0 = args.x_stride,
         .extra1 = 0, // packed [N, K]
         .extra2 = args.dst_stride,
+        .extra3 = scale_pair.lo,
+        .extra4 = scale_pair.hi,
     };
-    const bufs = [_]metal.Buffer{ args.x_buf, args.w.w.buffer, bias_buf, args.dst_buf };
+    const bufs4 = [_]metal.Buffer{ args.x_buf, args.w.w.buffer, bias_buf, args.dst_buf };
+    const bufs5 = [_]metal.Buffer{ args.x_buf, args.w.w.buffer, bias_buf, args.dst_buf, scale_buf };
+    if (args.m == 1) {
+        const groups: usize = (@as(usize, args.n) + 3) / 4;
+        return dispatchLin(ctx, "id_gemv_bf16_m1", &bufs5, &p, groups, 128, args.no_barrier);
+    }
     // Keep pure F32 weights on the M3 kernel so FP32 tests avoid M4 bfloat16 rounding.
     if (use_m4_hw and w_bf16 and args.m >= 2 and args.k >= 32) {
+        const direct_ok = args.x_bf16 and (args.k & 31) == 0 and (eff_x_stride & 15) == 0 and (args.k & 15) == 0 and
+            ((args.x_off | args.w.w.offset) & 3) == 0;
+        if (direct_ok) {
+            if (args.m >= 256 and args.n >= 256) {
+                const n_tiles: usize = (@as(usize, args.n) + 127) / 128;
+                const m_tiles: usize = (@as(usize, args.m) + 127) / 128;
+                const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
+                return dispatchLin(ctx, "id_m4_gemm_bf16_fast_128x128", &bufs5, &p, groups, 256, args.no_barrier);
+            }
+            if (args.m >= 128 and args.n >= 128) {
+                const n_tiles: usize = (@as(usize, args.n) + 127) / 128;
+                const m_tiles: usize = (@as(usize, args.m) + 63) / 64;
+                const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
+                return dispatchLin(ctx, "id_m4_gemm_bf16_fast_64x128", &bufs5, &p, groups, 128, args.no_barrier);
+            }
+            const bm: usize = if (args.m >= 64) 64 else 32;
+            const n_tiles: usize = (@as(usize, args.n) + 63) / 64;
+            const m_tiles: usize = (@as(usize, args.m) + bm - 1) / bm;
+            const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
+            const kname: [:0]const u8 = if (bm == 64) "id_m4_gemm_bf16_fast_64x64" else "id_m4_gemm_bf16_fast_32x64";
+            return dispatchLin(ctx, kname, &bufs5, &p, groups, 128, args.no_barrier);
+        }
+        if (args.w.scale != null) return error.UnsupportedScaledBf16Fallback;
         const bm: usize = if (args.m >= 48) 64 else 32;
         const n_tiles: usize = (@as(usize, args.n) + 63) / 64;
         const m_tiles: usize = (@as(usize, args.m) + bm - 1) / bm;
         const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
         const kname: [:0]const u8 = if (bm == 64) "id_m4_gemm_bf16_64x64" else "id_m4_gemm_bf16_32x64";
-        return gpu.dispatchGroups(ctx, kname, &bufs, &p, groups, 128);
+        return dispatchLin(ctx, kname, &bufs4, &p, groups, 128, args.no_barrier);
     }
+    if (args.w.scale != null) return error.UnsupportedScaledBf16Fallback;
     const n_tiles: usize = (@as(usize, args.n) + 31) / 32;
     const m_tiles: usize = (@as(usize, args.m) + 31) / 32;
     const groups = std.math.mul(usize, n_tiles, m_tiles) catch return error.InvalidDispatch;
-    return gpu.dispatchGroups(ctx, "id_gemm_bf16_m3", &bufs, &p, groups, 128);
+    return dispatchLin(ctx, "id_gemm_bf16_m3", &bufs4, &p, groups, 128, args.no_barrier);
 }
 
 pub const AttentionArgs = struct {
@@ -216,11 +283,30 @@ pub fn dispatchAttention(ctx: metal.Context, args: AttentionArgs) !void {
     };
     const bufs = [_]metal.Buffer{ args.q_buf, args.k_buf, args.v_buf, mask_buf, args.out_buf };
 
-    if (gpu.useM4(ctx) and args.qkv_bf16 and (args.dim == 256 or args.dim == 128)) {
-        const q_tiles: usize = (@as(usize, args.m) + 31) / 32;
-        const groups = std.math.mul(usize, q_tiles, @as(usize, args.heads)) catch return error.InvalidDispatch;
-        const kname: [:0]const u8 = if (args.dim == 256) "id_m4_flash_attn_d256" else "id_m4_flash_attn_d128";
-        return gpu.dispatchGroups(ctx, kname, &bufs, &p, groups, 128);
+    if (gpu.useM4(ctx) and args.qkv_bf16 and (args.dim == 256 or args.dim == 128 or args.dim == 512)) {
+        const eff_qs = if (args.q_row_stride != 0) args.q_row_stride else args.heads * args.dim;
+        const eff_ks = if (args.k_row_stride != 0) args.k_row_stride else args.kv_heads * args.dim;
+        const eff_vs = if (args.v_row_stride != 0) args.v_row_stride else args.kv_heads * args.dim;
+        const aligned = ((args.q_off | args.k_off | args.v_off) & 3) == 0 and
+            ((eff_qs | eff_ks | eff_vs) & 15) == 0;
+        if (aligned) {
+            const bq: usize = if (args.dim == 512) 16 else 32;
+            const q_tiles: usize = (@as(usize, args.m) + bq - 1) / bq;
+            const groups = std.math.mul(usize, q_tiles, @as(usize, args.heads)) catch return error.InvalidDispatch;
+            const kname: [:0]const u8 = if (args.dim == 512)
+                "id_m4_flash_attn_fast_d512"
+            else if (args.dim == 256)
+                "id_m4_flash_attn_fast_d256"
+            else
+                "id_m4_flash_attn_fast_d128";
+            return gpu.dispatchGroups(ctx, kname, &bufs, &p, groups, 128);
+        }
+        if (args.dim == 256 or args.dim == 128) {
+            const q_tiles: usize = (@as(usize, args.m) + 31) / 32;
+            const groups = std.math.mul(usize, q_tiles, @as(usize, args.heads)) catch return error.InvalidDispatch;
+            const kname: [:0]const u8 = if (args.dim == 256) "id_m4_flash_attn_d256" else "id_m4_flash_attn_d128";
+            return gpu.dispatchGroups(ctx, kname, &bufs, &p, groups, 128);
+        }
     }
 
     const groups = std.math.mul(usize, @as(usize, args.m), @as(usize, args.heads)) catch return error.InvalidDispatch;
@@ -295,7 +381,6 @@ pub const ForwardWorkspace = struct {
     attn_out: metal.Buffer,
     proj_out: metal.Buffer,
     mlp_g: metal.Buffer,
-    mlp_u: metal.Buffer,
     x_proj: metal.Buffer,
     ref_proj: metal.Buffer,
     llm_norm: metal.Buffer,
@@ -306,6 +391,7 @@ pub const ForwardWorkspace = struct {
     t_cond: metal.Buffer,
     adaln_in: metal.Buffer,
     mod_buf: metal.Buffer,
+    mod_buf_next: metal.Buffer,
     final_scale: metal.Buffer,
     llm_masked: ?metal.Buffer = null,
     llm_masked_bytes: usize = 0,
@@ -317,6 +403,7 @@ pub const ForwardWorkspace = struct {
         gpu.finish(self.ctx) catch {};
         if (self.llm_masked) |b| b.deinit();
         self.final_scale.deinit();
+        self.mod_buf_next.deinit();
         self.mod_buf.deinit();
         self.adaln_in.deinit();
         self.t_cond.deinit();
@@ -327,7 +414,6 @@ pub const ForwardWorkspace = struct {
         self.llm_norm.deinit();
         self.ref_proj.deinit();
         self.x_proj.deinit();
-        self.mlp_u.deinit();
         self.mlp_g.deinit();
         self.proj_out.deinit();
         self.attn_out.deinit();
@@ -448,7 +534,9 @@ pub const Ideogram4_6Transformer = struct {
         const layers = try gpa.alloc(LayerWeights, cfg.num_layers);
         errdefer gpa.free(layers);
         // Reserve upfront so `OwnedTensor.ref().shape` slices into `shape_buf` never invalidate on append.
-        try owned_tensors.ensureTotalCapacity(gpa, cfg.num_layers);
+        // Up to 1 fused QKV + 5 unpacked FP8->BF16 weights per layer.
+        try owned_tensors.ensureTotalCapacity(gpa, cfg.num_layers * 6);
+        const unpack_fp8 = shouldUnpackFp8(ctx) and act_bf16;
 
         var key_buf: [256]u8 = undefined;
         var kq_buf: [256]u8 = undefined;
@@ -511,13 +599,13 @@ pub const Ideogram4_6Transformer = struct {
             const adaln_modulation = try requireLinear(store, adaln_key, 4 * h, cfg.adanln_dim, true);
 
             layers[i] = .{
-                .qkv = qkv,
+                .qkv = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, qkv, &owned_tensors) else qkv,
                 .norm_q = norm_q,
                 .norm_k = norm_k,
-                .o = o,
-                .w1 = w1,
-                .w2 = w2,
-                .w3 = w3,
+                .o = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, o, &owned_tensors) else o,
+                .w1 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w1, &owned_tensors) else w1,
+                .w2 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w2, &owned_tensors) else w2,
+                .w3 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w3, &owned_tensors) else w3,
                 .attention_norm1 = attention_norm1,
                 .ffn_norm1 = ffn_norm1,
                 .attention_norm2 = attention_norm2,
@@ -525,6 +613,7 @@ pub const Ideogram4_6Transformer = struct {
                 .adaln_modulation = adaln_modulation,
             };
         }
+        if (unpack_fp8 and owned_tensors.items.len > 0) try gpu.finish(ctx);
 
         const final_linear = try requireLinear(store, "final_layer.linear", cfg.in_channels, h, true);
         const final_adaln_modulation = try requireLinear(store, "final_layer.adaln_modulation", h, cfg.adanln_dim, true);
@@ -745,8 +834,6 @@ pub const Ideogram4_6Transformer = struct {
         errdefer proj_out.deinit();
         const mlp_g = try allocRes(ctx, mlp_bytes);
         errdefer mlp_g.deinit();
-        const mlp_u = try allocRes(ctx, mlp_bytes);
-        errdefer mlp_u.deinit();
         const x_proj = try allocRes(ctx, h_bytes);
         errdefer x_proj.deinit();
         const ref_proj = try allocRes(ctx, h_bytes);
@@ -767,6 +854,8 @@ pub const Ideogram4_6Transformer = struct {
         errdefer adaln_in.deinit();
         const mod_buf = try allocRes(ctx, try checkedMulBytes(&.{ 4 * h_dim, eb }));
         errdefer mod_buf.deinit();
+        const mod_buf_next = try allocRes(ctx, try checkedMulBytes(&.{ 4 * h_dim, eb }));
+        errdefer mod_buf_next.deinit();
         const final_scale = try allocRes(ctx, try checkedMulBytes(&.{ h_dim, eb }));
         errdefer final_scale.deinit();
 
@@ -786,7 +875,6 @@ pub const Ideogram4_6Transformer = struct {
             .attn_out = attn_out,
             .proj_out = proj_out,
             .mlp_g = mlp_g,
-            .mlp_u = mlp_u,
             .x_proj = x_proj,
             .ref_proj = ref_proj,
             .llm_norm = llm_norm,
@@ -797,6 +885,7 @@ pub const Ideogram4_6Transformer = struct {
             .t_cond = t_cond,
             .adaln_in = adaln_in,
             .mod_buf = mod_buf,
+            .mod_buf_next = mod_buf_next,
             .final_scale = final_scale,
         };
     }
@@ -843,7 +932,6 @@ pub const Ideogram4_6Transformer = struct {
         const act_bit: u32 = if (act_bf16) 1 else 0;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
         const h_elems = std.math.mul(usize, @as(usize, l), @as(usize, h)) catch return error.ShapeOverflow;
-        const mlp_elems = std.math.mul(usize, @as(usize, l), @as(usize, inter)) catch return error.ShapeOverflow;
 
         // Bounds-check caller buffers before encoding dispatches.
         try checkedEndOffset(inputs.x_off, try checkedMulBytes(&.{ l, self.cfg.in_channels, in_eb }), inputs.x_buf.len);
@@ -1055,33 +1143,36 @@ pub const Ideogram4_6Transformer = struct {
         const v_off: usize = @as(usize, 2 * h) * eb;
         const use_seg = inputs.segment_ids_buf != null;
 
-        // 3. Transformer blocks.
-        for (self.layers) |layer| {
+        // 3. Transformer blocks (with cross-layer ffn_norm2 + next attention_norm1 fusion).
+        var cur_mod = ws.mod_buf;
+        var nxt_mod = ws.mod_buf_next;
+        if (self.layers.len > 0) {
             try dispatchLinear(ctx, .{
                 .x_buf = ws.adaln_in,
                 .x_bf16 = act_bf16,
-                .w = layer.adaln_modulation,
+                .w = self.layers[0].adaln_modulation,
                 .m = 1,
                 .n = 4 * h,
                 .k = adaln_dim,
-                .dst_buf = ws.mod_buf,
+                .dst_buf = cur_mod,
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
             });
-
-            const an1_bf16 = try checkDtype(layer.attention_norm1.dtype);
-            const rms_an1_p: gpu.IdParams = .{
+            const an1_0_bf16 = try checkDtype(self.layers[0].attention_norm1.dtype);
+            const rms_an1_0_p: gpu.IdParams = .{
                 .a_off = 0,
-                .b_off = @intCast(layer.attention_norm1.offset),
+                .b_off = @intCast(self.layers[0].attention_norm1.offset),
                 .c_off = scale_msa_off,
                 .d_off = 0,
                 .m = l,
                 .n = h,
                 .eps = self.cfg.norm_eps,
-                .flags = (if (act_bf16) @as(u32, 1 | 4 | 8) else 0) | (if (an1_bf16) @as(u32, 2) else 0),
+                .flags = (if (act_bf16) @as(u32, 1 | 4 | 8) else 0) | (if (an1_0_bf16) @as(u32, 2) else 0),
             };
-            try gpu.dispatchGroups(ctx, "id_rmsnorm_scale", &.{ ws.h, layer.attention_norm1.buffer, ws.mod_buf, ws.x_norm }, &rms_an1_p, l, 256);
+            try gpu.dispatchGroups(ctx, "id_rmsnorm_scale", &.{ ws.h, self.layers[0].attention_norm1.buffer, cur_mod, ws.x_norm }, &rms_an1_0_p, l, 256);
+        }
 
+        for (self.layers, 0..) |layer, li| {
             try dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
                 .x_bf16 = act_bf16,
@@ -1174,30 +1265,33 @@ pub const Ideogram4_6Transformer = struct {
             });
 
             const an2_bf16 = try checkDtype(layer.attention_norm2.dtype);
-            const gate_an2_p: gpu.IdParams = .{
+            const fn1_bf16 = try checkDtype(layer.ffn_norm1.dtype);
+            const an2_off = splitU64(@intCast(layer.attention_norm2.offset));
+            const fn1_off = splitU64(@intCast(layer.ffn_norm1.offset));
+            const fused_attn_p: gpu.IdParams = .{
                 .a_off = 0,
                 .b_off = 0,
-                .c_off = @intCast(layer.attention_norm2.offset),
-                .d_off = gate_msa_off,
+                .c_off = gate_msa_off,
+                .d_off = scale_mlp_off,
                 .m = l,
                 .n = h,
                 .eps = self.cfg.norm_eps,
-                .flags = (if (act_bf16) @as(u32, 1 | 2 | 8) else 0) | (if (an2_bf16) @as(u32, 4) else 0),
+                .extra0 = an2_off.lo,
+                .extra1 = an2_off.hi,
+                .extra2 = fn1_off.lo,
+                .extra3 = fn1_off.hi,
+                .flags = (if (act_bf16) @as(u32, 1) else 0) |
+                    (if (an2_bf16) @as(u32, 2) else 0) |
+                    (if (fn1_bf16) @as(u32, 4) else 0),
             };
-            try gpu.dispatchGroups(ctx, "id_rmsnorm_gate_add", &.{ ws.h, ws.proj_out, layer.attention_norm2.buffer, ws.mod_buf }, &gate_an2_p, l, 256);
-
-            const fn1_bf16 = try checkDtype(layer.ffn_norm1.dtype);
-            const rms_fn1_p: gpu.IdParams = .{
-                .a_off = 0,
-                .b_off = @intCast(layer.ffn_norm1.offset),
-                .c_off = scale_mlp_off,
-                .d_off = 0,
-                .m = l,
-                .n = h,
-                .eps = self.cfg.norm_eps,
-                .flags = (if (act_bf16) @as(u32, 1 | 4 | 8) else 0) | (if (fn1_bf16) @as(u32, 2) else 0),
-            };
-            try gpu.dispatchGroups(ctx, "id_rmsnorm_scale", &.{ ws.h, layer.ffn_norm1.buffer, ws.mod_buf, ws.x_norm }, &rms_fn1_p, l, 256);
+            try gpu.dispatchGroups(
+                ctx,
+                "id_rmsnorm_gate_add_scale",
+                &.{ ws.h, ws.proj_out, layer.attention_norm2.buffer, layer.ffn_norm1.buffer, cur_mod, cur_mod, ws.x_norm },
+                &fused_attn_p,
+                l,
+                256,
+            );
 
             try dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
@@ -1217,15 +1311,11 @@ pub const Ideogram4_6Transformer = struct {
                 .m = l,
                 .n = inter,
                 .k = h,
-                .dst_buf = ws.mlp_u,
+                .dst_buf = ws.mlp_g,
                 .dst_bf16 = act_bf16,
+                .swiglu_dst = true,
                 .dummy_buf = self.dummy,
             });
-            const swiglu_p: gpu.IdParams = .{
-                .m = std.math.cast(u32, mlp_elems) orelse return error.ShapeOverflow,
-                .flags = if (act_bf16) 1 | 2 | 4 else 0,
-            };
-            try gpu.dispatch(ctx, "id_swiglu", &.{ ws.mlp_g, ws.mlp_u, ws.mlp_g }, &swiglu_p, try grid1d(mlp_elems, 256), 256);
 
             try dispatchLinear(ctx, .{
                 .x_buf = ws.mlp_g,
@@ -1240,17 +1330,63 @@ pub const Ideogram4_6Transformer = struct {
             });
 
             const fn2_bf16 = try checkDtype(layer.ffn_norm2.dtype);
-            const gate_fn2_p: gpu.IdParams = .{
-                .a_off = 0,
-                .b_off = 0,
-                .c_off = @intCast(layer.ffn_norm2.offset),
-                .d_off = gate_mlp_off,
-                .m = l,
-                .n = h,
-                .eps = self.cfg.norm_eps,
-                .flags = (if (act_bf16) @as(u32, 1 | 2 | 8) else 0) | (if (fn2_bf16) @as(u32, 4) else 0),
-            };
-            try gpu.dispatchGroups(ctx, "id_rmsnorm_gate_add", &.{ ws.h, ws.proj_out, layer.ffn_norm2.buffer, ws.mod_buf }, &gate_fn2_p, l, 256);
+            if (li + 1 < self.layers.len) {
+                const next_layer = self.layers[li + 1];
+                try dispatchLinear(ctx, .{
+                    .x_buf = ws.adaln_in,
+                    .x_bf16 = act_bf16,
+                    .w = next_layer.adaln_modulation,
+                    .m = 1,
+                    .n = 4 * h,
+                    .k = adaln_dim,
+                    .dst_buf = nxt_mod,
+                    .dst_bf16 = act_bf16,
+                    .no_barrier = true,
+                    .dummy_buf = self.dummy,
+                });
+                const next_an1_bf16 = try checkDtype(next_layer.attention_norm1.dtype);
+                const fn2_off = splitU64(@intCast(layer.ffn_norm2.offset));
+                const next_an1_off = splitU64(@intCast(next_layer.attention_norm1.offset));
+                const fused_ffn_p: gpu.IdParams = .{
+                    .a_off = 0,
+                    .b_off = 0,
+                    .c_off = gate_mlp_off,
+                    .d_off = scale_msa_off,
+                    .m = l,
+                    .n = h,
+                    .eps = self.cfg.norm_eps,
+                    .extra0 = fn2_off.lo,
+                    .extra1 = fn2_off.hi,
+                    .extra2 = next_an1_off.lo,
+                    .extra3 = next_an1_off.hi,
+                    .flags = (if (act_bf16) @as(u32, 1) else 0) |
+                        (if (fn2_bf16) @as(u32, 2) else 0) |
+                        (if (next_an1_bf16) @as(u32, 4) else 0),
+                };
+                try gpu.dispatchGroups(
+                    ctx,
+                    "id_rmsnorm_gate_add_scale",
+                    &.{ ws.h, ws.proj_out, layer.ffn_norm2.buffer, next_layer.attention_norm1.buffer, cur_mod, nxt_mod, ws.x_norm },
+                    &fused_ffn_p,
+                    l,
+                    256,
+                );
+                const tmp_mod = cur_mod;
+                cur_mod = nxt_mod;
+                nxt_mod = tmp_mod;
+            } else {
+                const gate_fn2_p: gpu.IdParams = .{
+                    .a_off = 0,
+                    .b_off = 0,
+                    .c_off = @intCast(layer.ffn_norm2.offset),
+                    .d_off = gate_mlp_off,
+                    .m = l,
+                    .n = h,
+                    .eps = self.cfg.norm_eps,
+                    .flags = (if (act_bf16) @as(u32, 1 | 2 | 8) else 0) | (if (fn2_bf16) @as(u32, 4) else 0),
+                };
+                try gpu.dispatchGroups(ctx, "id_rmsnorm_gate_add", &.{ ws.h, ws.proj_out, layer.ffn_norm2.buffer, cur_mod }, &gate_fn2_p, l, 256);
+            }
 
             if (prof) |pf| {
                 try gpu.finish(ctx);
@@ -1492,6 +1628,67 @@ fn synthLinear(
         },
         .scale = scale,
         .bias = bias,
+    };
+}
+
+extern "c" fn sysctlbyname(
+    name: [*:0]const u8,
+    oldp: ?*anyopaque,
+    oldlenp: *usize,
+    newp: ?*const anyopaque,
+    newlen: usize,
+) c_int;
+
+pub fn shouldUnpackFp8(ctx: metal.Context) bool {
+    if (!gpu.useM4(ctx)) return false;
+    if (std.c.getenv("NANO_IDEOGRAM_UNPACK_FP8")) |raw| {
+        const s = std.mem.span(raw);
+        return !std.mem.eql(u8, s, "0");
+    }
+    var mem_bytes: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &len, null, 0) != 0) return false;
+    return mem_bytes >= @as(u64, 48) * 1024 * 1024 * 1024;
+}
+
+/// Promotes a per-row scaled FP8 (e4m3fn) weight to exact BF16 on GPU, preserving `w.scale`
+/// so the NAX BF16 fast GEMM applies the exact F32 per-row scale in the epilogue (0 ULP loss).
+fn maybeUnpackFp8Linear(
+    ctx: metal.Context,
+    lw: weights.LinearWeight,
+    owned_tensors: *std.ArrayList(weights.OwnedTensor),
+) !weights.LinearWeight {
+    if (!lw.isFp8()) return lw;
+    const scale = lw.scale orelse return lw;
+    if (scale.dtype != .f32) return error.WeightDTypeMismatch;
+    if (lw.w.shape.len != 2) return lw;
+    const out_f: usize = lw.w.shape[0];
+    const in_f: usize = lw.w.shape[1];
+    if (in_f < 32 or (in_f & 31) != 0) return lw;
+    const total = std.math.mul(usize, out_f, in_f) catch return error.ShapeOverflow;
+    const dst_bytes = std.math.mul(usize, total, 2) catch return error.ShapeOverflow;
+
+    const buf = try allocRes(ctx, dst_bytes);
+    errdefer buf.deinit();
+    const p: gpu.IdParams = .{
+        .a_off = @intCast(lw.w.offset),
+        .b_off = 0,
+        .m = @intCast(out_f),
+        .n = @intCast(in_f),
+    };
+    const quads = (total + 3) / 4;
+    try gpu.dispatch(ctx, "id_unpack_fp8_to_bf16", &.{ lw.w.buffer, buf }, &p, try grid1d(quads, 256), 256);
+
+    owned_tensors.appendAssumeCapacity(.{
+        .buffer = buf,
+        .shape_buf = .{ out_f, in_f, 0, 0 },
+        .rank_val = 2,
+        .dtype = .bf16,
+    });
+    return .{
+        .w = owned_tensors.items[owned_tensors.items.len - 1].ref(),
+        .scale = scale,
+        .bias = lw.bias,
     };
 }
 

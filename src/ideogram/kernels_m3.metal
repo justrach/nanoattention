@@ -34,12 +34,14 @@ struct IdParams {
 };
 
 // Shared GEMM flags.
-constant uint ID_GEMM_HAS_BIAS  = 1u;
-constant uint ID_GEMM_ADD_DST   = 2u;
-constant uint ID_GEMM_OUT_BF16  = 4u;
-constant uint ID_GEMM_X_BF16    = 8u;
-constant uint ID_GEMM_W_F32     = 16u;
-constant uint ID_GEMM_BIAS_BF16 = 32u;
+constant uint ID_GEMM_HAS_BIAS   = 1u;
+constant uint ID_GEMM_ADD_DST    = 2u;
+constant uint ID_GEMM_OUT_BF16   = 4u;
+constant uint ID_GEMM_X_BF16     = 8u;
+constant uint ID_GEMM_W_F32      = 16u;
+constant uint ID_GEMM_BIAS_BF16  = 32u;
+constant uint ID_GEMM_SWIGLU_DST = 64u;
+constant uint ID_GEMM_HAS_SCALE  = 128u;
 
 // Shared Attention flags.
 constant uint ID_ATTN_CAUSAL    = 1u;
@@ -290,12 +292,135 @@ kernel void id_gemm_bf16_m3(
                     ulong dst_idx = ulong(gr) * dst_stride + ulong(gc);
                     if (add_dst) {
                         v += id_load_val(dst_buf, p.d_off, dst_idx, out_bf16);
+                    } else if ((p.flags & ID_GEMM_SWIGLU_DST) != 0u) {
+                        v = id_silu(id_load_val(dst_buf, p.d_off, dst_idx, out_bf16)) * v;
                     }
                     id_store_val(dst_buf, p.d_off, dst_idx, v, out_bf16);
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
+}
+
+// 2b. Fast M=1 GEMV (BF16/F32, optional per-row f32 scale) — 4 output rows/TG, zero TG mem, zero barriers.
+//     0=x, 1=w, 2=bias, 3=dst, 4=w_scale (f32, optional via ID_GEMM_HAS_SCALE), 8=IdParams
+//     extra3/extra4 = w_scale byte offset (lo, hi). Grid: ((N + 3) / 4) TGs, 128 threads/TG.
+kernel void id_gemv_bf16_m1(
+    device const uchar* x_buf [[buffer(0)]],
+    device const uchar* w_buf [[buffer(1)]],
+    device const uchar* bias_buf [[buffer(2)]],
+    device uchar* dst_buf [[buffer(3)]],
+    device const uchar* scale_buf [[buffer(4)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (p.m == 0u || p.n == 0u) return;
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint col = tgid * 4u + sg;
+    if (col >= p.n) return;
+
+    ulong w_stride = p.extra1 ? ulong(p.extra1) : ulong(p.k);
+    ulong scale_off = id_u64_pair(p.extra3, p.extra4);
+    bool has_bias = (p.flags & ID_GEMM_HAS_BIAS) != 0u;
+    bool add_dst = (p.flags & ID_GEMM_ADD_DST) != 0u;
+    bool swiglu_dst = (p.flags & ID_GEMM_SWIGLU_DST) != 0u;
+    bool has_scale = (p.flags & ID_GEMM_HAS_SCALE) != 0u;
+    bool out_bf16 = (p.flags & ID_GEMM_OUT_BF16) != 0u;
+    bool x_bf16 = (p.flags & ID_GEMM_X_BF16) != 0u;
+    bool w_bf16 = (p.flags & ID_GEMM_W_F32) == 0u;
+    bool bias_bf16 = (p.flags & ID_GEMM_BIAS_BF16) != 0u;
+
+    ulong w_row = ulong(col) * w_stride;
+    float acc = 0.0f;
+    if (x_bf16 && w_bf16 && (p.k & 3u) == 0u && (((ulong(x_buf + p.a_off) | ulong(w_buf + p.b_off + w_row * 2ul)) & 7ul) == 0ul)) {
+        device const ushort4* x4 = (device const ushort4*)(x_buf + p.a_off);
+        device const ushort4* w4 = (device const ushort4*)(w_buf + p.b_off + w_row * 2ul);
+        uint k4 = p.k >> 2;
+        for (uint j = lane; j < k4; j += 32u) {
+            ushort4 xv = x4[j];
+            ushort4 wv = w4[j];
+            acc = fma(id_bf16_to_f32(xv.x), id_bf16_to_f32(wv.x), acc);
+            acc = fma(id_bf16_to_f32(xv.y), id_bf16_to_f32(wv.y), acc);
+            acc = fma(id_bf16_to_f32(xv.z), id_bf16_to_f32(wv.z), acc);
+            acc = fma(id_bf16_to_f32(xv.w), id_bf16_to_f32(wv.w), acc);
+        }
+    } else {
+        for (uint j = lane; j < p.k; j += 32u) {
+            float xv = id_load_val(x_buf, p.a_off, ulong(j), x_bf16);
+            float wv = id_load_val(w_buf, p.b_off, w_row + ulong(j), w_bf16);
+            acc = fma(xv, wv, acc);
+        }
+    }
+    float v = simd_sum(acc);
+    if (lane == 0u) {
+        if (has_scale) v *= id_cptr_f32(scale_buf, scale_off)[col];
+        if (has_bias) v += id_load_val(bias_buf, p.c_off, ulong(col), bias_bf16);
+        if (add_dst) v += id_load_val(dst_buf, p.d_off, ulong(col), out_bf16);
+        else if (swiglu_dst) v = id_silu(id_load_val(dst_buf, p.d_off, ulong(col), out_bf16)) * v;
+        id_store_val(dst_buf, p.d_off, ulong(col), v, out_bf16);
+    }
+}
+
+// 2c. Fast M=1 GEMV (FP8 e4m3fn + per-row f32 scale) — 4 output rows/TG, zero TG mem, zero barriers.
+//     Same bindings/params as id_gemm_fp8_m3. Grid: ((N + 3) / 4) TGs, 128 threads/TG.
+kernel void id_gemv_fp8_m1(
+    device const uchar* x_buf [[buffer(0)]],
+    device const uchar* w_buf [[buffer(1)]],
+    device const uchar* scale_buf [[buffer(2)]],
+    device const uchar* bias_buf [[buffer(3)]],
+    device uchar* dst_buf [[buffer(4)]],
+    constant IdParams& p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (p.m == 0u || p.n == 0u) return;
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint col = tgid * 4u + sg;
+    if (col >= p.n) return;
+
+    ulong w_stride = p.extra1 ? ulong(p.extra1) : ulong(p.k);
+    ulong bias_off = id_u64_pair(p.extra3, p.extra4);
+    bool has_bias = (p.flags & ID_GEMM_HAS_BIAS) != 0u;
+    bool add_dst = (p.flags & ID_GEMM_ADD_DST) != 0u;
+    bool swiglu_dst = (p.flags & ID_GEMM_SWIGLU_DST) != 0u;
+    bool out_bf16 = (p.flags & ID_GEMM_OUT_BF16) != 0u;
+    bool x_bf16 = (p.flags & ID_GEMM_X_BF16) != 0u;
+    bool bias_bf16 = (p.flags & ID_GEMM_BIAS_BF16) != 0u;
+
+    device const uchar* w_fp8 = id_cptr_u8(w_buf, p.b_off);
+    device const float* w_scale = id_cptr_f32(scale_buf, p.c_off);
+    ulong w_row = ulong(col) * w_stride;
+
+    float acc = 0.0f;
+    if (x_bf16 && (p.k & 3u) == 0u && (((ulong(x_buf + p.a_off) | ulong(w_fp8 + w_row)) & 7ul) == 0ul)) {
+        device const ushort4* x4 = (device const ushort4*)(x_buf + p.a_off);
+        device const uchar4* w4 = (device const uchar4*)(w_fp8 + w_row);
+        uint k4 = p.k >> 2;
+        for (uint j = lane; j < k4; j += 32u) {
+            ushort4 xv = x4[j];
+            uchar4 wv = w4[j];
+            acc = fma(id_bf16_to_f32(xv.x), id_e4m3_to_f32(wv.x), acc);
+            acc = fma(id_bf16_to_f32(xv.y), id_e4m3_to_f32(wv.y), acc);
+            acc = fma(id_bf16_to_f32(xv.z), id_e4m3_to_f32(wv.z), acc);
+            acc = fma(id_bf16_to_f32(xv.w), id_e4m3_to_f32(wv.w), acc);
+        }
+    } else {
+        for (uint j = lane; j < p.k; j += 32u) {
+            float xv = id_load_val(x_buf, p.a_off, ulong(j), x_bf16);
+            float wv = id_e4m3_to_f32(w_fp8[w_row + ulong(j)]);
+            acc = fma(xv, wv, acc);
+        }
+    }
+    float v = simd_sum(acc) * w_scale[ulong(col)];
+    if (lane == 0u) {
+        if (has_bias) v += id_load_val(bias_buf, bias_off, ulong(col), bias_bf16);
+        if (add_dst) v += id_load_val(dst_buf, p.d_off, ulong(col), out_bf16);
+        else if (swiglu_dst) v = id_silu(id_load_val(dst_buf, p.d_off, ulong(col), out_bf16)) * v;
+        id_store_val(dst_buf, p.d_off, ulong(col), v, out_bf16);
     }
 }
 
@@ -406,6 +531,8 @@ kernel void id_gemm_fp8_m3(
                     ulong dst_idx = ulong(gr) * dst_stride + ulong(gc);
                     if (add_dst) {
                         v += id_load_val(dst_buf, p.d_off, dst_idx, out_bf16);
+                    } else if ((p.flags & ID_GEMM_SWIGLU_DST) != 0u) {
+                        v = id_silu(id_load_val(dst_buf, p.d_off, dst_idx, out_bf16)) * v;
                     }
                     id_store_val(dst_buf, p.d_off, dst_idx, v, out_bf16);
                 }
@@ -589,6 +716,114 @@ kernel void id_rmsnorm_gate_add(
         float g = id_tanh_safe(id_load_val(mod_buf, p.d_off, ulong(c), mod_bf16));
         float r = id_load_val(res_buf, p.a_off, res_row + ulong(c), res_bf16);
         id_store_val(res_buf, p.a_off, res_row + ulong(c), r + g * ((b * inv) * w), res_bf16);
+    }
+}
+
+// 8b. Fused post-branch RMSNorm+gate+residual add AND next-branch RMSNorm+scale.
+//     Computes:
+//       res[r, c] = h_new = res[r, c] + tanh(gate_mod[c]) * rmsnorm(branch[r], w_post, eps)[c]
+//       out[r, c] = rmsnorm(round_res(h_new), w_pre, eps)[c] * (1 + scale_mod[c])
+//     0=res (inout), 1=branch, 2=w_post, 3=w_pre, 4=gate_mod, 5=scale_mod, 6=out, 8=IdParams
+//     a_off=res_off, b_off=branch_off, c_off=gate_mod_off, d_off=scale_mod_off
+//     extra0/1=w_post_off, extra2/3=w_pre_off, extra4/5=out_off
+//     m=rows, n=dim, eps=eps
+//     flags: bit 0 act_bf16 (res/branch/gate_mod/scale_mod/out), bit 1 w_post_bf16, bit 2 w_pre_bf16
+//     Grid: rows TGs, 256 threads/TG
+kernel void id_rmsnorm_gate_add_scale(
+    device uchar* res_buf [[buffer(0)]],
+    device const uchar* branch_buf [[buffer(1)]],
+    device const uchar* w_post_buf [[buffer(2)]],
+    device const uchar* w_pre_buf [[buffer(3)]],
+    device const uchar* gate_mod_buf [[buffer(4)]],
+    device const uchar* scale_mod_buf [[buffer(5)]],
+    device uchar* out_buf [[buffer(6)]],
+    constant IdParams& p [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (row >= p.m || p.n == 0u) return;
+    threadgroup float smem[8];
+
+    bool act_bf16 = (p.flags & 1u) != 0u;
+    bool w_post_bf16 = (p.flags & 2u) != 0u;
+    bool w_pre_bf16 = (p.flags & 4u) != 0u;
+
+    ulong w_post_off = id_u64_pair(p.extra0, p.extra1);
+    ulong w_pre_off = id_u64_pair(p.extra2, p.extra3);
+    ulong out_off = id_u64_pair(p.extra4, p.extra5);
+    ulong row_base = ulong(row) * ulong(p.n);
+
+    if (p.n <= 4608u) {
+        float b_reg[18];
+        float h_reg[18];
+        float sum_b = 0.0f;
+        uint k = 0u;
+        for (uint c = tid; c < p.n; c += 256u, ++k) {
+            float bv = id_load_val(branch_buf, p.b_off, row_base + ulong(c), act_bf16);
+            b_reg[k] = bv;
+            sum_b = fma(bv, bv, sum_b);
+        }
+        float inv_b = 1.0f / metal::precise::sqrt(id_tg_sum_256(sum_b, tid, smem) / float(p.n) + p.eps);
+
+        float sum_h = 0.0f;
+        k = 0u;
+        for (uint c = tid; c < p.n; c += 256u, ++k) {
+            float wp = id_load_val(w_post_buf, w_post_off, ulong(c), w_post_bf16);
+            float gm = id_tanh_safe(id_load_val(gate_mod_buf, p.c_off, ulong(c), act_bf16));
+            float rv = id_load_val(res_buf, p.a_off, row_base + ulong(c), act_bf16);
+            float hn = rv + gm * ((b_reg[k] * inv_b) * wp);
+            if (act_bf16) {
+                ushort hq = id_f32_to_bf16(hn);
+                id_ptr_u16(res_buf, p.a_off)[row_base + ulong(c)] = hq;
+                hn = id_bf16_to_f32(hq);
+            } else {
+                id_ptr_f32(res_buf, p.a_off)[row_base + ulong(c)] = hn;
+            }
+            h_reg[k] = hn;
+            sum_h = fma(hn, hn, sum_h);
+        }
+        float inv_h = 1.0f / metal::precise::sqrt(id_tg_sum_256(sum_h, tid, smem) / float(p.n) + p.eps);
+
+        k = 0u;
+        for (uint c = tid; c < p.n; c += 256u, ++k) {
+            float wr = id_load_val(w_pre_buf, w_pre_off, ulong(c), w_pre_bf16);
+            float sm = id_load_val(scale_mod_buf, p.d_off, ulong(c), act_bf16);
+            id_store_val(out_buf, out_off, row_base + ulong(c), (h_reg[k] * inv_h) * wr * (1.0f + sm), act_bf16);
+        }
+        return;
+    }
+
+    // Generic fallback for dim > 4608.
+    float sum_b = 0.0f;
+    for (uint c = tid; c < p.n; c += 256u) {
+        float bv = id_load_val(branch_buf, p.b_off, row_base + ulong(c), act_bf16);
+        sum_b = fma(bv, bv, sum_b);
+    }
+    float inv_b = 1.0f / metal::precise::sqrt(id_tg_sum_256(sum_b, tid, smem) / float(p.n) + p.eps);
+
+    float sum_h = 0.0f;
+    for (uint c = tid; c < p.n; c += 256u) {
+        float bv = id_load_val(branch_buf, p.b_off, row_base + ulong(c), act_bf16);
+        float wp = id_load_val(w_post_buf, w_post_off, ulong(c), w_post_bf16);
+        float gm = id_tanh_safe(id_load_val(gate_mod_buf, p.c_off, ulong(c), act_bf16));
+        float rv = id_load_val(res_buf, p.a_off, row_base + ulong(c), act_bf16);
+        float hn = rv + gm * ((bv * inv_b) * wp);
+        if (act_bf16) {
+            ushort hq = id_f32_to_bf16(hn);
+            id_ptr_u16(res_buf, p.a_off)[row_base + ulong(c)] = hq;
+            hn = id_bf16_to_f32(hq);
+        } else {
+            id_ptr_f32(res_buf, p.a_off)[row_base + ulong(c)] = hn;
+        }
+        sum_h = fma(hn, hn, sum_h);
+    }
+    float inv_h = 1.0f / metal::precise::sqrt(id_tg_sum_256(sum_h, tid, smem) / float(p.n) + p.eps);
+
+    for (uint c = tid; c < p.n; c += 256u) {
+        float hn = id_load_val(res_buf, p.a_off, row_base + ulong(c), act_bf16);
+        float wr = id_load_val(w_pre_buf, w_pre_off, ulong(c), w_pre_bf16);
+        float sm = id_load_val(scale_mod_buf, p.d_off, ulong(c), act_bf16);
+        id_store_val(out_buf, out_off, row_base + ulong(c), (hn * inv_h) * wr * (1.0f + sm), act_bf16);
     }
 }
 
@@ -1430,4 +1665,36 @@ kernel void id_nchw_to_rgb_u8(
     val = clamp(val, -1.0f, 1.0f);
     uint u = uint(clamp(rint((val + 1.0f) * 127.5f), 0.0f, 255.0f));
     id_ptr_u8(rgb_buf, p.b_off)[ulong(gid)] = uchar(u);
+}
+
+// 30. Exact FP8 (e4m3fn) -> BF16 (u16 bits) weight unpack for load-time DiT promotion.
+//     0=src_fp8 (uchar), 1=dst_bf16 (ushort), 8=IdParams
+//     a_off=src_off, b_off=dst_off, m=rows, n=cols (total = m * n)
+//     Grid: ((((total + 3)/4) + 255)/256) * 256, tg 256
+kernel void id_unpack_fp8_to_bf16(
+    device const uchar* src_buf [[buffer(0)]],
+    device uchar* dst_buf [[buffer(1)]],
+    constant IdParams& p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.m) * ulong(p.n);
+    ulong base = ulong(gid) * 4ul;
+    if (base >= total) return;
+
+    device const uchar* s = src_buf + p.a_off;
+    device ushort* d = (device ushort*)(dst_buf + p.b_off);
+
+    if (base + 4ul <= total && (((ulong(s + base) & 3ul) == 0ul) && ((ulong(d + base) & 7ul) == 0ul))) {
+        uint w4 = *(device const uint*)(s + base);
+        ushort4 out4 = ushort4(
+            id_f32_to_bf16(id_e4m3_to_f32(uchar(w4))),
+            id_f32_to_bf16(id_e4m3_to_f32(uchar(w4 >> 8u))),
+            id_f32_to_bf16(id_e4m3_to_f32(uchar(w4 >> 16u))),
+            id_f32_to_bf16(id_e4m3_to_f32(uchar(w4 >> 24u))));
+        *(device ushort4*)(d + base) = out4;
+        return;
+    }
+    for (ulong j = 0ul; j < 4ul && base + j < total; ++j) {
+        d[base + j] = id_f32_to_bf16(id_e4m3_to_f32(s[base + j]));
+    }
 }

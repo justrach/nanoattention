@@ -8,6 +8,7 @@ const m4_source = @embedFile("kernels_m4.metal");
 extern fn fm_open_fast([*:0]const u8) ?*anyopaque;
 extern fn fm_open_fast_hybrid([*:0]const u8, [*:0]const u8) ?*anyopaque;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
 extern fn fm_is_metal4(*anyopaque) c_int;
 extern fn fm_mpp_mode(*anyopaque) c_int;
 extern fn fm_is_apple10(*anyopaque) c_int;
@@ -57,6 +58,10 @@ pub const gemm_out_bf16: u32 = 4;
 pub const gemm_x_bf16: u32 = 8;
 pub const gemm_w_f32: u32 = 16;
 pub const gemm_bias_bf16: u32 = 32;
+pub const gemm_swiglu_dst: u32 = 64;
+pub const gemm_has_scale: u32 = 128;
+
+const fm_d2_no_barrier: c_int = 4;
 
 // Attention `flags` bitmask.
 pub const attn_causal: u32 = 1;
@@ -114,6 +119,40 @@ pub fn dispatchGroups(
 ) !void {
     const threads = std.math.mul(usize, num_groups, group_size) catch return error.InvalidDispatch;
     return dispatch(ctx, kernel, buffers, p, threads, group_size);
+}
+
+/// Dispatches without an inter-dispatch barrier on Metal 4 (falls back to normal dispatch on Metal 3).
+/// Caller MUST guarantee no RAW/WAW/WAR hazard with the immediately preceding dispatch.
+pub fn dispatchNoBarrier(
+    ctx: metal.Context,
+    kernel: [:0]const u8,
+    buffers: []const metal.Buffer,
+    p: *const IdParams,
+    threads: usize,
+    group: usize,
+) !void {
+    if (buffers.len > 8 or threads == 0 or group == 0 or threads % group != 0) {
+        return error.InvalidDispatch;
+    }
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    const rc = if (isMetal4(ctx))
+        fm_d2_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(IdParams), threads, group, fm_d2_no_barrier)
+    else
+        fm_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(IdParams), threads, group);
+    if (rc == 0) return failure();
+}
+
+pub fn dispatchGroupsNoBarrier(
+    ctx: metal.Context,
+    kernel: [:0]const u8,
+    buffers: []const metal.Buffer,
+    p: *const IdParams,
+    num_groups: usize,
+    group_size: usize,
+) !void {
+    const threads = std.math.mul(usize, num_groups, group_size) catch return error.InvalidDispatch;
+    return dispatchNoBarrier(ctx, kernel, buffers, p, threads, group_size);
 }
 
 pub fn isMetal4(ctx: metal.Context) bool {
