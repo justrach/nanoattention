@@ -64,6 +64,12 @@ _CLIENT_ERROR_TOKENS = (
     "Empty",
     "Unsupported",
     "Unknown",
+    "ImageLoadFailed",
+    "TooMany",
+    "Incomplete",
+    "SizeNotAligned",
+    "SequenceTooLong",
+    "TooLarge",
 )
 
 
@@ -88,7 +94,7 @@ def is_loopback_host(host):
 def resolve_api_key(host, env=None):
     source = os.environ if env is None else env
     if is_loopback_host(host):
-        return source.get("NANOATTENTION_API_KEY", "local")
+        return source.get("NANOATTENTION_API_KEY", "").strip() or "local"
     key = source.get("NANOATTENTION_API_KEY", "").strip()
     if not key or key == "local":
         raise ValueError(
@@ -143,7 +149,7 @@ def _is_strict_number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def parse_size(raw, field="size"):
+def parse_size(raw, field="size", *, min_dim=MIN_DIM):
     if not isinstance(raw, str):
         raise AdapterError(f"{field} must be a 'WxH' string", 400)
     text = raw.strip()
@@ -158,9 +164,9 @@ def parse_size(raw, field="size"):
         raise AdapterError(f"{field} must contain positive integer dimensions", 400)
     w = int(w_str)
     h = int(h_str)
-    if not (MIN_DIM <= w <= MAX_DIM and MIN_DIM <= h <= MAX_DIM):
+    if not (min_dim <= w <= MAX_DIM and min_dim <= h <= MAX_DIM):
         raise AdapterError(
-            f"{field} dimensions must be in {MIN_DIM}..{MAX_DIM} (got {w}x{h})", 400
+            f"{field} dimensions must be in {min_dim}..{MAX_DIM} (got {w}x{h})", 400
         )
     if w % DIM_MULTIPLE != 0 or h % DIM_MULTIPLE != 0:
         raise AdapterError(
@@ -556,7 +562,13 @@ def _single_form_field(fields, name):
     return vals[0]
 
 
-def prepare_generation_request(payload, *, default_steps=DEFAULT_STEPS, default_teacache=DEFAULT_TEACACHE):
+def prepare_generation_request(
+    payload,
+    *,
+    default_steps=DEFAULT_STEPS,
+    default_teacache=DEFAULT_TEACACHE,
+    min_dim=MIN_DIM,
+):
     if not isinstance(payload, dict):
         raise AdapterError("request payload must be a JSON object", 400)
     _parse_model(payload.get("model"))
@@ -564,7 +576,7 @@ def prepare_generation_request(payload, *, default_steps=DEFAULT_STEPS, default_
     n = _parse_n(payload.get("n"))
     _parse_response_format(payload.get("response_format"))
     size_raw = payload.get("size")
-    width, height = parse_size(DEFAULT_SIZE if size_raw is None else size_raw, "size")
+    width, height = parse_size(DEFAULT_SIZE if size_raw is None else size_raw, "size", min_dim=min_dim)
     steps = _parse_steps(payload.get("steps"), default_steps)
     seed = _parse_seed(payload.get("seed"))
     teacache = _parse_teacache(payload.get("teacache"), default_teacache)
@@ -587,10 +599,12 @@ def prepare_generation_request(payload, *, default_steps=DEFAULT_STEPS, default_
     init_image = payload.get("init_image")
     if init_image is not None:
         req["init_image_b64"] = _normalize_image_b64(init_image, field="init_image")
+    elif strength < 1.0:
+        raise AdapterError("strength < 1.0 requires init_image", 400)
 
     hires_size = payload.get("hires_size")
     if hires_size is not None:
-        hw, hh = parse_size(hires_size, "hires_size")
+        hw, hh = parse_size(hires_size, "hires_size", min_dim=min_dim)
         req["hires_width"] = hw
         req["hires_height"] = hh
 
@@ -605,7 +619,13 @@ def prepare_generation_request(payload, *, default_steps=DEFAULT_STEPS, default_
     return req
 
 
-def prepare_edit_request_json(payload, *, default_steps=DEFAULT_STEPS, default_teacache=DEFAULT_TEACACHE):
+def prepare_edit_request_json(
+    payload,
+    *,
+    default_steps=DEFAULT_STEPS,
+    default_teacache=DEFAULT_TEACACHE,
+    min_dim=MIN_DIM,
+):
     if not isinstance(payload, dict):
         raise AdapterError("request payload must be a JSON object", 400)
     _parse_model(payload.get("model"))
@@ -651,9 +671,12 @@ def prepare_edit_request_json(payload, *, default_steps=DEFAULT_STEPS, default_t
 
     size_raw = payload.get("size")
     if size_raw is not None:
-        width, height = parse_size(size_raw, "size")
+        width, height = parse_size(size_raw, "size", min_dim=min_dim)
         req["width"] = width
         req["height"] = height
+
+    if strength < 1.0:
+        req["init_image_b64"] = ref_images_b64[0]
 
     mask_raw = payload.get("mask")
     if mask_raw is not None:
@@ -668,6 +691,7 @@ def prepare_edit_request_multipart(
     *,
     default_steps=DEFAULT_STEPS,
     default_teacache=DEFAULT_TEACACHE,
+    min_dim=MIN_DIM,
 ):
     _parse_model(_single_form_field(fields, "model"))
     prompt_raw = _single_form_field(fields, "prompt")
@@ -713,9 +737,12 @@ def prepare_edit_request_multipart(
 
     size_raw = _single_form_field(fields, "size")
     if size_raw is not None and size_raw.strip() != "":
-        width, height = parse_size(size_raw, "size")
+        width, height = parse_size(size_raw, "size", min_dim=min_dim)
         req["width"] = width
         req["height"] = height
+
+    if strength < 1.0:
+        req["init_image_b64"] = ref_images_b64[0]
 
     if mask_b64 is not None:
         req["mask_b64"] = mask_b64
@@ -1097,6 +1124,7 @@ class IdeogramSubprocessWorker:
 
 class IdeogramHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+    timeout = 30.0
 
     def log_message(self, format, *args):
         return
@@ -1127,10 +1155,10 @@ class IdeogramHandler(BaseHTTPRequestHandler):
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1:
             raise AdapterError("one Content-Length header is required", 400)
-        try:
-            length = int(lengths[0])
-        except ValueError:
+        raw_len = lengths[0].strip()
+        if not (raw_len.isascii() and raw_len.isdigit()):
             raise AdapterError("invalid Content-Length", 400)
+        length = int(raw_len)
         if length > self.server.max_body:
             raise AdapterError("request body exceeds limit", 413)
         if length <= 0:
@@ -1209,6 +1237,7 @@ class IdeogramHandler(BaseHTTPRequestHandler):
                     payload,
                     default_steps=self.server.default_steps,
                     default_teacache=self.server.default_teacache,
+                    min_dim=self.server.min_dim,
                 )
             else:
                 if media_type == "multipart/form-data":
@@ -1218,6 +1247,7 @@ class IdeogramHandler(BaseHTTPRequestHandler):
                         files,
                         default_steps=self.server.default_steps,
                         default_teacache=self.server.default_teacache,
+                        min_dim=self.server.min_dim,
                     )
                 elif media_type in ("", "application/json"):
                     payload = self._parse_json_bytes(raw_body)
@@ -1225,6 +1255,7 @@ class IdeogramHandler(BaseHTTPRequestHandler):
                         payload,
                         default_steps=self.server.default_steps,
                         default_teacache=self.server.default_teacache,
+                        min_dim=self.server.min_dim,
                     )
                 else:
                     raise AdapterError(
@@ -1254,6 +1285,7 @@ class IdeogramAdapterServer(ThreadingHTTPServer):
         default_steps=DEFAULT_STEPS,
         default_teacache=DEFAULT_TEACACHE,
         max_body=MAX_BODY,
+        min_dim=MIN_DIM,
     ):
         self.worker = worker
         self.api_key = api_key
@@ -1262,6 +1294,7 @@ class IdeogramAdapterServer(ThreadingHTTPServer):
         self.default_steps = int(default_steps)
         self.default_teacache = float(default_teacache)
         self.max_body = int(max_body)
+        self.min_dim = int(min_dim)
         self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         super().__init__(address, IdeogramHandler)
 
@@ -1952,6 +1985,7 @@ def main():
         model_aliases=aliases,
         default_steps=args.default_steps,
         default_teacache=args.default_teacache,
+        min_dim=args.min_image_side if args.min_image_side is not None else MIN_DIM,
     )
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

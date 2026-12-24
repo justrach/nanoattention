@@ -299,7 +299,7 @@ pub const Ideogram4_6Pipeline = struct {
                 s2_opts.height = opts.hires_height;
                 s2_opts.num_steps = opts.hires_steps;
                 s2_opts.strength = opts.hires_strength;
-                s2_opts.seed = opts.seed +% 1 +% @as(u64, @intCast(b));
+                s2_opts.seed = opts.seed +% 0x9E3779B97F4A7C15 +% @as(u64, @intCast(b));
                 s2_opts.init_image = s1_img;
                 s2_opts.num_images = 1;
                 s2_opts.z0_file = null;
@@ -494,8 +494,8 @@ pub const Ideogram4_6Pipeline = struct {
         defer if (seg_buf_opt) |sb| sb.deinit();
         if (b_count > 1) {
             const sb = try self.ctx.allocBytes(ind_bytes);
-            if (!gpu.isMetal4(self.ctx)) try self.ctx.resident(sb);
             seg_buf_opt = sb;
+            if (!gpu.isMetal4(self.ctx)) try self.ctx.resident(sb);
         }
 
         const pos_ids = pos_buf.structs(i32);
@@ -666,19 +666,20 @@ pub const Ideogram4_6Pipeline = struct {
                 const t_start = sched.eval(@as(f64, intervals[start_step]));
                 const z_dst = packed_z.structs(f32)[cond_len * in_ch ..][0..z_one_elems];
                 const x_init = ib.structs(f32)[0..z_one_elems];
+                // Ideogram 4.6 schedule runs t=0 (noise) -> t=1 (clean data): z(t) = t * x_init + (1 - t) * noise.
                 for (z_dst, x_init) |*zv, xv| {
-                    zv.* = (1.0 - t_start) * xv + t_start * zv.*;
+                    zv.* = t_start * xv + (1.0 - t_start) * zv.*;
                 }
             }
         } else {
-            const t_start: f32 = if (init_z_buf_opt != null) sched.eval(@as(f64, intervals[start_step])) else 1.0;
+            const t_start: f32 = if (init_z_buf_opt != null) sched.eval(@as(f64, intervals[start_step])) else 0.0;
             const x_init_opt: ?[]const f32 = if (init_z_buf_opt) |ib| ib.structs(f32)[0..z_one_elems] else null;
             for (0..b_count) |b| {
                 const z_dst = packed_z.structs(f32)[(cond_len + b * num_img) * in_ch ..][0..z_one_elems];
                 fillGaussianSplitMix64(z_dst, opts.seed +% @as(u64, @intCast(b)));
                 if (x_init_opt) |x_init| {
                     for (z_dst, x_init) |*zv, xv| {
-                        zv.* = (1.0 - t_start) * xv + t_start * zv.*;
+                        zv.* = t_start * xv + (1.0 - t_start) * zv.*;
                     }
                 }
             }
@@ -715,7 +716,8 @@ pub const Ideogram4_6Pipeline = struct {
                 .reuse_cond = !is_first_step,
                 .out_row_start = @intCast(cond_len),
                 .teacache_thresh = if (use_tc) opts.teacache else 0.0,
-                .teacache_allow_skip = use_tc and (!is_first_step and !is_last_step),
+                // Keep a 2-step warmup when start_step >= 4 so global layout settles before TeaCache skips.
+                .teacache_allow_skip = use_tc and !is_first_step and !is_last_step and (start_step < 4 or step_idx + 2 < start_step),
                 .teacache_reset = use_tc and is_first_step,
             };
 

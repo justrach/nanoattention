@@ -1313,8 +1313,9 @@ pub const Ideogram4_6Transformer = struct {
             }
             if (!tc_skip) {
                 try gpu.blitCopy(ctx, ws.h, 0, ws.tc_h_in.?, 0, h_bytes);
-                try gpu.blitCopy(ctx, ws.x_norm, 0, ws.tc_prev_in.?, 0, h_bytes);
             }
+            // Always update `tc_prev_in` so consecutive TeaCache steps measure incremental drift |x_k - x_{k-1}|.
+            try gpu.blitCopy(ctx, ws.x_norm, 0, ws.tc_prev_in.?, 0, h_bytes);
         }
 
         if (!tc_skip) {

@@ -310,7 +310,7 @@ fn cmdServe(init: std.process.Init, args: []const []const u8) !void {
         }
         if (n_raw == 0) {
             if (discarding_oversize) {
-                try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge");
+                try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge", false);
             } else if (line_buf.items.len > 0) {
                 const line = std.mem.trimEnd(u8, line_buf.items, "\r");
                 if (line.len > 0 and !(try processServeLine(gpa, &pipe, line, &out_buf))) break;
@@ -327,12 +327,12 @@ fn cmdServe(init: std.process.Init, args: []const []const u8) !void {
                 if (discarding_oversize) {
                     discarding_oversize = false;
                     line_buf.clearRetainingCapacity();
-                    try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge");
+                    try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge", false);
                     continue;
                 }
                 if (line_buf.items.len + seg.len > max_serve_line_bytes) {
                     line_buf.clearRetainingCapacity();
-                    try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge");
+                    try emitServeError(gpa, &out_buf, "", "RequestLineTooLarge", false);
                     continue;
                 }
                 try line_buf.appendSlice(gpa, seg);
@@ -366,13 +366,13 @@ fn processServeLine(
     out_buf: *std.ArrayList(u8),
 ) !bool {
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch |err| {
-        try emitServeError(gpa, out_buf, "", @errorName(err));
+        try emitServeError(gpa, out_buf, "", @errorName(err), false);
         return true;
     };
     defer parsed.deinit();
 
     if (parsed.value != .object) {
-        try emitServeError(gpa, out_buf, "", "InvalidRequestObject");
+        try emitServeError(gpa, out_buf, "", "InvalidRequestObject", false);
         return true;
     }
     const obj = parsed.value.object;
@@ -382,7 +382,7 @@ fn processServeLine(
             try writeAllFd(1, "{\"event\":\"bye\"}\n");
             return false;
         }
-        try emitServeError(gpa, out_buf, "", "UnknownCommand");
+        try emitServeError(gpa, out_buf, "", "UnknownCommand", false);
         return true;
     }
 
@@ -392,12 +392,14 @@ fn processServeLine(
         "";
 
     if (req_id.len == 0) {
-        try emitServeError(gpa, out_buf, "", "MissingRequestId");
+        try emitServeError(gpa, out_buf, "", "MissingRequestId", false);
         return true;
     }
 
     handleServeRequest(gpa, pipe, req_id, obj, out_buf) catch |err| {
-        try emitServeError(gpa, out_buf, req_id, @errorName(err));
+        const is_fatal = (err == error.MetalFailure);
+        try emitServeError(gpa, out_buf, req_id, @errorName(err), is_fatal);
+        if (is_fatal) return false;
     };
     return true;
 }
@@ -462,7 +464,8 @@ fn handleServeRequest(
                 if (item != .string) return error.InvalidReferenceImages;
                 const raw = try decodeBase64Alloc(gpa, item.string);
                 defer gpa.free(raw);
-                const img = try image.decodeMemory(gpa, raw);
+                var img = try image.decodeMemory(gpa, raw);
+                errdefer img.deinit(gpa);
                 try refs.append(gpa, img);
             }
         }
@@ -533,13 +536,14 @@ fn emitServeError(
     out_buf: *std.ArrayList(u8),
     req_id: []const u8,
     err_msg: []const u8,
+    fatal: bool,
 ) !void {
     out_buf.clearRetainingCapacity();
     try out_buf.appendSlice(gpa, "{\"id\":");
     try appendJsonString(gpa, out_buf, req_id);
     try out_buf.appendSlice(gpa, ",\"ok\":false,\"error\":");
     try appendJsonString(gpa, out_buf, err_msg);
-    try out_buf.appendSlice(gpa, ",\"fatal\":false}\n");
+    try out_buf.appendSlice(gpa, if (fatal) ",\"fatal\":true}\n" else ",\"fatal\":false}\n");
     try writeAllFd(1, out_buf.items);
 }
 

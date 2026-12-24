@@ -2362,4 +2362,17 @@ test "T27 DiT: out_row_start parity, TeaCache skip semantics, and B=2 segment_id
     try std.testing.expect(maxAbsDiff(pack0_img, sep0_img) < 2e-2);
     try std.testing.expect(maxAbsDiff(pack1_img, sep1_img) < 2e-2);
     try std.testing.expect(maxAbsDiff(sep0_img, sep1_img) > 1e-3);
+
+    // 4. Verify Ideogram 4.6 flow-matching blend direction: t=0 is noise (strength=1.0), t->1 is x_init (strength->0+).
+    const sched = scheduler.V4_6_TURBO_12.scheduleFor(1024, 1024);
+    const intervals = try scheduler.makeStepIntervals(gpa, 12);
+    defer gpa.free(intervals);
+    const t_full = sched.eval(@as(f64, intervals[12])); // strength = 1.0 -> u = 1.0 -> t ≈ 0
+    const t_low = sched.eval(@as(f64, intervals[1])); // strength -> 0+ -> u = 1/12 -> t ≈ 0.82
+    const x_init_val: f32 = 10.0;
+    const noise_val: f32 = -5.0;
+    const z_full = t_full * x_init_val + (1.0 - t_full) * noise_val;
+    const z_low = t_low * x_init_val + (1.0 - t_low) * noise_val;
+    try std.testing.expect(@abs(z_full - noise_val) < 0.05);
+    try std.testing.expect(z_low > 5.0 and z_low < x_init_val);
 }
