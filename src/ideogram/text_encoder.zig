@@ -189,7 +189,6 @@ pub const Qwen3VLTextEncoder = struct {
         try dit.checkedEndOffset(out_off_bytes, out_bytes, out_f32_buf.len);
 
         const h_elems = try dit.checkedMulBytes(&.{ token_ids.len, h });
-        const mlp_elems = try dit.checkedMulBytes(&.{ token_ids.len, inter });
 
         const tok_buf = try allocRes(ctx, try dit.checkedMulBytes(&.{ token_ids.len, 4 }));
         defer tok_buf.deinit();
@@ -229,8 +228,6 @@ pub const Qwen3VLTextEncoder = struct {
         defer attn_out.deinit();
         const mlp_g = try allocRes(ctx, try dit.checkedMulBytes(&.{ token_ids.len, inter, eb }));
         defer mlp_g.deinit();
-        const mlp_u = try allocRes(ctx, try dit.checkedMulBytes(&.{ token_ids.len, inter, eb }));
-        defer mlp_u.deinit();
 
         // Ensure all temporary GPU scratch buffers outlive the encoded work even on early error.
         defer gpu.finish(ctx) catch {};
@@ -291,6 +288,7 @@ pub const Qwen3VLTextEncoder = struct {
                 .dst_off = k_off,
                 .dst_bf16 = act_bf16,
                 .dst_stride = qkv_stride,
+                .no_barrier = true,
                 .dummy_buf = self.dummy,
             });
             try dit.dispatchLinear(ctx, .{
@@ -304,6 +302,7 @@ pub const Qwen3VLTextEncoder = struct {
                 .dst_off = v_off,
                 .dst_bf16 = act_bf16,
                 .dst_stride = qkv_stride,
+                .no_barrier = true,
                 .dummy_buf = self.dummy,
             });
 
@@ -401,15 +400,11 @@ pub const Qwen3VLTextEncoder = struct {
                 .m = seq_len,
                 .n = inter,
                 .k = h,
-                .dst_buf = mlp_u,
+                .dst_buf = mlp_g,
                 .dst_bf16 = act_bf16,
+                .swiglu_dst = true,
                 .dummy_buf = self.dummy,
             });
-            const swiglu_p: gpu.IdParams = .{
-                .m = std.math.cast(u32, mlp_elems) orelse return error.ShapeOverflow,
-                .flags = if (act_bf16) 1 | 2 | 4 else 0,
-            };
-            try gpu.dispatch(ctx, "id_swiglu", &.{ mlp_g, mlp_u, mlp_g }, &swiglu_p, try dit.grid1d(mlp_elems, 256), 256);
 
             // Residual fused directly into down_proj.
             try dit.dispatchLinear(ctx, .{

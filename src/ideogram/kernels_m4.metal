@@ -44,7 +44,7 @@ static inline uint4 id_m4_unpack_e4m3_x8(uint2 w8) {
 static inline float id_m4_silu(float x) {
     if (x < -80.0f) return 0.0f;
     if (x > 80.0f) return x;
-    return x / (1.0f + fast::exp2(-x * 1.4426950408889634f));
+    return x / (1.0f + metal::precise::exp(-x));
 }
 
 // 2D L2/SLC tile swizzle: sweeps GROUP_M consecutive M-tiles per N-tile so weight tiles stay hot in L2.

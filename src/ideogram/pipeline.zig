@@ -239,17 +239,14 @@ pub const Ideogram4_6Pipeline = struct {
         const total_seq_len_usize: usize = try std.math.add(usize, cond_len, num_img);
         const total_seq_len: u32 = std.math.cast(u32, total_seq_len_usize) orelse return error.SequenceTooLong;
 
-        // 4. Allocate & populate LLM features buffer `[total_seq_len, llm_features_dim]` f32.
+        // 4. Allocate & populate LLM features buffer sized strictly to `[num_text, llm_features_dim]` f32
+        //    (avoids allocating & double-zeroing 408-811 MB for image/ref rows `dit.zig` never reads).
         const llm_dim: usize = self.dit_cfg.llm_features_dim;
         const llm_text_elems = try std.math.mul(usize, num_text, llm_dim);
         const llm_text_bytes = try std.math.mul(usize, llm_text_elems, 4);
-        const llm_total_bytes = try std.math.mul(usize, try std.math.mul(usize, total_seq_len_usize, llm_dim), 4);
-        const llm_buf = try self.ctx.allocBytes(llm_total_bytes);
+        const llm_buf = try self.ctx.allocBytes(llm_text_bytes);
         defer llm_buf.deinit();
         if (!gpu.isMetal4(self.ctx)) try self.ctx.residentWrite(llm_buf);
-        if (!opts.skip_text_mask_zero) {
-            try llm_buf.zero(self.ctx);
-        }
 
         if (opts.override_llm_file) |lp| {
             const map = try metal.Mapping.open(gpa, lp);
@@ -265,9 +262,6 @@ pub const Ideogram4_6Pipeline = struct {
             try self.encoder.encode(gpa, self.ctx, token_ids, null, null, llm_buf, 0);
         }
         try gpu.finish(self.ctx);
-        if (!opts.skip_text_mask_zero and llm_total_bytes > llm_text_bytes) {
-            try llm_buf.zeroRange(self.ctx, llm_text_bytes, llm_total_bytes - llm_text_bytes);
-        }
         timings.text_ms = monoMs() - t_text0;
 
         if (opts.dump_dir) |dd| {

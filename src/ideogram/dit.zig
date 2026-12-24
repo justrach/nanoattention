@@ -383,7 +383,6 @@ pub const ForwardWorkspace = struct {
     mlp_g: metal.Buffer,
     x_proj: metal.Buffer,
     ref_proj: metal.Buffer,
-    llm_norm: metal.Buffer,
     llm_proj: metal.Buffer,
     t_sin_f32: metal.Buffer,
     t_sin_act: metal.Buffer,
@@ -393,6 +392,8 @@ pub const ForwardWorkspace = struct {
     mod_buf: metal.Buffer,
     mod_buf_next: metal.Buffer,
     final_scale: metal.Buffer,
+    llm_norm: ?metal.Buffer = null,
+    llm_norm_bytes: usize = 0,
     llm_masked: ?metal.Buffer = null,
     llm_masked_bytes: usize = 0,
     cond_valid: bool = false,
@@ -402,6 +403,7 @@ pub const ForwardWorkspace = struct {
     pub fn deinit(self: *ForwardWorkspace) void {
         gpu.finish(self.ctx) catch {};
         if (self.llm_masked) |b| b.deinit();
+        if (self.llm_norm) |b| b.deinit();
         self.final_scale.deinit();
         self.mod_buf_next.deinit();
         self.mod_buf.deinit();
@@ -411,7 +413,6 @@ pub const ForwardWorkspace = struct {
         self.t_sin_act.deinit();
         self.t_sin_f32.deinit();
         self.llm_proj.deinit();
-        self.llm_norm.deinit();
         self.ref_proj.deinit();
         self.x_proj.deinit();
         self.mlp_g.deinit();
@@ -421,6 +422,22 @@ pub const ForwardWorkspace = struct {
         self.x_norm.deinit();
         self.h.deinit();
         self.* = undefined;
+    }
+
+    fn ensureLlmNorm(self: *ForwardWorkspace, bytes: usize) !metal.Buffer {
+        if (self.llm_norm) |b| {
+            if (self.llm_norm_bytes >= bytes) return b;
+            try gpu.finish(self.ctx);
+            b.deinit();
+            self.llm_norm = null;
+            self.llm_norm_bytes = 0;
+        }
+        const buf = try self.ctx.allocBytes(bytes);
+        errdefer buf.deinit();
+        if (!gpu.isMetal4(self.ctx)) try self.ctx.resident(buf);
+        self.llm_norm = buf;
+        self.llm_norm_bytes = bytes;
+        return buf;
     }
 
     fn ensureLlmMasked(self: *ForwardWorkspace, bytes: usize) !metal.Buffer {
@@ -812,7 +829,6 @@ pub const Ideogram4_6Transformer = struct {
         const h_dim: usize = self.cfg.emb_dim;
         const inter: usize = self.cfg.intermediate_size;
         const seq: usize = max_seq_len;
-        const llm_dim: usize = self.cfg.llm_features_dim;
         const t_h_dim: usize = self.t_hidden_dim;
         const t_c_dim: usize = self.t_cond_dim;
         const adaln_dim: usize = self.cfg.adanln_dim;
@@ -820,7 +836,6 @@ pub const Ideogram4_6Transformer = struct {
         const h_bytes = try checkedMulBytes(&.{ seq, h_dim, eb });
         const qkv_bytes = try checkedMulBytes(&.{ seq, 3 * h_dim, eb });
         const mlp_bytes = try checkedMulBytes(&.{ seq, inter, eb });
-        const llm_norm_bytes = try checkedMulBytes(&.{ seq, llm_dim, eb });
 
         const h_buf = try allocRes(ctx, h_bytes);
         errdefer h_buf.deinit();
@@ -838,8 +853,6 @@ pub const Ideogram4_6Transformer = struct {
         errdefer x_proj.deinit();
         const ref_proj = try allocRes(ctx, h_bytes);
         errdefer ref_proj.deinit();
-        const llm_norm = try allocRes(ctx, llm_norm_bytes);
-        errdefer llm_norm.deinit();
         const llm_proj = try allocRes(ctx, h_bytes);
         errdefer llm_proj.deinit();
         const t_sin_f32 = try allocRes(ctx, try checkedMulBytes(&.{ h_dim, 4 }));
@@ -877,7 +890,6 @@ pub const Ideogram4_6Transformer = struct {
             .mlp_g = mlp_g,
             .x_proj = x_proj,
             .ref_proj = ref_proj,
-            .llm_norm = llm_norm,
             .llm_proj = llm_proj,
             .t_sin_f32 = t_sin_f32,
             .t_sin_act = t_sin_act,
@@ -934,9 +946,11 @@ pub const Ideogram4_6Transformer = struct {
         const h_elems = std.math.mul(usize, @as(usize, l), @as(usize, h)) catch return error.ShapeOverflow;
 
         // Bounds-check caller buffers before encoding dispatches.
+        if (inputs.text_rows > l) return error.InvalidSequenceLength;
+        const llm_rows: u32 = if (inputs.text_rows > 0) inputs.text_rows else l;
         try checkedEndOffset(inputs.x_off, try checkedMulBytes(&.{ l, self.cfg.in_channels, in_eb }), inputs.x_buf.len);
-        const llm_bytes = try checkedMulBytes(&.{ l, self.cfg.llm_features_dim, in_eb });
-        try checkedEndOffset(inputs.llm_off, llm_bytes, inputs.llm_buf.len);
+        const llm_sub_bytes = try checkedMulBytes(&.{ llm_rows, self.cfg.llm_features_dim, in_eb });
+        try checkedEndOffset(inputs.llm_off, llm_sub_bytes, inputs.llm_buf.len);
         if (inputs.has_refs) {
             const rb = inputs.ref_buf orelse return error.MissingRefBuffer;
             try checkedEndOffset(inputs.ref_off, try checkedMulBytes(&.{ l, self.cfg.ref_in_channels, in_eb }), rb.len);
@@ -985,10 +999,6 @@ pub const Ideogram4_6Transformer = struct {
                 });
             }
 
-            if (inputs.text_rows > l) return error.InvalidSequenceLength;
-            const llm_rows: u32 = if (inputs.text_rows > 0) inputs.text_rows else l;
-            const llm_sub_bytes = try checkedMulBytes(&.{ llm_rows, self.cfg.llm_features_dim, in_eb });
-
             var llm_src_buf = inputs.llm_buf;
             var llm_src_off = inputs.llm_off;
             if (inputs.mask_llm) {
@@ -1007,6 +1017,7 @@ pub const Ideogram4_6Transformer = struct {
                 llm_src_off = 0;
             }
 
+            const llm_norm_buf = try ws.ensureLlmNorm(try checkedMulBytes(&.{ llm_rows, self.cfg.llm_features_dim, eb }));
             const llm_norm_bf16 = try checkDtype(self.llm_cond_norm.dtype);
             const llm_norm_p: gpu.IdParams = .{
                 .a_off = @intCast(llm_src_off),
@@ -1019,10 +1030,10 @@ pub const Ideogram4_6Transformer = struct {
                     (if (act_bf16) @as(u32, 4) else 0),
                 .eps = 1e-6,
             };
-            try gpu.dispatchGroups(ctx, "id_rmsnorm", &.{ llm_src_buf, self.llm_cond_norm.buffer, ws.llm_norm }, &llm_norm_p, llm_rows, 256);
+            try gpu.dispatchGroups(ctx, "id_rmsnorm", &.{ llm_src_buf, self.llm_cond_norm.buffer, llm_norm_buf }, &llm_norm_p, llm_rows, 256);
 
             try dispatchLinear(ctx, .{
-                .x_buf = ws.llm_norm,
+                .x_buf = llm_norm_buf,
                 .x_bf16 = act_bf16,
                 .w = self.llm_cond_proj,
                 .m = llm_rows,
