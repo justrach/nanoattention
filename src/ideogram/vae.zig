@@ -1,5 +1,5 @@
 //! Flux2 KL AutoEncoder (VAE) encoder/decoder for Ideogram 4.6 over Metal 3/4 hybrid kernels.
-//! Uses NCHW activations with strip-tiled `im2col_3x3` capped at 64 MB per scratch buffer.
+//! Uses NHWC-native activations with strip-tiled `im2col_3x3_nhwc` (128 MB scratch) and parallel Welford GroupNorm.
 const std = @import("std");
 const config = @import("config.zig");
 const dit = @import("dit.zig");
@@ -1231,6 +1231,17 @@ fn fillRef(buf: metal.Buffer, cur: *usize, count: usize, dtype: st.DType, val: f
 fn synthConv(buf: metal.Buffer, cur: *usize, out_c: u32, in_c: u32, k: u32, dtype: st.DType, w_val: f32) ConvWeight {
     const col_k = convColK(in_c, k);
     const w = fillRef(buf, cur, @as(usize, out_c) * @as(usize, col_k), dtype, w_val);
+    const valid_k: usize = @as(usize, in_c) * @as(usize, k) * @as(usize, k);
+    if (col_k > valid_k) {
+        const host = buf.structs(u8);
+        if (dtype == .bf16) {
+            const dst: [*]u16 = @ptrCast(@alignCast(host[w.offset..].ptr));
+            for (0..out_c) |o| @memset(dst[o * col_k + valid_k .. (o + 1) * col_k], 0);
+        } else {
+            const dst: [*]f32 = @ptrCast(@alignCast(host[w.offset..].ptr));
+            for (0..out_c) |o| @memset(dst[o * col_k + valid_k .. (o + 1) * col_k], 0.0);
+        }
+    }
     const bias = fillRef(buf, cur, out_c, dtype, 0.0);
     return .{ .w = w, .bias = bias, .out_c = out_c, .in_c = in_c, .k = k, .col_k = col_k };
 }

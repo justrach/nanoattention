@@ -1467,6 +1467,32 @@ test "tier1 perf kernels: fp8 unpack, gemv m1, fast NAX gemms, flash_attn d512, 
             const exp_v: f32 = @floatCast(silu_g * (acc * @as(f64, s_h[col])));
             try std.testing.expectApproxEqAbs(exp_v, got[col], 0.12);
         }
+
+        // id_gemv_fp8_m1 parity.
+        const w_fp8 = try gpa.alloc(u8, n * k);
+        defer gpa.free(w_fp8);
+        for (w_fp8) |*v| v.* = rng.e4m3Finite();
+        const wf_b = try ctx.allocBytes(n * k);
+        defer wf_b.deinit();
+        uploadU8(wf_b, w_fp8);
+        uploadBf16FromF32(d_b, g_h);
+        const pf: gpu.IdParams = .{
+            .m = 1,
+            .n = n,
+            .k = k,
+            .flags = gpu.gemm_x_bf16 | gpu.gemm_out_bf16 | gpu.gemm_swiglu_dst,
+        };
+        try gpu.dispatchGroups(ctx, "id_gemv_fp8_m1", &.{ x_b, wf_b, s_b, dummy, d_b }, &pf, (n + 3) / 4, 128);
+        try gpu.finish(ctx);
+        const got_f = try readAsF32(gpa, d_b, n, true);
+        defer gpa.free(got_f);
+        for (0..n) |col| {
+            var acc: f64 = 0.0;
+            for (0..k) |j| acc += @as(f64, x_h[j]) * @as(f64, gpu.e4m3ToF32(w_fp8[col * k + j]));
+            const silu_g: f64 = @as(f64, g_h[col]) / (1.0 + @exp(-@as(f64, g_h[col])));
+            const exp_v: f32 = @floatCast(silu_g * (acc * @as(f64, s_h[col])));
+            try std.testing.expectApproxEqAbs(exp_v, got_f[col], 0.15);
+        }
     }
 
     // 3. M4 fast NAX BF16 (with scale + swiglu_dst), FP8 64x64, and FlashAttn d512 parity.
@@ -1521,6 +1547,35 @@ test "tier1 perf kernels: fp8 unpack, gemv m1, fast NAX gemms, flash_attn d512, 
                 const g = @as(f64, g_h[row * n + col]);
                 const exp_v: f32 = @floatCast((g / (1.0 + @exp(-g))) * (acc * @as(f64, s_h[col])));
                 try std.testing.expectApproxEqAbs(exp_v, got[row * n + col], 0.08);
+            }
+        }
+
+        // id_m4_gemm_fp8_fast_64x64 parity (with swiglu_dst).
+        const wf_h = try gpa.alloc(u8, n * k);
+        defer gpa.free(wf_h);
+        for (wf_h) |*v| v.* = rng.e4m3Finite();
+        const wf_b = try ctx.allocBytes(n * k);
+        defer wf_b.deinit();
+        uploadU8(wf_b, wf_h);
+        uploadBf16FromF32(d_b, g_h);
+        const pf: gpu.IdParams = .{
+            .m = m,
+            .n = n,
+            .k = k,
+            .flags = gpu.gemm_x_bf16 | gpu.gemm_out_bf16 | gpu.gemm_swiglu_dst,
+        };
+        const groups_f = ((n + 63) / 64) * ((m + 63) / 64);
+        try gpu.dispatchGroups(ctx, "id_m4_gemm_fp8_fast_64x64", &.{ x_b, wf_b, s_b, dummy, d_b }, &pf, groups_f, 128);
+        try gpu.finish(ctx);
+        const got_fp8 = try readAsF32(gpa, d_b, m * n, true);
+        defer gpa.free(got_fp8);
+        for ([_]usize{ 0, 1, 63, 64, 255, 259 }) |row| {
+            for ([_]usize{ 0, 1, 63, 64, 255, 259 }) |col| {
+                var acc: f64 = 0.0;
+                for (0..k) |j| acc += @as(f64, x_h[row * k + j]) * @as(f64, gpu.e4m3ToF32(wf_h[col * k + j]));
+                const g = @as(f64, g_h[row * n + col]);
+                const exp_v: f32 = @floatCast((g / (1.0 + @exp(-g))) * (acc * @as(f64, s_h[col])));
+                try std.testing.expectApproxEqAbs(exp_v, got_fp8[row * n + col], 0.15);
             }
         }
 

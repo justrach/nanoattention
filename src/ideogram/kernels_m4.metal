@@ -33,14 +33,6 @@ static inline ushort id_m4_e4m3_to_bf16(uchar b) {
     return ushort(s | mag);
 }
 
-static inline uint4 id_m4_unpack_e4m3_x8(uint2 w8) {
-    return uint4(
-        id_m4_pack_bf16_pair(id_m4_e4m3_to_bf16(uchar(w8.x)), id_m4_e4m3_to_bf16(uchar(w8.x >> 8u))),
-        id_m4_pack_bf16_pair(id_m4_e4m3_to_bf16(uchar(w8.x >> 16u)), id_m4_e4m3_to_bf16(uchar(w8.x >> 24u))),
-        id_m4_pack_bf16_pair(id_m4_e4m3_to_bf16(uchar(w8.y)), id_m4_e4m3_to_bf16(uchar(w8.y >> 8u))),
-        id_m4_pack_bf16_pair(id_m4_e4m3_to_bf16(uchar(w8.y >> 16u)), id_m4_e4m3_to_bf16(uchar(w8.y >> 24u))));
-}
-
 static inline float id_m4_silu(float x) {
     if (x < -80.0f) return 0.0f;
     if (x > 80.0f) return x;
@@ -1215,7 +1207,7 @@ kernel void id_m4_flash_attn_impl(
         sL[tid] = 0.0f;
         sAlpha[tid] = 0.0f;
         if (use_seg && tid < Q_rem) {
-            s_qseg[tid] = seg_ptr[q0 + tid];
+            s_qseg[tid] = ((q0 + tid) < p.n) ? seg_ptr[q0 + tid] : -1;
         }
     }
     if (tid == 0u) {
@@ -1848,7 +1840,7 @@ kernel void id_m4_flash_attn_fast_impl(
 
     const uint Q_rem = min(uint(BQ), p.m - q0);
     const uint gqa_group = p.heads / p.kv_heads;
-    const uint kv_h = q_h / (gqa_group ? gqa_group : 1u);
+    const uint kv_h = min(p.kv_heads - 1u, q_h / (gqa_group ? gqa_group : 1u));
 
     const uint q_row_stride = p.extra0 ? p.extra0 : (p.heads * uint(D));
     const uint k_row_stride = p.extra1 ? p.extra1 : (p.kv_heads * uint(D));
@@ -1897,7 +1889,7 @@ kernel void id_m4_flash_attn_fast_impl(
         sL[tid] = 0.0f;
         sAlpha[tid] = 0.0f;
         if (use_seg && tid < Q_rem) {
-            s_qseg[tid] = seg_ptr[q0 + tid];
+            s_qseg[tid] = ((q0 + tid) < p.n) ? seg_ptr[q0 + tid] : -1;
         }
     }
     if (tid == 0u) {

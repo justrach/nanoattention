@@ -1945,7 +1945,8 @@ kernel void id_groupnorm_nhwc_apply(
     bool wb_bf16 = (p.flags & 2u) != 0u;
     bool out_bf16 = (p.flags & 4u) != 0u;
     bool apply_silu = (p.flags & 8u) != 0u;
-    bool vec4_mode = (p.flags & 16u) != 0u;
+    bool vec4_mode = ((p.flags & 16u) != 0u) && x_bf16 && out_bf16 && ((p.n & 3u) == 0u) && ((g_ch & 3u) == 0u) &&
+        (((ulong(x_buf + p.a_off) | ulong(out_buf + p.d_off)) & 7ul) == 0ul);
     device const float* mi = id_cptr_f32(mean_inv_buf, id_u64_pair(p.extra1, p.extra2));
 
     if (vec4_mode) {
@@ -2019,7 +2020,8 @@ kernel void id_im2col_3x3_nhwc(
     uint col_k = p.extra6 ? p.extra6 : (p.m * 9u);
     int pad = (p.extra1 == 1u) ? 0 : 1;
 
-    if ((p.flags & 4u) != 0u) {
+    if (((p.flags & 4u) != 0u) && ((p.m & 3u) == 0u) && (col_k == p.m * 9u) &&
+        (((ulong(src_buf + p.a_off) | ulong(col_buf + p.b_off)) & 7ul) == 0ul)) {
         uint c4 = p.m >> 2;
         uint col_k4 = col_k >> 2;
         ulong total4 = ulong(p.extra5) * ulong(col_k4);
@@ -2090,7 +2092,8 @@ kernel void id_upsample2x_nearest_nhwc(
     uint oh = p.n * 2u;
     uint ow = p.k * 2u;
 
-    if ((p.flags & 4u) != 0u) {
+    if (((p.flags & 4u) != 0u) && ((p.m & 3u) == 0u) &&
+        (((ulong(src_buf + p.a_off) | ulong(dst_buf + p.b_off)) & 7ul) == 0ul)) {
         uint c4 = p.m >> 2;
         ulong total4 = ulong(oh) * ulong(ow) * ulong(c4);
         if (ulong(gid) >= total4) return;

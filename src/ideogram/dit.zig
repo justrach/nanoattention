@@ -399,6 +399,7 @@ pub const ForwardWorkspace = struct {
     cond_valid: bool = false,
     cond_has_refs: bool = false,
     cond_seq_len: u32 = 0,
+    cond_text_rows: u32 = 0,
 
     pub fn deinit(self: *ForwardWorkspace) void {
         gpu.finish(self.ctx) catch {};
@@ -980,10 +981,11 @@ pub const Ideogram4_6Transformer = struct {
         });
 
         if (inputs.reuse_cond) {
-            if (!ws.cond_valid or ws.cond_has_refs != inputs.has_refs or ws.cond_seq_len != l) {
+            if (!ws.cond_valid or ws.cond_has_refs != inputs.has_refs or ws.cond_seq_len != l or ws.cond_text_rows != llm_rows) {
                 return error.InvalidCondReuse;
             }
         } else {
+            ws.cond_valid = false;
             if (inputs.has_refs) {
                 try dispatchLinear(ctx, .{
                     .x_buf = inputs.ref_buf.?,
@@ -1046,6 +1048,7 @@ pub const Ideogram4_6Transformer = struct {
             ws.cond_valid = true;
             ws.cond_has_refs = inputs.has_refs;
             ws.cond_seq_len = l;
+            ws.cond_text_rows = llm_rows;
         }
 
         const ind_pair = splitU64(@intCast(inputs.ind_off));
