@@ -1038,9 +1038,125 @@ All numbers below are pulled verbatim from `climb7_ane_offload` in [`benchmarks/
 
 ---
 
+## Climb 13: True Batched `B=N` (`B ∈ {1, 2, 4, 8}`) + `CandC_m16` + Runtime `E`-Sorted Latent Pruning vs Official Splash `1.9.1` (`4250b86`) & MLX (`mlx_vlm 0.8.5`)
+
+- **Build**: Pure checked Firelang (`337,607 B <= 524,288 B`, `0` `--system`, `<= 8` params/fn, `390 KiB` Mach-O) + Metal 3.2 (`345 KiB`) & Metal 4.0 (`811 KiB`, `-O2 -Wall -Werror`, `0` warnings) + 100% public Apple frameworks (`CoreML`, `CoreVideo`, `IOSurface`, `Metal`, `Foundation`, `CoreFoundation`, `libSystem`, `libobjc`; `0` `_ANEClient`).
+- **Verification & Parity**:
+  - `verify_bn_parity.py`: **`30/30` EXACT** across `B=1, 2, 4, 8` homogeneous (`AR`, `DFlash2 INT4`, `DFlash2 gs64`), heterogeneous ragged `B=4` (`code_gen`, `json_tool`, `math_reasoning`, `tech_prose`, tree/chain, `--chunk 64`, reversed lane order), and edge ragged lengths `[2, 20, 2055, 51]` (EOS + 2048 sliding-window straddle).
+  - `verify_glimmer_fire.py`: `6/6` tokenizer exact; NumPy reference logits bit-identical to Climb 12 (`top1=13796:' Paris'`, `cos=0.999999`, `max_abs=0.04067`, `rms=0.01092`, `KL=0.000007`, `top5=5/5`); `chunk1_vs_chunk512` `48/48` exact; `B=1` DFlash2 + tree `64/64` exact on `coding/json/math/prose`.
+  - **AGX Stability**: `IOAccelerator recoveryCount` stayed **`4 -> 4` (`delta == 0`)** across every single `nano-glimmer`, Splash `1.9.1`, and MLX run, serialized via `/tmp/nano_glimmer_gpu.lockdir`.
+- **Raw Artifact & Harness**: Recorded verbatim under `climb13_batch_bn_and_latent_pruning` in [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) via [`tools/bench_glimmer_bn.py`](../tools/bench_glimmer_bn.py).
+
+### 13.1 Weight-Sniffer Latent Inventory & Runtime GPU `E`-Sorted `candidate_selector` Compaction
+
+Pure CPU/NumPy weight-sniffer audit across `muse-glimmer-1.5-30b-int4` (52 layers) and both DFlash2 draft checkpoints (`muse-glimmer-1.5-30b-int4-assistant`, `muse-glimmer-1.5-30b-assistant`):
+- **Target 30B INT4 (DO NOT prune silently)**: `skipVision=1` already skips the only lossless block (`1.542 GiB`, 10.33% of `14.920 GiB` payload; active LM `13.378 GiB`). All 52 layers have **`0` dead `self_attn.gate_proj` rows** (`<5%` median out of 212,992) and **`0` dead MLP neurons** (`<5%` median on unpacked `[0, 12, 25, 38, 51]`). Target pruning is strictly lossy and rejected.
+- **Draft DFlash2 (100% lossless on target greedy output)**:
+  - `fc [6656, 33280]` (`5 × 6656` trace layers `[1, 13, 25, 37, 49]`): `0` dead column groups (`L37` carries `41.26%–42.76%` of `Frob²`, `L1/L13/L25/L49` carry `12.22%–16.61%`) — keep intact.
+  - `attention_conv` / `mlp_conv` `kernel_projection`: dynamic RMS is `3.1×–6.9×` larger than `base_kernel` on 9/10 convs — keep intact.
+  - Draft `FFN=19968` (`L0..L4`): `0` dead neurons (`<5%` median) — keep intact.
+  - **`candidate_selector` (`rank=256`, `200.56 MiB` BF16)**: steep joint-energy spectrum `E[r] = ||P[r,:]||_2 · rms(A[:,r]) · rms(B[:,r])` spanning **`28.61×` (INT4) / `68.94×` (BF16)** (`R=160` retains `95.51%` `E²`, `R=128` retains `90.89%` `E²`). Implemented runtime-agnostic GPU `E`-sorted bitonic rank compaction (`mg_selector_energy_part`, `mg_selector_energy_rank`, `mg_compact_selector_latents`) with **256/256 EXACT permutation match** against NumPy on both INT4 and BF16 drafts (`--selector-rank R`, `--selector-int8`).
+
+**`B=1` Selector Compaction A/B Sweep (`max_tokens=128`, `--warmup --repeats 2`, mean across `code_gen`, `json_tool`, `math_reasoning`, `tech_prose`, `recoveryCount` delta `0`)**:
+
+| Config | INT4 `acc` | INT4 `tok/s` | INT4 `sel_ms` | INT4 `alloc (MiB)` | `gs64` `acc` | `gs64` `tok/s` | `gs64` `sel_ms` | `gs64` `alloc (MiB)` | `ΔRAM` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`R=256` BF16 (auto default)** | `4.33` | `113.01` | `66.39` | `16,212` | **`4.45`** | **`116.70`** | `69.01` | `16,326` | `0` |
+| `R=192` BF16 | `4.32` | `113.38` | `68.76` | `16,161` | `4.40` | `115.07` | `70.12` | `16,276` | **`-50 MiB`** |
+| `R=160` BF16 | `4.26` | `110.76` | `71.01` | `16,136` | `4.37` | `113.00` | `69.38` | `16,251` | **`-75 MiB`** |
+| `R=128` BF16 | `4.22` | `108.44` | `68.75` | `16,111` | `4.38` | `114.60` | `72.39` | `16,225` | **`-101 MiB`** |
+| `R=96` BF16 | `4.22` | `111.07` | `70.47` | `16,086` | `4.36` | `114.55` | `67.84` | `16,200` | **`-126 MiB`** |
+| `R=64` BF16 | `4.28` | `110.80` | `69.99` | `16,061` | `4.28` | `112.41` | `66.52` | `16,175` | **`-151 MiB`** |
+| `R=256` INT8 | `4.27` | `111.53` | `70.38` | `16,114` | `4.32` | `113.51` | `67.35` | `16,228` | **`-98 MiB`** |
+| **`R=160` INT8 (opt-in)** | **`4.35`** | **`113.46`** | `71.00` | **`16,076`** | `4.35` | `114.26` | `67.38` | `16,190` | **`-136 MiB`** |
+| `R=128` INT8 | `4.22` | `111.08` | `67.96` | `16,063` | `4.38` | `115.05` | `68.79` | `16,177` | **`-149 MiB`** |
+
+- **Default Decision**: `draft_head_sel_ms` is `lm_head` + `top16`-dominated, and `R < 256` trims `gs64` `math_reasoning` acceptance slightly (`6.04 -> 5.77`), so `--selector-rank 0` defaults to `256` BF16 (zero `decode_tok_s` regression) while opt-in `--selector-rank 160 --selector-int8` delivers **`-136 MiB` `metal_alloc_mib`** (up to **`-151 MiB`** at `R=64`; note `phys_footprint_gib` rose `+0.052 GiB` in the `B=1` regression run due to transient compaction staging).
+
+### 13.2 `CandC_m16` + Inline `x_t16` Optimization & `B=8` Roofline Crossover
+
+- **Optimizations Landed** (100% exact `bfloat` arithmetic, zero FP16 weight rounding):
+  1. **2-Slab `CandC_m16` Register-MMA Q4 Kernels** (`candC_bf[_gs64]_m16_u2_n64`, `m16_multi_u2_n64`, single-pass `m16_gu_fused_n32` with `KS=1`, 0 `PartSal`, 0 `reduce_swiglu`, 0 extra barriers) + 2-slab `t16_k64_*_m16` packing.
+  2. **Inline `x_t16` Emission in Batched Target Attention** (`B=2/4/8`, `M <= 16`): eliminates **52 `dispPackT16` dispatches + 52 GPU barriers per decode step** across both AR and DFlash2.
+  3. **Removed redundant `eCopyBuf` + barrier** in `draftForwardTop16Batch` via `dispRmsNormBf16From`, and kept `m > 64` threshold for `staged_m64`.
+- **`B=8` Roofline Finding**: On Apple M3 Ultra, `M=8` (`CandC_m8`) is bandwidth-bound (`33.74 ms/step` AR), whereas `M=16` (`CandC_m16`) is compute-bound (`66.09 ms/step`, `1.96×` AR step time). Since `B=8` `K >= 2` requires `M >= 16` (needing `mean_acc > 1.96` at `K=2`), **`AR (--no-draft)` (`237.08–237.39 tok/s`, `16.22 GiB` footprint) outperforms `DFlash2` (`222.78 tok/s` at `K=2`, `18.32 GiB`) at `B=8`**, whereas `DFlash2` dominates at `B=1, 2, 4`.
+
+**Before / After Uncontended `math_128t` (`128` tokens/lane, `--warmup --repeats 2`)**:
+
+| Mode | `B` | `K` (`M`) | Before (`tok/s`, `ms/st`) | After (`tok/s`, `ms/st`) | Gain |
+|---|---:|---:|---:|---:|---:|
+| `AR (--no-draft)` | `1` | `1 (1)` | `39.74` (`25.16 ms`) | **`40.96`** (`24.41 ms`) | **`+3.1%`** |
+| `AR (--no-draft)` | `2` | `1 (2)` | `58.57` (`34.15 ms`) | **`60.51`** (`33.05 ms`) | **`+3.3%`** |
+| `AR (--no-draft)` | `4` | `1 (4)` | `115.73` (`34.56 ms`) | **`119.40`** (`33.50 ms`) | **`+3.2%`** |
+| `AR (--no-draft)` | `8` | `1 (8)` | `225.85` (`35.42 ms`) | **`237.08`** (`33.74 ms`) | **`+5.0%`** |
+| `DFlash2-gs64` | `1` | `8 (8)` | `157.95` (`38.28 ms`) | **`159.20`** (`37.98 ms`) | **`+0.8%`** |
+| `DFlash2-gs64` | `2` | `4 (8)` | `176.60` (`39.21 ms`) | **`180.41`** (`38.38 ms`) | **`+2.2%`** |
+| `DFlash2-gs64` | `2` | `8 (16)` | `159.94` (`75.62 ms`) | **`181.14`** (`66.77 ms`) | **`+13.3%`** |
+| `DFlash2-gs64` | `4` | `2 (8)` | `187.87` (`39.07 ms`) | **`192.64`** (`38.10 ms`) | **`+2.5%`** |
+| `DFlash2-gs64` | `4` | `4 (16)` | `179.90` (`76.31 ms`) | **`205.39`** (`66.84 ms`) | **`+14.2%`** |
+| `DFlash2-gs64` | `8` | `2 (16)` | `198.52` (`74.17 ms`) | **`222.78`** (`66.09 ms`) | **`+12.2%`** |
+
+### 13.3 Full `B=1, 2, 4, 8` Head-to-Head vs Official Splash `1.9.1` (`4250b86`) & MLX (`mlx_vlm 0.8.5`)
+
+All runs use exact shared raw prompt token IDs (`[200000, ...]`), `temperature=0`, `1` warmup + `3` timed repeats, strictly serialized GPU execution (`/tmp/nano_glimmer_gpu.lockdir`), and **`IOAccelerator recoveryCount: 4 -> 4` (`delta == 0`)**. Official Splash `1.9.1` (`4250b86`) runs `serve --max-concurrent-requests B --max-context 36864 --language-only --offline --max-cache-disk 0 --idle-release off` (`--verify-rows auto`) driven by `B` `threading.Barrier`-synchronized concurrent SSE requests with unique per-lane `cache_salt`; both client-side post-TTFT aggregate `decode_tps` (`sum(gen-1)/(max_end - min_first)`) and Splash's own server-side `sum(predicted_per_second)` (`srv`) are reported. MLX runs `mlx_vlm.generate.BatchGenerator` on `mlx-glimmer-int4` (+ `mlx-glimmer-int4-assistant`, `draft_block_size=8`).
+
+> [!NOTE]
+> **Host Environment Telemetry & Splash `srv` vs `client` Methodology**: All engines ran with steady `18–21%` ambient macOS CoreSimulator (`SimMetalHost`) UI utilization. In addition, external background load (`picorender` video render bursts and a parallel CPU CI build, `load avg ~29–33`) overlapped `nano_dflash2_gs64`, `nano_b1_regression`, `splash_int4` (`B=1..4`), and `mlx_*` (~20–30% SoC DVFS dip); a quiet-window check confirmed `nano_dflash2_gs64` `math_128t B=1` at **`159.02 tok/s`** (`159.67` peak) and `nano_ar math_128t B=8` at **`237.39 tok/s`**. Under client wall-clock aggregate throughput, `nano-glimmer` leads `math_128t` (`B=1,2,4,8`), `code_gen` (`B=2,4,8`; Splash `1.9.1` BF16 edges `code_gen B=1` at `86.38` vs `85.25`, while Climb 12 idle hit `102.3`), and both heterogeneous workloads (`hetero_b4`, `hetero_b8`). On `hetero_b4` and `hetero_b8`, Splash prefills concurrent lanes **serially**, producing staggered `server_ttft_ms` (`475 -> 2,563 ms` on `hetero_b4`, `556 -> 6,919 ms` on `hetero_b8`): client `decode_tps = sum(gen_i - 1) / (max_end - min_first)` therefore includes the other `B-1` lanes' staggered prefills, whereas Splash's `srv = sum(predicted_per_second)` sums each lane's individual per-request rate across non-identical staggered intervals (so `splash_bf16 srv` reads `129.43` vs `nano` `112.10` on `hetero_b4`, while `nano_ar` beats both `client` and `srv` on `hetero_b8` at `215.86` vs `70.06 / 111.18`).
+
+#### A. Homogeneous `math_128t` (`29t → 128t`/lane, aggregate `tok/s` and `per-lane`)
+
+| `B` | `nano_ar` | `nano_dflash2` (INT4, `K`) | `nano_dflash2_gs64` (`K`)* | Splash `1.9.1` BF16 (`client / srv`) | Splash `1.9.1` INT4 (`client / srv`) | `mlx_ar` | `mlx_dflash2` (`bs=8`) | Best `nano` vs Splash / MLX |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`1`** | `40.43` (`40.43/l`) | **`145.31`** (`K=8`, `acc=5.77`) | `108.85`* (`159.02` quiet, `K=8`) | `123.28` / `118.22` (`acc=5.33`) | `109.88` / `105.67` | `32.25` | `58.11` | **`+17.9%` (`+29.0%` quiet) / `2.50×`** |
+| **`2`** | `60.68` (`30.34/l`) | **`153.43`** (`76.71/l`, `K=4`) | `126.19`* (`K=4`) / `133.49`* (`K=8`) | `148.28` / `154.96` (`74.14/l`) | `121.05` / `117.30` | `51.22` | `97.62` | **`+3.5%` / `1.57×`** |
+| **`4`** | `120.52` (`30.13/l`) | **`175.06`** (`43.76/l`, `K=4`) / `169.96` (`K=2`) | `151.51`* (`37.87/l`, `K=4`) | `153.30` / `166.22` (`38.32/l`) | `116.96` / `129.70` | `69.28` | `95.87` | **`+14.2%` (`+5.3%` vs `srv`) / `1.83×`** |
+| **`8`** | **`237.39`** (`29.67/l`) | `197.33` (`24.66/l`, `K=2`) | `166.90`* (`20.86/l`, `K=2`) | `139.20` / `158.71` (`17.40/l`) | `138.39` / `159.49` | `133.58` | `101.97` | **`1.71×` (`1.49×` vs `srv`) / `1.78×`** |
+
+#### B. Homogeneous `code_gen` (`109t → 256t`/lane, aggregate `tok/s` and `per-lane`)
+
+| `B` | `nano_ar` | `nano_dflash2` (INT4, `K`) | `nano_dflash2_gs64` (`K`)* | Splash `1.9.1` BF16 (`client / srv`) | Splash `1.9.1` INT4 (`client / srv`) | `mlx_ar` | `mlx_dflash2` (`bs=8`) | Best `nano` vs Splash / MLX |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`1`** | `36.92` (`36.92/l`) | `85.25` (`K=8`, `acc=3.86`) | `73.23`* (`K=8`, `acc=3.92`) | **`86.38`** / `86.40` (`acc=3.77`) | `61.44` / `61.44` | `30.97` | `40.72` | `-1.3%` (C12 idle: `102.3`) / **`2.09×`** |
+| **`2`** | `57.84` (`28.92/l`) | **`121.14`** (`60.57/l`, `K=4`) | `111.77`* (`K=4`) / `89.41`* (`K=8`) | `105.91` / `116.85` (`52.96/l`) | `77.19` / `82.31` | `50.30` | `68.91` | **`+14.4%` (`+3.7%` vs `srv`) / `1.76×`** |
+| **`4`** | `115.56` (`28.89/l`) | **`138.63`** (`K=2`) / `137.20` (`K=4`) | `132.37`* (`33.09/l`, `K=4`) | `108.86` / `126.66` (`27.22/l`) | `86.81` / `94.42` | `71.14` | `67.74` | **`+27.3%` (`+9.5%` vs `srv`) / `1.95×`** |
+| **`8`** | **`222.88`** (`27.86/l`) | `143.60` (`17.95/l`, `K=2`) | `162.22`* (`20.27/l`, `K=2`) | `102.79` / `123.94` (`12.85/l`) | `105.36` / `129.30` | `135.83` | `72.64` | **`2.12×` (`1.72×` vs `srv`) / `1.64×`** |
+
+#### C. Heterogeneous Ragged Mixed Prompts (`hetero_b4`: 4 prompts `256t`/lane; `hetero_b8`: 8 prompts `128t`/lane)
+
+| Workload | `nano_ar` | `nano_dflash2` (INT4) | `nano_dflash2_gs64`* | Splash `1.9.1` BF16 (`client / srv`) | Splash `1.9.1` INT4 (`client / srv`) | `mlx_ar` | `mlx_dflash2` (`bs=8`) | Best `nano` vs Splash / MLX |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`hetero_b4`** (`256t`) | `111.81` (`27.95/l`) | `109.84` (`K=2`) / `97.00` (`K=4`) | **`112.10`** (`K=2`) / `110.71` (`K=4`) | `90.98` / `129.43` (`22.74/l`) | `76.86` / `105.80` | `68.49` | `47.11` | **`+23.2%` client / `1.64×` MLX AR** |
+| **`hetero_b8`** (`128t`) | **`215.86`** (`26.98/l`) | `132.86` (`16.61/l`, `K=2`) | `141.93` (`17.74/l`, `K=2`) | `70.06` / `111.18` (`8.76/l`) | `78.76` / `125.33` | `136.25` | `45.20` | **`2.74×–3.08×` (`1.72×` vs `srv`) / `1.58×`** |
+
+#### D. Memory Scaling Across `B=1, 2, 4, 8` (`code_gen`, `GiB`: `metal_alloc / phys_footprint / steady_rss`)
+
+| `B` | `nano_ar` | `nano_dflash2` (INT4) | `nano_dflash2_gs64` | Splash `1.9.1` BF16 | Splash `1.9.1` INT4 | `mlx_ar` | `mlx_dflash2` |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`1`** | **`14.16 / 14.44 / 0.029`** | `15.83 / 16.11 / 0.030` | `15.94 / 16.22 / 0.031` | `17.40 / 18.51 / 3.971` | `17.43 / 18.60 / 4.086` | `16.53 / 16.97 / 16.78` | `18.26 / 18.73 / 18.54` |
+| **`2`** | **`14.22 / 14.50 / 0.031`** | `15.92 / 16.20 / 0.033` | `16.04 / 16.31 / 0.034` | `17.55 / 18.70 / 4.168` | `17.55 / 18.71 / 4.167` | `16.73 / 17.02 / 16.78` | `18.52 / 18.81 / 18.54` |
+| **`4`** | **`14.79 / 15.07 / 0.037`** | `16.57 / 16.86 / 0.040` | `16.69 / 16.98 / 0.041` | `17.95 / 19.08 / 4.397` | `17.95 / 19.11 / 4.407` | `16.95 / 17.12 / 16.78` | `18.74 / 18.86 / 18.54` |
+| **`8`** | **`15.93 / 16.22 / 0.046`** | `17.87 / 18.17 / 0.050` | `17.99 / 18.32 / 0.051` | `18.80 / 20.00 / 4.928` | `18.80 / 19.92 / 4.819` | `17.12 / 17.32 / 16.78` | `18.94 / 20.15 / 18.54` |
+
+- At `B=8` (`code_gen` / `hetero_b8`), `nano_ar` (`16.22 GiB` footprint, **`47 MiB` steady RSS**) saves **`3.78–4.39 GiB` physical footprint** and **`107–120.6×` steady host RSS** vs Splash `1.9.1` (`20.00–20.61 GiB` footprint, `4.93–5.52 GiB` RSS), and **`~365×` steady host RSS** vs MLX (`16.78–18.54 GiB` RSS).
+
+### 13.4 `B=1` Climb 13 Regression & Opt-In `--selector-rank 160 --selector-int8` Receipt
+
+*(Measured during the external host CPU CI window noted above; `mean_acc` is 100% deterministic and identical to Climb 12 across every workload; quiet-window `gs64` `math_128t` verified **`159.02 tok/s`** med / **`159.67`** peak; `recoveryCount` `4 -> 4`.)*
+
+| Workload (`P → G`) | `nano_dflash2_gs64` (`R=256`: `tok/s` / `acc` / `alloc`) | `nano_dflash2` INT4 (`R=256`: `tok/s` / `acc` / `alloc`) | `nano_dflash2` `--selector-rank 160 --selector-int8` (`tok/s` / `acc` / `alloc`) | `ΔRAM` (`R=160 INT8` vs `R=256`) |
+|---|---:|---:|---:|---:|
+| **`math_128t`** (`29→128t`) | `115.72`* (`159.02` quiet, `6.04`, `16,326 MiB`) | `125.61`* (`149.84` best, `5.77`, `16,212 MiB`) | `117.24`* (`136.81` best, `5.77`, **`16,076 MiB`**) | **`-136 MiB`** |
+| **`code_gen`** (`109→256t`) | `71.33`* (`3.92`, `16,326 MiB`) | `74.19`* (`3.86`, `16,212 MiB`) | **`74.42`**\* (`3.86`, **`16,076 MiB`**) | **`-136 MiB`** |
+| **`json_tool`** (`148→256t`) | `90.13`* (`4.63`, `16,326 MiB`) | `87.20`* (`4.47`, `16,212 MiB`) | `79.83`* (`4.39`, **`16,076 MiB`**) | **`-136 MiB`** |
+| **`math_reasoning`** (`124→256t`) | `95.21`* (`5.00`, `16,326 MiB`) | `92.85`* (`4.90`, `16,212 MiB`) | `85.46`* (`4.72`, **`16,076 MiB`**) | **`-136 MiB`** |
+| **`tech_prose`** (`145→256t`) | `45.61`* (`2.40`, `16,326 MiB`) | `47.98`* (`2.52`, `16,212 MiB`) | `41.76`* (`2.38`, **`16,076 MiB`**) | **`-136 MiB`** |
+| **`long_context_24576`** (`24,576→128t`) | `72.40`* (`4.23`, `pre=315.2`, `16,612 MiB`, `48M` RSS) | `78.42`* (`4.23`, `pre=328.6`, `16,498 MiB`, `46M` RSS) | — | — |
+
+---
+
 ## Provenance, Reproducibility & Upstream PRs
 
-- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`; Climb 9 long-context `16K/24K/32K` + regression vs Official Splash `1.9.0 --max-context 36864` under `climb9_longctx_vs_splash190`; Climb 10 mutually-exclusive interleaved `1K–32K` ANE & pure-GPU prefill + short/long decode + warm `24K` cache vs Official Splash `1.9.0 --max-context 36864` under `climb10_prefill_vs_splash190`; Climb 11 Fire `0.0.3.12` + AGX DAG hardening + full head-to-head vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb11_vs_splash_1_9_1`; Climb 12 fused decode SwiGLU + hoisted `gs64`/`Table16` + shared-stage Metal 4 prefill GEMM + FP16-aligned 2-pass MLP + KV-head-outer PP-FA + tiled ANE bridge vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb12_vs_splash_1_9_1`, all local paths sanitized across the entire JSON).
+- **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`; Climb 9 long-context `16K/24K/32K` + regression vs Official Splash `1.9.0 --max-context 36864` under `climb9_longctx_vs_splash190`; Climb 10 mutually-exclusive interleaved `1K–32K` ANE & pure-GPU prefill + short/long decode + warm `24K` cache vs Official Splash `1.9.0 --max-context 36864` under `climb10_prefill_vs_splash190`; Climb 11 Fire `0.0.3.12` + AGX DAG hardening + full head-to-head vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb11_vs_splash_1_9_1`; Climb 12 fused decode SwiGLU + hoisted `gs64`/`Table16` + shared-stage Metal 4 prefill GEMM + FP16-aligned 2-pass MLP + KV-head-outer PP-FA + tiled ANE bridge vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb12_vs_splash_1_9_1`; Climb 13 batched `B=1,2,4,8` + `CandC_m16` + inline `x_t16` + runtime GPU `E`-sorted `candidate_selector` compaction vs Official Splash `1.9.1` `4250b86 --max-context 36864` and `mlx_vlm 0.8.5` `BatchGenerator` under `climb13_batch_bn_and_latent_pruning`, all local paths sanitized across the entire JSON).
 - **Upstream Firelang Runtime (`v0.0.3.12`) & PRs**:
   - [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) — **merged to `main` at `eba781f`** (`v0.0.3.8` checked Metal/LLM runtime primitives, `mmapBuf` residency registration, `bufGpuAddr`, and Metal 4.0 support).
   - `firelang v0.0.3.12` (`48b8861`) — upstream `origin/main` baseline (building on `v0.0.3.10` opcodes `303..306`: `allocPrivate`, `copyBuf`, `dispatchIndirect`, `setParams`, `MTL4CounterHeap` timestamps, and compact `bootstrap/services.fire`).
@@ -1050,6 +1166,7 @@ All numbers below are pulled verbatim from `climb7_ane_offload` in [`benchmarks/
 ### Source JSON Timestamps & Schema Notes
 
 - **Merged dataset** combines:
+  - `climb13_batch_bn_and_latent_pruning` (Climb 13 `nano-glimmer` `337,607 B` checked Fire, Metal 3.2 `345 KiB` + Metal 4.0 `811 KiB`: Weight-Sniffer latent inventory, runtime GPU `E`-sorted `--selector-rank` / `--selector-int8` A/B sweep `-50` to `-151 MiB`, `CandC_m16` + inline `x_t16` before/after optimization table, full `B=1,2,4,8` homogeneous `math_128t`/`code_gen` + heterogeneous ragged `hetero_b4`/`hetero_b8` head-to-head vs Official Splash `1.9.1` `4250b86 --max-context 36864` [BF16 & INT4 drafts] and `mlx_vlm 0.8.5` `BatchGenerator` [AR & DFlash2], plus `B=1` Climb 13 regression + `-136 MiB` `metal_alloc_mib` `--selector-rank 160 --selector-int8` receipt [`phys_footprint_gib` `+0.052 GiB`]; `recoveryCount: 4 -> 4`, `delta == 0`).
   - `climb12_vs_splash_1_9_1` (`2026-12-23T08:57:16Z`; Climb 12 merged `nano-glimmer` `bc27ab8` = `dee24e6` decode + `9234358` prefill, `252,784 B` checked Fire on Fire `0.0.3.12` `48b8861` + `justrach/firelang#107` @ `8d91a1d` + `justrach/firelang#111` @ `8836a14`, vs mutually-exclusive interleaved Official Splash `1.9.1` `4250b86 --max-context 36864`: `otool -L` + `nm -u`, 6/6 parity gates, **6/6** BF16/gs64 short decode sweep, **3/3** INT4-draft short decode sweep, `16K/24K/32K -> 128t` long-context decode vs `int8` KV & `--kv-format q4_gs32_zpf16`, `1K–32K` Hybrid ANE prefill incl. `32K` win, **6/6** Pure-GPU `--disable-ane` prefill sweep, warm `24,576t` `--prefix-cache`, and `4K/24K/32K` memory summary; all rows `contended: false`, `0` GPU recoveries on `nano-glimmer`/`Splash 1.9.1`).
   - `climb11_vs_splash_1_9_1` (Climb 11 hardened `nano-glimmer` `247,358 B` built on Fire `0.0.3.12` `48b8861` + `justrach/firelang#107` @ `8d91a1d` + `justrach/firelang#111` @ `8836a14`, `FIRE_METAL_RING_SLOTS=16`, `512 KiB` param buf, unconditional chunk-boundary `mSync` in `fire/glimmer/main.fire`, vs mutually-exclusive interleaved Official Splash `1.9.1` `4250b86 --max-context 36864`: `otool -L` + `nm -u`, 6/6 parity gates, 6-prompt BF16/gs64 short decode, 3-prompt INT4-draft short decode, `16K/24K/32K -> 128t` long-context decode vs `int8` KV & `--kv-format q4_gs32_zpf16`, `1K–32K` Hybrid ANE & Pure-GPU 3-rep prefill, warm `24,576t` `--prefix-cache` vs Splash `1.9.1` RAM cache, and `4K/24K/32K` memory summary; all rows `contended: false`, `0` GPU recoveries on `nano-glimmer`).
   - `climb10_prefill_vs_splash190` (`2026-12-22T10:05:45Z`; Climb 10 Track 10A/10B/10C `nano-glimmer` built on `justrach/firelang#111` @ `82064cd` vs live mutually-exclusive interleaved Official Splash `1.9.0` `5ec5eb7 --max-context 36864`: `otool -L` + `nm -u`, 6/6 parity gates with `5/5` positional & set `top5` exact across all 6 Gate 4 lengths `512–24,576t`, `1K–32K` ANE `F=7168` auto-`S=512/1024` & pure-GPU `--disable-ane` `chunk=2048` prefill, `0%`-idle short decode, `16K–32K -> 128t` long-context decode, warm `24,576t` `--prefix-cache` vs Splash RAM cache, and per-row ambient UI utilization telemetry; all rows `contended: false`).
@@ -1100,4 +1217,11 @@ python3 tools/verify_glimmer_fire.py --all --ref-backend numpy --check-draft-tre
 
 # 4. Run standardized benchmark suite (resident --warmup 1 --repeats 3)
 python3 tools/bench_glimmer_vs_splash_mlx.py --engines nano_ar nano_dflash2 nano_dflash2_gs64 --warmup 1 --repeats 3
+
+# 5. Run batched B=1,2,4,8 + heterogeneous + latent-pruning benchmark suite
+python3 tools/bench_glimmer_bn.py --batch-sizes 1,2,4,8 --warmup 1 --repeats 3 \
+  --model-dir /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --int4-draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --bf16-draft /path/to/Muse-Glimmer-1.5-30B-assistant \
+  --splash-bin /path/to/splash --output /tmp/climb13_bn_results.json
 ```

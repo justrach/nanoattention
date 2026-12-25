@@ -169,9 +169,13 @@ partial def stParseHdrLoop(st6: u64, pos0: u64, pair2: u64) : u64 uses [Store] :
 
 def align64(x: u64) : u64 := chkMul(ceilDiv(x, 64), 64)
 
--- Classify entry for Pass 1 misc copy: 1 = copy into miscBuf, 2 = cross-shard temp buf, 0 = Q4/BF16 linear (Pass 2)
+partial def isSelectorKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
+  sliceHasPrefix(buf, off, slen, Store.lit("candidate_selector."))
+
+-- Classify entry for Pass 1 misc copy: 1 = copy into miscBuf, 2 = cross-shard temp buf, 3 = standalone private buf (selector), 0 = Q4/BF16 linear (Pass 2)
 partial def classifyEntry(hdr: u64, kOff: u64, kLen: u64, hasQ4: u64, shardHt: u64) : u64 uses [Store] :=
-  if hasQ4 = 1 then
+  if isSelectorKey(hdr, kOff, kLen) = 1 then 3
+  else if hasQ4 = 1 then
     if isEmbedKey(hdr, kOff, kLen) = 1 then 1
     else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then 0
     else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_scale")) = 1 then
@@ -229,6 +233,11 @@ partial def copyMiscLoop(p1Ctx: u64, i: u64, nEnt: u64, curOff: u64) : u64 uses 
         let w1 := st(storeObj, chkAdd(12, cc), tmpBh);
         st(storeObj, 11, chkAdd(cc, 1))
       else 0;
+      copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, curOff)
+    else if cls = 3 then
+      let selBh := mAllocPrivate(ctx, bLen);
+      let cp := mCopyBuf(ctx, selBh, 0, mb, dOff, bLen);
+      let ins := htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(selBh, 0));
       copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, curOff)
     else
       copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, curOff)
