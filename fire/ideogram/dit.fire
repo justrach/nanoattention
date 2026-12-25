@@ -1,0 +1,951 @@
+-- Ideogram 4.6 DiT (34-layer MMDiT) + shared Metal 3/4 PSO cache, GEMM, and FlashAttention dispatch.
+-- eng/psos table (72 words = 576 B): [0]=ctx [1]=m4On [2]=dummy [3]=lib3 [4]=lib4 [5..55]=PSOs [56]=pScr [57]=linScr [58]=attnScr [59..64]=M4 FP8/I8 PSOs [65]=hasMsl41Fp8
+partial def idPso(psos:u64,slot:u64):u64 uses [Store] requires slot<72:=ld(psos,slot)
+def psoGemmBf16M3():u64:=5
+def psoGemmFp8M3():u64:=6
+def psoGemvBf16M1():u64:=7
+def psoGemvFp8M1():u64:=8
+def psoM4Bf16_32():u64:=9
+def psoM4Bf16_64():u64:=10
+def psoM4Bf16F32():u64:=11
+def psoM4Bf16F64():u64:=12
+def psoM4Bf16F64x128():u64:=13
+def psoM4Bf16F128():u64:=14
+def psoM4Fp8_32():u64:=15
+def psoM4Fp8_64():u64:=16
+def psoM4Fp8F32():u64:=17
+def psoM4Fp8F64():u64:=18
+def psoAttnM3():u64:=19
+def psoM4Attn128():u64:=20
+def psoM4Attn256():u64:=21
+def psoM4AttnF128():u64:=22
+def psoM4AttnF256():u64:=23
+def psoM4AttnF512():u64:=24
+def psoCastF32Bf16():u64:=25
+def psoRms():u64:=26
+def psoRmsScale():u64:=27
+def psoRmsGateAdd():u64:=28
+def psoRmsGateAddScale():u64:=29
+def psoLnScale():u64:=30
+def psoSilu():u64:=31
+def psoSinT():u64:=32
+def psoPackDit():u64:=33
+def psoMaskRows():u64:=34
+def psoEmbed():u64:=35
+def psoTap():u64:=36
+def psoResAdd():u64:=37
+def psoEuler():u64:=38
+def psoQkMrope():u64:=39
+def psoUnpackFp8():u64:=40
+def psoRepackConv():u64:=41
+def psoGnStats():u64:=42
+def psoGnRed():u64:=43
+def psoGnApply():u64:=44
+def psoIm2col():u64:=45
+def psoUpsample():u64:=46
+def psoUnpatch():u64:=47
+def psoPatch4():u64:=48
+def psoPatch2():u64:=49
+def psoRgbToNhwc():u64:=50
+def psoNhwcToRgb():u64:=51
+def psoConvRgb():u64:=52
+def psoBufSub():u64:=53
+def psoRelL1P():u64:=54
+def psoRelL1F():u64:=55
+def psoM4CastBf16F16():u64:=59
+def psoM4F16Fp8_32():u64:=60
+def psoM4F16Fp8_64():u64:=61
+def psoM4QuantBf16I8():u64:=62
+def psoM4QuantFp8I8():u64:=63
+def psoM4GemmI8():u64:=64
+
+partial def idLoadPsoSlot(psos:u64,lib:u64,slot:u64,name:u64):u64 uses [Console.Write,Metal,Store] requires slot<72:=
+  st(psos,slot,loadPso(ld(psos,0),lib,name))
+partial def idTryLoadPsoSlot(psos:u64,lib:u64,slot:u64,name:u64):u64 uses [Metal,Store] requires slot<72:=
+  let p:=Metal.pipeline(ld(psos,0),lib,name,0,Store.len(name));let w:=st(psos,slot,p);p
+partial def idLoadPsosM3A(psos:u64,l3:u64):u64 uses [Console.Write,Metal,Store]:=
+  let a0:=idLoadPsoSlot(psos,l3,5,Store.lit("id_gemm_bf16_m3"));
+  let a1:=idLoadPsoSlot(psos,l3,6,Store.lit("id_gemm_fp8_m3"));
+  let a2:=idLoadPsoSlot(psos,l3,7,Store.lit("id_gemv_bf16_m1"));
+  let a3:=idLoadPsoSlot(psos,l3,8,Store.lit("id_gemv_fp8_m1"));
+  let a4:=idLoadPsoSlot(psos,l3,19,Store.lit("id_flash_attn_m3"));
+  let a5:=idLoadPsoSlot(psos,l3,25,Store.lit("id_cast_f32_to_bf16"));
+  let a6:=idLoadPsoSlot(psos,l3,26,Store.lit("id_rmsnorm"));
+  let a7:=idLoadPsoSlot(psos,l3,27,Store.lit("id_rmsnorm_scale"));
+  let a8:=idLoadPsoSlot(psos,l3,28,Store.lit("id_rmsnorm_gate_add"));
+  let a9:=idLoadPsoSlot(psos,l3,29,Store.lit("id_rmsnorm_gate_add_scale"));
+  let b0:=idLoadPsoSlot(psos,l3,30,Store.lit("id_layernorm_scale"));
+  let b1:=idLoadPsoSlot(psos,l3,31,Store.lit("id_silu_inplace"));
+  let b2:=idLoadPsoSlot(psos,l3,32,Store.lit("id_sinusoidal_t"));
+  let b3:=idLoadPsoSlot(psos,l3,33,Store.lit("id_pack_dit_inputs"));
+  let b4:=idLoadPsoSlot(psos,l3,34,Store.lit("id_mask_rows"));
+  idLoadPsoSlot(psos,l3,35,Store.lit("id_embed_lookup"))
+partial def idLoadPsosM3B(psos:u64,l3:u64):u64 uses [Console.Write,Metal,Store]:=
+  let a0:=idLoadPsoSlot(psos,l3,36,Store.lit("id_capture_tap_interleaved"));
+  let a1:=idLoadPsoSlot(psos,l3,37,Store.lit("id_residual_add"));
+  let a2:=idLoadPsoSlot(psos,l3,38,Store.lit("id_euler_step"));
+  let a3:=idLoadPsoSlot(psos,l3,39,Store.lit("id_qk_norm_mrope"));
+  let a4:=idLoadPsoSlot(psos,l3,40,Store.lit("id_unpack_fp8_to_bf16"));
+  let a5:=idLoadPsoSlot(psos,l3,41,Store.lit("id_repack_conv3x3_oihw_to_ohwi"));
+  let a6:=idLoadPsoSlot(psos,l3,42,Store.lit("id_groupnorm_nhwc_stats"));
+  let a7:=idLoadPsoSlot(psos,l3,43,Store.lit("id_groupnorm_nhwc_reduce"));
+  let a8:=idLoadPsoSlot(psos,l3,44,Store.lit("id_groupnorm_nhwc_apply"));
+  let a9:=idLoadPsoSlot(psos,l3,45,Store.lit("id_im2col_3x3_nhwc"));
+  let b0:=idLoadPsoSlot(psos,l3,46,Store.lit("id_upsample2x_nearest_nhwc"));
+  let b1:=idLoadPsoSlot(psos,l3,47,Store.lit("id_unpatch_denorm_nhwc"));
+  let b2:=idLoadPsoSlot(psos,l3,48,Store.lit("id_norm_patch4_nhwc"));
+  let b3:=idLoadPsoSlot(psos,l3,49,Store.lit("id_norm_patch2_nhwc"));
+  let b4:=idLoadPsoSlot(psos,l3,50,Store.lit("id_rgb_u8_to_nhwc"));
+  let b5:=idLoadPsoSlot(psos,l3,51,Store.lit("id_nhwc_to_rgb_u8"));
+  let b6:=idLoadPsoSlot(psos,l3,52,Store.lit("id_conv3x3_nhwc_to_rgb_u8"));
+  let b7:=idLoadPsoSlot(psos,l3,53,Store.lit("id_buf_sub"));
+  let b8:=idLoadPsoSlot(psos,l3,54,Store.lit("id_rel_l1_partials"));
+  idLoadPsoSlot(psos,l3,55,Store.lit("id_rel_l1_finalize"))
+partial def idLoadPsosM4(psos:u64,l4:u64):u64 uses [Console.Write,Metal,Store]:=
+  let a0:=idLoadPsoSlot(psos,l4,9,Store.lit("id_m4_gemm_bf16_32x64"));
+  let a1:=idLoadPsoSlot(psos,l4,10,Store.lit("id_m4_gemm_bf16_64x64"));
+  let a2:=idLoadPsoSlot(psos,l4,11,Store.lit("id_m4_gemm_bf16_fast_32x64"));
+  let a3:=idLoadPsoSlot(psos,l4,12,Store.lit("id_m4_gemm_bf16_fast_64x64"));
+  let a4:=idLoadPsoSlot(psos,l4,13,Store.lit("id_m4_gemm_bf16_fast_64x128"));
+  let a5:=idLoadPsoSlot(psos,l4,14,Store.lit("id_m4_gemm_bf16_fast_128x128"));
+  let a6:=idLoadPsoSlot(psos,l4,15,Store.lit("id_m4_gemm_fp8_32x64"));
+  let a7:=idLoadPsoSlot(psos,l4,16,Store.lit("id_m4_gemm_fp8_64x64"));
+  let a8:=idLoadPsoSlot(psos,l4,17,Store.lit("id_m4_gemm_fp8_fast_32x64"));
+  let a9:=idLoadPsoSlot(psos,l4,18,Store.lit("id_m4_gemm_fp8_fast_64x64"));
+  let b0:=idLoadPsoSlot(psos,l4,20,Store.lit("id_m4_flash_attn_d128"));
+  let b1:=idLoadPsoSlot(psos,l4,21,Store.lit("id_m4_flash_attn_d256"));
+  let b2:=idLoadPsoSlot(psos,l4,22,Store.lit("id_m4_flash_attn_fast_d128"));
+  let b3:=idLoadPsoSlot(psos,l4,23,Store.lit("id_m4_flash_attn_fast_d256"));
+  let b4:=idLoadPsoSlot(psos,l4,24,Store.lit("id_m4_flash_attn_fast_d512"));
+  let c0:=idTryLoadPsoSlot(psos,l4,59,Store.lit("id_m4_cast_bf16_to_f16"));
+  let c1:=idTryLoadPsoSlot(psos,l4,60,Store.lit("id_m4_gemm_f16_fp8_32x64"));
+  let c2:=idTryLoadPsoSlot(psos,l4,61,Store.lit("id_m4_gemm_f16_fp8_64x64"));
+  let c3:=idLoadPsoSlot(psos,l4,62,Store.lit("id_m4_quant_bf16_to_i8_rowwise"));
+  let c4:=idLoadPsoSlot(psos,l4,63,Store.lit("id_m4_quant_fp8_to_i8_rowwise"));
+  let c5:=idLoadPsoSlot(psos,l4,64,Store.lit("id_m4_gemm_i8_i8_64x128"));
+  st(psos,65,if c0!=0&&c1!=0&&c2!=0 then 1 else 0)
+
+partial def idEngOpen(shadersDir:u64,forceM3:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let ctx:=Metal.open();if ctx=0 then dieMetal(Store.lit("Metal.open")) else
+  let sd:=if shadersDir!=0 then shadersDir else Store.lit("build");
+  let p3:=joinPath(sd,Store.lit("ideogram_m3_fire.metal"));
+  let l3:=mLoadLib(ctx,p3,3);let f3:=Store.free(p3);
+  let famOk:=Metal.info(ctx,2)!=0&&Metal.info(ctx,0)>=10;
+  let l4:=if forceM3=0&&famOk then (
+    let p4:=joinPath(sd,Store.lit("ideogram_m4_fire.metal"));
+    let lib:=mTryLoadLib4(ctx,p4);let f4:=Store.free(p4);
+    let w:=if lib=0 then errLn(Store.lit("nano-ideogram: M4 lib failed, falling back to M3")) else 0;
+    lib
+  ) else 0;
+  let m4On:=if l4!=0 then 1 else 0;
+  let dum:=mAlloc(ctx,64);let z:=mZero(ctx,dum,0,64);
+  let psos:=zalloc(576);
+  let w0:=st(psos,0,ctx);let w1:=st(psos,1,m4On);let w2:=st(psos,2,dum);
+  let w3:=st(psos,3,l3);let w4:=st(psos,4,l4);
+  let w5:=st(psos,56,idParamsNew());let w6:=st(psos,57,zalloc(104));let w7:=st(psos,58,zalloc(168));
+  let lm3a:=idLoadPsosM3A(psos,l3);let lm3b:=idLoadPsosM3B(psos,l3);
+  let lm4:=if m4On=1 then idLoadPsosM4(psos,l4) else 0;psos
+
+partial def idEngClose(psos:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(psos,0);let s:=mSync(ctx);let f:=mFreeBuf(ctx,ld(psos,2));let c:=Metal.close(ctx);
+  let f0:=Store.free(ld(psos,56));let f1:=Store.free(ld(psos,57));let f2:=Store.free(ld(psos,58));Store.free(psos)
+
+-- Helpers for dtype, key formatting, and strict safetensors tensor/linear resolution.
+partial def idCheckDt(dt:u64):u64 uses [Console.Write,Store]:=
+  if dt=2 then 1 else if dt=0 then 0 else die(Store.lit("unsupported dtype (need BF16/F32)"))
+def idElemB(isBf16:u64):u64:=if isBf16!=0 then 2 else 4
+partial def idKeyIdx(pfx:u64,i:u64,tail:u64):u64 uses [Store]:=
+  let s:=sbNew(128);let a:=sbStr(s,pfx);let b:=sbU64(s,i);let c:=sbStr(s,tail);sbTake(s)
+partial def idKeyCat(pfx:u64,tail:u64):u64 uses [Store]:=cat2(pfx,tail)
+
+-- Norm/Tensor ref (3 words): [0]=buf [1]=off [2]=dtype
+partial def stLoadNorm(store:u64,key:u64,dim:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let m5:=zalloc(40);let sh4:=zalloc(32);
+  let r0:=stReqMeta(store,key,m5);let r1:=stGetShape(store,key,sh4);
+  let dt:=ld(m5,3);let ok:=ld(m5,4)=1&&ld(sh4,0)=dim;
+  let ck:=if !ok then (let e:=errStr(Store.lit("norm shape mismatch: "));die(key)) else idCheckDt(dt);
+  let w0:=st(dst,0,ld(m5,0));let w1:=st(dst,1,ld(m5,1));let w2:=st(dst,2,dt);
+  let f0:=Store.free(m5);let f1:=Store.free(sh4);1
+partial def stLoadT2D(store:u64,key:u64,rows:u64,cols:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let m5:=zalloc(40);let sh4:=zalloc(32);
+  let r0:=stReqMeta(store,key,m5);let r1:=stGetShape(store,key,sh4);
+  let dt:=ld(m5,3);let ok:=ld(m5,4)=2&&ld(sh4,0)=rows&&ld(sh4,1)=cols;
+  let ck:=if !ok then (let e:=errStr(Store.lit("2d shape mismatch: "));die(key)) else idCheckDt(dt);
+  let w0:=st(dst,0,ld(m5,0));let w1:=st(dst,1,ld(m5,1));let w2:=st(dst,2,dt);
+  let f0:=Store.free(m5);let f1:=Store.free(sh4);1
+
+-- LinearWeight (9 words): [0]=wBuf [1]=wOff [2]=wDt [3]=sBuf [4]=sOff [5]=sDt [6]=bBuf [7]=bOff [8]=bDt
+partial def stCheckLinSB(store:u64,pfx:u64,outF:u64,wDt:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let m5:=zalloc(40);let sh4:=zalloc(32);
+  let sk:=idKeyCat(pfx,Store.lit(".weight_scale"));let hs:=stGetMeta(store,sk,m5);
+  let sOk:=if wDt=3 then (
+    if hs=0 then die(Store.lit("missing FP8 weight_scale")) else
+    let gs:=stGetShape(store,sk,sh4);
+    let okSh:=(ld(m5,4)=1&&ld(sh4,0)=outF)||(ld(m5,4)=2&&ld(sh4,0)=outF&&ld(sh4,1)=1);
+    if ld(m5,3)!=0||!okSh then die(Store.lit("bad FP8 weight_scale")) else
+    let a0:=st(dst,3,ld(m5,0));let a1:=st(dst,4,ld(m5,1));st(dst,5,0)
+  ) else (
+    if hs!=0 then die(Store.lit("unexpected weight_scale")) else
+    let a0:=st(dst,3,0);let a1:=st(dst,4,0);st(dst,5,0)
+  );
+  let fs:=Store.free(sk);
+  let bk:=idKeyCat(pfx,Store.lit(".bias"));let hb:=stGetMeta(store,bk,m5);
+  let bOk:=if hb!=0 then (
+    let gs:=stGetShape(store,bk,sh4);let bDt:=ld(m5,3);
+    if ld(m5,4)!=1||ld(sh4,0)!=outF then die(Store.lit("bad bias shape")) else
+    let cb:=idCheckDt(bDt);
+    let a0:=st(dst,6,ld(m5,0));let a1:=st(dst,7,ld(m5,1));st(dst,8,bDt)
+  ) else (let a0:=st(dst,6,0);let a1:=st(dst,7,0);st(dst,8,0));
+  let fb:=Store.free(bk);let f0:=Store.free(m5);let f1:=Store.free(sh4);hb
+partial def stResolveLin(store:u64,pfx:u64,outF:u64,inF:u64,reqBias:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let m5:=zalloc(40);let sh4:=zalloc(32);
+  let wk:=idKeyCat(pfx,Store.lit(".weight"));let hw:=stGetMeta(store,wk,m5);
+  if hw=0 then (let fw:=Store.free(wk);let f0:=Store.free(m5);let f1:=Store.free(sh4);0) else
+  let gs:=stGetShape(store,wk,sh4);let fw:=Store.free(wk);
+  let wDt:=ld(m5,3);let ro:=ld(sh4,0);let ci:=ld(sh4,1);
+  if ld(m5,4)!=2||ci!=inF||(outF!=0&&ro!=outF)||ro=0 then (let e:=errStr(Store.lit("lin shape mismatch: "));die(pfx)) else
+  let ck:=if wDt=3 then 0 else idCheckDt(wDt);
+  let a0:=st(dst,0,ld(m5,0));let a1:=st(dst,1,ld(m5,1));let a2:=st(dst,2,wDt);
+  let f0:=Store.free(m5);let f1:=Store.free(sh4);
+  let hb:=stCheckLinSB(store,pfx,ro,wDt,dst);
+  if reqBias!=0&&hb=0 then (let e:=errStr(Store.lit("missing bias: "));die(pfx)) else ro
+partial def stReqLin(store:u64,pfx:u64,outF:u64,inF:u64,reqBias:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let r:=stResolveLin(store,pfx,outF,inF,reqBias,dst);
+  if r=0 then (let e:=errStr(Store.lit("missing linear: "));die(pfx)) else r
+
+-- Shared linArgs (13 words): [0]=xBuf [1]=xOff [2]=xBf16 [3]=xStride [4]=lw [5]=m [6]=n [7]=k [8]=dBuf [9]=dOff [10]=dBf16 [11]=dStride [12]=ex(1=addDst,2=swiglu,4=noBar)
+partial def setLin(a:u64,xB:u64,xO:u64,lw:u64,m:u64,n:u64,k:u64,dB:u64):u64 uses [Store]:=
+  let w0:=st(a,0,xB);let w1:=st(a,1,xO);let w2:=st(a,4,lw);let w3:=st(a,5,m);
+  let w4:=st(a,6,n);let w5:=st(a,7,k);st(a,8,dB)
+partial def setLinX(a:u64,xBf:u64,xSt:u64,dO:u64,dBf:u64,dSt:u64,ex:u64):u64 uses [Store]:=
+  let w0:=st(a,2,xBf);let w1:=st(a,3,xSt);let w2:=st(a,9,dO);
+  let w3:=st(a,10,dBf);let w4:=st(a,11,dSt);st(a,12,ex)
+
+partial def idLinParams(p:u64,aa:u64,cOff:u64,e34:u64,flags:u64):u64 uses [Store]:=
+  let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,ld(aa,1));let o1:=idPSetOff(p,1,ld(ld(aa,4),1));
+  let o2:=idPSetOff(p,2,cOff);let o3:=idPSetOff(p,3,ld(aa,9));
+  let d:=idPSetDims(p,ld(aa,5),ld(aa,6),ld(aa,7),flags);
+  let e0:=idPSetU32(p,16,ld(aa,3));let e1:=idPSetU32(p,17,0);let e2:=idPSetU32(p,18,ld(aa,11));
+  let e3:=idPSetU32(p,19,e34%4294967296);idPSetU32(p,20,e34/4294967296)
+
+partial def idDispFp8(ctx:u64,psos:u64,aa:u64,flags:u64,biasB:u64,biasO:u64):u64 uses [Console.Write,Metal,Store]:=
+  let lw:=ld(aa,4);let m:=ld(aa,5);let n:=ld(aa,6);let k:=ld(aa,7);
+  let sBuf:=ld(lw,3);let sOff:=ld(lw,4);if sBuf=0||ld(lw,5)!=0 then die(Store.lit("missing FP8 scale")) else
+  let p:=ld(psos,56);let pp:=idLinParams(p,aa,sOff,biasO,flags);
+  let b0:=mSetBuf(ctx,0,ld(aa,0),0);let b1:=mSetBuf(ctx,1,ld(lw,0),0);
+  let b2:=mSetBuf(ctx,2,sBuf,0);let b3:=mSetBuf(ctx,3,biasB,0);let b4:=mSetBuf(ctx,4,ld(aa,8),0);
+  if m=1 then mDispGroups(ctx,idPso(psos,psoGemvFp8M1()),p,ceilDiv(n,4),128) else
+  let effXs:=if ld(aa,3)!=0 then ld(aa,3) else k;
+  let m4On:=ld(psos,1);
+  if m4On=1&&m>=2&&k>=64 then (
+    let fast:=ld(aa,2)!=0&&k%64=0&&effXs%16=0&&ld(aa,1)%4=0;
+    let bm:=if fast then (if m>=64 then 64 else 32) else (if m>=48 then 64 else 32);
+    let slot:=if fast then (if bm=64 then psoM4Fp8F64() else psoM4Fp8F32())
+              else (if bm=64 then psoM4Fp8_64() else psoM4Fp8_32());
+    mDispGroups(ctx,idPso(psos,slot),p,cM(ceilDiv(n,64),ceilDiv(m,bm)),128)
+  ) else mDispGroups(ctx,idPso(psos,psoGemmFp8M3()),p,cM(ceilDiv(n,32),ceilDiv(m,32)),128)
+
+partial def idDispDense(ctx:u64,psos:u64,aa:u64,flags0:u64,biasB:u64,biasO:u64):u64 uses [Console.Write,Metal,Store]:=
+  let lw:=ld(aa,4);let m:=ld(aa,5);let n:=ld(aa,6);let k:=ld(aa,7);
+  let wBf:=idCheckDt(ld(lw,2));let sBuf:=ld(lw,3);let hasSc:=if sBuf!=0 then 1 else 0;
+  let scCk:=if hasSc=1&&ld(lw,5)!=0 then die(Store.lit("bad scale dtype")) else 0;
+  let f1:=if wBf=0 then cA(flags0,idGemmWF32()) else flags0;
+  let flags:=if hasSc=1 then cA(f1,idGemmHasScale()) else f1;
+  let scO:=if hasSc=1 then ld(lw,4) else 0;let scB:=if hasSc=1 then sBuf else ld(psos,2);
+  let p:=ld(psos,56);let pp:=idLinParams(p,aa,biasO,scO,flags);
+  let b0:=mSetBuf(ctx,0,ld(aa,0),0);let b1:=mSetBuf(ctx,1,ld(lw,0),0);
+  let b2:=mSetBuf(ctx,2,biasB,0);let b3:=mSetBuf(ctx,3,ld(aa,8),0);
+  if m=1 then (let b4:=mSetBuf(ctx,4,scB,0);mDispGroups(ctx,idPso(psos,psoGemvBf16M1()),p,ceilDiv(n,4),128)) else
+  let effXs:=if ld(aa,3)!=0 then ld(aa,3) else k;let m4On:=ld(psos,1);
+  if m4On=1&&wBf=1&&m>=2&&k>=32 then (
+    let fast:=ld(aa,2)!=0&&k%32=0&&effXs%16=0&&k%16=0&&Bit.and(Bit.or(ld(aa,1),ld(lw,1)),3)=0;
+    if fast then (
+      let b4:=mSetBuf(ctx,4,scB,0);
+      if m>=128&&n>=128 then mDispGroups(ctx,idPso(psos,psoM4Bf16F64x128()),p,cM(ceilDiv(n,128),ceilDiv(m,64)),128)
+      else let bm:=if m>=64 then 64 else 32;
+      mDispGroups(ctx,idPso(psos,if bm=64 then psoM4Bf16F64() else psoM4Bf16F32()),p,cM(ceilDiv(n,64),ceilDiv(m,bm)),128)
+    ) else if hasSc=1 then die(Store.lit("scaled bf16 fallback unsupported")) else (
+      let bm:=if m>=48 then 64 else 32;
+      mDispGroups(ctx,idPso(psos,if bm=64 then psoM4Bf16_64() else psoM4Bf16_32()),p,cM(ceilDiv(n,64),ceilDiv(m,bm)),128)
+    )
+  ) else if hasSc=1 then die(Store.lit("scaled bf16 fallback unsupported"))
+  else mDispGroups(ctx,idPso(psos,psoGemmBf16M3()),p,cM(ceilDiv(n,32),ceilDiv(m,32)),128)
+
+partial def idDispatchLinear(ctx:u64,psos:u64,aa:u64):u64 uses [Console.Write,Metal,Store]:=
+  if ld(aa,5)=0||ld(aa,6)=0||ld(aa,7)=0 then 0 else
+  let ex:=ld(aa,12);let bar:=if (ex/4)%2=0 then mBarrier(ctx) else 0;
+  let lw:=ld(aa,4);let f0:=if ld(aa,2)!=0 then idGemmXBf16() else 0;
+  let f1:=if ld(aa,10)!=0 then cA(f0,idGemmOutBf16()) else f0;
+  let f2:=if ex%2!=0 then cA(f1,idGemmAddDst()) else f1;
+  let f3:=if (ex/2)%2!=0 then cA(f2,idGemmSwigluDst()) else f2;
+  let bBuf:=ld(lw,6);let biasB:=if bBuf!=0 then bBuf else ld(psos,2);
+  let biasO:=if bBuf!=0 then ld(lw,7) else 0;
+  let f4:=if bBuf!=0 then (let bb:=idCheckDt(ld(lw,8));cA(cA(f3,idGemmHasBias()),if bb=1 then idGemmBiasBf16() else 0)) else f3;
+  if ld(lw,2)=4 then die(Store.lit("unexpected direct i8 linear"))
+  else if ld(lw,2)=3 then idDispFp8(ctx,psos,aa,f4,biasB,biasO) else idDispDense(ctx,psos,aa,f4,biasB,biasO)
+
+partial def idCastBf16ToF16(ctx:u64,psos:u64,xBuf:u64,xOff:u64,dstF16:u64,m:u64,n:u64):u64 uses [Console.Write,Metal,Store]:=
+  let br:=mBarrier(ctx);let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,xOff);let o1:=idPSetOff(p,1,0);let dm:=idPSetDims(p,m,n,0,0);
+  let b0:=mSetBuf(ctx,0,xBuf,0);let b1:=mSetBuf(ctx,1,dstF16,0);
+  mDisp1D(ctx,idPso(psos,psoM4CastBf16F16()),p,ceilDiv(cM(m,n),4),256)
+
+partial def idQuantBf16ToI8(ctx:u64,psos:u64,xBuf:u64,dstI8:u64,dstSc:u64,m:u64,k:u64):u64 uses [Console.Write,Metal,Store]:=
+  let br:=mBarrier(ctx);let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,0);let o1:=idPSetOff(p,1,0);let o2:=idPSetOff(p,2,0);
+  let dm:=idPSetDims(p,m,k,0,0);
+  let b0:=mSetBuf(ctx,0,xBuf,0);let b1:=mSetBuf(ctx,1,dstI8,0);let b2:=mSetBuf(ctx,2,dstSc,0);
+  mDispGroups(ctx,idPso(psos,psoM4QuantBf16I8()),p,m,256)
+
+partial def idDispF16Fp8(ctx:u64,psos:u64,xF16:u64,aa:u64):u64 uses [Console.Write,Metal,Store]:=
+  let lw:=ld(aa,4);let m:=ld(aa,5);let n:=ld(aa,6);let k:=ld(aa,7);
+  let sBuf:=ld(lw,3);let sOff:=ld(lw,4);if sBuf=0||ld(lw,5)!=0 then die(Store.lit("missing FP8 scale")) else
+  let br:=mBarrier(ctx);let ex:=ld(aa,12);
+  let f0:=if ld(aa,10)!=0 then idGemmOutBf16() else 0;
+  let f1:=if ex%2!=0 then cA(f0,idGemmAddDst()) else f0;
+  let f2:=if (ex/2)%2!=0 then cA(f1,idGemmSwigluDst()) else f1;
+  let bBuf:=ld(lw,6);let biasB:=if bBuf!=0 then bBuf else ld(psos,2);
+  let biasO:=if bBuf!=0 then ld(lw,7) else 0;
+  let flags:=if bBuf!=0 then (let bb:=idCheckDt(ld(lw,8));cA(cA(f2,idGemmHasBias()),if bb=1 then idGemmBiasBf16() else 0)) else f2;
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,0);let o1:=idPSetOff(p,1,ld(lw,1));let o2:=idPSetOff(p,2,sOff);let o3:=idPSetOff(p,3,ld(aa,9));
+  let dm:=idPSetDims(p,m,n,k,flags);
+  let e3:=idPSetU32(p,19,biasO%4294967296);let e4:=idPSetU32(p,20,biasO/4294967296);
+  let q0:=mSetBuf(ctx,0,xF16,0);let q1:=mSetBuf(ctx,1,ld(lw,0),0);
+  let q2:=mSetBuf(ctx,2,sBuf,0);let q3:=mSetBuf(ctx,3,biasB,0);let q4:=mSetBuf(ctx,4,ld(aa,8),0);
+  let bm:=if m>=64 then 64 else 32;
+  let sl:=if bm=64 then psoM4F16Fp8_64() else psoM4F16Fp8_32();
+  mDispGroups(ctx,idPso(psos,sl),p,cM(ceilDiv(n,64),ceilDiv(m,bm)),128)
+
+partial def idDispI8(ctx:u64,psos:u64,xI8:u64,xSc:u64,aa:u64):u64 uses [Console.Write,Metal,Store]:=
+  let lw:=ld(aa,4);let m:=ld(aa,5);let n:=ld(aa,6);let k:=ld(aa,7);
+  let sBuf:=ld(lw,3);let sOff:=ld(lw,4);if sBuf=0||ld(lw,5)!=0 then die(Store.lit("missing INT8 scale")) else
+  let br:=mBarrier(ctx);let ex:=ld(aa,12);
+  let f0:=if ld(aa,10)!=0 then idGemmOutBf16() else 0;
+  let f1:=if ex%2!=0 then cA(f0,idGemmAddDst()) else f0;
+  let f2:=if (ex/2)%2!=0 then cA(f1,idGemmSwigluDst()) else f1;
+  let bBuf:=ld(lw,6);let biasB:=if bBuf!=0 then bBuf else ld(psos,2);
+  let biasO:=if bBuf!=0 then ld(lw,7) else 0;
+  let flags:=if bBuf!=0 then (let bb:=idCheckDt(ld(lw,8));cA(cA(f2,idGemmHasBias()),if bb=1 then idGemmBiasBf16() else 0)) else f2;
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,0);let o1:=idPSetOff(p,1,ld(lw,1));let o2:=idPSetOff(p,2,0);let o3:=idPSetOff(p,3,ld(aa,9));
+  let dm:=idPSetDims(p,m,n,k,flags);
+  let e3:=idPSetU32(p,19,sOff%4294967296);let e4:=idPSetU32(p,20,sOff/4294967296);
+  let e5:=idPSetU32(p,21,biasO%4294967296);let e6:=idPSetU32(p,22,biasO/4294967296);
+  let q0:=mSetBuf(ctx,0,xI8,0);let q1:=mSetBuf(ctx,1,ld(lw,0),0);let q2:=mSetBuf(ctx,2,xSc,0);
+  let q3:=mSetBuf(ctx,3,sBuf,0);let q4:=mSetBuf(ctx,4,biasB,0);let q5:=mSetBuf(ctx,5,ld(aa,8),0);
+  mDispGroups(ctx,idPso(psos,psoM4GemmI8()),p,cM(ceilDiv(n,128),ceilDiv(m,64)),128)
+
+partial def idDispPreppedLin(ctx:u64,psos:u64,ws:u64,mode:u64,aa:u64):u64 uses [Console.Write,Metal,Store]:=
+  if mode=2 then idDispI8(ctx,psos,ld(ws,40),ld(ws,42),aa)
+  else if mode=1 then idDispF16Fp8(ctx,psos,ld(ws,38),aa)
+  else idDispatchLinear(ctx,psos,aa)
+
+-- attnArgs (21 words): [0]=qB [1]=qO [2]=kB [3]=kO [4]=vB [5]=vO [6]=mB [7]=mO [8]=oB [9]=oO
+--   [10]=m [11]=n [12]=h [13]=kvh [14]=dim [15]=scBits [16]=qS [17]=kS [18]=vS [19]=oS [20]=flags
+partial def idDispatchAttn(ctx:u64,psos:u64,aa:u64):u64 uses [Console.Write,Metal,Store]:=
+  let m:=ld(aa,10);let h:=ld(aa,12);let kvh:=ld(aa,13);let dim:=ld(aa,14);
+  if m=0||h=0||kvh=0||dim=0 then 0 else if dim>512 then die(Store.lit("head_dim > 512")) else
+  let bar:=mBarrier(ctx);let flags:=ld(aa,20);let mBuf:=ld(aa,6);
+  let maskB:=if mBuf!=0 then mBuf else ld(psos,2);let maskO:=if mBuf!=0 then ld(aa,7) else 0;
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,ld(aa,1));let o1:=idPSetOff(p,1,ld(aa,3));
+  let o2:=idPSetOff(p,2,ld(aa,5));let o3:=idPSetOff(p,3,ld(aa,9));
+  let d0:=idPSetU32(p,8,m);let d1:=idPSetU32(p,9,ld(aa,11));
+  let sh:=idPSetShape(p,h,kvh,dim,0);let sf:=idPSetU32(p,15,flags);
+  let e0:=idPSetU32(p,16,ld(aa,16));let e1:=idPSetU32(p,17,ld(aa,17));
+  let e2:=idPSetU32(p,18,ld(aa,18));let e3:=idPSetU32(p,19,ld(aa,19));
+  let e4:=idPSetU32(p,20,maskO%4294967296);let e5:=idPSetU32(p,21,maskO/4294967296);
+  let sc:=idPSetF32(p,26,ld(aa,15));
+  let b0:=mSetBuf(ctx,0,ld(aa,0),0);let b1:=mSetBuf(ctx,1,ld(aa,2),0);
+  let b2:=mSetBuf(ctx,2,ld(aa,4),0);let b3:=mSetBuf(ctx,3,maskB,0);let b4:=mSetBuf(ctx,4,ld(aa,8),0);
+  let qkvBf:=(flags/8)%2!=0;
+  if ld(psos,1)=1&&qkvBf&&(dim=256||dim=128||dim=512) then (
+    let eq:=if ld(aa,16)!=0 then ld(aa,16) else cM(h,dim);
+    let ek:=if ld(aa,17)!=0 then ld(aa,17) else cM(kvh,dim);
+    let ev:=if ld(aa,18)!=0 then ld(aa,18) else cM(kvh,dim);
+    let al:=Bit.and(Bit.or(Bit.or(ld(aa,1),ld(aa,3)),ld(aa,5)),3)=0&&Bit.and(Bit.or(Bit.or(eq,ek),ev),15)=0;
+    if al then (
+      let bq:=if dim=512 then 16 else 32;
+      let sl:=if dim=512 then psoM4AttnF512() else if dim=256 then psoM4AttnF256() else psoM4AttnF128();
+      mDispGroups(ctx,idPso(psos,sl),p,cM(ceilDiv(m,bq),h),128)
+    ) else if dim=256||dim=128 then (
+      let sl:=if dim=256 then psoM4Attn256() else psoM4Attn128();
+      mDispGroups(ctx,idPso(psos,sl),p,cM(ceilDiv(m,32),h),128)
+    ) else mDispGroups(ctx,idPso(psos,psoAttnM3()),p,cM(m,h),128)
+  ) else mDispGroups(ctx,idPso(psos,psoAttnM3()),p,cM(m,h),128)
+
+partial def buildInvFreqLoop(s:u64,j:u64,half:u64,dimF:u64,thetaF:u64):u64 uses [Store]:=
+  if j>=half then 0 else
+  let ex:=Float.div(Float.fromU64(cM(2,j)),dimF);
+  let v:=Float.div(4607182418800017408,Float.pow(thetaF,ex));
+  let w:=st32(s,j,f64ToF32Bits(v));buildInvFreqLoop(s,cA(j,1),half,dimF,thetaF)
+partial def buildInvFreqBuf(ctx:u64,headDim:u64,thetaBits:u64):u64 uses [Console.Write,Metal,Store]:=
+  let half:=chkDiv(headDim,2);let nb:=cM(half,4);let s:=Store.alloc(nb);
+  let fl:=buildInvFreqLoop(s,0,half,Float.fromU64(headDim),f32ToF64Bits(thetaBits));
+  let b:=mAlloc(ctx,nb);let u:=mUpload(ctx,b,0,s,0,nb);let f:=Store.free(s);b
+
+-- Unpack FP8 -> BF16 on GPU into a private buffer, preserving per-row F32 scale.
+partial def maybeUnpackFp8(ctx:u64,psos:u64,lw:u64,outF:u64,inF:u64):u64 uses [Console.Write,Metal,Store]:=
+  if ld(lw,2)!=3||ld(lw,3)=0||inF<32||inF%32!=0 then 0 else
+  let tot:=chkMulStrict(outF,inF);let dst:=mAllocPriv(ctx,chkMulStrict(tot,2));
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,ld(lw,1));let o1:=idPSetOff(p,1,0);
+  let d:=idPSetDims(p,outF,inF,0,0);
+  let b0:=mSetBuf(ctx,0,ld(lw,0),0);let b1:=mSetBuf(ctx,1,dst,0);
+  let dp:=mDisp1D(ctx,idPso(psos,psoUnpackFp8()),p,ceilDiv(tot,4),256);
+  let w0:=st(lw,0,dst);let w1:=st(lw,1,0);let w2:=st(lw,2,2);1
+
+-- Quantize FP8 -> symmetric INT8 [outF, inF] + fused F32 row scale on GPU (1 B/weight).
+partial def maybeQuantizeFp8ToI8(ctx:u64,psos:u64,lw:u64,outF:u64,inF:u64):u64 uses [Console.Write,Metal,Store]:=
+  if ld(lw,2)!=3||ld(lw,3)=0||ld(lw,5)!=0||inF<32||inF%32!=0 then 0 else
+  let tot:=chkMulStrict(outF,inF);let sB:=chkMulStrict(outF,4);
+  let wDst:=mAllocPriv(ctx,tot);let sDst:=mAllocPriv(ctx,sB);
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,ld(lw,1));let o1:=idPSetOff(p,1,ld(lw,4));
+  let o2:=idPSetOff(p,2,0);let o3:=idPSetOff(p,3,0);
+  let d:=idPSetDims(p,outF,inF,0,0);
+  let b0:=mSetBuf(ctx,0,ld(lw,0),0);let b1:=mSetBuf(ctx,1,ld(lw,3),0);
+  let b2:=mSetBuf(ctx,2,wDst,0);let b3:=mSetBuf(ctx,3,sDst,0);
+  let dp:=mDispGroups(ctx,idPso(psos,psoM4QuantFp8I8()),p,outF,256);
+  let w0:=st(lw,0,wDst);let w1:=st(lw,1,0);let w2:=st(lw,2,4);
+  let w3:=st(lw,3,sDst);let w4:=st(lw,4,0);let w5:=st(lw,5,0);1
+
+partial def ditFuseQkv(ctx:u64,store:u64,li:u64,h:u64,dstLw:u64):u64 uses [Console.Write,Metal,Store]:=
+  let kq:=idKeyIdx(Store.lit("layers."),li,Store.lit(".attention.to_q.weight"));
+  let kk:=idKeyIdx(Store.lit("layers."),li,Store.lit(".attention.to_k.weight"));
+  let kv:=idKeyIdx(Store.lit("layers."),li,Store.lit(".attention.to_v.weight"));
+  let mq:=zalloc(40);let mk:=zalloc(40);let mv:=zalloc(40);
+  let rq:=stReqMeta(store,kq,mq);let rk:=stReqMeta(store,kk,mk);let rv:=stReqMeta(store,kv,mv);
+  let dt:=ld(mq,3);if dt=3||ld(mk,3)!=dt||ld(mv,3)!=dt then die(Store.lit("bad split qkv dtype")) else
+  let ck:=idCheckDt(dt);let qB:=ld(mq,2);let kB:=ld(mk,2);let vB:=ld(mv,2);
+  let expB:=chkMulStrict(chkMulStrict(h,h),idElemB(ck));
+  if qB!=expB||kB!=expB||vB!=expB then die(Store.lit("bad split qkv size")) else
+  let tot:=chkAddStrict(chkAddStrict(qB,kB),vB);let buf:=mAllocPriv(ctx,tot);
+  let c0:=mCopyBuf(ctx,buf,0,ld(mq,0),ld(mq,1),qB);
+  let c1:=mCopyBuf(ctx,buf,qB,ld(mk,0),ld(mk,1),kB);
+  let c2:=mCopyBuf(ctx,buf,cA(qB,kB),ld(mv,0),ld(mv,1),vB);
+  let w0:=st(dstLw,0,buf);let w1:=st(dstLw,1,0);let w2:=st(dstLw,2,dt);
+  let w3:=st(dstLw,3,0);let w4:=st(dstLw,4,0);let w5:=st(dstLw,5,0);
+  let w6:=st(dstLw,6,0);let w7:=st(dstLw,7,0);let w8:=st(dstLw,8,0);
+  let fq:=Store.free(kq);let fk:=Store.free(kk);let fv:=Store.free(kv);
+  let f0:=Store.free(mq);let f1:=Store.free(mk);let f2:=Store.free(mv);1
+
+-- Layer record (12 words = 96 B, child Store handles):
+--   [0]=qkv [1]=o [2]=w1 [3]=w2 [4]=w3 [5]=adaln (72B LinearWeight each)
+--   [6]=norm_q [7]=norm_k [8]=attn_norm1 [9]=ffn_norm1 [10]=attn_norm2 [11]=ffn_norm2 (24B NormRef each)
+partial def ditAllocLayer():u64 uses [Store]:=
+  let l:=zalloc(96);
+  let a0:=st(l,0,zalloc(72));let a1:=st(l,1,zalloc(72));let a2:=st(l,2,zalloc(72));
+  let a3:=st(l,3,zalloc(72));let a4:=st(l,4,zalloc(72));let a5:=st(l,5,zalloc(72));
+  let a6:=st(l,6,zalloc(24));let a7:=st(l,7,zalloc(24));let a8:=st(l,8,zalloc(24));
+  let a9:=st(l,9,zalloc(24));let b0:=st(l,10,zalloc(24));let b1:=st(l,11,zalloc(24));l
+partial def ditAllocLayers(arr:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st(arr,i,ditAllocLayer());ditAllocLayers(arr,cA(i,1),n)
+
+partial def ditLoadLayer(dit:u64,store:u64,li:u64,doUnpack:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);
+  let h:=ld(cfg,0);let hd:=chkDiv(h,ld(cfg,2));let inter:=ld(cfg,3);let ad:=ld(cfg,4);
+  let lay:=ld(ld(dit,10),li);let px:=Store.lit("layers.");
+  let kQkv:=idKeyIdx(px,li,Store.lit(".attention.qkv"));
+  let fq:=if stResolveLin(store,kQkv,cM(3,h),h,0,ld(lay,0))=0 then ditFuseQkv(ctx,store,li,h,ld(lay,0)) else 0;
+  let kO:=idKeyIdx(px,li,Store.lit(".attention.o"));
+  let kO2:=idKeyIdx(px,li,Store.lit(".attention.to_out.0"));
+  let fo:=if stResolveLin(store,kO,h,h,0,ld(lay,1))=0 then stReqLin(store,kO2,h,h,0,ld(lay,1)) else 0;
+  let k1:=idKeyIdx(px,li,Store.lit(".feed_forward.w1"));let r1:=stReqLin(store,k1,inter,h,0,ld(lay,2));
+  let k2:=idKeyIdx(px,li,Store.lit(".feed_forward.w2"));let r2:=stReqLin(store,k2,h,inter,0,ld(lay,3));
+  let k3:=idKeyIdx(px,li,Store.lit(".feed_forward.w3"));let r3:=stReqLin(store,k3,inter,h,0,ld(lay,4));
+  let ka:=idKeyIdx(px,li,Store.lit(".adaln_modulation"));let ra:=stReqLin(store,ka,cM(4,h),ad,1,ld(lay,5));
+  let nq:=idKeyIdx(px,li,Store.lit(".attention.norm_q.weight"));let rn0:=stLoadNorm(store,nq,hd,ld(lay,6));
+  let nk:=idKeyIdx(px,li,Store.lit(".attention.norm_k.weight"));let rn1:=stLoadNorm(store,nk,hd,ld(lay,7));
+  let a1:=idKeyIdx(px,li,Store.lit(".attention_norm1.weight"));let rn2:=stLoadNorm(store,a1,h,ld(lay,8));
+  let f1:=idKeyIdx(px,li,Store.lit(".ffn_norm1.weight"));let rn3:=stLoadNorm(store,f1,h,ld(lay,9));
+  let a2:=idKeyIdx(px,li,Store.lit(".attention_norm2.weight"));let rn4:=stLoadNorm(store,a2,h,ld(lay,10));
+  let f2:=idKeyIdx(px,li,Store.lit(".ffn_norm2.weight"));let rn5:=stLoadNorm(store,f2,h,ld(lay,11));
+  let u:=if doUnpack=1 then (
+    let u0:=maybeUnpackFp8(ctx,psos,ld(lay,0),cM(3,h),h);let u1:=maybeUnpackFp8(ctx,psos,ld(lay,1),h,h);
+    let u2:=maybeUnpackFp8(ctx,psos,ld(lay,2),inter,h);let u3:=maybeUnpackFp8(ctx,psos,ld(lay,3),h,inter);
+    let u4:=maybeUnpackFp8(ctx,psos,ld(lay,4),inter,h);if u0=1||u1=1||u2=1||u3=1||u4=1 then st(dit,5,1) else 0
+  ) else if doUnpack=2 then (
+    let u0:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,0),cM(3,h),h);let u1:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,1),h,h);
+    let u2:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,2),inter,h);let u3:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,3),h,inter);
+    let u4:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,4),inter,h);if u0=1||u1=1||u2=1||u3=1||u4=1 then st(dit,23,1) else 0
+  ) else 0;
+  let z0:=Store.free(kQkv);let z1:=Store.free(kO);let z2:=Store.free(kO2);let z3:=Store.free(k1);
+  let z4:=Store.free(k2);let z5:=Store.free(k3);let z6:=Store.free(ka);let z7:=Store.free(nq);
+  let z8:=Store.free(nk);let z9:=Store.free(a1);let z10:=Store.free(f1);let z11:=Store.free(a2);Store.free(f2)
+
+partial def ditLoadLayers(dit:u64,store:u64,i:u64,n:u64,doUnpack:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=n then 0 else let r:=ditLoadLayer(dit,store,i,doUnpack);ditLoadLayers(dit,store,cA(i,1),n,doUnpack)
+
+-- dit struct (24 words header + inline global weights):
+--   [0]=ctx [1]=psos [2]=cfg [3]=actBf16 [4]=embBf16 [5]=unpackedFp8 [6]=tHidden [7]=tCond [8]=invFreq [9]=dummy
+--   [10]=layersArr [11]=inputProj(9w) [12]=refProj(9w) [13]=llmNorm(3w) [14]=llmProj(9w)
+--   [15]=tMlpIn(9w) [16]=tMlpOut(9w) [17]=adalnProj(9w) [18]=imgEmb(3w) [19]=refEmb(3w)
+--   [20]=finalLin(9w) [21]=finalAdaln(9w) [22]=store [23]=int8Mode
+partial def ditAllocStruct(ctx:u64,psos:u64,cfg:u64):u64 uses [Store]:=
+  let d:=zalloc(192);let w0:=st(d,0,ctx);let w1:=st(d,1,psos);let w2:=st(d,2,cfg);
+  let arr:=zalloc(chkMul(ld(cfg,1),8));let al:=ditAllocLayers(arr,0,ld(cfg,1));
+  let w9:=st(d,9,ld(psos,2));let w10:=st(d,10,arr);
+  let w11:=st(d,11,zalloc(72));let w12:=st(d,12,zalloc(72));let w13:=st(d,13,zalloc(24));
+  let w14:=st(d,14,zalloc(72));let w15:=st(d,15,zalloc(72));let w16:=st(d,16,zalloc(72));
+  let w17:=st(d,17,zalloc(72));let w18:=st(d,18,zalloc(24));let w19:=st(d,19,zalloc(24));
+  let w20:=st(d,20,zalloc(72));let w21:=st(d,21,zalloc(72));d
+
+partial def ditLoad(ctx:u64,psos:u64,modelDir:u64,cfg:u64,unpackFp8:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let h:=ld(cfg,0);let hd:=chkDiv(h,ld(cfg,2));
+  if hd>256||hd%2!=0 then die(Store.lit("unsupported dit head_dim")) else
+  let dir:=joinPath(modelDir,Store.lit("transformer"));
+  let store:=openTensorStore(ctx,dir,Store.lit("diffusion_pytorch_model.safetensors.index.json"),Store.lit("diffusion_pytorch_model.safetensors"),0);
+  let fd:=Store.free(dir);let d:=ditAllocStruct(ctx,psos,cfg);let ws:=st(d,22,store);
+  let iv:=st(d,8,buildInvFreqBuf(ctx,hd,ld(cfg,8)));
+  let g0:=stReqLin(store,Store.lit("input_proj"),h,ld(cfg,5),0,ld(d,11));
+  let g1:=stReqLin(store,Store.lit("ref_latent_proj"),h,ld(cfg,6),0,ld(d,12));
+  let g2:=stLoadNorm(store,Store.lit("llm_cond_norm.weight"),ld(cfg,7),ld(d,13));
+  let g3:=stReqLin(store,Store.lit("llm_cond_proj"),h,ld(cfg,7),0,ld(d,14));
+  let tH:=stReqLin(store,Store.lit("t_embedding.mlp_in"),0,h,0,ld(d,15));
+  let tC:=stReqLin(store,Store.lit("t_embedding.mlp_out"),0,tH,0,ld(d,16));
+  let g4:=stReqLin(store,Store.lit("adaln_proj"),ld(cfg,4),tC,0,ld(d,17));
+  let g5:=stLoadT2D(store,Store.lit("embed_image_indicator.weight"),2,h,ld(d,18));
+  let g6:=stLoadT2D(store,Store.lit("reference_latent_indicator.weight"),2,h,ld(d,19));
+  let g7:=stReqLin(store,Store.lit("final_layer.linear"),ld(cfg,5),h,1,ld(d,20));
+  let g8:=stReqLin(store,Store.lit("final_layer.adaln_modulation"),h,ld(cfg,4),1,ld(d,21));
+  let w6:=st(d,6,tH);let w7:=st(d,7,tC);
+  let ipDt:=ld(ld(d,11),2);let actBf:=if ipDt=2||ipDt=3 then 1 else 0;
+  let embBf:=idCheckDt(ld(ld(d,18),2));
+  let w3:=st(d,3,actBf);let w4:=st(d,4,embBf);
+  let doUp:=if (unpackFp8=1||unpackFp8=2)&&ld(psos,1)=1&&actBf=1 then unpackFp8 else 0;
+  let ll:=ditLoadLayers(d,store,0,ld(cfg,1),doUp);
+  let sy:=if doUp!=0 then (let b:=mBarrier(ctx);mSync(ctx)) else 0;d
+
+-- Synthetic weight initializer for bench-dit (FP8 or BF16).
+partial def fillBytesStore(s:u64,i:u64,n:u64,v:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st8(s,i,v);fillBytesStore(s,cA(i,1),n,v)
+partial def fillU16Store(s:u64,i:u64,n:u64,v:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st16(s,cM(i,2),v);fillU16Store(s,cA(i,1),n,v)
+partial def fillU32Store(s:u64,i:u64,n:u64,v:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st32(s,i,v);fillU32Store(s,cA(i,1),n,v)
+partial def fillBytesChunks(ctx:u64,bh:u64,off:u64,rem:u64,t:u64,tl:u64,pos:u64):u64 uses [Console.Write,Metal,Store]:=
+  if rem=0 then Store.free(t) else let n:=u64Min(rem,tl);
+  let u:=mUpload(ctx,bh,cA(off,pos),t,0,n);fillBytesChunks(ctx,bh,off,cS(rem,n),t,tl,cA(pos,n))
+partial def fillBytesBuf(ctx:u64,bh:u64,off:u64,len:u64,val:u64):u64 uses [Console.Write,Metal,Store]:=
+  let t:=Store.alloc(u64Min(len,65536));let tl:=Store.len(t);
+  let w:=fillBytesStore(t,0,tl,val);
+  fillBytesChunks(ctx,bh,off,len,t,tl,0)
+partial def fillU16Buf(ctx:u64,bh:u64,off:u64,cnt:u64,val:u64):u64 uses [Console.Write,Metal,Store]:=
+  let nw:=u64Min(cnt,32768);let t:=Store.alloc(cM(nw,2));let f:=fillU16Store(t,0,nw,val);
+  fillBytesChunks(ctx,bh,off,cM(cnt,2),t,cM(nw,2),0)
+partial def fillU32Buf(ctx:u64,bh:u64,off:u64,cnt:u64,val:u64):u64 uses [Console.Write,Metal,Store]:=
+  let nw:=u64Min(cnt,16384);let t:=Store.alloc(cM(nw,4));let f:=fillU32Store(t,0,nw,val);
+  fillBytesChunks(ctx,bh,off,cM(cnt,4),t,cM(nw,4),0)
+partial def synthSetRefAt(ctx:u64,bh:u64,curP:u64,cnt:u64,dt:u64,val:u64,dst:u64,wOff:u64):u64 uses [Console.Write,Metal,Store]:=
+  let off:=alignUp(ld(curP,0),16);let eb:=if dt=0 then 4 else if dt=2 then 2 else 1;
+  let len:=cM(cnt,eb);let uc:=st(curP,0,cA(off,len));
+  let fl:=if dt=0 then fillU32Buf(ctx,bh,off,cnt,val) else if dt=2 then fillU16Buf(ctx,bh,off,cnt,val) else fillBytesBuf(ctx,bh,off,len,val);
+  let w0:=st(dst,wOff,bh);let w1:=st(dst,cA(wOff,1),off);st(dst,cA(wOff,2),dt)
+partial def synthSetRef(ctx:u64,bh:u64,curP:u64,cnt:u64,dt:u64,val:u64,dst:u64):u64 uses [Console.Write,Metal,Store]:=
+  synthSetRefAt(ctx,bh,curP,cnt,dt,val,dst,0)
+partial def synthLinReserve(curP:u64,outF:u64,inF:u64,fp8:u64,hasB:u64):u64 uses [Store]:=
+  let wB:=cM(cM(outF,inF),if fp8=1 then 1 else 2);
+  let c1:=cA(alignUp(ld(curP,0),16),wB);
+  let c2:=if fp8=1 then cA(alignUp(c1,16),cM(outF,4)) else c1;
+  let c3:=if hasB=1 then cA(alignUp(c2,16),cM(outF,4)) else c2;st(curP,0,c3)
+partial def synthLinFill(ctx:u64,bh:u64,curP:u64,outF:u64,inF:u64,fp8:u64,hasB:u64,dst:u64):u64 uses [Console.Write,Metal,Store]:=
+  let wDt:=if fp8=1 then 3 else 2;let wVal:=if fp8=1 then 24 else f32ToBf16(1008981770);
+  let rw:=synthSetRefAt(ctx,bh,curP,cM(outF,inF),wDt,wVal,dst,0);
+  let rs:=if fp8=1 then synthSetRefAt(ctx,bh,curP,outF,0,1042536202,dst,3) else (let a:=st(dst,3,0);let b:=st(dst,4,0);st(dst,5,0));
+  if hasB=1 then synthSetRefAt(ctx,bh,curP,outF,0,0,dst,6) else (let a:=st(dst,6,0);let b:=st(dst,7,0);st(dst,8,0))
+
+partial def ditSynthLayer(dit:u64,li:u64,fp8:u64,doI8:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let h:=ld(cfg,0);let hd:=chkDiv(h,ld(cfg,2));
+  let inter:=ld(cfg,3);let ad:=ld(cfg,4);let lay:=ld(ld(dit,10),li);
+  let cur:=zalloc(8);
+  let r0:=synthLinReserve(cur,cM(3,h),h,fp8,0);let r1:=st(cur,0,cA(alignUp(ld(cur,0),16),cM(hd,2)));
+  let r2:=st(cur,0,cA(alignUp(ld(cur,0),16),cM(hd,2)));let r3:=synthLinReserve(cur,h,h,fp8,0);
+  let r4:=synthLinReserve(cur,inter,h,fp8,0);let r5:=synthLinReserve(cur,h,inter,fp8,0);
+  let r6:=synthLinReserve(cur,inter,h,fp8,0);let r7:=st(cur,0,cA(alignUp(ld(cur,0),16),cM(h,16)));
+  let r8:=synthLinReserve(cur,cM(4,h),ad,fp8,1);
+  let lb:=mAlloc(ctx,ld(cur,0));let zc:=st(cur,0,0);
+  let f0:=synthLinFill(ctx,lb,cur,cM(3,h),h,fp8,0,ld(lay,0));
+  let f1:=synthLinFill(ctx,lb,cur,h,h,fp8,0,ld(lay,1));
+  let f2:=synthLinFill(ctx,lb,cur,inter,h,fp8,0,ld(lay,2));
+  let f3:=synthLinFill(ctx,lb,cur,h,inter,fp8,0,ld(lay,3));
+  let f4:=synthLinFill(ctx,lb,cur,inter,h,fp8,0,ld(lay,4));
+  let f5:=synthLinFill(ctx,lb,cur,cM(4,h),ad,fp8,1,ld(lay,5));
+  let n0:=synthSetRef(ctx,lb,cur,hd,2,16256,ld(lay,6));let n1:=synthSetRef(ctx,lb,cur,hd,2,16256,ld(lay,7));
+  let n2:=synthSetRef(ctx,lb,cur,h,0,1065353216,ld(lay,8));let n3:=synthSetRef(ctx,lb,cur,h,0,1065353216,ld(lay,9));
+  let n4:=synthSetRef(ctx,lb,cur,h,0,1065353216,ld(lay,10));let n5:=synthSetRef(ctx,lb,cur,h,0,1065353216,ld(lay,11));
+  let q:=if doI8=1 then (
+    let u0:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,0),cM(3,h),h);let u1:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,1),h,h);
+    let u2:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,2),inter,h);let u3:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,3),h,inter);
+    let u4:=maybeQuantizeFp8ToI8(ctx,psos,ld(lay,4),inter,h);if u0=1||u1=1||u2=1||u3=1||u4=1 then st(dit,23,1) else 0
+  ) else 0;
+  Store.free(cur)
+partial def ditSynthLayers(dit:u64,i:u64,n:u64,fp8:u64,doI8:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=n then 0 else let r:=ditSynthLayer(dit,i,fp8,doI8);ditSynthLayers(dit,cA(i,1),n,fp8,doI8)
+partial def ditInitSynthetic(ctx:u64,psos:u64,cfg:u64,sMode:u64):u64 uses [Console.Write,Metal,Store]:=
+  let fp8:=if sMode=1||sMode=2 then 1 else 0;let doI8:=if sMode=2&&ld(psos,1)=1 then 1 else 0;
+  let h:=ld(cfg,0);let hd:=chkDiv(h,ld(cfg,2));let ad:=ld(cfg,4);let d:=ditAllocStruct(ctx,psos,cfg);
+  let iv:=st(d,8,buildInvFreqBuf(ctx,hd,ld(cfg,8)));let w3:=st(d,3,1);let w4:=st(d,4,1);
+  let w6:=st(d,6,h);let w7:=st(d,7,h);let cur:=zalloc(8);
+  let r0:=synthLinReserve(cur,h,ld(cfg,5),fp8,0);let r1:=synthLinReserve(cur,h,ld(cfg,6),fp8,0);
+  let r2:=st(cur,0,cA(alignUp(ld(cur,0),16),cM(ld(cfg,7),4)));let r3:=synthLinReserve(cur,h,ld(cfg,7),fp8,0);
+  let r4:=synthLinReserve(cur,h,h,fp8,0);let r5:=synthLinReserve(cur,h,h,fp8,0);
+  let r6:=synthLinReserve(cur,ad,h,fp8,0);let r7:=st(cur,0,cA(alignUp(ld(cur,0),16),cM(h,8)));
+  let r8:=synthLinReserve(cur,ld(cfg,5),h,fp8,1);let r9:=synthLinReserve(cur,h,ad,fp8,1);
+  let gb:=mAlloc(ctx,cA(ld(cur,0),256));let zc:=st(cur,0,0);
+  let f0:=synthLinFill(ctx,gb,cur,h,ld(cfg,5),fp8,0,ld(d,11));
+  let f1:=synthLinFill(ctx,gb,cur,h,ld(cfg,6),fp8,0,ld(d,12));
+  let f2:=synthSetRef(ctx,gb,cur,ld(cfg,7),0,1065353216,ld(d,13));
+  let f3:=synthLinFill(ctx,gb,cur,h,ld(cfg,7),fp8,0,ld(d,14));
+  let f4:=synthLinFill(ctx,gb,cur,h,h,fp8,0,ld(d,15));let f5:=synthLinFill(ctx,gb,cur,h,h,fp8,0,ld(d,16));
+  let f6:=synthLinFill(ctx,gb,cur,ad,h,fp8,0,ld(d,17));
+  let f7:=synthSetRef(ctx,gb,cur,cM(2,h),2,f32ToBf16(1008981770),ld(d,18));
+  let f8:=synthSetRef(ctx,gb,cur,cM(2,h),2,f32ToBf16(1008981770),ld(d,19));
+  let f9:=synthLinFill(ctx,gb,cur,ld(cfg,5),h,fp8,1,ld(d,20));
+  let f10:=synthLinFill(ctx,gb,cur,h,ad,fp8,1,ld(d,21));
+  let fc:=Store.free(cur);let ll:=ditSynthLayers(d,0,ld(cfg,1),fp8,doI8);
+  let sy:=if doI8=1 then (let b:=mBarrier(ctx);mSync(ctx)) else 0;d
+
+-- ForwardWorkspace (44 words = 352 B); GPU-only buffers use mAllocPriv, tc_result uses mAlloc.
+--   [0]=ctx [1]=maxSeq [2]=actBf16 [3]=h [4]=xNorm [5]=qkv [6]=attnOut [7]=projOut [8]=mlpG
+--   [9]=xProj [10]=refProj [11]=llmProj [12]=tSinF32 [13]=tSinAct [14]=tH [15]=tCond [16]=adalnIn
+--   [17]=modBuf [18]=modNext [19]=finalScale [20]=llmNorm [21]=llmNormB [22]=llmMask [23]=llmMaskB
+--   [24]=condValid [25]=condRefs [26]=condSeq [27]=condText [28]=tcPrev [29]=tcHIn [30]=tcRes
+--   [31]=tcPart [32]=tcResult [33]=tcBytes [34]=tcValid [35]=tcSeq [36]=tcAccum [37]=tcSkipped
+--   [38]=xF16 [39]=xF16Cap [40]=xI8 [41]=xI8Cap [42]=xI8Sc [43]=xI8ScCap
+partial def ditCreateWorkspace(ctx:u64,cfg:u64,maxSeq:u64,actBf16:u64):u64 uses [Console.Write,Metal,Store]:=
+  let eb:=idElemB(actBf16);let h:=ld(cfg,0);let inter:=ld(cfg,3);let ad:=ld(cfg,4);
+  let hB:=chkMulStrict(chkMulStrict(maxSeq,h),eb);
+  let qkvB:=chkMulStrict(chkMulStrict(maxSeq,cM(3,h)),eb);
+  let mlpB:=chkMulStrict(chkMulStrict(maxSeq,inter),eb);
+  let ws:=zalloc(352);let w0:=st(ws,0,ctx);let w1:=st(ws,1,maxSeq);let w2:=st(ws,2,actBf16);
+  let w3:=st(ws,3,mAllocPriv(ctx,hB));let w4:=st(ws,4,mAllocPriv(ctx,hB));
+  let w5:=st(ws,5,mAllocPriv(ctx,qkvB));let w6:=st(ws,6,mAllocPriv(ctx,hB));
+  let w7:=st(ws,7,mAllocPriv(ctx,hB));let w8:=st(ws,8,mAllocPriv(ctx,mlpB));
+  let w9:=st(ws,9,mAllocPriv(ctx,hB));let w10:=st(ws,10,mAllocPriv(ctx,hB));
+  let w11:=st(ws,11,mAllocPriv(ctx,hB));
+  let w12:=st(ws,12,mAllocPriv(ctx,cM(h,4)));let w13:=st(ws,13,mAllocPriv(ctx,cM(h,eb)));
+  let w14:=st(ws,14,mAllocPriv(ctx,cM(h,eb)));let w15:=st(ws,15,mAllocPriv(ctx,cM(h,eb)));
+  let w16:=st(ws,16,mAllocPriv(ctx,cM(ad,eb)));let w17:=st(ws,17,mAllocPriv(ctx,cM(cM(4,h),eb)));
+  let w18:=st(ws,18,mAllocPriv(ctx,cM(cM(4,h),eb)));let w19:=st(ws,19,mAllocPriv(ctx,cM(h,eb)));ws
+partial def ditCreateWorkspaceFor(ctx:u64,dit:u64,maxSeq:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ws:=ditCreateWorkspace(ctx,ld(dit,2),maxSeq,ld(dit,3));
+  let eb:=idElemB(ld(dit,3));let h:=ld(ld(dit,2),0);
+  let th:=ld(dit,6);let tc:=ld(dit,7);
+  let u1:=if th>h then (let f:=mFreeBuf(ctx,ld(ws,14));st(ws,14,mAllocPriv(ctx,cM(th,eb)))) else 0;
+  let u2:=if tc>h then (let f:=mFreeBuf(ctx,ld(ws,15));st(ws,15,mAllocPriv(ctx,cM(tc,eb)))) else 0;ws
+partial def ditFreeWorkspace(ws:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(ws,0);let s:=mSync(ctx);
+  let f0:=mFreeBuf(ctx,ld(ws,3));let f1:=mFreeBuf(ctx,ld(ws,4));let f2:=mFreeBuf(ctx,ld(ws,5));
+  let f3:=mFreeBuf(ctx,ld(ws,6));let f4:=mFreeBuf(ctx,ld(ws,7));let f5:=mFreeBuf(ctx,ld(ws,8));
+  let f6:=mFreeBuf(ctx,ld(ws,9));let f7:=mFreeBuf(ctx,ld(ws,10));let f8:=mFreeBuf(ctx,ld(ws,11));
+  let f9:=mFreeBuf(ctx,ld(ws,12));let f10:=mFreeBuf(ctx,ld(ws,13));let f11:=mFreeBuf(ctx,ld(ws,14));
+  let f12:=mFreeBuf(ctx,ld(ws,15));let f13:=mFreeBuf(ctx,ld(ws,16));let f14:=mFreeBuf(ctx,ld(ws,17));
+  let f15:=mFreeBuf(ctx,ld(ws,18));let f16:=mFreeBuf(ctx,ld(ws,19));let f17:=mFreeBuf(ctx,ld(ws,20));
+  let f18:=mFreeBuf(ctx,ld(ws,22));let f19:=mFreeBuf(ctx,ld(ws,28));let f20:=mFreeBuf(ctx,ld(ws,29));
+  let f21:=mFreeBuf(ctx,ld(ws,30));let f22:=mFreeBuf(ctx,ld(ws,31));let f23:=mFreeBuf(ctx,ld(ws,32));
+  let f24:=mFreeBuf(ctx,ld(ws,38));let f25:=mFreeBuf(ctx,ld(ws,40));let f26:=mFreeBuf(ctx,ld(ws,42));
+  Store.free(ws)
+
+partial def wsEnsureBuf(ws:u64,bSlot:u64,sSlot:u64,bytes:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(ws,0);let old:=ld(ws,bSlot);
+  if old!=0&&ld(ws,sSlot)>=bytes then old else
+  let sy:=if old!=0 then (let a:=mSync(ctx);mFreeBuf(ctx,old)) else 0;
+  let nb:=mAllocPriv(ctx,bytes);let w0:=st(ws,bSlot,nb);let w1:=st(ws,sSlot,bytes);nb
+partial def wsEnsureTea(ws:u64,hB:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(ws,0);
+  if ld(ws,28)!=0&&ld(ws,33)>=hB then 0 else
+  let sy:=if ld(ws,28)!=0 then mSync(ctx) else 0;
+  let f0:=if ld(ws,33)<hB then (
+    let a:=mFreeBuf(ctx,ld(ws,28));let b:=mFreeBuf(ctx,ld(ws,29));let c:=mFreeBuf(ctx,ld(ws,30));
+    let w0:=st(ws,28,mAllocPriv(ctx,hB));let w1:=st(ws,29,mAllocPriv(ctx,hB));
+    let w2:=st(ws,30,mAllocPriv(ctx,hB));let w3:=st(ws,33,hB);let w4:=st(ws,34,0);st(ws,36,0)
+  ) else 0;
+  let f1:=if ld(ws,31)=0 then st(ws,31,mAllocPriv(ctx,512)) else 0;
+  if ld(ws,32)=0 then st(ws,32,mAlloc(ctx,64)) else 0
+
+partial def ditProfMark(ctx:u64,prof:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let s:=mSync(ctx);st(prof,7,Clock.ns())
+partial def ditProfAdd(ctx:u64,prof:u64,slot:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let s:=mSync(ctx);let now:=Clock.ns();let t0:=ld(prof,7);
+  let d:=if now>=t0 then cS(now,t0) else 0;
+  let u:=st(prof,slot,cA(ld(prof,slot),d));st(prof,7,now)
+
+-- fwdIn (21 words):
+--   [0]=xB [1]=xO [2]=llmB [3]=llmO [4]=refB [5]=refO [6]=indB [7]=indO [8]=posB [9]=posO
+--   [10]=segB [11]=segO [12]=outB [13]=outO [14]=seq [15]=tBits [16]=flags [17]=textRows
+--   [18]=outStart [19]=tcThreshBits [20]=profOut
+--   flags: 1=hasRefs 2=inBf16 4=maskLlm 8=reuseCond 16=tcAllowSkip 32=tcReset
+partial def ditFwdCondLlm(dit:u64,ws:u64,fi:u64,l:u64,llmRows:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let h:=ld(cfg,0);let actBf:=ld(dit,3);let eb:=idElemB(actBf);let fl:=ld(fi,16);
+  let hasR:=fl%2;let inBf:=(fl/2)%2;let maskL:=(fl/4)%2;let cw:=st(ws,24,0);
+  let rf:=if hasR=1 then (
+    let sr0:=setLin(la,ld(fi,4),ld(fi,5),ld(dit,12),l,h,ld(cfg,6),ld(ws,10));
+    let sr1:=setLinX(la,inBf,0,0,actBf,0,4);idDispatchLinear(ctx,psos,la)
+  ) else 0;
+  let lDim:=ld(cfg,7);let lInB:=cM(cM(llmRows,lDim),idElemB(inBf));
+  let lSrc:=if maskL=1 then (
+    let mb:=wsEnsureBuf(ws,22,23,lInB);let cp:=mCopyBuf(ctx,mb,0,ld(fi,2),ld(fi,3),lInB);
+    let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+    let o0:=idPSetOff(p,0,0);let o1:=idPSetOff(p,1,ld(fi,7));let dm:=idPSetDims(p,llmRows,lDim,0,inBf);
+    let e0:=idPSetU32(p,16,llmTokInd());
+    let b0:=mSetBuf(ctx,0,mb,0);let b1:=mSetBuf(ctx,1,ld(fi,6),0);
+    let dp:=mDispGroups(ctx,idPso(psos,psoMaskRows()),p,llmRows,256);mb
+  ) else ld(fi,2);
+  let lOff:=if maskL=1 then 0 else ld(fi,3);
+  let lnBuf:=wsEnsureBuf(ws,20,21,cM(cM(llmRows,lDim),eb));
+  let lnRef:=ld(dit,13);let lnBf:=idCheckDt(ld(lnRef,2));
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,lOff);let o1:=idPSetOff(p,1,ld(lnRef,1));let o2:=idPSetOff(p,2,0);
+  let dm:=idPSetDims(p,llmRows,lDim,0,cA(cA(inBf,cM(lnBf,2)),cM(actBf,4)));
+  let ep:=idPSetF32(p,24,897988541);
+  let b0:=mSetBuf(ctx,0,lSrc,0);let b1:=mSetBuf(ctx,1,ld(lnRef,0),0);let b2:=mSetBuf(ctx,2,lnBuf,0);
+  let dr:=mDispGroups(ctx,idPso(psos,psoRms()),p,llmRows,256);
+  let sl0:=setLin(la,lnBuf,0,ld(dit,14),llmRows,h,lDim,ld(ws,11));
+  let sl1:=setLinX(la,actBf,0,0,actBf,0,0);let dl:=idDispatchLinear(ctx,psos,la);
+  let u0:=st(ws,24,1);let u1:=st(ws,25,hasR);let u2:=st(ws,26,l);st(ws,27,llmRows)
+
+partial def ditFwdCond(dit:u64,ws:u64,fi:u64,l:u64,llmRows:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let h:=ld(cfg,0);let actBf:=ld(dit,3);let fl:=ld(fi,16);let hasR:=fl%2;let inBf:=(fl/2)%2;
+  let sx0:=setLin(la,ld(fi,0),ld(fi,1),ld(dit,11),l,h,ld(cfg,5),ld(ws,9));
+  let sx1:=setLinX(la,inBf,0,0,actBf,0,0);let dx:=idDispatchLinear(ctx,psos,la);
+  let rc:=if (fl/8)%2=1 then (
+    if ld(ws,24)=0||ld(ws,25)!=hasR||ld(ws,26)!=l||ld(ws,27)!=llmRows then die(Store.lit("bad reuse_cond")) else 0
+  ) else ditFwdCondLlm(dit,ws,fi,l,llmRows);
+  let iRef:=ld(dit,18);let rRef:=ld(dit,19);let br2:=mBarrier(ctx);let zp2:=idParamsReset(p);
+  let iO:=ld(fi,7);let ieO:=ld(iRef,1);let reO:=ld(rRef,1);
+  let dm2:=idPSetDims(p,l,h,0,cA(cA(cM(actBf,3),cM(ld(dit,4),4)),cM(hasR,8)));
+  let e0:=idPSetU32(p,16,iO%4294967296);let e1:=idPSetU32(p,17,iO/4294967296);
+  let e2:=idPSetU32(p,18,ieO%4294967296);let e3:=idPSetU32(p,19,ieO/4294967296);
+  let e4:=idPSetU32(p,20,reO%4294967296);let e5:=idPSetU32(p,21,reO/4294967296);
+  let q0:=mSetBuf(ctx,0,ld(ws,3),0);let q1:=mSetBuf(ctx,1,ld(ws,9),0);let q2:=mSetBuf(ctx,2,ld(ws,11),0);
+  let q3:=mSetBuf(ctx,3,if hasR=1 then ld(ws,10) else ld(dit,9),0);let q4:=mSetBuf(ctx,4,ld(fi,6),0);
+  let q5:=mSetBuf(ctx,5,ld(iRef,0),0);let q6:=mSetBuf(ctx,6,ld(rRef,0),0);
+  mDisp1D(ctx,idPso(psos,psoPackDit()),p,cM(l,h),256)
+
+partial def ditFwdTime(dit:u64,ws:u64,tBits:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let h:=ld(cfg,0);let ad:=ld(cfg,4);let actBf:=ld(dit,3);let tH:=ld(dit,6);let tC:=ld(dit,7);
+  let zp:=idParamsReset(p);let d0:=idPSetDims(p,h,0,0,0);let s0:=idPSetF32(p,26,tBits);
+  let s1:=idPSetF32(p,27,0);let s2:=idPSetF32(p,25,1065353216);
+  let b0:=mSetBuf(ctx,0,ld(ws,12),0);let dp0:=mDisp1D(ctx,idPso(psos,psoSinT()),p,u64Max2(chkDiv(h,2),1),128);
+  let tIn:=if actBf=1 then (
+    let br:=mBarrier(ctx);let zp1:=idParamsReset(p);let d1:=idPSetDims(p,h,0,0,0);
+    let q0:=mSetBuf(ctx,0,ld(ws,12),0);let q1:=mSetBuf(ctx,1,ld(ws,13),0);
+    let dp1:=mDisp1D(ctx,idPso(psos,psoCastF32Bf16()),p,h,256);ld(ws,13)
+  ) else ld(ws,12);
+  let l0:=setLin(la,tIn,0,ld(dit,15),1,tH,h,ld(ws,14));let x0:=setLinX(la,actBf,0,0,actBf,0,0);
+  let d1:=idDispatchLinear(ctx,psos,la);
+  let br1:=mBarrier(ctx);let zp2:=idParamsReset(p);let dm2:=idPSetDims(p,tH,0,0,actBf);
+  let c0:=mSetBuf(ctx,0,ld(ws,14),0);let ds1:=mDisp1D(ctx,idPso(psos,psoSilu()),p,tH,256);
+  let l1:=setLin(la,ld(ws,14),0,ld(dit,16),1,tC,tH,ld(ws,15));let x1:=setLinX(la,actBf,0,0,actBf,0,0);
+  let d2:=idDispatchLinear(ctx,psos,la);
+  let l2:=setLin(la,ld(ws,15),0,ld(dit,17),1,ad,tC,ld(ws,16));let x2:=setLinX(la,actBf,0,0,actBf,0,0);
+  let d3:=idDispatchLinear(ctx,psos,la);
+  let br2:=mBarrier(ctx);let zp3:=idParamsReset(p);let dm3:=idPSetDims(p,ad,0,0,actBf);
+  let c1:=mSetBuf(ctx,0,ld(ws,16),0);mDisp1D(ctx,idPso(psos,psoSilu()),p,ad,256)
+
+partial def ditTeaCheck(dit:u64,ws:u64,l:u64,fl:u64,thBits:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);
+  let h:=ld(cfg,0);let actBf:=ld(dit,3);let hEl:=cM(l,h);let hB:=cM(hEl,idElemB(actBf));
+  let ew:=wsEnsureTea(ws,hB);
+  let rst:=if (fl/32)%2!=0||ld(ws,35)!=l then (
+    let a:=st(ws,34,0);let b:=st(ws,36,0);let c:=st(ws,37,0);st(ws,35,l)
+  ) else 0;
+  let allow:=(fl/16)%2!=0&&ld(ws,34)=1;
+  let skip:=if allow then (
+    let ch:=u64Min(64,u64Max2(1,ceilDiv(hEl,1024)));
+    let br:=mBarrier(ctx);let zp:=idParamsReset(p);let dm:=idPSetDims(p,hEl,0,0,actBf);
+    let e0:=idPSetU32(p,16,ch);
+    let b0:=mSetBuf(ctx,0,ld(ws,4),0);let b1:=mSetBuf(ctx,1,ld(ws,28),0);let b2:=mSetBuf(ctx,2,ld(ws,31),0);
+    let dp:=mDispGroups(ctx,idPso(psos,psoRelL1P()),p,ch,256);
+    let br2:=mBarrier(ctx);let zp2:=idParamsReset(p);let e1:=idPSetU32(p,16,ch);
+    let q0:=mSetBuf(ctx,0,ld(ws,31),0);let q1:=mSetBuf(ctx,1,ld(ws,32),0);
+    let dp2:=mDispGroups(ctx,idPso(psos,psoRelL1F()),p,1,64);
+    let res:=Store.alloc(8);let dl:=mDownload(ctx,res,0,ld(ws,32),0,4);
+    let relB:=ld32(res,0);let fr:=Store.free(res);
+    let fin:=Bit.and(relB,2139095040)<2139095040;
+    let sum:=F32.add(ld(ws,36),relB);
+    if fin&&F32.lt(sum,thBits)!=0 then (
+      let u0:=st(ws,36,sum);let u1:=st(ws,37,cA(ld(ws,37),1));
+      let zp3:=idParamsReset(p);let d3:=idPSetDims(p,hEl,0,0,if actBf=1 then 3 else 0);
+      let r0:=mSetBuf(ctx,0,ld(ws,3),0);let r1:=mSetBuf(ctx,1,ld(ws,30),0);
+      let dr:=mDisp1D(ctx,idPso(psos,psoResAdd()),p,hEl,256);1
+    ) else 0
+  ) else 0;
+  let b:=mBarrier(ctx);
+  let c1:=if skip=0 then mCopyBuf(ctx,ld(ws,29),0,ld(ws,3),0,hB) else 0;
+  let c2:=mCopyBuf(ctx,ld(ws,28),0,ld(ws,4),0,hB);skip
+
+partial def ditGateAddScale(psos:u64,ws:u64,l:u64,cfg:u64,wPost:u64,wPre:u64,mods:u64,offs:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(psos,0);let p:=ld(psos,56);let actBf:=ld(ws,2);let h:=ld(cfg,0);
+  let wpBf:=idCheckDt(ld(wPost,2));let wrBf:=idCheckDt(ld(wPre,2));
+  let wpO:=ld(wPost,1);let wrO:=ld(wPre,1);
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let o2:=idPSetOff(p,2,offs/4294967296);let o3:=idPSetOff(p,3,offs%4294967296);
+  let dm:=idPSetDims(p,l,h,0,cA(cA(actBf,cM(wpBf,2)),cM(wrBf,4)));
+  let ep:=idPSetF32(p,24,ld(cfg,9));
+  let e0:=idPSetU32(p,16,wpO%4294967296);let e1:=idPSetU32(p,17,wpO/4294967296);
+  let e2:=idPSetU32(p,18,wrO%4294967296);let e3:=idPSetU32(p,19,wrO/4294967296);
+  let b0:=mSetBuf(ctx,0,ld(ws,3),0);let b1:=mSetBuf(ctx,1,ld(ws,7),0);
+  let b2:=mSetBuf(ctx,2,ld(wPost,0),0);let b3:=mSetBuf(ctx,3,ld(wPre,0),0);
+  let b4:=mSetBuf(ctx,4,mods/4294967296,0);let b5:=mSetBuf(ctx,5,mods%4294967296,0);
+  let b6:=mSetBuf(ctx,6,ld(ws,4),0);
+  mDispGroups(ctx,idPso(psos,psoRmsGateAddScale()),p,l,256)
+
+partial def ditCanF16Fp8(dit:u64,l:u64):bool uses [Store]:=
+  let psos:=ld(dit,1);let cfg:=ld(dit,2);let h:=ld(cfg,0);let inter:=ld(cfg,3);
+  ld(psos,1)=1&&ld(psos,65)=1&&ld(dit,3)=1&&l>=2&&ld(dit,5)=0&&ld(dit,23)=0&&h>=64&&h%64=0&&inter>=64&&inter%64=0
+
+partial def ditFwdAttnRun(dit:u64,ws:u64,fi:u64,lay:u64,l:u64,nh:u64,hd:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);
+  let aa:=ld(psos,58);let prof:=ld(fi,20);let h:=ld(cfg,0);let actBf:=ld(dit,3);let eb:=idElemB(actBf);
+  let nq:=ld(lay,6);let nk:=ld(lay,7);let qkBf:=idCheckDt(ld(nq,2));
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let o1:=idPSetOff(p,1,ld(nq,1));let o2:=idPSetOff(p,2,ld(nk,1));let o3:=idPSetOff(p,3,ld(fi,9));
+  let d0:=idPSetU32(p,8,l);let sh:=idPSetShape(p,nh,nh,hd,0);
+  let sf:=idPSetU32(p,15,cA(cA(actBf,cM(qkBf,2)),8));
+  let e0:=idPSetU32(p,16,cM(3,h));let e1:=idPSetU32(p,17,2);
+  let e2:=idPSetU32(p,18,ld(cfg,10));let e3:=idPSetU32(p,19,ld(cfg,11));let e4:=idPSetU32(p,20,ld(cfg,12));
+  let ep:=idPSetF32(p,24,925353388);let th:=idPSetF32(p,25,ld(cfg,8));
+  let b0:=mSetBuf(ctx,0,ld(ws,5),0);let b1:=mSetBuf(ctx,1,ld(nq,0),0);let b2:=mSetBuf(ctx,2,ld(nk,0),0);
+  let b3:=mSetBuf(ctx,3,ld(fi,8),0);let b4:=mSetBuf(ctx,4,ld(dit,8),0);
+  let dm:=mDispGroups(ctx,idPso(psos,psoQkMrope()),p,cM(l,cM(2,nh)),128);
+  let p1:=if prof!=0 then ditProfAdd(ctx,prof,2) else 0;
+  let scBits:=f64ToF32Bits(Float.div(4607182418800017408,Float.sqrt(Float.fromU64(hd))));
+  let useSeg:=if ld(fi,10)!=0 then 1 else 0;
+  let a0:=st(aa,0,ld(ws,5));let a1:=st(aa,1,0);let a2:=st(aa,2,ld(ws,5));let a3:=st(aa,3,cM(h,eb));
+  let a4:=st(aa,4,ld(ws,5));let a5:=st(aa,5,cM(cM(2,h),eb));let a6:=st(aa,6,ld(fi,10));let a7:=st(aa,7,ld(fi,11));
+  let a8:=st(aa,8,ld(ws,6));let a9:=st(aa,9,0);let a10:=st(aa,10,l);let a11:=st(aa,11,l);
+  let a12:=st(aa,12,nh);let a13:=st(aa,13,nh);let a14:=st(aa,14,hd);let a15:=st(aa,15,scBits);
+  let a16:=st(aa,16,cM(3,h));let a17:=st(aa,17,cM(3,h));let a18:=st(aa,18,cM(3,h));let a19:=st(aa,19,h);
+  let a20:=st(aa,20,cA(cM(useSeg,2),cM(actBf,24)));idDispatchAttn(ctx,psos,aa)
+
+partial def ditFwdMlp(dit:u64,ws:u64,fi:u64,li:u64,curMod:u64,nxtMod:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let l:=ld(fi,14);let h:=ld(cfg,0);let inter:=ld(cfg,3);let ad:=ld(cfg,4);let actBf:=ld(dit,3);let eb:=idElemB(actBf);
+  let lay:=ld(ld(dit,10),li);let canFp8:=ditCanF16Fp8(dit,l);
+  let w1:=ld(lay,2);let w2:=ld(lay,3);let w3:=ld(lay,4);
+  let anyI8:=ld(w1,2)=4||ld(w3,2)=4;
+  let pq:=if anyI8 then idQuantBf16ToI8(ctx,psos,ld(ws,4),ld(ws,40),ld(ws,42),l,h) else 0;
+  let f1:=canFp8&&ld(w1,2)=3&&ld(w1,1)%4=0;let f3:=canFp8&&ld(w3,2)=3&&ld(w3,1)%4=0;
+  let pc:=if f1||f3 then idCastBf16ToF16(ctx,psos,ld(ws,4),0,ld(ws,38),l,h) else 0;
+  let m1:=if ld(w1,2)=4 then 2 else if f1 then 1 else 0;
+  let m3:=if ld(w3,2)=4 then 2 else if f3 then 1 else 0;
+  let sw1:=setLin(la,ld(ws,4),0,w1,l,inter,h,ld(ws,8));let xw1:=setLinX(la,actBf,0,0,actBf,0,0);
+  let dw1:=idDispPreppedLin(ctx,psos,ws,m1,la);
+  let sw3:=setLin(la,ld(ws,4),0,w3,l,inter,h,ld(ws,8));let xw3:=setLinX(la,actBf,0,0,actBf,0,2);
+  let dw3:=idDispPreppedLin(ctx,psos,ws,m3,la);
+  let m2:=if ld(w2,2)=4 then (let q:=idQuantBf16ToI8(ctx,psos,ld(ws,8),ld(ws,40),ld(ws,42),l,inter);2)
+          else if canFp8&&ld(w2,2)=3&&ld(w2,1)%4=0 then (let c:=idCastBf16ToF16(ctx,psos,ld(ws,8),0,ld(ws,38),l,inter);1) else 0;
+  let sw2:=setLin(la,ld(ws,8),0,w2,l,h,inter,ld(ws,7));let xw2:=setLinX(la,actBf,0,0,actBf,0,0);
+  let dw2:=idDispPreppedLin(ctx,psos,ws,m2,la);
+  let fin:=if cA(li,1)<ld(cfg,1) then (
+    let nLay:=ld(ld(dit,10),cA(li,1));
+    let sn0:=setLin(la,ld(ws,16),0,ld(nLay,5),1,cM(4,h),ad,nxtMod);
+    let sn1:=setLinX(la,actBf,0,0,actBf,0,4);let dn:=idDispatchLinear(ctx,psos,la);
+    ditGateAddScale(psos,ws,l,cfg,ld(lay,11),ld(nLay,8),cA(cM(curMod,4294967296),nxtMod),cM(cM(cM(3,h),eb),4294967296))
+  ) else (
+    let fn2:=ld(lay,11);let fn2Bf:=idCheckDt(ld(fn2,2));
+    let br2:=mBarrier(ctx);let zp2:=idParamsReset(p);
+    let q2:=idPSetOff(p,2,ld(fn2,1));let q3:=idPSetOff(p,3,cM(cM(3,h),eb));
+    let dm2:=idPSetDims(p,l,h,0,cA(cM(actBf,11),cM(fn2Bf,4)));
+    let ep2:=idPSetF32(p,24,ld(cfg,9));
+    let u0:=mSetBuf(ctx,0,ld(ws,3),0);let u1:=mSetBuf(ctx,1,ld(ws,7),0);
+    let u2:=mSetBuf(ctx,2,ld(fn2,0),0);let u3:=mSetBuf(ctx,3,curMod,0);
+    mDispGroups(ctx,idPso(psos,psoRmsGateAdd()),p,l,256)
+  );
+  if ld(fi,20)!=0 then ditProfAdd(ctx,ld(fi,20),4) else 0
+
+partial def ditFwdLayer(dit:u64,ws:u64,fi:u64,li:u64,curMod:u64,nxtMod:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let la:=ld(psos,57);let prof:=ld(fi,20);
+  let l:=ld(fi,14);let h:=ld(cfg,0);let nh:=ld(cfg,2);let hd:=chkDiv(h,nh);
+  let actBf:=ld(dit,3);let eb:=idElemB(actBf);let lay:=ld(ld(dit,10),li);let canFp8:=ditCanF16Fp8(dit,l);
+  let s0:=if prof!=0 then ditProfMark(ctx,prof) else 0;
+  let qkvW:=ld(lay,0);
+  let qm:=if ld(qkvW,2)=4 then (let q:=idQuantBf16ToI8(ctx,psos,ld(ws,4),ld(ws,40),ld(ws,42),l,h);2)
+          else if canFp8&&ld(qkvW,2)=3&&ld(qkvW,1)%4=0 then (let c:=idCastBf16ToF16(ctx,psos,ld(ws,4),0,ld(ws,38),l,h);1) else 0;
+  let sq0:=setLin(la,ld(ws,4),0,qkvW,l,cM(3,h),h,ld(ws,5));
+  let sq1:=setLinX(la,actBf,0,0,actBf,0,0);let dq:=idDispPreppedLin(ctx,psos,ws,qm,la);
+  let da:=ditFwdAttnRun(dit,ws,fi,lay,l,nh,hd);
+  let p2:=if prof!=0 then ditProfAdd(ctx,prof,3) else 0;
+  let oW:=ld(lay,1);
+  let om:=if ld(oW,2)=4 then (let q:=idQuantBf16ToI8(ctx,psos,ld(ws,6),ld(ws,40),ld(ws,42),l,h);2)
+          else if canFp8&&ld(oW,2)=3&&ld(oW,1)%4=0 then (let c:=idCastBf16ToF16(ctx,psos,ld(ws,6),0,ld(ws,38),l,h);1) else 0;
+  let so0:=setLin(la,ld(ws,6),0,oW,l,h,h,ld(ws,7));let so1:=setLinX(la,actBf,0,0,actBf,0,0);
+  let do0:=idDispPreppedLin(ctx,psos,ws,om,la);
+  let g0:=ditGateAddScale(psos,ws,l,cfg,ld(lay,10),ld(lay,9),cA(cM(curMod,4294967296),curMod),cA(cM(cM(h,eb),4294967296),cM(cM(2,h),eb)));
+  ditFwdMlp(dit,ws,fi,li,curMod,nxtMod)
+
+partial def ditFwdLayers(dit:u64,ws:u64,fi:u64,i:u64,n:u64,curM:u64,nxtM:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  if i>=n then 0 else
+  let r:=ditFwdLayer(dit,ws,fi,i,curM,nxtM);
+  ditFwdLayers(dit,ws,fi,cA(i,1),n,nxtM,curM)
+
+partial def ditFwdFinal(dit:u64,ws:u64,fi:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let h:=ld(cfg,0);let ad:=ld(cfg,4);let actBf:=ld(dit,3);let eb:=idElemB(actBf);
+  let l:=ld(fi,14);let os:=ld(fi,18);let outRows:=cS(l,os);
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);let dm:=idPSetDims(p,ad,0,0,actBf);
+  let c0:=mSetBuf(ctx,0,ld(ws,16),0);let ds:=mDisp1D(ctx,idPso(psos,psoSilu()),p,ad,256);
+  let s0:=setLin(la,ld(ws,16),0,ld(dit,21),1,h,ad,ld(ws,19));let x0:=setLinX(la,actBf,0,0,actBf,0,0);
+  let df:=idDispatchLinear(ctx,psos,la);
+  let br2:=mBarrier(ctx);let zp2:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,cM(cM(os,h),eb));let o1:=idPSetOff(p,1,0);let o2:=idPSetOff(p,2,0);
+  let dm2:=idPSetDims(p,outRows,h,0,if actBf=1 then 7 else 0);
+  let ep:=idPSetF32(p,24,897988541);
+  let b0:=mSetBuf(ctx,0,ld(ws,3),0);let b1:=mSetBuf(ctx,1,ld(ws,19),0);let b2:=mSetBuf(ctx,2,ld(ws,4),0);
+  let dl:=mDispGroups(ctx,idPso(psos,psoLnScale()),p,outRows,256);
+  let dstOff:=cA(ld(fi,13),cM(cM(os,ld(cfg,5)),4));
+  let sf0:=setLin(la,ld(ws,4),0,ld(dit,20),outRows,ld(cfg,5),h,ld(fi,12));
+  let xf0:=setLinX(la,actBf,0,dstOff,0,0,0);idDispatchLinear(ctx,psos,la)
+
+partial def ditForward(dit:u64,ws:u64,fi:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let cfg:=ld(dit,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let l:=ld(fi,14);let os:=ld(fi,18);let h:=ld(cfg,0);let nl:=ld(cfg,1);
+  let ad:=ld(cfg,4);let actBf:=ld(dit,3);let eb:=idElemB(actBf);let prof:=ld(fi,20);
+  if l=0||l>ld(ws,1)||os>=l||ld(fi,17)>l then die(Store.lit("bad dit seq len")) else
+  let llmRows:=if ld(fi,17)>0 then ld(fi,17) else l;
+  let s0:=if prof!=0 then ditProfMark(ctx,prof) else 0;
+  let fc:=ditFwdCond(dit,ws,fi,l,llmRows);
+  let p0:=if prof!=0 then ditProfAdd(ctx,prof,0) else 0;
+  let ft:=ditFwdTime(dit,ws,ld(fi,15));
+  let p1:=if prof!=0 then ditProfAdd(ctx,prof,1) else 0;
+  let cMod:=ld(ws,17);let nMod:=ld(ws,18);
+  let l0:=if nl>0 then (
+    let lay0:=ld(ld(dit,10),0);
+    let sn0:=setLin(la,ld(ws,16),0,ld(lay0,5),1,cM(4,h),ad,cMod);
+    let sn1:=setLinX(la,actBf,0,0,actBf,0,0);let dn:=idDispatchLinear(ctx,psos,la);
+    let an1:=ld(lay0,8);let an1Bf:=idCheckDt(ld(an1,2));
+    let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+    let o1:=idPSetOff(p,1,ld(an1,1));let o2:=idPSetOff(p,2,0);
+    let dm:=idPSetDims(p,l,h,0,cA(cM(actBf,13),cM(an1Bf,2)));
+    let ep:=idPSetF32(p,24,ld(cfg,9));
+    let b0:=mSetBuf(ctx,0,ld(ws,3),0);let b1:=mSetBuf(ctx,1,ld(an1,0),0);
+    let b2:=mSetBuf(ctx,2,cMod,0);let b3:=mSetBuf(ctx,3,ld(ws,4),0);
+    mDispGroups(ctx,idPso(psos,psoRmsScale()),p,l,256)
+  ) else 0;
+  let tcOn:=nl>0&&F32.lt(0,ld(fi,19))!=0;
+  let tcSkip:=if tcOn then ditTeaCheck(dit,ws,l,ld(fi,16),ld(fi,19)) else 0;
+  let maxK:=u64Max2(h,ld(cfg,3));
+  let ebI8:=if tcSkip=0&&nl>0&&ld(dit,23)=1 then (
+    let a:=wsEnsureBuf(ws,40,41,chkMulStrict(l,maxK));wsEnsureBuf(ws,42,43,chkMulStrict(l,4))
+  ) else 0;
+  let ebF16:=if tcSkip=0&&nl>0&&ditCanF16Fp8(dit,l) then wsEnsureBuf(ws,38,39,chkMulStrict(chkMulStrict(l,maxK),2)) else 0;
+  let ly:=if tcSkip=0 then ditFwdLayers(dit,ws,fi,0,nl,cMod,nMod) else 0;
+  let ts:=if tcSkip=0&&tcOn then (
+    let br:=mBarrier(ctx);let zp:=idParamsReset(p);let dm:=idPSetDims(p,cM(l,h),0,0,actBf);
+    let b0:=mSetBuf(ctx,0,ld(ws,3),0);let b1:=mSetBuf(ctx,1,ld(ws,29),0);let b2:=mSetBuf(ctx,2,ld(ws,30),0);
+    let ds:=mDisp1D(ctx,idPso(psos,psoBufSub()),p,cM(l,h),256);
+    let u0:=st(ws,36,0);st(ws,34,1)
+  ) else 0;
+  let p2:=if prof!=0 then ditProfMark(ctx,prof) else 0;
+  let ff:=ditFwdFinal(dit,ws,fi);
+  if prof!=0 then (
+    let b:=ditProfAdd(ctx,prof,5);
+    st(prof,6,cA(cA(cA(ld(prof,0),ld(prof,1)),cA(ld(prof,2),ld(prof,3))),cA(ld(prof,4),ld(prof,5))))
+  ) else 0

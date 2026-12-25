@@ -1,0 +1,227 @@
+-- Strict mmap safetensors loader (single-file and sharded *.index.json) + diffusers VAE key rewrite.
+-- dtype codes: F32=0, F16=1, BF16=2, F8_E4M3=3, I64=4, other=99
+-- store layout (72 bytes, 9 words):
+--   [0]=ht(cap 8192, key->entryIdx+1) [1]=shardCnt [2]=mhArr(64) [3]=mbArr(64) [4]=hdrArr(64)
+--   [5]=metaArr(cap*5 words: buf_h, byte_off, byte_len, dtype, rank)
+--   [6]=shapeArr(cap*4 words: d0, d1, d2, d3) [7]=entryCnt [8]=cap(8192)
+partial def stDtypeFromJson(b:u64,e:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,Store.lit("dtype"));if vp>=e||ld8(b,vp)!=34 then 99 else
+  let ae:=jsonSkipStr(b,e,vp);let s:=cA(vp,1);let n:=cS(cS(ae,1),s);
+  if strEqSlice(b,s,n,Store.lit("F32")) then 0 else if strEqSlice(b,s,n,Store.lit("F16")) then 1
+  else if strEqSlice(b,s,n,Store.lit("BF16")) then 2 else if strEqSlice(b,s,n,Store.lit("F8_E4M3")) then 3
+  else if strEqSlice(b,s,n,Store.lit("I64")) then 4 else 99
+partial def parseStShape4Loop(b:u64,e:u64,p:u64,nd:u64,sh:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e then die(Store.lit("bad st shape")) else
+  if ld8(b,s)=93 then nd else
+  if ld8(b,s)<48||ld8(b,s)>57 then die(Store.lit("bad st shape")) else
+  let d:=jsonDigitsU64(b,e,s,0);
+  let w:=if nd<4 then st(sh,nd,d) else 0;
+  let nx:=jsonSkipWs(b,e,jsonSkipPrim(b,e,s));
+  if nx<e&&ld8(b,nx)=44 then parseStShape4Loop(b,e,cA(nx,1),cA(nd,1),sh)
+  else if nx<e&&ld8(b,nx)=93 then cA(nd,1) else die(Store.lit("bad st shape"))
+partial def parseStShape4(b:u64,e:u64,obj:u64,sh:u64):u64 uses [Console.Write,Store]:=
+  let z:=zeroStore(sh,32);let sp:=jsonFindKey(b,e,obj,Store.lit("shape"));
+  if sp>=e||ld8(b,sp)!=91 then 0 else parseStShape4Loop(b,e,cA(sp,1),0,sh)
+partial def parseStOffsets(b:u64,e:u64,obj:u64,out2:u64):u64 uses [Console.Write,Store]:=
+  let ov:=jsonFindKey(b,e,obj,Store.lit("data_offsets"));
+  if ov>=e||ld8(b,ov)!=91 then die(Store.lit("no st offsets")) else
+  let s0:=jsonSkipWs(b,e,cA(ov,1));
+  if s0>=e||ld8(b,s0)<48||ld8(b,s0)>57 then die(Store.lit("bad st offsets")) else
+  let o0:=jsonDigitsU64(b,e,s0,0);let e0:=jsonSkipWs(b,e,jsonSkipPrim(b,e,s0));
+  if e0>=e||ld8(b,e0)!=44 then die(Store.lit("bad st offsets")) else
+  let s1:=jsonSkipWs(b,e,cA(e0,1));
+  if s1>=e||ld8(b,s1)<48||ld8(b,s1)>57 then die(Store.lit("bad st offsets")) else
+  let o1:=jsonDigitsU64(b,e,s1,0);if o1<o0 then die(Store.lit("bad st offsets")) else
+  let w0:=st(out2,0,o0);st(out2,1,cS(o1,o0))
+
+-- Safe shard basename check matching src/ideogram/weights.zig:isSafeShardName.
+partial def stBadShardChar(h:u64,off:u64,n:u64,i:u64):bool uses [Store]:=
+  if i>=n then false else let c:=ld8(h,cA(off,i));
+  if c=47||c=92||c=0 then true else stBadShardChar(h,off,n,cA(i,1))
+partial def isSafeShardName(h:u64,off:u64,n:u64):bool uses [Store]:=
+  n>0&&!stBadShardChar(h,off,n,0)&&!strEqSlice(h,off,n,Store.lit("."))&&!strEqSlice(h,off,n,Store.lit(".."))
+
+-- String replace helper for diffusers Flux2 VAE key rewriting.
+partial def sbReplaceLoop(sb:u64,h:u64,off:u64,n:u64,i:u64,nd:u64,rp:u64):u64 uses [Store]:=
+  if i>=n then 0 else let nl:=Store.len(nd);
+  if nl>0&&cS(n,i)>=nl&&Store.cmp(h,cA(off,i),nd,0,nl)=0 then (
+    let w:=sbStr(sb,rp);sbReplaceLoop(sb,h,off,n,cA(i,nl),nd,rp)
+  ) else let w:=sbByte(sb,ld8(h,cA(off,i)));sbReplaceLoop(sb,h,off,n,cA(i,1),nd,rp)
+partial def strReplaceAll(h:u64,off:u64,n:u64,nd:u64,rp:u64):u64 uses [Store]:=
+  let sb:=sbNew(cA(n,32));let r:=sbReplaceLoop(sb,h,off,n,0,nd,rp);sbTake(sb)
+partial def parseIdxDotLoop(h:u64,off:u64,n:u64,i:u64,acc:u64):u64 uses [Store]:=
+  if i>=n then u64Max() else let c:=ld8(h,cA(off,i));
+  if c=46 then (if i=0||cA(i,1)>=n then u64Max() else cA(cM(acc,4294967296),cA(i,1)))
+  else if c<48||c>57||acc>1000000 then u64Max()
+  else parseIdxDotLoop(h,off,n,cA(i,1),cA(cM(acc,10),cS(c,48)))
+partial def cat2(a:u64,b:u64):u64 uses [Store]:=let s:=sbNew(cA(Store.len(a),Store.len(b)));let x:=sbStr(s,a);let y:=sbStr(s,b);sbTake(s)
+partial def cat3(a:u64,b:u64,c:u64):u64 uses [Store]:=let s:=sbNew(128);let x:=sbStr(s,a);let y:=sbStr(s,b);let z:=sbStr(s,c);sbTake(s)
+partial def fmtSidePrefix(side:u64,mid:u64,idx:u64,tail:u64):u64 uses [Store]:=
+let s:=sbNew(128);let a:=sbStr(s,side);let b:=sbStr(s,mid);let c:=sbU64(s,idx);let d:=sbByte(s,46);let e:=sbStr(s,tail);sbTake(s)
+partial def fmtLevelBlock(pfx:u64,lvl:u64,res:u64,tail:u64):u64 uses [Store]:=
+let s:=sbNew(128);let a:=sbStr(s,pfx);let b:=sbU64(s,lvl);let c:=sbStr(s,Store.lit(".block."));let d:=sbU64(s,res);let e:=sbByte(s,46);let f:=sbStr(s,tail);sbTake(s)
+partial def fmtLevelSample(pfx:u64,lvl:u64,mid:u64,tail:u64):u64 uses [Store]:=
+let s:=sbNew(128);let a:=sbStr(s,pfx);let b:=sbU64(s,lvl);let c:=sbStr(s,mid);let d:=sbStr(s,tail);sbTake(s)
+partial def srFree(s:u64,nd:u64,rp:u64):u64 uses [Store]:=let o:=strReplaceAll(s,0,Store.len(s),nd,rp);let f:=Store.free(s);o
+partial def rewriteVaeMidAttn(side:u64,h:u64,off:u64,n:u64):u64 uses [Store]:=
+let r1:=strReplaceAll(h,off,n,Store.lit("group_norm."),Store.lit("norm."));
+let r2:=srFree(r1,Store.lit("to_q."),Store.lit("q."));let r3:=srFree(r2,Store.lit("to_k."),Store.lit("k."));
+let r4:=srFree(r3,Store.lit("to_v."),Store.lit("v."));let r5:=srFree(r4,Store.lit("to_out.0."),Store.lit("proj_out."));
+let o:=cat3(side,Store.lit(".mid.attn_1."),r5);let f5:=Store.free(r5);o
+partial def rewriteVaeLevel(side:u64,isDec:u64,h:u64,off:u64,n:u64):u64 uses [Store]:=
+  let p0:=parseIdxDotLoop(h,off,n,0,0);if p0=u64Max() then 0 else
+  let rawLvl:=p0/4294967296;let ro:=cA(off,p0%4294967296);let rl:=cS(n,p0%4294967296);
+  if isDec=1&&rawLvl>=4 then 0 else
+  let lvl:=if isDec=1 then cS(3,rawLvl) else rawLvl;
+  let pfx:=if isDec=1 then Store.lit("decoder.up.") else Store.lit("encoder.down.");
+  if strStarts(h,ro,rl,Store.lit("resnets.")) then (
+    let p1:=parseIdxDotLoop(h,cA(ro,8),cS(rl,8),0,0);if p1=u64Max() then 0 else
+    let rIdx:=p1/4294967296;let to:=cA(cA(ro,8),p1%4294967296);let tl:=cS(cS(rl,8),p1%4294967296);
+    let rep:=strReplaceAll(h,to,tl,Store.lit("conv_shortcut"),Store.lit("nin_shortcut"));
+    let out:=fmtLevelBlock(pfx,lvl,rIdx,rep);let f:=Store.free(rep);out
+  ) else if isDec=0&&strStarts(h,ro,rl,Store.lit("downsamplers.0.conv.")) then (
+    if rl<=20 then 0 else
+    let t:=sliceDup(h,cA(ro,20),cS(rl,20));
+    let out:=fmtLevelSample(pfx,lvl,Store.lit(".downsample.conv."),t);let f:=Store.free(t);out
+  ) else if isDec=1&&strStarts(h,ro,rl,Store.lit("upsamplers.0.conv.")) then (
+    if rl<=18 then 0 else
+    let t:=sliceDup(h,cA(ro,18),cS(rl,18));
+    let out:=fmtLevelSample(pfx,lvl,Store.lit(".upsample.conv."),t);let f:=Store.free(t);out
+  ) else 0
+partial def rewriteVaeSide(side:u64,isDec:u64,h:u64,off:u64,n:u64):u64 uses [Store]:=
+  if strStarts(h,off,n,Store.lit("mid_block.resnets.")) then (
+    let p0:=parseIdxDotLoop(h,cA(off,18),cS(n,18),0,0);if p0=u64Max() then 0 else
+    let idx:=p0/4294967296;let to:=cA(cA(off,18),p0%4294967296);let tl:=cS(cS(n,18),p0%4294967296);
+    let rep:=strReplaceAll(h,to,tl,Store.lit("conv_shortcut"),Store.lit("nin_shortcut"));
+    let out:=fmtSidePrefix(side,Store.lit(".mid.block_"),cA(idx,1),rep);let f:=Store.free(rep);out
+  ) else if strStarts(h,off,n,Store.lit("mid_block.attentions.0.")) then (
+    if n<=23 then 0 else rewriteVaeMidAttn(side,h,cA(off,23),cS(n,23))
+  ) else if isDec=0&&strStarts(h,off,n,Store.lit("down_blocks.")) then (
+    rewriteVaeLevel(side,0,h,cA(off,12),cS(n,12))
+  ) else if isDec=1&&strStarts(h,off,n,Store.lit("up_blocks.")) then (
+    rewriteVaeLevel(side,1,h,cA(off,10),cS(n,10))
+  ) else if strStarts(h,off,n,Store.lit("conv_in."))||strStarts(h,off,n,Store.lit("conv_out.")) then (
+    let sb:=sbNew(cA(n,12));let a:=sbStr(sb,side);let b:=sbByte(sb,46);let c:=sbSlice(sb,h,off,n);sbTake(sb)
+  ) else 0
+-- Verbatim port of src/ideogram/weights.zig:rewriteDiffusersVaeKey; returns 0 if unmapped.
+partial def rewriteDiffusersVaeKeySlice(h:u64,off:u64,n:u64):u64 uses [Store]:=
+  if strStarts(h,off,n,Store.lit("bn.")) then sliceDup(h,off,n)
+  else if strStarts(h,off,n,Store.lit("quant_conv.")) then (
+    let sb:=sbNew(cA(n,10));let a:=sbStr(sb,Store.lit("encoder."));let b:=sbSlice(sb,h,off,n);sbTake(sb)
+  ) else if strStarts(h,off,n,Store.lit("post_quant_conv.")) then (
+    let sb:=sbNew(cA(n,10));let a:=sbStr(sb,Store.lit("decoder."));let b:=sbSlice(sb,h,off,n);sbTake(sb)
+  ) else if strEqSlice(h,off,n,Store.lit("encoder.conv_norm_out.weight")) then sliceDup(Store.lit("encoder.norm_out.weight"),0,23)
+  else if strEqSlice(h,off,n,Store.lit("encoder.conv_norm_out.bias")) then sliceDup(Store.lit("encoder.norm_out.bias"),0,21)
+  else if strEqSlice(h,off,n,Store.lit("decoder.conv_norm_out.weight")) then sliceDup(Store.lit("decoder.norm_out.weight"),0,23)
+  else if strEqSlice(h,off,n,Store.lit("decoder.conv_norm_out.bias")) then sliceDup(Store.lit("decoder.norm_out.bias"),0,21)
+  else if strStarts(h,off,n,Store.lit("encoder.")) then rewriteVaeSide(Store.lit("encoder"),0,h,cA(off,8),cS(n,8))
+  else if strStarts(h,off,n,Store.lit("decoder.")) then rewriteVaeSide(Store.lit("decoder"),1,h,cA(off,8),cS(n,8))
+  else 0
+partial def rewriteDiffusersVaeKey(key:u64):u64 uses [Store]:=
+  if key=0 then 0 else rewriteDiffusersVaeKeySlice(key,0,Store.len(key))
+
+partial def stInsertEntry(store:u64,kH:u64,kO:u64,kL:u64,meta5:u64,sh4:u64):u64 uses [Console.Write,Store]:=
+  let idx:=ld(store,7);if idx>=ld(store,8) then die(Store.lit("max 8192 tensors")) else
+  let ht:=ld(store,0);let sl:=htPutSlot(ht,kH,kO,kL,cA(idx,1),ld(meta5,2),ld(meta5,3));
+  let mBase:=cM(idx,5);let mArr:=ld(store,5);
+  let w0:=st(mArr,mBase,ld(meta5,0));let w1:=st(mArr,cA(mBase,1),ld(meta5,1));
+  let w2:=st(mArr,cA(mBase,2),ld(meta5,2));let w3:=st(mArr,cA(mBase,3),ld(meta5,3));
+  let w4:=st(mArr,cA(mBase,4),ld(meta5,4));
+  let sBase:=cM(idx,4);let sArr:=ld(store,6);
+  let u0:=st(sArr,sBase,ld(sh4,0));let u1:=st(sArr,cA(sBase,1),ld(sh4,1));
+  let u2:=st(sArr,cA(sBase,2),ld(sh4,2));let u3:=st(sArr,cA(sBase,3),ld(sh4,3));
+  st(store,7,cA(idx,1))
+
+partial def scanShardLoop(b:u64,e:u64,p:u64,store:u64,mb:u64,db:u64,fl:u64,rwVae:u64):u64 uses [Console.Write,Store]:=
+  let k0:=jsonSkipWs(b,e,p);if k0>=e||ld8(b,k0)=125 then 0 else
+  let ks:=cA(k0,1);let ak:=jsonSkipStr(b,e,k0);let kl:=cS(cS(ak,1),ks);
+  let co:=jsonSkipWs(b,e,ak);if co>=e||ld8(b,co)!=58 then die(Store.lit("bad st hdr")) else
+  let vp:=jsonSkipWs(b,e,cA(co,1));
+  let pr:=if kl=12&&Store.cmp(b,ks,Store.lit("__metadata__"),0,12)=0 then 0 else (
+    let dt:=stDtypeFromJson(b,e,vp);let op:=zalloc(16);let po:=parseStOffsets(b,e,vp,op);
+    let o0:=ld(op,0);let sz:=ld(op,1);let f0:=Store.free(op);
+    let sh:=zalloc(32);let rk:=parseStShape4(b,e,vp,sh);
+    let md:=cS(fl,db);if o0>md||sz>cS(md,o0) then die(Store.lit("st past EOF")) else
+    let m5:=zalloc(40);let a0:=st(m5,0,mb);let a1:=st(m5,1,cA(db,o0));
+    let a2:=st(m5,2,sz);let a3:=st(m5,3,dt);let a4:=st(m5,4,rk);
+    let rw:=if rwVae!=0 then rewriteDiffusersVaeKeySlice(b,ks,kl) else 0;
+    let ins:=if rw!=0 then (let r:=stInsertEntry(store,rw,0,Store.len(rw),m5,sh);Store.free(rw))
+             else stInsertEntry(store,b,ks,kl,m5,sh);
+    let f1:=Store.free(m5);Store.free(sh)
+  );
+  let nx:=jsonSkipWs(b,e,jsonSkipVal(b,e,vp));
+  if nx<e&&ld8(b,nx)=44 then scanShardLoop(b,e,cA(nx,1),store,mb,db,fl,rwVae) else 0
+
+partial def hasShardName(ns:u64,cnt:u64,h:u64,off:u64,n:u64,i:u64):bool uses [Store]:=
+  if i>=cnt then false else if strEqSlice(h,off,n,ld(ns,i)) then true else hasShardName(ns,cnt,h,off,n,cA(i,1))
+partial def scanIdxShards(b:u64,e:u64,p:u64,ns:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let k0:=jsonSkipWs(b,e,p);if k0>=e||ld8(b,k0)=125 then cnt else
+  let ks:=cA(k0,1);let ak:=jsonSkipStr(b,e,k0);
+  let co:=jsonSkipWs(b,e,ak);if co>=e||ld8(b,co)!=58 then die(Store.lit("bad index json")) else
+  let vp:=jsonSkipWs(b,e,cA(co,1));if vp>=e||ld8(b,vp)!=34 then die(Store.lit("bad shard name")) else
+  let av:=jsonSkipStr(b,e,vp);let vs:=cA(vp,1);let vl:=cS(cS(av,1),vs);
+  if !isSafeShardName(b,vs,vl) then die(Store.lit("unsafe shard name")) else
+  let nc:=if hasShardName(ns,cnt,b,vs,vl,0) then cnt else (
+    if cnt>=64 then die(Store.lit("max 64 shards")) else let w:=st(ns,cnt,sliceDup(b,vs,vl));cA(cnt,1)
+  );
+  let nx:=jsonSkipWs(b,e,av);
+  if nx<e&&ld8(b,nx)=44 then scanIdxShards(b,e,cA(nx,1),ns,nc) else nc
+partial def sortShardsPass(ns:u64,cnt:u64,i:u64):u64 uses [Store]:=
+  if cA(i,1)>=cnt then 0 else let a:=ld(ns,i);let b:=ld(ns,cA(i,1));
+  let sw:=if storeStrGt(a,b) then (let x:=st(ns,i,b);st(ns,cA(i,1),a)) else 0;
+  sortShardsPass(ns,cnt,cA(i,1))
+partial def sortShards(ns:u64,cnt:u64,pass:u64):u64 uses [Store]:=
+  if pass>=cnt then 0 else let p:=sortShardsPass(ns,cnt,0);sortShards(ns,cnt,cA(pass,1))
+partial def stLoadShardPath(store:u64,ctx:u64,path:u64,i:u64,rwVae:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let mh:=Files.mmapOpen(path,0,Store.len(path));
+  if mh=0 then dieMetal(Store.lit("mmap_open shard")) else
+  let mb:=mMmapBuf(ctx,mh);let fl:=Files.mmapLen(mh);
+  if fl<8 then die(Store.lit("bad st hdr len")) else
+  let hl:=Files.mmapU64(mh,0);if hl=0||hl>cS(fl,8) then die(Store.lit("bad st hdr len")) else
+  let hdr:=zalloc(hl);let cp:=Files.mmapCopy(mh,8,hdr,0,hl);
+  let w0:=st(ld(store,2),i,mh);let w1:=st(ld(store,3),i,mb);let w2:=st(ld(store,4),i,hdr);
+  let root:=jsonSkipWs(hdr,hl,0);if root>=hl||ld8(hdr,root)!=123 then die(Store.lit("bad st json")) else
+  scanShardLoop(hdr,hl,cA(root,1),store,mb,cA(8,hl),fl,rwVae%2)
+partial def loadShardsLoop(store:u64,ctx:u64,dir:u64,ns:u64,cnt:u64,i:u64,rwVae:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  if i>=cnt then 0 else let nm:=ld(ns,i);let path:=joinPath(dir,nm);
+  let r:=stLoadShardPath(store,ctx,path,i,rwVae);let f0:=Store.free(path);
+  let f1:=if rwVae<2 then Store.free(nm) else 0;
+  loadShardsLoop(store,ctx,dir,ns,cnt,cA(i,1),rwVae)
+partial def stNewStore(cap:u64):u64 uses [Store]:=
+  let store:=zalloc(72);
+  let w0:=st(store,0,htNew(cap));let w2:=st(store,2,zalloc(512));let w3:=st(store,3,zalloc(512));
+  let w4:=st(store,4,zalloc(512));let w5:=st(store,5,zalloc(cM(cap,40)));
+  let w6:=st(store,6,zalloc(cM(cap,32)));let w7:=st(store,7,0);let w8:=st(store,8,cap);store
+partial def openSingleSafetensors(ctx:u64,path:u64,rwVae:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let store:=stNewStore(8192);let w1:=st(store,1,1);
+  let r:=stLoadShardPath(store,ctx,path,0,rwVae);store
+partial def openTensorStore(ctx:u64,dir:u64,indexName:u64,fallbackName:u64,rwVae:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let store:=stNewStore(8192);let ns:=zalloc(512);
+  let ip:=joinPath(dir,indexName);let idx:=Files.readStore(ip,0,Store.len(ip));let f1:=Store.free(ip);
+  let cnt:=if idx!=0 then (
+    let il:=Store.len(idx);let root:=jsonSkipWs(idx,il,0);
+    let wm:=jsonFindKey(idx,il,root,Store.lit("weight_map"));
+    if wm>=il||ld8(idx,wm)!=123 then die(Store.lit("no weight_map")) else
+    let c:=scanIdxShards(idx,il,cA(wm,1),ns,0);let ss:=sortShards(ns,c,0);let fr:=Store.free(idx);c
+  ) else (let w:=st(ns,0,fallbackName);1);
+  let w1:=st(store,1,cnt);let r:=loadShardsLoop(store,ctx,dir,ns,cnt,0,if idx!=0 then rwVae else cA(rwVae,2));let f2:=Store.free(ns);store
+
+partial def stGetMetaSlice(store:u64,nameH:u64,off:u64,len:u64,out5:u64):u64 uses [Store]:=
+  let v:=htGet(ld(store,0),nameH,off,len);if v=0 then 0 else
+  let base:=cM(cS(v,1),5);let mArr:=ld(store,5);
+  let w0:=st(out5,0,ld(mArr,base));let w1:=st(out5,1,ld(mArr,cA(base,1)));
+  let w2:=st(out5,2,ld(mArr,cA(base,2)));let w3:=st(out5,3,ld(mArr,cA(base,3)));
+  let w4:=st(out5,4,ld(mArr,cA(base,4)));1
+-- out5 = [buf_h, byte_off, byte_len, dtype, rank]; returns 1 on hit, 0 on miss.
+partial def stGetMeta(store:u64,name:u64,out5:u64):u64 uses [Store]:=
+  if name=0 then 0 else stGetMetaSlice(store,name,0,Store.len(name),out5)
+partial def stReqMeta(store:u64,name:u64,out5:u64):u64 uses [Console.Write,Store]:=
+  if stGetMeta(store,name,out5)=0 then (let a:=errStr(Store.lit("missing tensor: "));die(name)) else 1
+-- out4 = [d0, d1, d2, d3]; returns 1 on hit, 0 on miss.
+partial def stGetShape(store:u64,name:u64,out4:u64):u64 uses [Store]:=
+  if name=0 then 0 else let v:=htGet(ld(store,0),name,0,Store.len(name));if v=0 then 0 else
+  let base:=cM(cS(v,1),4);let sArr:=ld(store,6);
+  let w0:=st(out4,0,ld(sArr,base));let w1:=st(out4,1,ld(sArr,cA(base,1)));
+  let w2:=st(out4,2,ld(sArr,cA(base,2)));let w3:=st(out4,3,ld(sArr,cA(base,3)));1
+partial def stHas(store:u64,name:u64):bool uses [Store]:=
+  name!=0&&htGet(ld(store,0),name,0,Store.len(name))!=0

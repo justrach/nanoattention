@@ -1,0 +1,261 @@
+-- Pure checked FireLang PNG encoder (zlib stored deflate + CRC32 + Adler32),
+-- ImageIO decode wrapper, separable bicubic resize, and diffSnapback matching src/ideogram/image.zig.
+partial def stU32Be(h:u64,off:u64,v:u64):u64 uses [Store]:=
+  let x:=v%4294967296;
+  let w0:=st8(h,off,Bit.shr(x,24)%256);let w1:=st8(h,cA(off,1),Bit.shr(x,16)%256);
+  let w2:=st8(h,cA(off,2),Bit.shr(x,8)%256);st8(h,cA(off,3),x%256)
+partial def stU16Le(h:u64,off:u64,v:u64):u64 uses [Store]:=
+  let x:=v%65536;let w0:=st8(h,off,x%256);st8(h,cA(off,1),Bit.shr(x,8)%256)
+partial def pngWriteSig(buf:u64):u64 uses [Store]:=
+  let w0:=st8(buf,0,137);let w1:=st8(buf,1,80);let w2:=st8(buf,2,78);let w3:=st8(buf,3,71);
+  let w4:=st8(buf,4,13);let w5:=st8(buf,5,10);let w6:=st8(buf,6,26);st8(buf,7,10)
+partial def pngWriteChunk(buf:u64,pos:u64,t0:u64,t1:u64,t2:u64,t3:u64,len:u64):u64 uses [Store]:=
+  let wl:=stU32Be(buf,pos,len);
+  let w0:=st8(buf,cA(pos,4),t0);let w1:=st8(buf,cA(pos,5),t1);
+  let w2:=st8(buf,cA(pos,6),t2);let w3:=st8(buf,cA(pos,7),t3);
+  let crc:=Store.crc32(buf,cA(pos,4),cA(4,len));
+  let wc:=stU32Be(buf,cA(cA(pos,8),len),crc);
+  cA(cA(pos,12),len)
+partial def pngFillRows(raw:u64,rgb:u64,rowB:u64,h:u64,y:u64):u64 uses [Store]:=
+  if y>=h then 0 else let dOff:=cM(y,cA(rowB,1));
+  let wf:=st8(raw,dOff,0);let cp:=copySlice(raw,cA(dOff,1),rgb,cM(y,rowB),rowB);
+  pngFillRows(raw,rgb,rowB,h,cA(y,1))
+partial def pngWriteDeflate(dst:u64,dp:u64,raw:u64,rp:u64,rem:u64):u64 uses [Store]:=
+  let blk:=u64Min(rem,65535);let fin:=if blk=rem then 1 else 0;
+  let w0:=st8(dst,dp,fin);let w1:=stU16Le(dst,cA(dp,1),blk);
+  let w2:=stU16Le(dst,cA(dp,3),Bit.xor(blk,65535));
+  let cp:=copySlice(dst,cA(dp,5),raw,rp,blk);
+  let nd:=cA(cA(dp,5),blk);let nr:=cA(rp,blk);let nrem:=cS(rem,blk);
+  if nrem=0 then nd else pngWriteDeflate(dst,nd,raw,nr,nrem)
+
+partial def encodePngRgbStore(rgb:u64,w:u64,h:u64):u64 uses [Console.Write,Store]:=
+  let rowB:=chkMulStrict(w,3);let need:=chkMulStrict(rowB,h);
+  if Store.len(rgb)<need then die(Store.lit("rgb buf too small")) else
+  let stride:=chkAddStrict(rowB,1);let rawLen:=chkMulStrict(stride,h);
+  let raw:=Store.alloc(rawLen);let fr:=pngFillRows(raw,rgb,rowB,h,0);
+  let adler:=Store.adler32(raw,0,rawLen);
+  let nBlk:=ceilDiv(rawLen,65535);
+  let zLen:=chkAddStrict(chkAddStrict(6,chkMulStrict(nBlk,5)),rawLen);
+  let total:=chkAddStrict(57,zLen);let png:=Store.alloc(total);
+  let ps:=pngWriteSig(png);
+  let i0:=stU32Be(png,16,w);let i1:=stU32Be(png,20,h);
+  let i2:=st8(png,24,8);let i3:=st8(png,25,2);
+  let p1:=pngWriteChunk(png,8,73,72,68,82,13);
+  let z0:=st8(png,cA(p1,8),120);let z1:=st8(png,cA(p1,9),1);
+  let ze:=pngWriteDeflate(png,cA(p1,10),raw,0,rawLen);
+  let za:=stU32Be(png,ze,adler);let f0:=Store.free(raw);
+  let p2:=pngWriteChunk(png,p1,73,68,65,84,zLen);
+  let p3:=pngWriteChunk(png,p2,73,69,78,68,0);png
+
+partial def writePngRgb(path:u64,rgb:u64,w:u64,h:u64):u64 uses [Console.Write,Disk.Write,Store]:=
+  let png:=encodePngRgbStore(rgb,w,h);
+  let fh:=Disk.openWrite(path,0,Store.len(path));
+  if fh=0 then (let f:=Store.free(png);die(Store.lit("open png write failed"))) else
+  let nw:=Disk.writeStore(fh,png,0,Store.len(png));let cl:=Disk.closeWrite(fh);
+  let plen:=Store.len(png);let f:=Store.free(png);
+  if nw!=plen then die(Store.lit("short png write")) else 1
+
+-- Image record (24 B, 3 words): [0]=w, [1]=h, [2]=rgbStore(w*h*3 bytes)
+partial def imgNew(w:u64,h:u64,px:u64):u64 uses [Store]:=
+  let r:=Store.alloc(24);let w0:=st(r,0,w);let w1:=st(r,1,h);let w2:=st(r,2,px);r
+partial def imgFree(r:u64):u64 uses [Store]:=
+  if r=0 then 0 else let f0:=Store.free(ld(r,2));Store.free(r)
+partial def stripRgbaLoop(dst:u64,src:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let s:=cA(8,cM(i,4));let d:=cM(i,3);
+  let w0:=st8(dst,d,ld8(src,s));let w1:=st8(dst,cA(d,1),ld8(src,cA(s,1)));
+  let w2:=st8(dst,cA(d,2),ld8(src,cA(s,2)));stripRgbaLoop(dst,src,cA(i,1),n)
+partial def rgbaToRgbImage(raw:u64):u64 uses [Store]:=
+  if raw=0 then 0 else
+  let rl:=Store.len(raw);if rl<8 then (let f:=Store.free(raw);0) else
+  let w:=ld32(raw,0);let h:=ld32(raw,1);
+  let n:=cM(w,h);let need4:=cM(n,4);let need3:=cM(n,3);
+  if w=0||h=0||n=0||n/w!=h||need4=0||need4/n!=4||need3=0||need3/n!=3||rl-8<need4
+  then (let f:=Store.free(raw);0) else
+  let rgb:=Store.alloc(need3);let cp:=stripRgbaLoop(rgb,raw,0,n);
+  let f:=Store.free(raw);imgNew(w,h,rgb)
+partial def decodeRgbImageStore(buf:u64):u64 uses [Store]:=
+  if buf=0 then 0 else
+  let bl:=Store.len(buf);if bl=0 then 0 else
+  rgbaToRgbImage(Store.decodeImage(buf,0,bl))
+partial def loadRgbImage(path:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let raw:=Files.decodeImageStore(path,0,Store.len(path));
+  let img:=rgbaToRgbImage(raw);
+  if img=0 then die(Store.lit("decode image failed")) else img
+
+-- Separable Catmull-Rom bicubic resize (matching PIL BICUBIC / src/ideogram/image.zig).
+def f32Clamp(x:u64,lo:u64,hi:u64):u64:=F32.min(hi,F32.max(lo,x))
+def f32RoundU8(x:u64):u64:=
+  let c:=f32Clamp(x,0,1132396544);
+  F32.toU64(F32.floor(F32.add(c,1056964608)))
+def catmullRom(xIn:u64):u64:=
+  let x:=F32.abs(xIn);
+  if F32.lt(x,1065353216)!=0 then
+    F32.add(F32.mul(F32.mul(F32.sub(F32.mul(1069547520,x),1075838976),x),x),1065353216)
+  else if F32.lt(x,1073741824)!=0 then
+    F32.add(F32.mul(F32.sub(F32.mul(F32.add(F32.mul(3204448256,x),1075838976),x),1082130432),x),1073741824)
+  else 0
+partial def bcAcc(src:u64,b:u64,stP:u64,ctr:u64,fsc:u64,j:u64,hi:u64,acc:u64):u64 uses [Store]:=
+let isV:=stP%2;let step:=stP/2;if j>=hi then acc else
+let sx:=F32.div(F32.add(F32.sub(F32.fromU64(j),ctr),1056964608),fsc);let wt:=catmullRom(sx);let p:=cA(b,cM(j,step));
+let r:=if isV=0 then F32.fromU64(ld8(src,p)) else ld32(src,p);
+let g:=if isV=0 then F32.fromU64(ld8(src,cA(p,1))) else ld32(src,cA(p,1));
+let bl:=if isV=0 then F32.fromU64(ld8(src,cA(p,2))) else ld32(src,cA(p,2));
+let w0:=st32(acc,0,F32.add(ld32(acc,0),F32.mul(r,wt)));let w1:=st32(acc,1,F32.add(ld32(acc,1),F32.mul(g,wt)));
+let w2:=st32(acc,2,F32.add(ld32(acc,2),F32.mul(bl,wt)));let w3:=st32(acc,3,F32.add(ld32(acc,3),wt));
+bcAcc(src,b,stP,ctr,fsc,cA(j,1),hi,acc)
+partial def bcAxis(inL:u64,outL:u64,i:u64,out2:u64):u64 uses [Store]:=
+let sc:=F32.div(F32.fromU64(inL),F32.fromU64(outL));let fsc:=F32.max(1065353216,sc);let sup:=F32.mul(1073741824,fsc);
+let ctr:=F32.mul(F32.add(F32.fromU64(i),1056964608),sc);let lo0:=F32.floor(F32.add(F32.sub(ctr,sup),1056964608));
+let lo:=if F32.lt(lo0,0)!=0 then 0 else F32.toU64(lo0);
+let hi:=u64Min(inL,u64Max2(cA(lo,1),F32.toU64(F32.floor(F32.add(F32.add(ctr,sup),1056964608)))));
+let w0:=st(out2,0,lo);let w1:=st(out2,1,hi);let w2:=st(out2,2,ctr);st(out2,3,fsc)
+partial def bcHRow(src:u64,tmp:u64,sw:u64,dw:u64,y:u64,x:u64,ax:u64):u64 uses [Store]:=
+if x>=dw then 0 else let b:=bcAxis(sw,dw,x,ax);let acc:=ld(ax,4);let z:=zeroStore(acc,16);
+let ac:=bcAcc(src,cM(y,cM(sw,3)),6,ld(ax,2),ld(ax,3),ld(ax,0),ld(ax,1),acc);
+let ws:=ld32(acc,3);let inv:=if ws=0 then 1065353216 else F32.div(1065353216,ws);let tp:=cM(cA(cM(y,dw),x),3);
+let w0:=st32(tmp,tp,F32.mul(ld32(acc,0),inv));let w1:=st32(tmp,cA(tp,1),F32.mul(ld32(acc,1),inv));
+let w2:=st32(tmp,cA(tp,2),F32.mul(ld32(acc,2),inv));bcHRow(src,tmp,sw,dw,y,cA(x,1),ax)
+partial def bcH(src:u64,tmp:u64,sw:u64,sh:u64,dw:u64,y:u64,ax:u64):u64 uses [Store]:=
+if y>=sh then 0 else let r:=bcHRow(src,tmp,sw,dw,y,0,ax);bcH(src,tmp,sw,sh,dw,cA(y,1),ax)
+partial def bcVRow(tmp:u64,dst:u64,sh:u64,dw:u64,dh:u64,y:u64,x:u64,ax:u64):u64 uses [Store]:=
+if x>=dw then 0 else let b:=bcAxis(sh,dh,y,ax);let acc:=ld(ax,4);let z:=zeroStore(acc,16);
+let ac:=bcAcc(tmp,cM(x,3),cA(cM(cM(dw,3),2),1),ld(ax,2),ld(ax,3),ld(ax,0),ld(ax,1),acc);
+let ws:=ld32(acc,3);let inv:=if ws=0 then 1065353216 else F32.div(1065353216,ws);let dp:=cM(cA(cM(y,dw),x),3);
+let w0:=st8(dst,dp,f32RoundU8(F32.mul(ld32(acc,0),inv)));let w1:=st8(dst,cA(dp,1),f32RoundU8(F32.mul(ld32(acc,1),inv)));
+let w2:=st8(dst,cA(dp,2),f32RoundU8(F32.mul(ld32(acc,2),inv)));bcVRow(tmp,dst,sh,dw,dh,y,cA(x,1),ax)
+partial def bcV(tmp:u64,dst:u64,sh:u64,dw:u64,dh:u64,y:u64,ax:u64):u64 uses [Store]:=
+if y>=dh then 0 else let r:=bcVRow(tmp,dst,sh,dw,dh,y,0,ax);bcV(tmp,dst,sh,dw,dh,cA(y,1),ax)
+partial def resizeBicubicRgb(img:u64,dw:u64,dh:u64):u64 uses [Console.Write,Store]:=
+let sw:=ld(img,0);let sh:=ld(img,1);let src:=ld(img,2);
+if sw=0||sh=0||dw=0||dh=0 then die(Store.lit("bad resize dims")) else
+if dw=sw&&dh=sh then imgNew(dw,dh,sliceDup(src,0,chkMulStrict(chkMulStrict(dw,dh),3))) else
+let tmp:=Store.alloc(chkMulStrict(chkMulStrict(dw,sh),12));let ax:=Store.alloc(48);let acc:=Store.alloc(16);let wa:=st(ax,4,acc);
+let hp:=bcH(src,tmp,sw,sh,dw,0,ax);let dst:=Store.alloc(chkMulStrict(chkMulStrict(dw,dh),3));
+let vp:=bcV(tmp,dst,sh,dw,dh,0,ax);let f0:=Store.free(tmp);let f1:=Store.free(acc);let f2:=Store.free(ax);imgNew(dw,dh,dst)
+
+-- diffSnapback matching src/ideogram/image.zig (L1 diff + Gaussian blur + 2D EDT + feather + composite).
+partial def reflect101(idx:u64,neg:u64,n:u64):u64:=
+  if n<=1 then 0 else let mx:=cS(n,1);
+  if neg=1 then (if idx<=mx then idx else reflect101(cS(idx,mx),0,n))
+  else if idx<=mx then idx
+  else let d:=cS(idx,mx);if d<=mx then cS(mx,d) else reflect101(cS(d,mx),1,n)
+partial def sbDiffLoop(d:u64,oPx:u64,rPx:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let p:=cM(i,3);
+  let dr:=F32.abs(F32.sub(F32.fromU64(ld8(oPx,p)),F32.fromU64(ld8(rPx,p))));
+  let dg:=F32.abs(F32.sub(F32.fromU64(ld8(oPx,cA(p,1))),F32.fromU64(ld8(rPx,cA(p,1)))));
+  let db:=F32.abs(F32.sub(F32.fromU64(ld8(oPx,cA(p,2))),F32.fromU64(ld8(rPx,cA(p,2)))));
+  let w:=st32(d,i,F32.mul(F32.add(F32.add(dr,dg),db),1051372203));
+  sbDiffLoop(d,oPx,rPx,cA(i,1),n)
+partial def gaussBuildKern(kern:u64,rad:u64,inv2s2:u64,i:u64,sum:u64):u64 uses [Store]:=
+  let ks:=cA(cM(rad,2),1);if i>=ks then sum else
+  let dx:=if i>=rad then F32.fromU64(cS(i,rad)) else F32.neg(F32.fromU64(cS(rad,i)));
+  let v:=F32.exp(F32.mul(F32.mul(dx,dx),inv2s2));
+  let w:=st32(kern,i,v);gaussBuildKern(kern,rad,inv2s2,cA(i,1),F32.add(sum,v))
+partial def gaussNormKern(kern:u64,ks:u64,inv:u64,i:u64):u64 uses [Store]:=
+  if i>=ks then 0 else let w:=st32(kern,i,F32.mul(ld32(kern,i),inv));gaussNormKern(kern,ks,inv,cA(i,1))
+-- gCfg: [0]=w [1]=h [2]=rad [3]=kern
+partial def gConv(src:u64,base:u64,stride:u64,n:u64,x:u64,gCfg:u64,k:u64,acc:u64):u64 uses [Store]:=
+  let rad:=ld(gCfg,2);let ks:=cA(cM(rad,2),1);if k>=ks then acc else
+  let sx:=if cA(x,k)>=rad then reflect101(cS(cA(x,k),rad),0,n) else reflect101(cS(rad,cA(x,k)),1,n);
+  gConv(src,base,stride,n,x,gCfg,cA(k,1),F32.add(acc,F32.mul(ld32(src,cA(base,cM(sx,stride))),ld32(ld(gCfg,3),k))))
+partial def gaussHRow(src:u64,tmp:u64,gc:u64,y:u64,x:u64):u64 uses [Store]:=
+  let w:=ld(gc,0);if x>=w then 0 else let ro:=cM(y,w);
+  let w0:=st32(tmp,cA(ro,x),gConv(src,ro,1,w,x,gc,0,0));gaussHRow(src,tmp,gc,y,cA(x,1))
+partial def gaussH(src:u64,tmp:u64,gc:u64,y:u64):u64 uses [Store]:=
+  if y>=ld(gc,1) then 0 else let r:=gaussHRow(src,tmp,gc,y,0);gaussH(src,tmp,gc,cA(y,1))
+partial def gaussVCol(tmp:u64,dst:u64,gc:u64,x:u64,y:u64):u64 uses [Store]:=
+  let w:=ld(gc,0);let h:=ld(gc,1);if y>=h then 0 else
+  let w0:=st32(dst,cA(cM(y,w),x),gConv(tmp,x,w,h,y,gc,0,0));gaussVCol(tmp,dst,gc,x,cA(y,1))
+partial def gaussV(tmp:u64,dst:u64,gc:u64,x:u64):u64 uses [Store]:=
+  if x>=ld(gc,0) then 0 else let r:=gaussVCol(tmp,dst,gc,x,0);gaussV(tmp,dst,gc,cA(x,1))
+partial def sbBlurInPlace(img:u64,w:u64,h:u64,sigBits:u64):u64 uses [Console.Write,Store]:=
+  let r0:=F32.floor(F32.add(F32.mul(1077936128,sigBits),1065353215));
+  let rad:=u64Max2(1,F32.toU64(r0));let ks:=cA(cM(rad,2),1);
+  let kern:=Store.alloc(cM(ks,4));let inv2s2:=F32.div(3204448256,F32.mul(sigBits,sigBits));
+  let sum:=gaussBuildKern(kern,rad,inv2s2,0,0);let nk:=gaussNormKern(kern,ks,F32.div(1065353216,sum),0);
+  let gc:=Store.alloc(32);let g0:=st(gc,0,w);let g1:=st(gc,1,h);let g2:=st(gc,2,rad);let g3:=st(gc,3,kern);
+  let tmp:=Store.alloc(chkMulStrict(chkMulStrict(w,h),4));
+  let hp:=gaussH(img,tmp,gc,0);let vp:=gaussV(tmp,img,gc,0);
+  let f0:=Store.free(gc);let f1:=Store.free(kern);Store.free(tmp)
+
+-- Exact 1D/2D Felzenszwalb-Huttenlocher squared Euclidean distance transform in f32.
+partial def edtPop(f:u64,v:u64,z:u64,q:u64,k:u64):u64 uses [Store]:=
+  let r:=ld(v,k);let fq:=ld32(f,q);let fr:=ld32(f,r);
+  let qf:=F32.fromU64(q);let rf:=F32.fromU64(r);
+  let num:=F32.sub(F32.add(fq,F32.mul(qf,qf)),F32.add(fr,F32.mul(rf,rf)));
+  let s:=F32.div(num,F32.mul(1073741824,F32.sub(qf,rf)));
+  if k>0&&F32.le(s,ld32(z,k))!=0 then edtPop(f,v,z,q,cS(k,1)) else (
+    let nk:=cA(k,1);let w0:=st(v,nk,q);let w1:=st32(z,nk,s);let w2:=st32(z,cA(nk,1),2139095040);nk
+  )
+partial def edtBuild(f:u64,v:u64,z:u64,n:u64,q:u64,stK:u64):u64 uses [Store]:=
+  if q>=n then stK else
+  if F32.le(1622059483,ld32(f,q))!=0 then edtBuild(f,v,z,n,cA(q,1),stK) else
+  if stK=0 then (
+    let w0:=st(v,0,q);let w1:=st32(z,0,4286578688);let w2:=st32(z,1,2139095040);
+    edtBuild(f,v,z,n,cA(q,1),1)
+  ) else let nk:=edtPop(f,v,z,q,cS(stK,1));edtBuild(f,v,z,n,cA(q,1),cA(nk,1))
+partial def edtAdvance(z:u64,qf:u64,j:u64):u64 uses [Store]:=
+  if F32.lt(ld32(z,cA(j,1)),qf)!=0 then edtAdvance(z,qf,cA(j,1)) else j
+partial def edtEval(f:u64,out:u64,v:u64,z:u64,n:u64,q:u64,j:u64):u64 uses [Store]:=
+  if q>=n then 0 else let qf:=F32.fromU64(q);
+  let nj:=edtAdvance(z,qf,j);
+  let vj:=ld(v,nj);let d:=F32.sub(qf,F32.fromU64(vj));
+  let w:=st32(out,q,F32.add(F32.mul(d,d),ld32(f,vj)));
+  edtEval(f,out,v,z,n,cA(q,1),nj)
+partial def edt1d(f:u64,out:u64,n:u64,v:u64,z:u64):u64 uses [Store]:=
+  let stK:=edtBuild(f,v,z,n,0,0);
+  if stK=0 then zeroStore(out,cM(n,4)) else edtEval(f,out,v,z,n,0,0)
+partial def edtColCopy(g:u64,f:u64,w:u64,x:u64,h:u64,y:u64,toG:u64):u64 uses [Store]:=
+  if y>=h then 0 else let gi:=cA(cM(y,w),x);
+  let w0:=if toG=0 then st32(f,y,ld32(g,gi)) else st32(g,gi,ld32(f,y));
+  edtColCopy(g,f,w,x,h,cA(y,1),toG)
+partial def edtCols(g:u64,fb:u64,db:u64,vb:u64,zb:u64,w:u64,h:u64,x:u64):u64 uses [Store]:=
+  if x>=w then 0 else let c0:=edtColCopy(g,fb,w,x,h,0,0);let e:=edt1d(fb,db,h,vb,zb);
+  let c1:=edtColCopy(g,db,w,x,h,0,1);edtCols(g,fb,db,vb,zb,w,h,cA(x,1))
+partial def edtRowLoop(g:u64,dst:u64,db:u64,vb:u64,zb:u64,w:u64,x:u64,y:u64):u64 uses [Store]:=
+  if x>=w then 0 else let ro:=cM(y,w);
+  let w0:=st32(dst,cA(ro,x),F32.sqrt(ld32(db,x)));edtRowLoop(g,dst,db,vb,zb,w,cA(x,1),y)
+partial def edtRows(g:u64,fb:u64,db:u64,vb:u64,zb:u64,w:u64,h:u64,y:u64):u64 uses [Store]:=
+  if y>=h then 0 else let ro:=cM(y,w);
+  let c0:=copySlice(fb,0,g,cM(ro,4),cM(w,4));let e:=edt1d(fb,db,w,vb,zb);
+  let r:=edtRowLoop(g,g,db,vb,zb,w,0,y);edtRows(g,fb,db,vb,zb,w,h,cA(y,1))
+partial def sbInitCore(diff:u64,grid:u64,thr:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let isC:=F32.le(thr,ld32(diff,i))!=0;
+  let w:=st32(grid,i,if isC then 0 else 1622059483);sbInitCore(diff,grid,thr,cA(i,1),n)
+partial def sbApplyMask(grid:u64,mask:u64,w:u64,h:u64,y:u64,x:u64):u64 uses [Store]:=
+  if y>=h then 0 else if x>=w then sbApplyMask(grid,mask,w,h,cA(y,1),0) else
+  let mw:=ld(mask,0);let mh:=ld(mask,1);let mp:=ld(mask,2);
+  let my:=chkDiv(cM(y,mh),h);let mx:=chkDiv(cM(x,mw),w);
+  let w0:=if ld8(mp,cA(cM(my,mw),mx))>127 then st32(grid,cA(cM(y,w),x),0) else 0;
+  sbApplyMask(grid,mask,w,h,y,cA(x,1))
+partial def sbComposite(dst:u64,oPx:u64,rPx:u64,dist:u64,feather:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let d:=ld32(dist,i);
+  let a:=if F32.lt(0,feather)!=0 then (
+    let a0:=f32Clamp(F32.sub(1065353216,F32.div(d,feather)),0,1065353216);
+    F32.mul(F32.mul(a0,a0),F32.sub(1077936128,F32.mul(1073741824,a0)))
+  ) else if d=0 then 1065353216 else 0;
+  let ia:=F32.sub(1065353216,a);let p:=cM(i,3);
+  let w0:=st8(dst,p,f32RoundU8(F32.add(F32.mul(F32.fromU64(ld8(rPx,p)),ia),F32.mul(F32.fromU64(ld8(oPx,p)),a))));
+  let w1:=st8(dst,cA(p,1),f32RoundU8(F32.add(F32.mul(F32.fromU64(ld8(rPx,cA(p,1))),ia),F32.mul(F32.fromU64(ld8(oPx,cA(p,1))),a))));
+  let w2:=st8(dst,cA(p,2),f32RoundU8(F32.add(F32.mul(F32.fromU64(ld8(rPx,cA(p,2))),ia),F32.mul(F32.fromU64(ld8(oPx,cA(p,2))),a))));
+  sbComposite(dst,oPx,rPx,dist,feather,cA(i,1),n)
+
+partial def diffSnapback(outImg:u64,refImg:u64,maskRec:u64,thrBits:u64,blurBits:u64,featherBits:u64):u64 uses [Console.Write,Store]:=
+  let w:=ld(outImg,0);let h:=ld(outImg,1);let n:=chkMulStrict(w,h);
+  let refUse:=if ld(refImg,0)=w&&ld(refImg,1)=h then refImg else resizeBicubicRgb(refImg,w,h);
+  let ownRef:=if refUse!=refImg then 1 else 0;
+  let diff:=Store.alloc(chkMulStrict(n,4));
+  let dl:=sbDiffLoop(diff,ld(outImg,2),ld(refUse,2),0,n);
+  let bl:=if F32.lt(0,blurBits)!=0 then sbBlurInPlace(diff,w,h,blurBits) else 0;
+  let grid:=Store.alloc(chkMulStrict(n,4));
+  let ic:=sbInitCore(diff,grid,thrBits,0,n);let fd:=Store.free(diff);
+  let mk:=if maskRec!=0 then sbApplyMask(grid,maskRec,w,h,0,0) else 0;
+  let md:=u64Max2(w,h);
+  let fb:=Store.alloc(chkMulStrict(md,4));let db:=Store.alloc(chkMulStrict(md,4));
+  let vb:=Store.alloc(chkMulStrict(md,8));let zb:=Store.alloc(chkMulStrict(cA(md,1),4));
+  let ec:=edtCols(grid,fb,db,vb,zb,w,h,0);let er:=edtRows(grid,fb,db,vb,zb,w,h,0);
+  let ff:=Store.free(fb);let fdb:=Store.free(db);let fv:=Store.free(vb);let fz:=Store.free(zb);
+  let dst:=Store.alloc(chkMulStrict(n,3));
+  let co:=sbComposite(dst,ld(outImg,2),ld(refUse,2),grid,featherBits,0,n);
+  let fg:=Store.free(grid);let fr:=if ownRef=1 then imgFree(refUse) else 0;
+  imgNew(w,h,dst)

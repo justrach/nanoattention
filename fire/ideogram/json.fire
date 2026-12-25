@@ -1,0 +1,129 @@
+-- Store-based JSON scanner, string unescaper, nested lookup, and array helpers.
+def jsonIsWs(c:u64):bool:=c=32||c=9||c=10||c=13
+def jsonIsPrimChar(c:u64):bool:=c>32&&c!=44&&c!=125&&c!=93&&c!=58
+def jsonHexVal(c:u64):u64:=
+  if c>=48&&c<=57 then c-48 else if c>=65&&c<=70 then cA(c-65,10)
+  else if c>=97&&c<=102 then cA(c-97,10) else 99
+
+partial def jsonSkipWs(b:u64,e:u64,p:u64):u64 uses [Store]:=
+  if p<e&&jsonIsWs(ld8(b,p)) then jsonSkipWs(b,e,cA(p,1)) else p
+partial def jsonSkipStrBody(b:u64,e:u64,p:u64):u64 uses [Console.Write,Store]:=
+  if p>=e then die(Store.lit("bad json str")) else let c:=ld8(b,p);
+  if c=34 then cA(p,1) else if c=92 then (
+    if cS(e,p)<2 then die(Store.lit("bad json esc")) else jsonSkipStrBody(b,e,cA(p,2))
+  ) else jsonSkipStrBody(b,e,cA(p,1))
+partial def jsonSkipStr(b:u64,e:u64,p:u64):u64 uses [Console.Write,Store]:=
+  if p>=e||ld8(b,p)!=34 then die(Store.lit("expect json str")) else jsonSkipStrBody(b,e,cA(p,1))
+partial def jsonSkipContainer(b:u64,e:u64,p:u64,d:u64):u64 uses [Console.Write,Store]:=
+  if d=0 then p else if p>=e then die(Store.lit("unterm json")) else let c:=ld8(b,p);
+  if c=34 then jsonSkipContainer(b,e,jsonSkipStrBody(b,e,cA(p,1)),d) else
+  let nd:=if c=123||c=91 then cA(d,1) else if c=125||c=93 then cS(d,1) else d;
+  jsonSkipContainer(b,e,cA(p,1),nd)
+partial def jsonSkipPrim(b:u64,e:u64,p:u64):u64 uses [Store]:=
+  if p<e&&jsonIsPrimChar(ld8(b,p)) then jsonSkipPrim(b,e,cA(p,1)) else p
+partial def jsonSkipVal(b:u64,e:u64,p:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e then die(Store.lit("json EOF")) else let c:=ld8(b,s);
+  if c=34 then jsonSkipStrBody(b,e,cA(s,1))
+  else if c=123||c=91 then jsonSkipContainer(b,e,cA(s,1),1) else jsonSkipPrim(b,e,s)
+
+partial def jsonParseHex4(b:u64,e:u64,p:u64):u64 uses [Console.Write,Store]:=
+  if p>=e||cS(e,p)<4 then die(Store.lit("bad json u-esc")) else
+  let h0:=jsonHexVal(ld8(b,p));let h1:=jsonHexVal(ld8(b,cA(p,1)));
+  let h2:=jsonHexVal(ld8(b,cA(p,2)));let h3:=jsonHexVal(ld8(b,cA(p,3)));
+  if h0>15||h1>15||h2>15||h3>15 then die(Store.lit("bad json hex")) else
+  cA(cA(cM(h0,4096),cM(h1,256)),cA(cM(h2,16),h3))
+partial def sbUtf8(sb:u64,cp:u64):u64 uses [Console.Write,Store]:=
+  if cp<128 then sbByte(sb,cp)
+  else if cp<2048 then let a:=sbByte(sb,cA(192,cp/64));sbByte(sb,cA(128,cp%64))
+  else if cp<65536 then (
+    let a:=sbByte(sb,cA(224,cp/4096));let c:=sbByte(sb,cA(128,(cp/64)%64));sbByte(sb,cA(128,cp%64))
+  ) else if cp<=1114111 then (
+    let a:=sbByte(sb,cA(240,cp/262144));let c:=sbByte(sb,cA(128,(cp/4096)%64));
+    let d:=sbByte(sb,cA(128,(cp/64)%64));sbByte(sb,cA(128,cp%64))
+  ) else die(Store.lit("bad codepoint"))
+
+partial def jsonUnescapeBody(b:u64,e:u64,p:u64,sb:u64):u64 uses [Console.Write,Store]:=
+  if p>=e then die(Store.lit("bad json str")) else let c:=ld8(b,p);
+  if c=34 then cA(p,1) else if c=92 then (
+    if cS(e,p)<2 then die(Store.lit("bad json esc")) else let es:=ld8(b,cA(p,1));
+    if es=117 then (
+      let cp1:=jsonParseHex4(b,e,cA(p,2));
+      if cp1>=55296&&cp1<=56319 then (
+        if cS(e,p)<12||ld8(b,cA(p,6))!=92||ld8(b,cA(p,7))!=117 then die(Store.lit("bad surrogate")) else
+        let cp2:=jsonParseHex4(b,e,cA(p,8));
+        if cp2<56320||cp2>57343 then die(Store.lit("bad surrogate")) else
+        let w:=sbUtf8(sb,cA(65536,cA(cM(cS(cp1,55296),1024),cS(cp2,56320))));
+        jsonUnescapeBody(b,e,cA(p,12),sb)
+      ) else if cp1>=56320&&cp1<=57343 then die(Store.lit("bad surrogate"))
+      else let w:=sbUtf8(sb,cp1);jsonUnescapeBody(b,e,cA(p,6),sb)
+    ) else (
+      let ch:=if es=34||es=92||es=47 then es else if es=110 then 10 else if es=114 then 13
+              else if es=116 then 9 else if es=98 then 8 else if es=102 then 12
+              else die(Store.lit("bad json esc"));
+      let w:=sbByte(sb,ch);jsonUnescapeBody(b,e,cA(p,2),sb)
+    )
+  ) else let w:=sbByte(sb,c);jsonUnescapeBody(b,e,cA(p,1),sb)
+partial def jsonDecodeStr(b:u64,e:u64,p:u64):u64 uses [Console.Write,Store]:=
+  if p>=e||ld8(b,p)!=34 then die(Store.lit("expect json str")) else
+  let sb:=sbNew(64);let ae:=jsonUnescapeBody(b,e,cA(p,1),sb);sbTake(sb)
+
+partial def jsonFindKeyLoop(b:u64,e:u64,p:u64,kH:u64,kL:u64):u64 uses [Console.Write,Store]:=
+  let k0:=jsonSkipWs(b,e,p);if k0>=e||ld8(b,k0)=125 then u64Max() else
+  let ks:=cA(k0,1);let ak:=jsonSkipStr(b,e,k0);let kl:=cS(cS(ak,1),ks);
+  let co:=jsonSkipWs(b,e,ak);if co>=e||ld8(b,co)!=58 then die(Store.lit("expect :")) else
+  let vp:=jsonSkipWs(b,e,cA(co,1));
+  if kl=kL&&Store.cmp(b,ks,kH,0,kL)=0 then vp else
+  let np:=jsonSkipWs(b,e,jsonSkipVal(b,e,vp));
+  if np<e&&ld8(b,np)=44 then jsonFindKeyLoop(b,e,cA(np,1),kH,kL)
+  else if np<e&&ld8(b,np)=125 then u64Max() else die(Store.lit("expect , or }"))
+partial def jsonFindKey(b:u64,e:u64,obj:u64,kH:u64):u64 uses [Console.Write,Store]:=
+  if obj>=e then u64Max() else let s:=jsonSkipWs(b,e,obj);
+  if s>=e||ld8(b,s)!=123 then u64Max() else jsonFindKeyLoop(b,e,cA(s,1),kH,Store.len(kH))
+partial def jsonFindPath2(b:u64,e:u64,obj:u64,k1:u64,k2:u64):u64 uses [Console.Write,Store]:=
+  let o1:=jsonFindKey(b,e,obj,k1);
+  if o1>=e||ld8(b,o1)!=123 then u64Max() else jsonFindKey(b,e,o1,k2)
+
+partial def jsonDigitsU64(b:u64,e:u64,p:u64,acc:u64):u64 uses [Console.Write,Store]:=
+  if p>=e then acc else let c:=ld8(b,p);
+  if c>=48&&c<=57 then (
+    let d:=cS(c,48);
+    if acc>1844674407370955161||(acc=1844674407370955161&&d>5) then die(Store.lit("json u64 ovf")) else
+    jsonDigitsU64(b,e,cA(p,1),cA(cM(acc,10),d))
+  ) else acc
+partial def jsonU64(b:u64,e:u64,obj:u64,kH:u64,defV:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,kH);if vp>=e||ld8(b,vp)<48||ld8(b,vp)>57 then defV else jsonDigitsU64(b,e,vp,0)
+partial def jsonBool(b:u64,e:u64,obj:u64,kH:u64,defV:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,kH);if vp>=e then defV else let c:=ld8(b,vp);if c=116 then 1 else if c=102 then 0 else defV
+partial def jsonF32Bits(b:u64,e:u64,obj:u64,kH:u64,defB:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,kH);if vp>=e then defB else let pe:=jsonSkipPrim(b,e,vp);
+  if pe<=vp||ld8(b,vp)=110 then defB else F32.parseStoreBits(b,vp,cS(pe,vp))
+partial def jsonF32BitsAt(b:u64,e:u64,vp:u64,defB:u64):u64 uses [Store]:=
+  if vp>=e then defB else let pe:=jsonSkipPrim(b,e,vp);
+  if pe<=vp||ld8(b,vp)=110 then defB else F32.parseStoreBits(b,vp,cS(pe,vp))
+partial def jsonStrEq(b:u64,e:u64,obj:u64,kH:u64,tH:u64):bool uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,kH);if vp>=e||ld8(b,vp)!=34 then false else
+  let ae:=jsonSkipStr(b,e,vp);let s:=cA(vp,1);strEqSlice(b,s,cS(cS(ae,1),s),tH)
+partial def jsonStrVal(b:u64,e:u64,obj:u64,kH:u64):u64 uses [Console.Write,Store]:=
+  let vp:=jsonFindKey(b,e,obj,kH);if vp>=e||ld8(b,vp)!=34 then 0 else jsonDecodeStr(b,e,vp)
+
+partial def jsonArrU64Loop(b:u64,e:u64,p:u64,out:u64,maxN:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e then die(Store.lit("unterm json arr")) else
+  if ld8(b,s)=93 then cnt else
+  if ld8(b,s)<48||ld8(b,s)>57 then die(Store.lit("expect json uint")) else
+  if cnt>=maxN then die(Store.lit("json arr too long")) else
+  let v:=jsonDigitsU64(b,e,s,0);let w:=st(out,cnt,v);
+  let nx:=jsonSkipWs(b,e,jsonSkipPrim(b,e,s));
+  if nx<e&&ld8(b,nx)=44 then jsonArrU64Loop(b,e,cA(nx,1),out,maxN,cA(cnt,1))
+  else if nx<e&&ld8(b,nx)=93 then cA(cnt,1) else die(Store.lit("bad json arr"))
+partial def jsonArrU64s(b:u64,e:u64,arr:u64,out:u64,maxN:u64):u64 uses [Console.Write,Store]:=
+  if arr>=e then 0 else let s:=jsonSkipWs(b,e,arr);
+  if s>=e||ld8(b,s)!=91 then die(Store.lit("expect json [")) else jsonArrU64Loop(b,e,cA(s,1),out,maxN,0)
+partial def jsonArrLenLoop(b:u64,e:u64,p:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e then die(Store.lit("unterm json arr")) else
+  if ld8(b,s)=93 then cnt else
+  let nx:=jsonSkipWs(b,e,jsonSkipVal(b,e,s));
+  if nx<e&&ld8(b,nx)=44 then jsonArrLenLoop(b,e,cA(nx,1),cA(cnt,1))
+  else if nx<e&&ld8(b,nx)=93 then cA(cnt,1) else die(Store.lit("bad json arr"))
+partial def jsonArrLen(b:u64,e:u64,arr:u64):u64 uses [Console.Write,Store]:=
+  if arr>=e then 0 else let s:=jsonSkipWs(b,e,arr);
+  if s>=e||ld8(b,s)!=91 then 0 else jsonArrLenLoop(b,e,cA(s,1),0)

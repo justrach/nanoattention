@@ -1,0 +1,156 @@
+-- Qwen3-VL-8B text encoder (36 layers, causal GQA D=128, interleaved 13-tap F32 output).
+-- te struct (10 words = 80 B):
+--   [0]=ctx [1]=psos [2]=cfg [3]=actBf16 [4]=embBf16 [5]=embedTok(3w) [6]=layersArr [7]=invFreq [8]=dummy [9]=store
+-- layer record (11 words = 88 B, child Store handles):
+--   [0]=q [1]=k [2]=v [3]=o [4]=gate [5]=up [6]=down (72B LinearWeight each)
+--   [7]=iln [8]=pln [9]=qn [10]=kn (24B NormRef each)
+partial def teAllocLayer():u64 uses [Store]:=
+  let l:=zalloc(88);
+  let a0:=st(l,0,zalloc(72));let a1:=st(l,1,zalloc(72));let a2:=st(l,2,zalloc(72));
+  let a3:=st(l,3,zalloc(72));let a4:=st(l,4,zalloc(72));let a5:=st(l,5,zalloc(72));
+  let a6:=st(l,6,zalloc(72));let a7:=st(l,7,zalloc(24));let a8:=st(l,8,zalloc(24));
+  let a9:=st(l,9,zalloc(24));let b0:=st(l,10,zalloc(24));l
+partial def teAllocLayers(arr:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st(arr,i,teAllocLayer());teAllocLayers(arr,cA(i,1),n)
+partial def teDetectPrefix(store:u64):u64 uses [Console.Write,Store]:=
+  if stHas(store,Store.lit("model.language_model.embed_tokens.weight")) then Store.lit("model.language_model.")
+  else if stHas(store,Store.lit("language_model.embed_tokens.weight")) then Store.lit("language_model.")
+  else if stHas(store,Store.lit("model.embed_tokens.weight")) then Store.lit("model.")
+  else die(Store.lit("missing Qwen3-VL embed_tokens.weight"))
+
+partial def teKey(pfx:u64,li:u64,tail:u64):u64 uses [Store]:=
+  let s:=sbNew(128);let a:=sbStr(s,pfx);let b:=sbStr(s,Store.lit("layers."));
+  let c:=sbU64(s,li);let d:=sbByte(s,46);let e:=sbStr(s,tail);sbTake(s)
+
+partial def teLoadLayer(store:u64,cfg:u64,pfx:u64,layersArr:u64,li:u64):u64 uses [Console.Write,Store]:=
+  let h:=ld(cfg,0);let nh:=ld(cfg,2);let kvh:=ld(cfg,3);let hd:=ld(cfg,4);let inter:=ld(cfg,5);
+  let qDim:=cM(nh,hd);let kvDim:=cM(kvh,hd);let lay:=ld(layersArr,li);
+  let k0:=teKey(pfx,li,Store.lit("self_attn.q_proj"));let r0:=stReqLin(store,k0,qDim,h,0,ld(lay,0));
+  let k1:=teKey(pfx,li,Store.lit("self_attn.k_proj"));let r1:=stReqLin(store,k1,kvDim,h,0,ld(lay,1));
+  let k2:=teKey(pfx,li,Store.lit("self_attn.v_proj"));let r2:=stReqLin(store,k2,kvDim,h,0,ld(lay,2));
+  let k3:=teKey(pfx,li,Store.lit("self_attn.o_proj"));let r3:=stReqLin(store,k3,h,qDim,0,ld(lay,3));
+  let k4:=teKey(pfx,li,Store.lit("mlp.gate_proj"));let r4:=stReqLin(store,k4,inter,h,0,ld(lay,4));
+  let k5:=teKey(pfx,li,Store.lit("mlp.up_proj"));let r5:=stReqLin(store,k5,inter,h,0,ld(lay,5));
+  let k6:=teKey(pfx,li,Store.lit("mlp.down_proj"));let r6:=stReqLin(store,k6,h,inter,0,ld(lay,6));
+  let k7:=teKey(pfx,li,Store.lit("input_layernorm.weight"));let r7:=stLoadNorm(store,k7,h,ld(lay,7));
+  let k8:=teKey(pfx,li,Store.lit("post_attention_layernorm.weight"));let r8:=stLoadNorm(store,k8,h,ld(lay,8));
+  let k9:=teKey(pfx,li,Store.lit("self_attn.q_norm.weight"));let r9:=stLoadNorm(store,k9,hd,ld(lay,9));
+  let k10:=teKey(pfx,li,Store.lit("self_attn.k_norm.weight"));let r10:=stLoadNorm(store,k10,hd,ld(lay,10));
+  let z0:=Store.free(k0);let z1:=Store.free(k1);let z2:=Store.free(k2);let z3:=Store.free(k3);
+  let z4:=Store.free(k4);let z5:=Store.free(k5);let z6:=Store.free(k6);let z7:=Store.free(k7);
+  let z8:=Store.free(k8);let z9:=Store.free(k9);Store.free(k10)
+
+partial def teLoadLayers(store:u64,cfg:u64,pfx:u64,arr:u64,i:u64,n:u64):u64 uses [Console.Write,Store]:=
+  if i>=n then 0 else let r:=teLoadLayer(store,cfg,pfx,arr,i);teLoadLayers(store,cfg,pfx,arr,cA(i,1),n)
+
+partial def teLoad(ctx:u64,psos:u64,modelDir:u64,cfg:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let hd:=ld(cfg,4);if hd>256||hd%2!=0 then die(Store.lit("bad text head_dim")) else
+  let dir:=joinPath(modelDir,Store.lit("text_encoder"));
+  let store:=openTensorStore(ctx,dir,Store.lit("model.safetensors.index.json"),Store.lit("model.safetensors"),0);
+  let fd:=Store.free(dir);let pfx:=teDetectPrefix(store);
+  let te:=zalloc(80);let w0:=st(te,0,ctx);let w1:=st(te,1,psos);let w2:=st(te,2,cfg);
+  let w5:=st(te,5,zalloc(24));let nl:=ld(cfg,1);if nl=0 then die(Store.lit("zero text layers")) else
+  let arr:=zalloc(chkMul(nl,8));let al:=teAllocLayers(arr,0,nl);
+  let w6:=st(te,6,arr);let w7:=st(te,7,buildInvFreqBuf(ctx,hd,ld(cfg,8)));
+  let w8:=st(te,8,ld(psos,2));let w9:=st(te,9,store);
+  let ek:=cat2(pfx,Store.lit("embed_tokens.weight"));
+  let re:=stLoadT2D(store,ek,ld(cfg,6),ld(cfg,0),ld(te,5));let fe:=Store.free(ek);
+  let ll:=teLoadLayers(store,cfg,pfx,arr,0,nl);
+  let embBf:=idCheckDt(ld(ld(te,5),2));let q0Dt:=ld(ld(ld(arr,0),0),2);
+  let actBf:=if embBf=1||q0Dt=2||q0Dt=3 then 1 else 0;
+  let w3:=st(te,3,actBf);let w4:=st(te,4,embBf);te
+
+partial def teRmsNorm(ctx:u64,psos:u64,xB:u64,nRef:u64,outB:u64,seq:u64,cfg:u64,actBf:u64):u64 uses [Console.Write,Metal,Store]:=
+  let p:=ld(psos,56);let nBf:=idCheckDt(ld(nRef,2));
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let o1:=idPSetOff(p,1,ld(nRef,1));
+  let dm:=idPSetDims(p,seq,ld(cfg,0),0,cA(cM(actBf,5),cM(nBf,2)));
+  let ep:=idPSetF32(p,24,ld(cfg,7));
+  let b0:=mSetBuf(ctx,0,xB,0);let b1:=mSetBuf(ctx,1,ld(nRef,0),0);let b2:=mSetBuf(ctx,2,outB,0);
+  mDispGroups(ctx,idPso(psos,psoRms()),p,seq,256)
+
+partial def teAttnCore(te:u64,sc:u64,lay:u64,seq:u64,qkvSt:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(te,0);let psos:=ld(te,1);let cfg:=ld(te,2);let p:=ld(psos,56);let aa:=ld(psos,58);
+  let actBf:=ld(te,3);let eb:=idElemB(actBf);let nh:=ld(cfg,2);let kvh:=ld(cfg,3);let hd:=ld(cfg,4);
+  let qDim:=cM(nh,hd);let kvDim:=cM(kvh,hd);let qkvB:=ld(sc,2);let aO:=ld(sc,3);
+  let kOff:=cM(qDim,eb);let vOff:=cM(cA(qDim,kvDim),eb);
+  let qn:=ld(lay,9);let kn:=ld(lay,10);let qkBf:=idCheckDt(ld(qn,2));
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let o1:=idPSetOff(p,1,ld(qn,1));let o2:=idPSetOff(p,2,ld(kn,1));
+  let d0:=idPSetU32(p,8,seq);let sh:=idPSetShape(p,nh,kvh,hd,0);
+  let sf:=idPSetU32(p,15,cA(cA(actBf,cM(qkBf,2)),8));
+  let e0:=idPSetU32(p,16,qkvSt);let e1:=idPSetU32(p,17,3);
+  let ep:=idPSetF32(p,24,ld(cfg,7));let th:=idPSetF32(p,25,ld(cfg,8));
+  let b0:=mSetBuf(ctx,0,qkvB,0);let b1:=mSetBuf(ctx,1,ld(qn,0),0);let b2:=mSetBuf(ctx,2,ld(kn,0),0);
+  let b3:=mSetBuf(ctx,3,ld(te,8),0);let b4:=mSetBuf(ctx,4,ld(te,7),0);
+  let dm:=mDispGroups(ctx,idPso(psos,psoQkMrope()),p,cM(seq,cA(nh,kvh)),128);
+  let scBits:=f64ToF32Bits(Float.div(4607182418800017408,Float.sqrt(Float.fromU64(hd))));
+  let z0:=st(aa,0,qkvB);let z1:=st(aa,1,0);let z2:=st(aa,2,qkvB);let z3:=st(aa,3,kOff);
+  let z4:=st(aa,4,qkvB);let z5:=st(aa,5,vOff);let z6:=st(aa,6,0);let z7:=st(aa,7,0);
+  let z8:=st(aa,8,aO);let z9:=st(aa,9,0);let z10:=st(aa,10,seq);let z11:=st(aa,11,seq);
+  let z12:=st(aa,12,nh);let z13:=st(aa,13,kvh);let z14:=st(aa,14,hd);let z15:=st(aa,15,scBits);
+  let z16:=st(aa,16,qkvSt);let z17:=st(aa,17,qkvSt);let z18:=st(aa,18,qkvSt);let z19:=st(aa,19,qDim);
+  let z20:=st(aa,20,cA(1,cM(actBf,24)));idDispatchAttn(ctx,psos,aa)
+
+partial def teLayerFwd(te:u64,sc:u64,li:u64,seq:u64,outB:u64,outOff:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(te,0);let psos:=ld(te,1);let cfg:=ld(te,2);let p:=ld(psos,56);let la:=ld(psos,57);
+  let actBf:=ld(te,3);let eb:=idElemB(actBf);let h:=ld(cfg,0);let inter:=ld(cfg,5);
+  let qDim:=cM(ld(cfg,2),ld(cfg,4));let kvDim:=cM(ld(cfg,3),ld(cfg,4));let qkvSt:=cA(qDim,cM(2,kvDim));
+  let lay:=ld(ld(te,6),li);
+  let hB:=ld(sc,0);let xN:=ld(sc,1);let qkvB:=ld(sc,2);let aO:=ld(sc,3);let mlpG:=ld(sc,4);
+  let r1:=teRmsNorm(ctx,psos,hB,ld(lay,7),xN,seq,cfg,actBf);
+  let sq0:=setLin(la,xN,0,ld(lay,0),seq,qDim,h,qkvB);let sq1:=setLinX(la,actBf,0,0,actBf,qkvSt,0);
+  let dq:=idDispatchLinear(ctx,psos,la);
+  let sk0:=setLin(la,xN,0,ld(lay,1),seq,kvDim,h,qkvB);let sk1:=setLinX(la,actBf,0,cM(qDim,eb),actBf,qkvSt,4);
+  let dk:=idDispatchLinear(ctx,psos,la);
+  let sv0:=setLin(la,xN,0,ld(lay,2),seq,kvDim,h,qkvB);let sv1:=setLinX(la,actBf,0,cM(cA(qDim,kvDim),eb),actBf,qkvSt,4);
+  let dv:=idDispatchLinear(ctx,psos,la);
+  let da:=teAttnCore(te,sc,lay,seq,qkvSt);
+  let so0:=setLin(la,aO,0,ld(lay,3),seq,h,qDim,hB);let so1:=setLinX(la,actBf,0,0,actBf,0,1);
+  let do0:=idDispatchLinear(ctx,psos,la);
+  let r2:=teRmsNorm(ctx,psos,hB,ld(lay,8),xN,seq,cfg,actBf);
+  let sg0:=setLin(la,xN,0,ld(lay,4),seq,inter,h,mlpG);let sg1:=setLinX(la,actBf,0,0,actBf,0,0);
+  let dg:=idDispatchLinear(ctx,psos,la);
+  let su0:=setLin(la,xN,0,ld(lay,5),seq,inter,h,mlpG);let su1:=setLinX(la,actBf,0,0,actBf,0,2);
+  let du:=idDispatchLinear(ctx,psos,la);
+  let sd0:=setLin(la,mlpG,0,ld(lay,6),seq,h,inter,hB);let sd1:=setLinX(la,actBf,0,0,actBf,0,1);
+  let dd:=idDispatchLinear(ctx,psos,la);
+  if li%3=0||li=35 then (
+    let br2:=mBarrier(ctx);let zp2:=idParamsReset(p);
+    let q0:=idPSetOff(p,0,0);let q1:=idPSetOff(p,1,outOff);
+    let dm2:=idPSetDims(p,seq,h,0,actBf);let e2:=idPSetU32(p,16,13);
+    let e3:=idPSetU32(p,17,if li=35 then 12 else li/3);
+    let u0:=mSetBuf(ctx,0,hB,0);let u1:=mSetBuf(ctx,1,outB,0);
+    mDisp1D(ctx,idPso(psos,psoTap()),p,cM(seq,h),256)
+  ) else 0
+
+partial def teLayersLoop(te:u64,sc:u64,i:u64,n:u64,seq:u64,outB:u64,outOff:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=n then 0 else
+  let r:=teLayerFwd(te,sc,i,seq,outB,outOff);
+  teLayersLoop(te,sc,cA(i,1),n,seq,outB,outOff)
+
+partial def textEncForward(te:u64,tokIdsStore:u64,numToks:u64,outF32Buf:u64,outOff:u64):u64 uses [Console.Write,Metal,Store]:=
+  if numToks=0 then die(Store.lit("empty tokens")) else
+  let ctx:=ld(te,0);let psos:=ld(te,1);let cfg:=ld(te,2);let p:=ld(psos,56);
+  let h:=ld(cfg,0);let nh:=ld(cfg,2);let kvh:=ld(cfg,3);let hd:=ld(cfg,4);let inter:=ld(cfg,5);
+  let qDim:=cM(nh,hd);let kvDim:=cM(kvh,hd);let qkvSt:=cA(qDim,cM(2,kvDim));
+  let actBf:=ld(te,3);let eb:=idElemB(actBf);
+  let tokBytes:=chkMulStrict(numToks,4);let tokBuf:=mAllocFast(ctx,tokBytes);
+  let up:=mUpload(ctx,tokBuf,0,tokIdsStore,0,tokBytes);
+  let sc:=zalloc(40);
+  let s0:=st(sc,0,mAllocPriv(ctx,chkMulStrict(chkMulStrict(numToks,h),eb)));
+  let s1:=st(sc,1,mAllocPriv(ctx,chkMulStrict(chkMulStrict(numToks,h),eb)));
+  let s2:=st(sc,2,mAllocPriv(ctx,chkMulStrict(chkMulStrict(numToks,qkvSt),eb)));
+  let s3:=st(sc,3,mAllocPriv(ctx,chkMulStrict(chkMulStrict(numToks,qDim),eb)));
+  let s4:=st(sc,4,mAllocPriv(ctx,chkMulStrict(chkMulStrict(numToks,inter),eb)));
+  let embRef:=ld(te,5);let zp:=idParamsReset(p);
+  let o1:=idPSetOff(p,1,ld(embRef,1));
+  let dm:=idPSetDims(p,numToks,h,0,cA(ld(te,4),cM(actBf,2)));
+  let e0:=idPSetU32(p,16,ld(cfg,6));
+  let b0:=mSetBuf(ctx,0,tokBuf,0);let b1:=mSetBuf(ctx,1,ld(embRef,0),0);let b2:=mSetBuf(ctx,2,ld(sc,0),0);
+  let de:=mDisp1D(ctx,idPso(psos,psoEmbed()),p,cM(numToks,h),256);
+  let ll:=teLayersLoop(te,sc,0,ld(cfg,1),numToks,outF32Buf,outOff);
+  let sy:=mSync(ctx);
+  let f0:=mFreeBuf(ctx,tokBuf);let f1:=mFreeBuf(ctx,ld(sc,0));let f2:=mFreeBuf(ctx,ld(sc,1));
+  let f3:=mFreeBuf(ctx,ld(sc,2));let f4:=mFreeBuf(ctx,ld(sc,3));let f5:=mFreeBuf(ctx,ld(sc,4));
+  Store.free(sc)
