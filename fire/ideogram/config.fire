@@ -1,0 +1,286 @@
+-- Ideogram 4.6 configs, latent norm tables, IEEE-754 f64 LogitNormalSchedule, and Z3-proved helpers.
+def seqPadInd():u64:=18446744073709551615
+def outImgInd():u64:=2
+def llmTokInd():u64:=3
+def inImgLatInd():u64:=5
+def imgPosOffset():u64:=65536
+
+-- Z3-proved total pure scheduling and batch-packing invariants.
+def img2imgStartStep(numSteps:u64,strengthPermille:u64):u64
+  requires numSteps>0&&numSteps<=10000&&strengthPermille<=1000
+  ensures result>=1&&result<=numSteps
+:=
+  let raw:=if strengthPermille=0 then 0 else (numSteps*strengthPermille+999)/1000;
+  if raw<1 then 1 else if raw>numSteps then numSteps else raw
+
+def teaAllowSkip(stepIdx:u64,startStep:u64):u64
+  requires startStep>0&&stepIdx<startStep
+  ensures (stepIdx!=0||result=0)&&(startStep<4||startStep-stepIdx>2||result=0)&&(stepIdx+1!=startStep||result=0)
+:=
+  if stepIdx=0 then 0
+  else if stepIdx+1=startStep then 0
+  else if startStep>=4&&startStep-stepIdx<=2 then 0
+  else 1
+
+def batchPackTextPos(b:u64,numText:u64,tokIdx:u64,batchSize:u64):u64
+  requires batchSize>0&&batchSize<=16&&b<batchSize&&numText>0&&numText<=1000000&&tokIdx<numText
+  ensures result<batchSize*numText
+:= b*numText+tokIdx
+
+def batchPackImgPos(sumText:u64,sumRef:u64,b:u64,numImg:u64,imgIdx:u64):u64
+  requires b<16&&numImg>0&&numImg<=1000000&&imgIdx<numImg&&sumText<=100000000&&sumRef<=100000000
+  ensures result>=sumText+sumRef&&result<sumText+sumRef+16*numImg
+:= sumText+sumRef+b*numImg+imgIdx
+
+-- Helpers to read optional rope_theta from root, rope_parameters, or rope_scaling.
+partial def cfgRopeTheta(b:u64,e:u64,o:u64,defB:u64):u64 uses [Console.Write,Store]:=
+  let p0:=jsonFindKey(b,e,o,Store.lit("rope_theta"));
+  if p0<e&&ld8(b,p0)!=110 then jsonF32BitsAt(b,e,p0,defB) else
+  let p1:=jsonFindPath2(b,e,o,Store.lit("rope_parameters"),Store.lit("rope_theta"));
+  if p1<e&&ld8(b,p1)!=110 then jsonF32BitsAt(b,e,p1,defB) else
+  let p2:=jsonFindPath2(b,e,o,Store.lit("rope_scaling"),Store.lit("rope_theta"));
+  if p2<e&&ld8(b,p2)!=110 then jsonF32BitsAt(b,e,p2,defB) else defB
+
+-- Ideogram4_6Config (104 B, 13 words):
+--   [0]=emb_dim [1]=num_layers [2]=num_heads [3]=intermediate_size [4]=adanln_dim
+--   [5]=in_channels [6]=ref_in_channels [7]=llm_features_dim [8]=rope_theta_f32 [9]=norm_eps_f32
+--   [10..12]=mrope_section[0..2]
+partial def parseTransformerConfig(b:u64,e:u64):u64 uses [Console.Write,Store]:=
+  let o:=jsonSkipWs(b,e,0);if o>=e||ld8(b,o)!=123 then die(Store.lit("bad dit cfg")) else
+  let c:=zalloc(104);
+  let nh:=jsonU64(b,e,o,Store.lit("num_heads"),jsonU64(b,e,o,Store.lit("num_attention_heads"),18));
+  let ahd:=jsonU64(b,e,o,Store.lit("attention_head_dim"),0);
+  let ed:=jsonU64(b,e,o,Store.lit("emb_dim"),jsonU64(b,e,o,Store.lit("hidden_size"),if ahd>0 then chkMulStrict(nh,ahd) else 4608));
+  let w0:=st(c,0,ed);let w1:=st(c,1,jsonU64(b,e,o,Store.lit("num_layers"),34));let w2:=st(c,2,nh);
+  let w3:=st(c,3,jsonU64(b,e,o,Store.lit("intermediate_size"),12288));
+  let w4:=st(c,4,jsonU64(b,e,o,Store.lit("adanln_dim"),jsonU64(b,e,o,Store.lit("adaln_dim"),512)));
+  let w5:=st(c,5,jsonU64(b,e,o,Store.lit("in_channels"),128));
+  let w6:=st(c,6,jsonU64(b,e,o,Store.lit("ref_in_channels"),512));
+  let w7:=st(c,7,jsonU64(b,e,o,Store.lit("llm_features_dim"),53248));
+  let w8:=st(c,8,cfgRopeTheta(b,e,o,1251513984));
+  let w9:=st(c,9,jsonF32Bits(b,e,o,Store.lit("norm_eps"),925353388));
+  let mp:=jsonFindKey(b,e,o,Store.lit("mrope_section"));
+  let ms:=zalloc(24);
+  let mr:=if mp<e&&ld8(b,mp)=91 then jsonArrU64s(b,e,mp,ms,3) else 0;
+  let w10:=st(c,10,if mr=3 then ld(ms,0) else 24);let w11:=st(c,11,if mr=3 then ld(ms,1) else 20);
+  let w12:=st(c,12,if mr=3 then ld(ms,2) else 20);let fm:=Store.free(ms);
+  if mp<e&&ld8(b,mp)=91&&mr!=3 then die(Store.lit("bad mrope_section")) else
+  if ld(c,0)=0||ld(c,1)=0||ld(c,2)=0||chkMod(ld(c,0),ld(c,2))!=0 then die(Store.lit("bad dit dims")) else
+  if ld(c,10)=0||ld(c,11)=0||ld(c,12)=0||cM(cA(cA(ld(c,10),ld(c,11)),ld(c,12)),2)>chkDiv(ld(c,0),ld(c,2))
+  then die(Store.lit("bad mrope sum")) else c
+
+-- AutoEncoderParams (80 B, 10 words):
+--   [0]=resolution [1]=in_channels [2]=ch [3]=out_ch [4..7]=ch_mult[0..3] [8]=num_res_blocks [9]=z_channels
+partial def parseAutoEncoderConfig(b:u64,e:u64):u64 uses [Console.Write,Store]:=
+  let o:=jsonSkipWs(b,e,0);if o>=e||ld8(b,o)!=123 then die(Store.lit("bad vae cfg")) else
+  let c:=zalloc(80);
+  let w0:=st(c,0,jsonU64(b,e,o,Store.lit("resolution"),jsonU64(b,e,o,Store.lit("sample_size"),256)));
+  let w1:=st(c,1,jsonU64(b,e,o,Store.lit("in_channels"),3));
+  let ch0:=jsonU64(b,e,o,Store.lit("ch"),0);
+  let w3:=st(c,3,jsonU64(b,e,o,Store.lit("out_ch"),jsonU64(b,e,o,Store.lit("out_channels"),3)));
+  let w8:=st(c,8,jsonU64(b,e,o,Store.lit("num_res_blocks"),jsonU64(b,e,o,Store.lit("layers_per_block"),2)));
+  let w9:=st(c,9,jsonU64(b,e,o,Store.lit("z_channels"),jsonU64(b,e,o,Store.lit("latent_channels"),32)));
+  let cm:=jsonFindKey(b,e,o,Store.lit("ch_mult"));
+  let bc:=jsonFindKey(b,e,o,Store.lit("block_out_channels"));
+  let tmp:=zalloc(32);
+  let r:=if cm<e&&ld8(b,cm)=91 then (
+    if jsonArrU64s(b,e,cm,tmp,4)!=4 then die(Store.lit("bad ch_mult")) else
+    let wc:=st(c,2,if ch0>0 then ch0 else 128);
+    let m0:=st(c,4,ld(tmp,0));let m1:=st(c,5,ld(tmp,1));let m2:=st(c,6,ld(tmp,2));st(c,7,ld(tmp,3))
+  ) else if bc<e&&ld8(b,bc)=91 then (
+    if jsonArrU64s(b,e,bc,tmp,4)!=4 then die(Store.lit("bad block_out_channels")) else
+    let base:=if ch0>0 then ch0 else ld(tmp,0);if base=0 then die(Store.lit("zero vae ch")) else
+    let wc:=st(c,2,base);
+    if chkMod(ld(tmp,0),base)!=0||chkMod(ld(tmp,1),base)!=0||chkMod(ld(tmp,2),base)!=0||chkMod(ld(tmp,3),base)!=0 then die(Store.lit("bad ch mult")) else
+    let m0:=st(c,4,chkDiv(ld(tmp,0),base));let m1:=st(c,5,chkDiv(ld(tmp,1),base));let m2:=st(c,6,chkDiv(ld(tmp,2),base));st(c,7,chkDiv(ld(tmp,3),base))
+  ) else (
+    let wc:=st(c,2,if ch0>0 then ch0 else 128);
+    let m0:=st(c,4,1);let m1:=st(c,5,2);let m2:=st(c,6,4);st(c,7,4)
+  );
+  let ft:=Store.free(tmp);
+  if ld(c,0)=0||ld(c,1)=0||ld(c,2)=0||ld(c,3)=0||ld(c,8)=0||ld(c,9)=0 then die(Store.lit("bad vae cfg")) else
+  if ld(c,4)=0||ld(c,5)=0||ld(c,6)=0||ld(c,7)=0 then die(Store.lit("bad vae ch_mult")) else c
+
+-- Qwen3VLTextConfig (72 B, 9 words):
+--   [0]=hidden_size [1]=num_hidden_layers [2]=num_attention_heads [3]=num_key_value_heads
+--   [4]=head_dim [5]=intermediate_size [6]=vocab_size [7]=rms_norm_eps_f32 [8]=rope_theta_f32
+partial def cfgCheckActLayers(arr:u64,i:u64):u64 uses [Console.Write,Store]:=
+  if i>=13 then 0 else if ld(arr,i)!=cM(i,3)&&!(i=12&&ld(arr,i)=35) then die(Store.lit("bad activation_layers"))
+  else cfgCheckActLayers(arr,cA(i,1))
+partial def parseQwen3VLTextConfig(b:u64,e:u64):u64 uses [Console.Write,Store]:=
+  let root:=jsonSkipWs(b,e,0);if root>=e||ld8(b,root)!=123 then die(Store.lit("bad text cfg")) else
+  let tc:=jsonFindKey(b,e,root,Store.lit("text_config"));
+  let o:=if tc<e&&ld8(b,tc)=123 then tc else root;
+  let c:=zalloc(72);
+  let w0:=st(c,0,jsonU64(b,e,o,Store.lit("hidden_size"),4096));
+  let w1:=st(c,1,jsonU64(b,e,o,Store.lit("num_hidden_layers"),36));
+  let w2:=st(c,2,jsonU64(b,e,o,Store.lit("num_attention_heads"),32));
+  let w3:=st(c,3,jsonU64(b,e,o,Store.lit("num_key_value_heads"),8));
+  let w4:=st(c,4,jsonU64(b,e,o,Store.lit("head_dim"),128));
+  let w5:=st(c,5,jsonU64(b,e,o,Store.lit("intermediate_size"),12288));
+  let w6:=st(c,6,jsonU64(b,e,o,Store.lit("vocab_size"),151936));
+  let w7:=st(c,7,jsonF32Bits(b,e,o,Store.lit("rms_norm_eps"),897988541));
+  let w8:=st(c,8,cfgRopeTheta(b,e,o,1251513984));
+  let ap:=jsonFindKey(b,e,o,Store.lit("activation_layers"));
+  let ca:=if ap<e&&ld8(b,ap)=91 then (
+    let tmp:=zalloc(104);if jsonArrU64s(b,e,ap,tmp,13)!=13 then die(Store.lit("bad activation_layers")) else
+    let chk:=cfgCheckActLayers(tmp,0);Store.free(tmp)
+  ) else 0;
+  if ld(c,0)=0||ld(c,1)=0||ld(c,2)=0||ld(c,3)=0||chkMod(ld(c,2),ld(c,3))!=0 then die(Store.lit("bad text heads")) else
+  if ld(c,4)=0||ld(c,5)=0||ld(c,6)=0||ld(c,1)<=35 then die(Store.lit("bad text dims")) else c
+
+-- PipelineConfig (80 B, 10 words):
+--   [0]=ae_scale_factor(8) [1]=patch_size(2) [2]=ref_patch_size(4) [3]=min_side(256) [4]=max_side(8192)
+--   [5]=max_img_px(16777216) [6]=max_ref_px(16777216) [7]=max_aspect(6) [8]=max_text(2048) [9]=max_ref(20480)
+partial def pipelineConfigDefault():u64 uses [Store]:=
+  let c:=zalloc(80);
+  let w0:=st(c,0,8);let w1:=st(c,1,2);let w2:=st(c,2,4);let w3:=st(c,3,256);let w4:=st(c,4,8192);
+  let w5:=st(c,5,16777216);let w6:=st(c,6,16777216);let w7:=st(c,7,6);let w8:=st(c,8,2048);let w9:=st(c,9,20480);c
+partial def checkImageSize(pc:u64,w:u64,h:u64):u64 uses [Console.Write,Store]:=
+  let mn:=u64Min(w,h);let mx:=u64Max2(w,h);let px:=cM(w,h);
+  if mn<ld(pc,3)||mx>ld(pc,4)||px>ld(pc,5)||mx>cM(ld(pc,7),mn) then die(Store.lit("invalid image size")) else 1
+partial def snapReferenceSize(pc:u64,w:u64,h:u64):u64 uses [Store]:=
+  let pps:=cM(ld(pc,0),ld(pc,2));
+  if w=0||h=0 then cA(cM(pps,4294967296),pps) else
+  let px:=Float.fromU64(cM(w,h));let mp:=Float.fromU64(ld(pc,6));
+  let s0:=Float.sqrt(Float.div(mp,px));
+  let sc:=if Float.cmp(s0,4607182418800017408)=2 then 4607182418800017408 else s0;
+  let nw:=Float.toI64(Float.mul(Float.fromU64(w),sc));
+  let nh:=Float.toI64(Float.mul(Float.fromU64(h),sc));
+  let fw:=u64Max2(pps,cM(chkDiv(nw,pps),pps));
+  let fh:=u64Max2(pps,cM(chkDiv(nh,pps),pps));
+  cA(cM(fw,4294967296),fh)
+
+-- Exact IEEE-754 f64 transcendental helpers for LogitNormalSchedule (pure Float.*).
+def f64Exp(x:u64):u64:=Float.pow(4613303445314885481,x)
+def f64IsFin(x:u64):bool:=Bit.and(Bit.shr(x,52),2047)<2047
+partial def f64LogLoop(t2:u64,pw:u64,k:u64,acc:u64):u64:=
+  if k>=14 then acc else
+  let np:=Float.mul(pw,t2);
+  f64LogLoop(t2,np,cA(k,1),Float.add(acc,Float.div(np,Float.fromU64(cA(cM(k,2),1)))))
+partial def f64LogPos(x:u64):u64:=
+  let eRaw:=Bit.and(Bit.shr(x,52),2047);
+  if eRaw=2047 then (if x%4503599627370496!=0 then 9221120237041090560 else 9218868437227405312) else
+  let norm:=if eRaw=0 then Float.mul(x,4841369599423283200) else x;
+  let k1:=if eRaw=0 then Bit.sub(0,52) else 0;
+  let eN:=Bit.and(Bit.shr(norm,52),2047);
+  let k2:=Bit.add(k1,Bit.sub(eN,1023));
+  let m0:=Bit.or(norm%4503599627370496,4607182418800017408);
+  let hi:=Float.cmp(m0,4609047870845172685)=2;
+  let m:=if hi then Float.mul(m0,4602678819172646912) else m0;
+  let k3:=if hi then Bit.add(k2,1) else k2;
+  let t:=Float.div(Float.sub(m,4607182418800017408),Float.add(m,4607182418800017408));
+  let lnM:=Float.mul(4611686018427387904,f64LogLoop(Float.mul(t,t),t,1,t));
+  Float.add(Float.mul(Float.fromI64(k3),4604418534313441775),lnM)
+partial def f64Log(x:u64):u64:=
+  let c0:=Float.cmp(x,0);
+  if c0=3||c0=0 then 9221120237041090560 else if c0=1 then 18442240474082181120 else f64LogPos(x)
+partial def f64ErfSer(nx2:u64,term:u64,n:u64,acc:u64):u64:=
+  if n>=32 then acc else
+  let nt:=Float.div(Float.mul(term,nx2),Float.fromU64(n));
+  f64ErfSer(nx2,nt,cA(n,1),Float.add(acc,Float.div(nt,Float.fromU64(cA(cM(n,2),1)))))
+partial def f64ErfcCf(x:u64,c:u64,d:u64,f:u64,k:u64):u64:=
+  if k>=100 then f else
+  let a:=Float.mul(Float.fromU64(k),4602678819172646912);
+  let d0:=Float.add(x,Float.mul(a,d));
+  let d1:=if Float.cmp(d0,0)=1 then 4158027847206421152 else d0;
+  let c0:=Float.add(x,Float.div(a,c));
+  let c1:=if Float.cmp(c0,0)=1 then 4158027847206421152 else c0;
+  let di:=Float.div(4607182418800017408,d1);
+  let dl:=Float.mul(c1,di);let nf:=Float.mul(f,dl);
+  let ad:=Bit.and(Float.sub(dl,4607182418800017408),9223372036854775807);
+  if Float.cmp(ad,4382569440205035030)=0 then nf else f64ErfcCf(x,c1,di,nf,cA(k,1))
+partial def f64ErfcPos(x:u64):u64:=
+  if Float.cmp(x,0)=1 then 4607182418800017408
+  else if Float.cmp(x,4628293042053316608)=2 then 0
+  else if Float.cmp(x,4607182418800017408)=0 then (
+    let x2:=Float.mul(x,x);
+    Float.sub(4607182418800017408,Float.mul(Float.mul(4607760587169110893,x),f64ErfSer(Float.neg(x2),4607182418800017408,1,4607182418800017408)))
+  ) else (
+    let d0:=Float.div(4607182418800017408,x);
+    Float.mul(Float.mul(f64Exp(Float.neg(Float.mul(x,x))),4603256987541740397),f64ErfcCf(x,x,d0,d0,1))
+  )
+partial def f64Erfc(x:u64):u64:=
+  let c0:=Float.cmp(x,0);
+  if c0=3 then 9221120237041090560
+  else if c0=0 then Float.sub(4611686018427387904,f64ErfcPos(Float.neg(x)))
+  else f64ErfcPos(x)
+-- Verbatim port of src/ideogram/scheduler.zig (Acklam + 2 Halley steps).
+def f64H5(x:u64,c0:u64,c1:u64,c2:u64,c3:u64,c4:u64,c5:u64):u64:=
+  Float.add(Float.mul(Float.add(Float.mul(Float.add(Float.mul(Float.add(Float.mul(Float.add(Float.mul(c0,x),c1),x),c2),x),c3),x),c4),x),c5)
+def f64H4(x:u64,c0:u64,c1:u64,c2:u64,c3:u64,c4:u64):u64:=
+  Float.add(Float.mul(Float.add(Float.mul(Float.add(Float.mul(Float.add(Float.mul(c0,x),c1),x),c2),x),c3),x),c4)
+partial def ndtriTail(pt:u64):u64:=
+  let q:=Float.sqrt(Float.mul(13835058055282163712,f64Log(pt)));
+  let n:=f64H5(q,13798997430714945504,13822851435045880248,13835960482696009560,13836295942911834650,4616611452376731079,4613798575908835234);
+  Float.div(n,f64H4(q,4575625165243457492,4599480671287182180,4612688371394471446,4615636595525398809,4607182418800017408))
+def ndtriMid(p:u64):u64:=
+  let q:=Float.sub(p,4602678819172646912);let r:=Float.mul(q,q);
+  let n:=Float.mul(f64H5(r,13854155686354486565,4641977866302784411,13866933838737128345,4639072047187312667,13852696627858410445,4612826843888178297),q);
+  Float.div(n,f64H5(r,13856235683484533956,4639889312772538999,13863054224260258002,4634401141363829182,13847038013971134502,4607182418800017408))
+partial def ndtriHalley(p:u64,x:u64):u64:=
+  let lo:=Float.cmp(p,4602678819172646912)<=1;
+  let er:=f64Erfc(Float.mul(if lo then Float.neg(x) else x,4604544271217802189));
+  let e:=if lo then Float.sub(Float.mul(4602678819172646912,er),p) else Float.sub(Float.sub(4607182418800017408,p),Float.mul(4602678819172646912,er));
+  let u:=Float.mul(Float.mul(e,4612826843881809670),f64Exp(Float.mul(Float.mul(4602678819172646912,x),x)));
+  let den:=Float.add(4607182418800017408,Float.mul(Float.mul(4602678819172646912,x),u));
+  if !f64IsFin(u)||Float.cmp(den,0)=1||!f64IsFin(den) then x else Float.sub(x,Float.div(u,den))
+partial def ndtri(p:u64):u64:=
+  if Float.cmp(p,0)=3||Float.cmp(p,0)=0||Float.cmp(p,4607182418800017408)=2 then 9221120237041090560
+  else if Float.cmp(p,0)=1 then 18442240474082181120
+  else if Float.cmp(p,4607182418800017408)=1 then 9218868437227405312
+  else let x0:=if Float.cmp(p,4582646808030102946)=0 then ndtriTail(p) else if Float.cmp(p,4606963994218089939)<=1 then ndtriMid(p) else Float.neg(ndtriTail(Float.sub(4607182418800017408,p)));
+  ndtriHalley(p,ndtriHalley(p,x0))
+def expit(x:u64):u64:=
+  if Float.cmp(x,0)>=1&&Float.cmp(x,0)<=2 then Float.div(4607182418800017408,Float.add(4607182418800017408,f64Exp(Float.neg(x))))
+  else let z:=f64Exp(x);Float.div(z,Float.add(4607182418800017408,z))
+partial def schedEval(meanB:u64,stdB:u64,uB:u64):u64:=
+  let t0:=Float.sub(4607182418800017408,expit(Float.add(meanB,Float.mul(stdB,ndtri(uB)))));
+  let t1:=if Float.cmp(t0,4548684480343434310)=0 then 4548684480343434310 else t0;
+  f64ToF32Bits(if Float.cmp(t1,4607177439812690873)=2 then 4607177439812690873 else t1)
+partial def getScheduleMean(h:u64,w:u64,muB:u64,alphaB:u64):u64:=
+  Float.add(muB,Float.mul(alphaB,f64Log(Float.div(Float.fromU64(cM(h,w)),4688247212092686336))))
+
+-- Exact LATENT_SHIFT (128 f32 = 64 u64 LE) and LATENT_SCALE (128 f32 = 64 u64 LE) from src/ideogram/config.zig.
+partial def st4(p:u64,o:u64,a:u64,b:u64,c:u64,d:u64):u64 uses [Store]:=
+  let w0:=st(p,o,a);let w1:=st(p,cA(o,1),b);let w2:=st(p,cA(o,2),c);st(p,cA(o,3),d)
+partial def fillLatentShift(p:u64):u64 uses [Store]:=
+  let r0:=st4(p,0,4454022314083913505,4506753762208514717,13700971988403329659,13698389598496729610);
+  let r1:=st4(p,4,13712940035028634029,4431268328968649381,13657735430946140130,13722276969670798407);
+  let r2:=st4(p,8,13606570043909606093,13681338438737904871,13562955069767760559,4499352333111220849);
+  let r3:=st4(p,12,4464444290619087214,4512745018223873088,13708657823786754681,13624030140382158712);
+  let r4:=st4(p,16,4454255002530327401,4506412978027981684,13706618727936395777,13698170593817561721);
+  let r5:=st4(p,20,13709594637757223181,4424157503808213728,13658401473000314758,13724867401886165802);
+  let r6:=st4(p,24,13617462682267865056,13683704171150268514,13573616368302083344,4498495023278449246);
+  let r7:=st4(p,28,4462919048949165619,4512760445740907655,13709695960332002057,13629261629592090413);
+  let r8:=st4(p,32,4439629685401165844,4505445124328218632,13691563604843783752,13695484568516682045);
+  let r9:=st4(p,36,13716122214953332478,4423166603309467349,13655945726663658412,13716859516967022963);
+  let r10:=st4(p,40,13619214178520621487,13680920611436496105,13603901492671469279,4503816968795196241);
+  let r11:=st4(p,44,4467259542896765581,4512073835101595078,13709300737441824296,13570371262822272959);
+  let r12:=st4(p,48,4441593542020903962,4505096132465173985,13697630263329553413,13695391788630951797);
+  let r13:=st4(p,52,13713145398890396291,4415432458134432088,13655259614228620935,13719469036017065690);
+  let r14:=st4(p,56,13626372716477169673,13683712271460237555,13612618180337905079,4503232028608478619);
+  st4(p,60,4465996345771653031,4512128076240796346,13710835028609007168,13587424168478023024)
+partial def fillLatentScale(p:u64):u64 uses [Store]:=
+  let r0:=st4(p,0,4600951049389462987,4608084869809849138,4600538560730591661,4598108545543095720);
+  let r1:=st4(p,4,4596585150710681206,4597621457597356594,4595860138754116965,4604189381716998684);
+  let r2:=st4(p,8,4599725471881623766,4602851937489865906,4598836203197882703,4597327119193669979);
+  let r3:=st4(p,12,4595578075366898257,4600306559482332939,4599663800447472537,4599427736158863501);
+  let r4:=st4(p,16,4600702010005734302,4608555357707262703,4601701311456857612,4597971596215884228);
+  let r5:=st4(p,20,4596161765719503336,4597573491402480194,4595852390633043551,4603602457256152699);
+  let r6:=st4(p,24,4599569723482543073,4602734285450652645,4598902161010634095,4597174355796880520);
+  let r7:=st4(p,28,4595143510575942992,4600074931896046145,4599660222739717696,4599451109370874263);
+  let r8:=st4(p,32,4600215712333747316,4609086464773240939,4599939026245798221,4598066901540240121);
+  let r9:=st4(p,36,4595777052613813947,4597890971089864075,4595705094729679550,4604720437243255135);
+  let r10:=st4(p,40,4599411733110635518,4602924780135241792,4598399220340412299,4597446953076166981);
+  let r11:=st4(p,44,4594934453042750877,4599844176187875911,4600039038855335511,4600310382002968802);
+  let r12:=st4(p,48,4599991300292584069,4609548556009591412,4601106205083363169,4597969337063136008);
+  let r13:=st4(p,52,4595921569673350380,4597845337062281862,4595646133418611976,4604139839269244742);
+  let r14:=st4(p,56,4599480001615809848,4602770539269650772,4598351735181996318,4597560168414089605);
+  st4(p,60,4594779778385565632,4599724887766183136,4600009618329333742,4600349002348890595)
+partial def latentShiftStore():u64 uses [Store]:=let p:=Store.alloc(512);let a:=fillLatentShift(p);p
+partial def latentScaleStore():u64 uses [Store]:=let p:=Store.alloc(512);let a:=fillLatentScale(p);p
+partial def uploadLatentShift(ctx:u64):u64 uses [Console.Write,Metal,Store]:=
+  let s:=latentShiftStore();let b:=mAlloc(ctx,512);let u:=mUpload(ctx,b,0,s,0,512);let f:=Store.free(s);b
+partial def uploadLatentScale(ctx:u64):u64 uses [Console.Write,Metal,Store]:=
+  let s:=latentScaleStore();let b:=mAlloc(ctx,512);let u:=mUpload(ctx,b,0,s,0,512);let f:=Store.free(s);b

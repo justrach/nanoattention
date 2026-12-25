@@ -1,0 +1,296 @@
+-- Qwen3-VL ByteLevel BPE tokenizer loaded from HuggingFace tokenizer.json.
+-- tok layout (17 * 8 = 136 bytes):
+--   [0]=nVocab [1]=nAdded [2]=arenaH(4MiB) [3]=arenaPos [4]=tokMetaH(262144,len*pow40+off)
+--   [5]=encHt(524288,bytes->id+1) [6]=addedStrsH(256) [7]=addedSpecH(256)
+--   [8]=mergeKeysH(1048576) [9]=mergeValsH(1048576) [10]=ignoreMerges [11]=vocabSize
+--   [12]=byteIdsH(256,id+1) [13]=addedIdsH(256) [14]=addedNormH(256)
+--   [15]=addedFirstH(256 u8: bit0=non-norm,bit1=norm) [16]=useNfc
+partial def hfByteLevelUnmap(cp:u64):u64 uses [Console.Write,Store]:=
+  if cp>=256&&cp<=288 then cp-256 else if cp>=289&&cp<=322 then cp-162
+  else if cp=323 then 173 else if cp<256 then cp else die(Store.lit("bad hf cp"))
+partial def hfEmit(tok:u64,b:u64):u64 uses [Console.Write,Store]:=let dst:=ld(tok,2);let out:=ld(tok,3);let w:=st8(dst,out,hfByteLevelUnmap(b));st(tok,3,cA(out,1))
+partial def hfDecodeStrUntil(raw:u64,e:u64,p:u64,stop:u64,tok:u64):u64 uses [Console.Write,Store]:=
+if p>=e then die(Store.lit("unterm hf str")) else let b0:=ld8(raw,p);
+if b0=stop then cA(p,1) else if stop=32&&b0=34 then die(Store.lit("bad merge str")) else
+if ld(tok,3)>=Store.len(ld(tok,2)) then die(Store.lit("tok arena ovf")) else
+if b0=92 then (
+if cS(e,p)<2 then die(Store.lit("bad hf esc")) else let es:=ld8(raw,cA(p,1));
+if es=117 then (let cp:=jsonParseHex4(raw,e,cA(p,2));if cp>=55296&&cp<=57343 then die(Store.lit("bad hf surr")) else let s:=hfEmit(tok,cp);hfDecodeStrUntil(raw,e,cA(p,6),stop,tok))
+else (let ch:=if es=34||es=92||es=47 then es else if es=110 then 10 else if es=114 then 13 else if es=116 then 9 else if es=98 then 8 else if es=102 then 12 else die(Store.lit("bad hf esc"));let s:=hfEmit(tok,ch);hfDecodeStrUntil(raw,e,cA(p,2),stop,tok))
+) else if b0>=194&&b0<224 then (
+if cS(e,p)<2 then die(Store.lit("bad hf utf8")) else let b1:=ld8(raw,cA(p,1));if b1<128||b1>=192 then die(Store.lit("bad hf utf8")) else
+let s:=hfEmit(tok,cA(cM(cS(b0,192),64),cS(b1,128)));hfDecodeStrUntil(raw,e,cA(p,2),stop,tok)
+) else if b0>=128 then die(Store.lit("bad hf utf8"))
+else let s:=hfEmit(tok,b0);hfDecodeStrUntil(raw,e,cA(p,1),stop,tok)
+
+def mergeHash(k:u64):u64:=
+  let hi:=k/4294967296;let lo:=k%4294967296;
+  cA(cA(cM(hi%1048576,40503),cM(lo%1048576,2654435761)),cM(hi%65536,lo%65536))%1048576
+partial def mergeFindSlot(ks:u64,idx:u64,k:u64):u64 uses [Store]:=
+  let s:=idx%1048576;let v:=ld(ks,s);if v=0||v=cA(k,1) then s else mergeFindSlot(ks,cA(s,1),k)
+partial def mergePut(tok:u64,l:u64,r:u64,rk:u64,o:u64):u64 uses [Store]:=
+  let k:=cA(cM(l,4294967296),r);let ks:=ld(tok,8);let sl:=mergeFindSlot(ks,mergeHash(k),k);
+  let w:=st(ks,sl,cA(k,1));st(ld(tok,9),sl,cA(cM(rk,4294967296),cA(o,1)))
+partial def mergeGet(tok:u64,l:u64,r:u64):u64 uses [Store]:=
+  let k:=cA(cM(l,4294967296),r);let ks:=ld(tok,8);let sl:=mergeFindSlot(ks,mergeHash(k),k);
+  if ld(ks,sl)=0 then 0 else ld(ld(tok,9),sl)
+
+partial def tokSwapAdded(tok:u64,i:u64,j:u64):u64 uses [Store]:=
+  let ss:=ld(tok,6);let sp:=ld(tok,7);let ids:=ld(tok,13);let nm:=ld(tok,14);
+  let a0:=ld(ss,i);let a1:=ld(sp,i);let a2:=ld(ids,i);let a3:=ld(nm,i);
+  let w0:=st(ss,i,ld(ss,j));let w1:=st(sp,i,ld(sp,j));let w2:=st(ids,i,ld(ids,j));let w3:=st(nm,i,ld(nm,j));
+  let w4:=st(ss,j,a0);let w5:=st(sp,j,a1);let w6:=st(ids,j,a2);st(nm,j,a3)
+partial def tokSortAddedPass(tok:u64,cnt:u64,i:u64):u64 uses [Store]:=
+  if cA(i,1)>=cnt then 0 else let ss:=ld(tok,6);
+  let sw:=if Store.len(ld(ss,i))<Store.len(ld(ss,cA(i,1))) then tokSwapAdded(tok,i,cA(i,1)) else 0;
+  tokSortAddedPass(tok,cnt,cA(i,1))
+partial def tokSortAdded(tok:u64,cnt:u64,pass:u64):u64 uses [Store]:=
+  if pass>=cnt then 0 else let p:=tokSortAddedPass(tok,cnt,0);tokSortAdded(tok,cnt,cA(pass,1))
+
+partial def parseAddedLoop(raw:u64,e:u64,p:u64,tok:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);if s>=e||ld8(raw,s)=93 then 0 else
+  if jsonBool(raw,e,s,Store.lit("single_word"),0)!=0||jsonBool(raw,e,s,Store.lit("lstrip"),0)!=0||jsonBool(raw,e,s,Store.lit("rstrip"),0)!=0
+  then die(Store.lit("bad added flag")) else
+  let idV:=jsonFindKey(raw,e,s,Store.lit("id"));let cV:=jsonFindKey(raw,e,s,Store.lit("content"));
+  if idV>=e||cV>=e||ld8(raw,cV)!=34 then die(Store.lit("bad added entry")) else
+  let id:=jsonDigitsU64(raw,e,idV,0);let sp:=jsonBool(raw,e,s,Store.lit("special"),0);
+  let nm:=jsonBool(raw,e,s,Store.lit("normalized"),if sp=1 then 0 else 1);
+  let cs:=jsonDecodeStr(raw,e,cV);let idx:=ld(tok,1);
+  let ins:=if Store.len(cs)>0 then (
+    if idx>=256 then die(Store.lit("max 256 added")) else
+    let w0:=st(ld(tok,6),idx,cs);let w1:=st(ld(tok,7),idx,sp);let w2:=st(ld(tok,13),idx,id);let w3:=st(ld(tok,14),idx,nm);
+    let b0:=ld8(cs,0);let fb:=ld(tok,15);let bit:=if nm=1 then 2 else 1;let cur:=ld8(fb,b0);
+    let w4:=if (cur/bit)%2=0 then st8(fb,b0,cA(cur,bit)) else 0;
+    let w5:=if cA(id,1)>ld(tok,11) then st(tok,11,cA(id,1)) else 0;
+    st(tok,1,cA(idx,1))
+  ) else Store.free(cs);
+  let nx:=jsonSkipWs(raw,e,jsonSkipVal(raw,e,s));
+  if nx<e&&ld8(raw,nx)=44 then parseAddedLoop(raw,e,cA(nx,1),tok) else 0
+
+partial def parseVocabLoop(raw:u64,e:u64,p:u64,tok:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);if s>=e||ld8(raw,s)=125 then 0 else
+  if ld8(raw,s)!=34 then die(Store.lit("bad vocab key")) else
+  let ar:=ld(tok,2);let ap:=ld(tok,3);let ak:=hfDecodeStrUntil(raw,e,cA(s,1),34,tok);
+  let dl:=cS(ld(tok,3),ap);let co:=jsonSkipWs(raw,e,ak);
+  if co>=e||ld8(raw,co)!=58 then die(Store.lit("expect :")) else
+  let vp:=jsonSkipWs(raw,e,cA(co,1));
+  if vp>=e||ld8(raw,vp)<48||ld8(raw,vp)>57 then die(Store.lit("bad vocab id")) else
+  let id:=jsonDigitsU64(raw,e,vp,0);if id>=262144 then die(Store.lit("vocab id>=262144")) else
+  let wm:=st(ld(tok,4),id,trMake(dl,ap));
+  let wb:=if dl=1 then st(ld(tok,12),ld8(ar,ap),cA(id,1)) else 0;
+  let wv:=if cA(id,1)>ld(tok,0) then st(tok,0,cA(id,1)) else 0;
+  let vs:=if cA(id,1)>ld(tok,11) then st(tok,11,cA(id,1)) else 0;
+  let ht:=ld(tok,5);let cap:=cA(ld(ht,4),1);
+  let hp:=htPutUnique(ht,chkMod(htHash(ar,ap,dl),cap),ar,ap,dl,cA(id,1));
+  let nx:=jsonSkipWs(raw,e,jsonSkipVal(raw,e,vp));
+  if nx<e&&ld8(raw,nx)=44 then parseVocabLoop(raw,e,cA(nx,1),tok) else 0
+
+partial def recordMergePair(tok:u64,tmp:u64,l0:u64,l1:u64,rk:u64):u64 uses [Console.Write,Store]:=
+  if l0=0||l1=0 then die(Store.lit("empty merge")) else let ht:=ld(tok,5);
+  let li:=htGet(ht,tmp,0,l0);let ri:=htGet(ht,tmp,l0,l1);let oi:=htGet(ht,tmp,0,cA(l0,l1));
+  if li!=0&&ri!=0&&oi!=0 then mergePut(tok,cS(li,1),cS(ri,1),rk,cS(oi,1))
+  else die(Store.lit("missing merge tok"))
+partial def copyMergeSide(tok:u64,tmp:u64,dstOff:u64,sv:u64,maxL:u64):u64 uses [Console.Write,Store]:=
+  let l:=cS(ld(tok,3),sv);if l>maxL then die(Store.lit("merge too long")) else
+  let c:=copySlice(tmp,dstOff,ld(tok,2),sv,l);let r:=st(tok,3,sv);l
+partial def parseMergesLoop(raw:u64,e:u64,p:u64,tok:u64,rk:u64,tmp:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(raw,e,p);if s>=e||ld8(raw,s)=93 then 0 else
+  let c0:=ld8(raw,s);let sv:=ld(tok,3);
+  let aft:=if c0=91 then (
+    let p0:=jsonSkipWs(raw,e,cA(s,1));if p0>=e||ld8(raw,p0)!=34 then die(Store.lit("bad merge")) else
+    let a0:=hfDecodeStrUntil(raw,e,cA(p0,1),34,tok);let l0:=copyMergeSide(tok,tmp,0,sv,2048);
+    let cm:=jsonSkipWs(raw,e,a0);if cm>=e||ld8(raw,cm)!=44 then die(Store.lit("bad merge")) else
+    let p1:=jsonSkipWs(raw,e,cA(cm,1));if p1>=e||ld8(raw,p1)!=34 then die(Store.lit("bad merge")) else
+    let a1:=hfDecodeStrUntil(raw,e,cA(p1,1),34,tok);let l1:=copyMergeSide(tok,tmp,l0,sv,cS(4096,l0));
+    let pm:=recordMergePair(tok,tmp,l0,l1,rk);
+    let cl:=jsonSkipWs(raw,e,a1);if cl>=e||ld8(raw,cl)!=93 then die(Store.lit("bad merge")) else cA(cl,1)
+  ) else if c0=34 then (
+    let a0:=hfDecodeStrUntil(raw,e,cA(s,1),32,tok);let l0:=copyMergeSide(tok,tmp,0,sv,2048);
+    let a1:=hfDecodeStrUntil(raw,e,a0,34,tok);let l1:=copyMergeSide(tok,tmp,l0,sv,cS(4096,l0));
+    let pm:=recordMergePair(tok,tmp,l0,l1,rk);a1
+  ) else die(Store.lit("bad merge"));
+  let nx:=jsonSkipWs(raw,e,aft);
+  if nx<e&&ld8(raw,nx)=44 then (if cA(rk,1)>=786432 then die(Store.lit("too many merges")) else parseMergesLoop(raw,e,cA(nx,1),tok,cA(rk,1),tmp)) else 0
+
+partial def tokLoadPath(path:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let raw:=Files.readStore(path,0,Store.len(path));
+  if raw=0 then die(Store.lit("missing tokenizer.json")) else
+  let rl:=Store.len(raw);let root:=jsonSkipWs(raw,rl,0);
+  if root>=rl||ld8(raw,root)!=123 then die(Store.lit("bad tokenizer.json")) else
+  let nmP:=jsonFindKey(raw,rl,root,Store.lit("normalizer"));
+  let useNfc:=if nmP>=rl||ld8(raw,nmP)=110 then 0
+              else if ld8(raw,nmP)=123&&jsonStrEq(raw,rl,nmP,Store.lit("type"),Store.lit("NFC")) then 1
+              else die(Store.lit("unsupported normalizer"));
+  let md:=jsonFindKey(raw,rl,root,Store.lit("model"));
+  if md>=rl||ld8(raw,md)!=123 then die(Store.lit("missing tok model")) else
+  if !jsonStrEq(raw,rl,md,Store.lit("type"),Store.lit("BPE")) then die(Store.lit("tok != BPE")) else
+  if jsonBool(raw,rl,md,Store.lit("byte_fallback"),0)!=0 then die(Store.lit("byte_fallback unsupported")) else
+  let tok:=zalloc(144);
+  let w2:=st(tok,2,zalloc(4194304));let w4:=st(tok,4,zalloc(chkMulStrict(262144,8)));
+  let w5:=st(tok,5,htNew(524288));let w6:=st(tok,6,zalloc(2048));let w7:=st(tok,7,zalloc(2048));
+  let w8:=st(tok,8,zalloc(chkMulStrict(1048576,8)));let w9:=st(tok,9,zalloc(chkMulStrict(1048576,8)));
+  let w10:=st(tok,10,jsonBool(raw,rl,md,Store.lit("ignore_merges"),0));
+  let w12:=st(tok,12,zalloc(2048));let w13:=st(tok,13,zalloc(2048));
+  let w14:=st(tok,14,zalloc(2048));let w15:=st(tok,15,zalloc(256));let w16:=st(tok,16,useNfc);let w17:=st(tok,17,2048);
+  let ad:=jsonFindKey(raw,rl,root,Store.lit("added_tokens"));
+  let pa:=if ad<rl&&ld8(raw,ad)=91 then parseAddedLoop(raw,rl,cA(ad,1),tok) else 0;
+  let sa:=tokSortAdded(tok,ld(tok,1),0);
+  let vb:=jsonFindKey(raw,rl,md,Store.lit("vocab"));
+  if vb>=rl||ld8(raw,vb)!=123 then die(Store.lit("missing vocab")) else
+  let pv:=parseVocabLoop(raw,rl,cA(vb,1),tok);
+  let mg:=jsonFindKey(raw,rl,md,Store.lit("merges"));let tmp:=zalloc(4096);
+  let pm:=if mg<rl&&ld8(raw,mg)=91 then parseMergesLoop(raw,rl,cA(mg,1),tok,0,tmp) else 0;
+  let ft:=Store.free(tmp);let fr:=Store.free(raw);tok
+partial def tokLoad(modelDir:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let path:=joinPath(modelDir,Store.lit("tokenizer.json"));
+  let t:=tokLoadPath(path);let f0:=Store.free(path);t
+
+partial def tokFindAddedId(tok:u64,s:u64,i:u64):u64 uses [Console.Write,Store]:=
+  if i>=ld(tok,1) then (let a:=errStr(Store.lit("missing added: "));die(s)) else
+  if strEq(ld(ld(tok,6),i),s) then ld(ld(tok,13),i) else tokFindAddedId(tok,s,cA(i,1))
+partial def tokAddedId(tok:u64,s:u64):u64 uses [Console.Write,Store]:=tokFindAddedId(tok,s,0)
+
+partial def utf8Decode(s:u64,i:u64,e:u64):u64 uses [Store]:=
+  let b0:=ld8(s,i);
+  if b0<128 then cA(cM(b0,4294967296),1)
+  else if b0>=194&&b0<224&&cA(i,1)<e then (
+    let b1:=ld8(s,cA(i,1));
+    if b1>=128&&b1<192 then cA(cM(cA(cM(cS(b0,192),64),cS(b1,128)),4294967296),2)
+    else cA(cM(b0,4294967296),1)
+  ) else if b0>=224&&b0<240&&cA(i,2)<e then (
+    let b1:=ld8(s,cA(i,1));let b2:=ld8(s,cA(i,2));
+    if b1>=128&&b1<192&&b2>=128&&b2<192 then (
+      let cp:=cA(cA(cM(cS(b0,224),4096),cM(cS(b1,128),64)),cS(b2,128));
+      if cp>=2048&&(cp<55296||cp>57343) then cA(cM(cp,4294967296),3) else cA(cM(b0,4294967296),1)
+    ) else cA(cM(b0,4294967296),1)
+  ) else if b0>=240&&b0<245&&cA(i,3)<e then (
+    let b1:=ld8(s,cA(i,1));let b2:=ld8(s,cA(i,2));let b3:=ld8(s,cA(i,3));
+    if b1>=128&&b1<192&&b2>=128&&b2<192&&b3>=128&&b3<192 then (
+      let cp:=cA(cA(cM(cS(b0,240),262144),cM(cS(b1,128),4096)),cA(cM(cS(b2,128),64),cS(b3,128)));
+      if cp>=65536&&cp<=1114111 then cA(cM(cp,4294967296),4) else cA(cM(b0,4294967296),1)
+    ) else cA(cM(b0,4294967296),1)
+  ) else cA(cM(b0,4294967296),1)
+
+-- Unicode class: 0=other, 1=letter(\p{L}), 2=number(\p{N}), 3=space(White_Space)
+def r2(c:u64,a:u64,b:u64):bool:=c>=a&&c<=b
+def q3ClassHi(cp:u64):u64:=
+if cp=133||cp=160||cp=5760||r2(cp,8192,8202)||cp=8232||cp=8233||cp=8239||cp=8287||cp=12288 then 3
+else if cp=178||cp=179||cp=185||r2(cp,188,190)||r2(cp,1632,1641)||r2(cp,1776,1785)||r2(cp,2406,2415)||r2(cp,2534,2543)||r2(cp,2662,2671)||r2(cp,2790,2799)||r2(cp,2918,2927)||r2(cp,3046,3055)||r2(cp,3174,3183)||r2(cp,3302,3311)||r2(cp,3430,3439)||r2(cp,3664,3673)||r2(cp,65296,65305) then 2
+else if cp=170||cp=181||cp=186||r2(cp,192,214)||r2(cp,216,246)||r2(cp,248,705)||r2(cp,880,883)||cp=886||cp=887||r2(cp,890,893)||cp=895||cp=902||r2(cp,904,906)||cp=908||r2(cp,910,929)||r2(cp,931,1013)||r2(cp,1015,1153)||r2(cp,1162,1327)||r2(cp,1329,1366)||r2(cp,1376,1416)||r2(cp,1488,1514)||r2(cp,1519,1522)||r2(cp,1568,1610)||cp=1646||cp=1647||r2(cp,1649,1747)||cp=1749||cp=1765||cp=1766||r2(cp,1786,1788)||r2(cp,2308,2361)||r2(cp,2392,2401)||r2(cp,2417,2432)||r2(cp,3585,3632)||cp=3634||cp=3635||r2(cp,3648,3654)||r2(cp,4256,4293)||r2(cp,4304,4346)||r2(cp,4352,4607)||r2(cp,7680,7935)||r2(cp,7936,8124)||r2(cp,12353,12438)||r2(cp,12445,12447)||r2(cp,12449,12538)||r2(cp,12540,12543)||r2(cp,12549,12591)||r2(cp,12593,12686)||r2(cp,13312,19903)||r2(cp,19968,40959)||r2(cp,44032,55203)||r2(cp,63744,64255)||r2(cp,65313,65338)||r2(cp,65345,65370)||r2(cp,65382,65500)||r2(cp,131072,195103) then 1 else 0
+def q3Class(cp:u64):u64:=
+  if cp<128 then (if cp=32||(cp>=9&&cp<=13) then 3 else if cp>=48&&cp<=57 then 2 else if (cp>=65&&cp<=90)||(cp>=97&&cp<=122) then 1 else 0)
+  else q3ClassHi(cp)
+
+partial def q3RunOf(s:u64,p:u64,e:u64,w:u64):u64 uses [Store]:=
+  if p>=e then p else let d:=utf8Decode(s,p,e);
+  if q3Class(d/4294967296)=w then q3RunOf(s,cA(p,d%4294967296),e,w) else p
+partial def q3ScanCrLf(s:u64,p:u64,e:u64):u64 uses [Store]:=
+  if p<e&&(ld8(s,p)=13||ld8(s,p)=10) then q3ScanCrLf(s,cA(p,1),e) else p
+partial def q3ScanWs(s:u64,p:u64,e:u64,i:u64,last:u64,nl:u64):u64 uses [Store]:=
+  if p>=e then (if nl!=0 then nl else p) else
+  let d:=utf8Decode(s,p,e);let cp:=d/4294967296;let np:=cA(p,d%4294967296);
+  if q3Class(cp)=3 then q3ScanWs(s,np,e,i,p,if cp=13||cp=10 then np else nl)
+  else if nl!=0 then nl else if last>i then last else p
+-- Exact Qwen3-VL regex (single-codepoint \p{N}, matching src/ideogram/tokenizer.zig:pieceEndQwen3VL).
+partial def q3PieceEnd(s:u64,i:u64,e:u64):u64 uses [Store]:=
+  let d0:=utf8Decode(s,i,e);let c0:=d0/4294967296;let k0:=q3Class(c0);let j1:=cA(i,d0%4294967296);
+  let con:=if c0=39&&j1<e then (
+    let d1:=utf8Decode(s,j1,e);let c1:=d1/4294967296;let j2:=cA(j1,d1%4294967296);
+    if c1=115||c1=83||c1=383||c1=116||c1=84||c1=109||c1=77||c1=100||c1=68 then j2
+    else if (c1=114||c1=82||c1=118||c1=86)&&j2<e&&(ld8(s,j2)=101||ld8(s,j2)=69) then cA(j2,1)
+    else if (c1=108||c1=76)&&j2<e&&(ld8(s,j2)=108||ld8(s,j2)=76) then cA(j2,1) else 0
+  ) else 0;
+  if con>0 then con else if k0=1 then q3RunOf(s,j1,e,1) else
+  let pl:=if k0!=2&&c0!=13&&c0!=10&&j1<e then (
+    let d1:=utf8Decode(s,j1,e);if q3Class(d1/4294967296)=1 then q3RunOf(s,cA(j1,d1%4294967296),e,1) else 0
+  ) else 0;
+  if pl>0 then pl else if k0=2 then j1 else
+  let os:=if k0=0 then j1 else if c0=32&&j1<e then (
+    let d1:=utf8Decode(s,j1,e);if q3Class(d1/4294967296)=0 then cA(j1,d1%4294967296) else 0
+  ) else 0;
+  if os>0 then q3ScanCrLf(s,q3RunOf(s,os,e,0),e) else
+  q3ScanWs(s,j1,e,i,i,if c0=13||c0=10 then j1 else 0)
+
+partial def bpeInitLoop(tok:u64,s:u64,p:u64,e:u64,sy:u64,n:u64):u64 uses [Console.Write,Store]:=
+  if p>=e then n else let id:=ld(ld(tok,12),ld8(s,p));
+  if id=0 then die(Store.lit("missing byte tok")) else
+  let w:=st32(sy,n,cS(id,1));bpeInitLoop(tok,s,cA(p,1),e,sy,cA(n,1))
+partial def bpeFindBest(tok:u64,sy:u64,n:u64,i:u64,bp:u64,br:u64,bo:u64):u64 uses [Store]:=
+  if cA(i,1)>=n then cA(cM(bp,4294967296),bo) else
+  let mv:=mergeGet(tok,ld32(sy,i),ld32(sy,cA(i,1)));
+  if mv!=0&&mv/4294967296<br then bpeFindBest(tok,sy,n,cA(i,1),i,mv/4294967296,mv%4294967296)
+  else bpeFindBest(tok,sy,n,cA(i,1),bp,br,bo)
+partial def bpeShift(sy:u64,n:u64,i:u64):u64 uses [Store]:=
+  if cA(i,1)>=n then 0 else let w:=st32(sy,i,ld32(sy,cA(i,1)));bpeShift(sy,n,cA(i,1))
+partial def bpeMergeLoop(tok:u64,sy:u64,n:u64):u64 uses [Store]:=
+  if n<=1 then n else let r:=bpeFindBest(tok,sy,n,0,0,u64Max(),0);let op:=r%4294967296;
+  if op=0 then n else let w:=st32(sy,r/4294967296,cS(op,1));
+  let sh:=bpeShift(sy,n,cA(r/4294967296,1));bpeMergeLoop(tok,sy,cS(n,1))
+partial def bpeEmit(sy:u64,n:u64,i:u64,out:u64,op:u64,lim:u64):u64 uses [Console.Write,Store]:=
+  if i>=n then op else if op>=lim then die(Store.lit("prompt exceeds max_text_tokens")) else
+  let w:=st32(out,op,ld32(sy,i));bpeEmit(sy,n,cA(i,1),out,cA(op,1),lim)
+partial def tokEncodePretokLoop(tok:u64,s:u64,i:u64,e:u64,out:u64,op:u64,sy:u64):u64 uses [Console.Write,Store]:=
+  if i>=e then op else let pe:=q3PieceEnd(s,i,e);let lim:=ld(tok,17);
+  let wh:=if ld(tok,10)!=0 then htGet(ld(tok,5),s,i,cS(pe,i)) else 0;
+  let np:=if wh!=0 then (
+    if op>=lim then die(Store.lit("prompt exceeds max_text_tokens")) else
+    let w:=st32(out,op,cS(wh,1));cA(op,1)
+  ) else (
+    let n0:=bpeInitLoop(tok,s,i,pe,sy,0);bpeEmit(sy,bpeMergeLoop(tok,sy,n0),0,out,op,lim)
+  );
+  tokEncodePretokLoop(tok,s,pe,e,out,np,sy)
+partial def tokHasNonAscii(s:u64,i:u64,e:u64):bool uses [Store]:=
+  if i>=e then false else if ld8(s,i)>=128 then true else tokHasNonAscii(s,cA(i,1),e)
+partial def tokEncodeRaw(tok:u64,s:u64,off:u64,len:u64,out:u64,op:u64):u64 uses [Console.Write,Store]:=
+  if len=0 then op else
+  if ld(tok,16)!=0&&tokHasNonAscii(s,off,cA(off,len)) then die(Store.lit("NFC non-ASCII unsupported")) else
+  let sy:=zalloc(chkMulStrict(u64Max2(len,16),4));
+  let r:=tokEncodePretokLoop(tok,s,off,cA(off,len),out,op,sy);let f:=Store.free(sy);r
+
+partial def tokMatchAddedAt(tok:u64,s:u64,i:u64,e:u64,m:u64,k:u64):u64 uses [Store]:=
+  if k>=ld(tok,1) then 0 else if ld(ld(tok,14),k)=m then (
+    let a:=ld(ld(tok,6),k);let al:=Store.len(a);
+    if al<=cS(e,i)&&Store.cmp(s,i,a,0,al)=0 then cA(k,1) else tokMatchAddedAt(tok,s,i,e,m,cA(k,1))
+  ) else tokMatchAddedAt(tok,s,i,e,m,cA(k,1))
+partial def tokSplitAddedLoop(tok:u64,s:u64,seg:u64,i:u64,e:u64,m:u64,out:u64,op:u64):u64 uses [Console.Write,Store]:=
+  if i>=e then (
+    let gl:=cS(e,seg);if gl=0 then op
+    else if m=0 then tokSplitAddedLoop(tok,s,seg,seg,e,1,out,op)
+    else tokEncodeRaw(tok,s,seg,gl,out,op)
+  ) else let bit:=if m=1 then 2 else 1;
+  let hit:=if (ld8(ld(tok,15),ld8(s,i))/bit)%2!=0 then tokMatchAddedAt(tok,s,i,e,m,0) else 0;
+  if hit=0 then tokSplitAddedLoop(tok,s,seg,cA(i,1),e,m,out,op) else (
+    let k:=cS(hit,1);let gl:=cS(i,seg);
+    let p1:=if gl=0 then op else if m=0 then tokSplitAddedLoop(tok,s,seg,seg,i,1,out,op)
+            else tokEncodeRaw(tok,s,seg,gl,out,op);
+    if p1>=ld(tok,17) then die(Store.lit("prompt exceeds max_text_tokens")) else
+    let w:=st32(out,p1,ld(ld(tok,13),k));let ni:=cA(i,Store.len(ld(ld(tok,6),k)));
+    tokSplitAddedLoop(tok,s,ni,ni,e,m,out,cA(p1,1))
+  )
+partial def tokEncodeSlice(tok:u64,tH:u64,off:u64,len:u64,out:u64,op:u64):u64 uses [Console.Write,Store]:=
+  if len=0 then op else tokSplitAddedLoop(tok,tH,off,off,cA(off,len),0,out,op)
+partial def tokEncode(tok:u64,textH:u64,outArr:u64):u64 uses [Console.Write,Store]:=
+  if textH=0 then 0 else tokEncodeSlice(tok,textH,0,Store.len(textH),outArr,0)
+partial def tokPushId(out:u64,op:u64,id:u64):u64 uses [Console.Write,Store]:=
+  if op>=Store.len(out)/4 then die(Store.lit("prompt exceeds max_text_tokens")) else
+  let w:=st32(out,op,id);cA(op,1)
+partial def tokEmitLitNl(tok:u64,lH:u64,out:u64,op:u64):u64 uses [Console.Write,Store]:=
+  let n:=if lH=0 then 0 else Store.len(lH);let b:=Store.alloc(cA(n,1));
+  let cp:=if n>0 then copySlice(b,0,lH,0,n) else 0;let nl:=st8(b,n,10);
+  let p:=tokEncodeRaw(tok,b,0,cA(n,1),out,op);let f:=Store.free(b);p
+-- Qwen3-VL chat format matching src/ideogram/tokenizer.zig:encodeChatPrompt:
+--   <|im_start|>user\n{prompt}<|im_end|>\n  [+ <|im_start|>assistant\n]
+partial def encodeChatPrompt(tok:u64,promptH:u64,addGenPrompt:u64,outArr:u64):u64 uses [Console.Write,Store]:=
+  let lm:=st(tok,17,Store.len(outArr)/4);
+  let imS:=tokAddedId(tok,Store.lit("<|im_start|>"));
+  let imE:=tokAddedId(tok,Store.lit("<|im_end|>"));
+  let p0:=tokPushId(outArr,0,imS);
+  let p1:=tokEmitLitNl(tok,Store.lit("user"),outArr,p0);
+  let pl:=if promptH=0 then 0 else Store.len(promptH);
+  let p2:=tokEncodeSlice(tok,promptH,0,pl,outArr,p1);
+  let p3:=tokPushId(outArr,p2,imE);
+  let p4:=tokEmitLitNl(tok,0,outArr,p3);
+  if addGenPrompt=0 then p4 else (
+    let p5:=tokPushId(outArr,p4,imS);
+    tokEmitLitNl(tok,Store.lit("assistant"),outArr,p5)
+  )

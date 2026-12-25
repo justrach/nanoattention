@@ -1,0 +1,440 @@
+-- End-to-end Ideogram 4.6 pipeline: tokenization, Qwen3-VL encode, refs/img2img, SplitMix64+Box-Muller, Euler loop, VAE decode, snapback, dumps.
+-- Pure IEEE-754 f64 sin/cos (range reduction to [-pi, pi] + degree-13 Taylor) for exact Box-Muller parity.
+partial def f64WrapPiPos(x:u64):u64:=
+  let twoPi:=4618760256179416344;
+  let k:=Float.floor(Float.div(x,twoPi));
+  let r:=Float.sub(x,Float.mul(k,twoPi));
+  if Float.cmp(r,4614256656552045848)=2 then Float.sub(r,twoPi) else r
+partial def f64SinSer(x:u64,x2:u64,term:u64,k:u64,acc:u64):u64:=
+  if k>=10 then acc else
+  let n1:=Float.fromU64(cM(2,k));let n2:=Float.fromU64(cA(cM(2,k),1));
+  let nt:=Float.div(Float.mul(Float.neg(term),x2),Float.mul(n1,n2));
+  f64SinSer(x,x2,nt,cA(k,1),Float.add(acc,nt))
+partial def f64SinCos(theta:u64,wantCos:u64):u64:=
+  let x0:=f64WrapPiPos(theta);
+  let pi:=4614256656552045848;let halfPi:=4609753056924675352;
+  let sgn0:=if Float.cmp(x0,0)=0 then 1 else 0;
+  let ax:=if sgn0=1 then Float.neg(x0) else x0;
+  let quadHi:=Float.cmp(ax,halfPi)=2;
+  let rx:=if quadHi then Float.sub(pi,ax) else ax;
+  let useCos:=if wantCos=1 then (if quadHi then 2 else 0) else 0;
+  let v:=if wantCos=0 then (
+    let s:=f64SinSer(rx,Float.mul(rx,rx),rx,1,rx);if sgn0=1 then Float.neg(s) else s
+  ) else (
+    let s:=f64SinSer(Float.sub(halfPi,rx),Float.mul(Float.sub(halfPi,rx),Float.sub(halfPi,rx)),Float.sub(halfPi,rx),1,Float.sub(halfPi,rx));
+    if useCos=2 then Float.neg(s) else s
+  );v
+
+partial def splitMixNext(stPtr:u64):u64 uses [Store]:=
+  let s:=Bit.add(ld(stPtr,0),11400714819323198485);
+  let ws:=st(stPtr,0,s);
+  let z1:=Bit.mul(Bit.xor(s,Bit.shr(s,30)),13787848793156543929);
+  let z2:=Bit.mul(Bit.xor(z1,Bit.shr(z1,27)),10723151780598845931);
+  Bit.xor(z2,Bit.shr(z2,31))
+
+partial def fillGaussLoop(buf:u64,i:u64,n:u64,stP:u64,blend:u64,tStart:u64,initS:u64):u64 uses [Store]:=
+  if i>=n then 0 else
+  let inv53:=4368491638549381120;
+  let uRaw:=Float.mul(Float.fromU64(Bit.shr(splitMixNext(stP),11)),inv53);
+  let u2:=Float.mul(Float.fromU64(Bit.shr(splitMixNext(stP),11)),inv53);
+  let u1:=if Float.cmp(uRaw,4427486594234968593)=0 then 4427486594234968593 else uRaw;
+  let r:=Float.sqrt(Float.mul(13835058055282163712,f64Log(u1)));
+  let th:=Float.mul(4618760256179416344,u2);
+  let g0:=f64ToF32Bits(Float.mul(r,f64SinCos(th,1)));
+  let omt:=F32.sub(1065353216,tStart);
+  let v0:=if blend=1 then F32.add(F32.mul(tStart,ld32(initS,i)),F32.mul(omt,g0)) else g0;
+  let w0:=st32(buf,i,v0);
+  let w1:=if cA(i,1)<n then (
+    let g1:=f64ToF32Bits(Float.mul(r,f64SinCos(th,0)));
+    let v1:=if blend=1 then F32.add(F32.mul(tStart,ld32(initS,cA(i,1))),F32.mul(omt,g1)) else g1;
+    st32(buf,cA(i,1),v1)
+  ) else 0;
+  fillGaussLoop(buf,cA(i,2),n,stP,blend,tStart,initS)
+
+partial def fillGaussianSplitMix64(dstBuf:u64,dstOff:u64,cnt:u64,seed:u64,tStart:u64,initS:u64):u64 uses [Console.Write,Metal,Store]:=
+  let bytes:=chkMulStrict(cnt,4);let tmp:=Store.alloc(bytes);
+  let stP:=zalloc(8);let ws:=st(stP,0,seed);
+  let blend:=if initS!=0 then 1 else 0;
+  let fl:=fillGaussLoop(tmp,0,cnt,stP,blend,tStart,initS);
+  let u:=mUpload(dstBuf/4294967296,dstBuf%4294967296,dstOff,tmp,0,bytes);
+  let f0:=Store.free(stP);Store.free(tmp)
+
+partial def pipeLoadJsonCfg(dir:u64,kind:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let p:=joinPath(dir,Store.lit("config.json"));
+  let raw:=Files.readStore(p,0,Store.len(p));let f0:=Store.free(p);
+  if raw=0 then die(Store.lit("missing config.json")) else
+  let len:=Store.len(raw);
+  let c:=if kind=0 then parseTransformerConfig(raw,len)
+         else if kind=1 then parseAutoEncoderConfig(raw,len)
+         else parseQwen3VLTextConfig(raw,len);
+  let f1:=Store.free(raw);c
+
+-- pipe struct (12 words = 96 B):
+--   [0]=ctx [1]=psos [2]=pipeCfg [3]=ditCfg [4]=vaeCfg [5]=textCfg
+--   [6]=dit [7]=vae [8]=te [9]=tok [10]=ws [11]=ownsPsos
+partial def pipeLoadEx(psos:u64,modelDir:u64,unpackFp8:u64,minSide:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let ctx:=ld(psos,0);
+  let pCfg:=pipelineConfigDefault();
+  let ms:=if minSide>0 then st(pCfg,3,minSide) else 0;
+  let dd:=joinPath(modelDir,Store.lit("transformer"));let dCfg:=pipeLoadJsonCfg(dd,0);let f0:=Store.free(dd);
+  let vd:=joinPath(modelDir,Store.lit("vae"));let vCfg:=pipeLoadJsonCfg(vd,1);let f1:=Store.free(vd);
+  let td:=joinPath(modelDir,Store.lit("text_encoder"));let tCfg:=pipeLoadJsonCfg(td,2);let f2:=Store.free(td);
+  let tkd:=joinPath(modelDir,Store.lit("tokenizer"));let tok:=tokLoad(tkd);let f3:=Store.free(tkd);
+  let dit:=ditLoad(ctx,psos,modelDir,dCfg,unpackFp8);
+  let vae:=vaeLoad(ctx,psos,modelDir,vCfg);
+  let te:=teLoad(ctx,psos,modelDir,tCfg);
+  let p:=zalloc(96);let w0:=st(p,0,ctx);let w1:=st(p,1,psos);let w2:=st(p,2,pCfg);
+  let w3:=st(p,3,dCfg);let w4:=st(p,4,vCfg);let w5:=st(p,5,tCfg);
+  let w6:=st(p,6,dit);let w7:=st(p,7,vae);let w8:=st(p,8,te);let w9:=st(p,9,tok);p
+
+partial def pipeLoad(ctx:u64,shadersDir:u64,modelDir:u64,unpackFp8:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let psos:=idEngOpen(shadersDir,0);let p:=pipeLoadEx(psos,modelDir,unpackFp8,256);let w:=st(p,11,1);p
+
+partial def pipeEnsureWs(pipe:u64,seqLen:u64):u64 uses [Console.Write,Metal,Store]:=
+  let cur:=ld(pipe,10);
+  if cur!=0&&seqLen<=ld(cur,1) then cur else
+  let f:=if cur!=0 then ditFreeWorkspace(cur) else 0;
+  let nw:=ditCreateWorkspaceFor(ld(pipe,0),ld(pipe,6),seqLen);
+  let w:=st(pipe,10,nw);nw
+
+partial def dumpBytesFile(dir:u64,name:u64,data:u64,len:u64):u64 uses [Console.Write,Disk.Write,Store]:=
+  let path:=joinPath(dir,name);
+  let fh:=Disk.openWrite(path,0,Store.len(path));
+  if fh=0 then (let f:=Store.free(path);die(Store.lit("open dump failed"))) else
+  let nw:=if len>0 then Disk.writeStore(fh,data,0,len) else 0;
+  let cl:=Disk.closeWrite(fh);let f:=Store.free(path);
+  if nw!=len then die(Store.lit("short dump write")) else 1
+
+partial def dumpGpuSlice(ctx:u64,dir:u64,name:u64,bh:u64,off:u64,len:u64):u64 uses [Console.Write,Disk.Write,Metal,Store]:=
+  let t:=Store.alloc(len);let dl:=mDownload(ctx,t,0,bh,off,len);
+  let r:=dumpBytesFile(dir,name,t,len);Store.free(t)
+
+partial def pipeCopyToksU32(out:u64,tmp:u64,i:u64,n:u64,vocab:u64):u64 uses [Console.Write,Store]:=
+  if i>=n then 0 else let v:=ld(tmp,i);
+  if v>=vocab then die(Store.lit("token id >= vocab")) else
+  let w:=st32(out,i,v);pipeCopyToksU32(out,tmp,cA(i,1),n,vocab)
+partial def pipeParseTokensFile(path:u64,vocab:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  let raw:=Files.readStore(path,0,Store.len(path));if raw=0 then die(Store.lit("missing tokens-file")) else
+  let rl:=Store.len(raw);let n:=jsonArrLen(raw,rl,0);
+  if n=0 then die(Store.lit("empty tokens-file")) else
+  let tmp:=zalloc(chkMulStrict(n,8));let got:=jsonArrU64s(raw,rl,0,tmp,n);
+  let out:=Store.alloc(chkMulStrict(got,4));
+  let cp:=pipeCopyToksU32(out,tmp,0,got,vocab);
+  let f0:=Store.free(tmp);let f1:=Store.free(raw);let r:=zalloc(16);
+  let w0:=st(r,0,out);let w1:=st(r,1,got);r
+
+-- opts (24 words = 192 B):
+--   [0]=prompt [1]=width [2]=height [3]=steps(12) [4]=muBits [5]=stdBits [6]=alphaBits [7]=seed
+--   [8]=snapback(1) [9]=teacacheBits [10]=strengthBits(1.0) [11]=numImages(1) [12]=refsArr [13]=nRefs
+--   [14]=initImg [15]=maskRec [16]=z0File [17]=dumpDir [18]=tokensFile [19]=llmFile [20]=profile [21]=profOut
+partial def pipeDefaultOpts():u64 uses [Store]:=
+  let o:=zalloc(192);let w3:=st(o,3,12);
+  let w4:=st(o,4,4608308318706860032);let w5:=st(o,5,4612248968380809216);let w6:=st(o,6,4598175219545276416);
+  let w8:=st(o,8,1);let w10:=st(o,10,1065353216);let w11:=st(o,11,1);o
+
+partial def pipeFillTextPos(pos:u64,ind:u64,b:u64,bCnt:u64,nText:u64,i:u64):u64 uses [Store]:=
+  if b>=bCnt then 0 else if i>=nText then pipeFillTextPos(pos,ind,cA(b,1),bCnt,nText,0) else
+  if bCnt>0&&bCnt<=16&&nText>0&&nText<=1000000 then (
+    let idx:=batchPackTextPos(b,nText,i,bCnt);let p:=cM(idx,3);
+    let w0:=st32(pos,p,i);let w1:=st32(pos,cA(p,1),i);let w2:=st32(pos,cA(p,2),i);
+    let w3:=st32(ind,idx,llmTokInd());
+    pipeFillTextPos(pos,ind,b,bCnt,nText,cA(i,1))
+  ) else 0
+
+partial def pipeFillRefX(pos:u64,ind:u64,curP:u64,gw:u64,off:u64,y:u64,x:u64,minP:u64):u64 uses [Store]:=
+  if x>=gw then minP else
+  let cur:=ld(curP,0);let p:=cM(cur,3);let ph:=cA(off,y);let pw:=cA(off,x);
+  let w0:=st32(pos,p,off);let w1:=st32(pos,cA(p,1),ph);let w2:=st32(pos,cA(p,2),pw);
+  let w3:=st32(ind,cur,inImgLatInd());let u:=st(curP,0,cA(cur,1));
+  let nm:=u64Min(minP,u64Min(off,u64Min(ph,pw)));
+  pipeFillRefX(pos,ind,curP,gw,off,y,cA(x,1),nm)
+partial def pipeFillRefY(pos:u64,ind:u64,curP:u64,gh:u64,gw:u64,off:u64,y:u64,minP:u64):u64 uses [Store]:=
+  if y>=gh then minP else
+  let nm:=pipeFillRefX(pos,ind,curP,gw,off,y,0,minP);
+  pipeFillRefY(pos,ind,curP,gh,gw,off,cA(y,1),nm)
+partial def pipeFillRefOne(pos:u64,ind:u64,curP:u64,gh:u64,gw:u64,off:u64,minP:u64):u64 uses [Store]:=
+  pipeFillRefY(pos,ind,curP,gh,gw,off,0,minP)
+partial def pipeShiftRefPos(pos:u64,i:u64,end:u64,addV:u64,subV:u64):u64 uses [Store]:=
+  if i>=end then 0 else let p:=cM(i,3);
+  let w0:=st32(pos,p,cS(cA(ld32(pos,p),addV),subV));
+  let w1:=st32(pos,cA(p,1),cS(cA(ld32(pos,cA(p,1)),addV),subV));
+  let w2:=st32(pos,cA(p,2),cS(cA(ld32(pos,cA(p,2)),addV),subV));
+  pipeShiftRefPos(pos,cA(i,1),end,addV,subV)
+partial def pipeCopyRefReps(pos:u64,ind:u64,sumT:u64,numR:u64,b:u64,bCnt:u64):u64 uses [Store]:=
+  if b>=bCnt then 0 else
+  let dst:=cA(sumT,cM(b,numR));
+  let c0:=copySlice(pos,cM(dst,12),pos,cM(sumT,12),cM(numR,12));
+  let c1:=copySlice(ind,cM(dst,4),ind,cM(sumT,4),cM(numR,4));
+  pipeCopyRefReps(pos,ind,sumT,numR,cA(b,1),bCnt)
+
+partial def pipeFillImgX(pos:u64,ind:u64,condL:u64,b:u64,nI:u64,gw:u64,y:u64,x:u64):u64 uses [Store]:=
+  if x>=gw then 0 else
+  let imgI:=cA(cM(y,gw),x);
+  if b<16&&nI>0&&nI<=1000000&&imgI<nI&&condL<=100000000 then (
+    let idx:=batchPackImgPos(condL,0,b,nI,imgI);let p:=cM(idx,3);
+    let w0:=st32(pos,p,imgPosOffset());
+    let w1:=st32(pos,cA(p,1),cA(imgPosOffset(),y));
+    let w2:=st32(pos,cA(p,2),cA(imgPosOffset(),x));
+    let w3:=st32(ind,idx,outImgInd());
+    pipeFillImgX(pos,ind,condL,b,nI,gw,y,cA(x,1))
+  ) else 0
+partial def pipeFillImgY(pos:u64,ind:u64,condL:u64,b:u64,gh:u64,gw:u64,y:u64):u64 uses [Store]:=
+  if y>=gh then 0 else
+  let r:=pipeFillImgX(pos,ind,condL,b,cM(gh,gw),gw,y,0);
+  pipeFillImgY(pos,ind,condL,b,gh,gw,cA(y,1))
+partial def pipeFillImgPos(pos:u64,ind:u64,condL:u64,gh:u64,gw:u64,b:u64,bCnt:u64):u64 uses [Store]:=
+  if b>=bCnt then 0 else
+  let r:=pipeFillImgY(pos,ind,condL,b,gh,gw,0);
+  pipeFillImgPos(pos,ind,condL,gh,gw,cA(b,1),bCnt)
+
+partial def pipeFillSeg(seg:u64,b:u64,bCnt:u64,nText:u64,nRef:u64,nImg:u64):u64 uses [Store]:=
+  if b>=bCnt then 0 else
+  let sT:=cM(bCnt,nText);let sR:=cM(bCnt,nRef);let cl:=cA(sT,sR);
+  let r0:=fillU32Store(seg,cM(b,nText),nText,b);
+  let r1:=if nRef>0 then fillU32Store(seg,cA(sT,cM(b,nRef)),nRef,b) else 0;
+  let r2:=fillU32Store(seg,cA(cl,cM(b,nImg)),nImg,b);
+  pipeFillSeg(seg,cA(b,1),bCnt,nText,nRef,nImg)
+
+-- rc (5 words): [0]=rBuf [1]=sumT [2]=posS [3]=indS [4]=metaP
+partial def pipeEncRefsLoop(pipe:u64,refs:u64,nRefs:u64,i:u64,rc:u64,curT:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=nRefs then 0 else
+  let pCfg:=ld(pipe,2);let refPps:=cM(ld(pCfg,0),ld(pCfg,2));let refCh:=ld(ld(pipe,3),6);
+  let img:=ld(refs,i);let sn:=snapReferenceSize(pCfg,ld(img,0),ld(img,1));
+  let sw:=sn/4294967296;let sh:=sn%4294967296;let chk:=checkImageSize(pCfg,sw,sh);
+  let useImg:=if sw!=ld(img,0)||sh!=ld(img,1) then resizeBicubicRgb(img,sw,sh) else img;
+  let sumT:=ld(rc,1);let rowOff:=cM(cM(cA(sumT,curT),refCh),4);
+  let enc:=vaeEncode(ld(pipe,7),ld(useImg,2),sh,sw,ld(rc,0),rowOff,4);
+  let fr:=if useImg!=img then imgFree(useImg) else 0;
+  let gh:=chkDiv(sh,refPps);let gw:=chkDiv(sw,refPps);let metaP:=ld(rc,4);
+  let off:=cA(ld(metaP,0),1);let cp:=zalloc(16);let c0:=st(cp,0,cA(sumT,curT));
+  let nm:=pipeFillRefOne(ld(rc,2),ld(rc,3),cp,gh,gw,off,ld(metaP,1));let fc:=Store.free(cp);
+  let u0:=st(metaP,0,cA(off,u64Max2(gh,gw)));let u1:=st(metaP,1,nm);
+  pipeEncRefsLoop(pipe,refs,nRefs,cA(i,1),rc,cA(curT,cM(gh,gw)))
+
+partial def pipeCountRefToks(pCfg:u64,refs:u64,nRefs:u64,i:u64,acc:u64):u64 uses [Console.Write,Store]:=
+  if i>=nRefs then acc else
+  let refPps:=cM(ld(pCfg,0),ld(pCfg,2));let img:=ld(refs,i);
+  let sn:=snapReferenceSize(pCfg,ld(img,0),ld(img,1));
+  let sw:=sn/4294967296;let sh:=sn%4294967296;let ck:=checkImageSize(pCfg,sw,sh);
+  pipeCountRefToks(pCfg,refs,nRefs,cA(i,1),chkAddStrict(acc,chkMulStrict(chkDiv(sh,refPps),chkDiv(sw,refPps))))
+
+partial def pipeBlendLoop(dst:u64,initS:u64,i:u64,n:u64,tS:u64):u64 uses [Store]:=
+  if i>=n then 0 else let omt:=F32.sub(1065353216,tS);
+  let v:=F32.add(F32.mul(tS,ld32(initS,i)),F32.mul(omt,ld32(dst,i)));
+  let w:=st32(dst,i,v);pipeBlendLoop(dst,initS,cA(i,1),n,tS)
+partial def pipeBlendZ0(ctx:u64,zBuf:u64,offB:u64,nEl:u64,tStart:u64,initS:u64):u64 uses [Console.Write,Metal,Store]:=
+  let bytes:=cM(nEl,4);let tmp:=Store.alloc(bytes);let dl:=mDownload(ctx,tmp,0,zBuf,offB,bytes);
+  let r:=pipeBlendLoop(tmp,initS,0,nEl,tStart);
+  let up:=mUpload(ctx,zBuf,offB,tmp,0,bytes);Store.free(tmp)
+partial def pipeFillBatchNoiseL(ctx:u64,zBuf:u64,condL:u64,niCh:u64,b:u64,bCnt:u64,seed:u64,tStart:u64):u64 uses [Console.Write,Metal,Store]:=
+  if b>=bCnt then 0 else
+  let numI:=niCh/4294967296;let inCh:=niCh%4294967296;
+  let off:=cM(cM(cA(condL,cM(b,numI)),inCh),4);
+  let fg:=fillGaussianSplitMix64(cA(cM(ctx,4294967296),zBuf),off,cM(numI,inCh),Bit.add(seed,b),tStart%4294967296,tStart/4294967296);
+  pipeFillBatchNoiseL(ctx,zBuf,condL,niCh,cA(b,1),bCnt,seed,tStart)
+partial def pipeFillBatchNoise(ctx:u64,zBuf:u64,condL:u64,niCh:u64,bCnt:u64,seed:u64,tStart:u64,initS:u64):u64 uses [Console.Write,Metal,Store]:=
+  pipeFillBatchNoiseL(ctx,zBuf,condL,niCh,0,bCnt,seed,cA(cM(initS,4294967296),tStart))
+
+partial def pipeReplBuf(ctx:u64,bh:u64,startB:u64,oneB:u64,b:u64,bCnt:u64):u64 uses [Console.Write,Metal,Store]:=
+  if b>=bCnt then 0 else
+  let cp:=mCopyBuf(ctx,bh,cA(startB,cM(b,oneB)),bh,startB,oneB);
+  pipeReplBuf(ctx,bh,startB,oneB,cA(b,1),bCnt)
+
+-- Euler loop state (16 words):
+--   [0]=pipe [1]=ws [2]=zBuf [3]=ditOut [4]=llmBuf [5]=refBuf [6]=indBuf [7]=posBuf
+--   [8]=segBuf [9]=meanB [10]=opts [11]=seqLen [12]=condLen [13]=sumText [14]=zTotEl [15]=startStep
+partial def pipeEulerLoop(stE:u64,rem:u64):u64 uses [Clock,Console.Write,Disk.Write,Metal,Store]:=
+  if rem=0 then 0 else
+  let stepIdx:=cS(rem,1);let pipe:=ld(stE,0);let ctx:=ld(pipe,0);let psos:=ld(pipe,1);
+  let opts:=ld(stE,10);let numSteps:=ld(opts,3);let startStep:=ld(stE,15);
+  let invN:=Float.div(4607182418800017408,Float.fromU64(numSteps));
+  let uHi:=Float.mul(Float.fromU64(cA(stepIdx,1)),invN);
+  let uLo:=Float.mul(Float.fromU64(stepIdx),invN);
+  let tVal:=schedEval(ld(stE,9),ld(opts,5),uHi);
+  let sVal:=schedEval(ld(stE,9),ld(opts,5),uLo);
+  let delta:=F32.sub(sVal,tVal);
+  let isFirst:=if cA(stepIdx,1)=startStep then 1 else 0;
+  let useTc:=if F32.lt(0,ld(opts,9))!=0 then 1 else 0;
+  let tcAllow:=if useTc=1&&startStep>0&&stepIdx<startStep then teaAllowSkip(stepIdx,startStep) else 0;
+  let hasRefs:=if ld(opts,13)>0 then 1 else 0;
+  let fl:=cA(cA(hasRefs,if isFirst=0 then 8 else 0),cA(cM(tcAllow,16),if useTc=1&&isFirst=1 then 32 else 0));
+  let fi:=zalloc(168);
+  let a0:=st(fi,0,ld(stE,2));let a2:=st(fi,2,ld(stE,4));let a4:=st(fi,4,if hasRefs=1 then ld(stE,5) else 0);
+  let a6:=st(fi,6,ld(stE,6));let a8:=st(fi,8,ld(stE,7));let a10:=st(fi,10,ld(stE,8));
+  let a12:=st(fi,12,ld(stE,3));let a13:=st(fi,13,0);
+  let a14:=st(fi,14,ld(stE,11));let a15:=st(fi,15,tVal);let a16:=st(fi,16,fl);
+  let a17:=st(fi,17,ld(stE,13));let a18:=st(fi,18,ld(stE,12));let a19:=st(fi,19,ld(opts,9));
+  let a20:=st(fi,20,if ld(opts,20)=1 then ld(opts,21) else 0);
+  let fwd:=ditForward(ld(pipe,6),ld(stE,1),fi);let ff:=Store.free(fi);
+  let condZB:=cM(cM(ld(stE,12),ld(ld(pipe,3),5)),4);
+  let zTotEl:=ld(stE,14);
+  let dd:=ld(opts,17);
+  let dm:=if isFirst=1&&dd!=0 then dumpGpuSlice(ctx,dd,Store.lit("dit_step0_v.f32"),ld(stE,3),condZB,cM(zTotEl,4)) else 0;
+  let br:=mBarrier(ctx);let p:=ld(psos,56);let zp:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,condZB);let o1:=idPSetOff(p,1,condZB);
+  let d0:=idPSetDims(p,zTotEl,0,0,0);let sc:=idPSetF32(p,26,delta);
+  let b0:=mSetBuf(ctx,0,ld(stE,2),0);let b1:=mSetBuf(ctx,1,ld(stE,3),0);
+  let dp:=mDisp1D(ctx,idPso(psos,psoEuler()),p,zTotEl,256);
+  pipeEulerLoop(stE,stepIdx)
+
+partial def pipeDecodeLoop(pipe:u64,opts:u64,zBuf:u64,dims:u64,imgs:u64,b:u64):u64 uses [Clock,Console.Write,Disk.Write,Metal,Store]:=
+  let bCnt:=ld(opts,11);if b>=bCnt then 0 else
+  let gw:=ld(dims,0);let gh:=ld(dims,1);let outW:=ld(dims,2);let outH:=ld(dims,3);
+  let condL:=ld(dims,4);let numI:=cM(gw,gh);let inCh:=ld(ld(pipe,3),5);
+  let iw:=cM(gw,16);let ih:=cM(gh,16);let raw:=Store.alloc(chkMulStrict(chkMulStrict(iw,ih),3));
+  let zOff:=cM(cM(cA(condL,cM(b,numI)),inCh),4);
+  let dc:=vaeDecode(ld(pipe,7),zBuf,zOff,gh,gw,raw);
+  let dd:=ld(opts,17);
+  let dm:=if dd!=0 then (
+    let nm:=if bCnt=1 then sliceDup(Store.lit("decoded_rgb.u8"),0,14) else idKeyIdx(Store.lit("decoded_rgb_"),b,Store.lit(".u8"));
+    let wr:=dumpBytesFile(dd,nm,raw,Store.len(raw));Store.free(nm)
+  ) else 0;
+  let im0:=imgNew(iw,ih,raw);
+  let im1:=if iw!=outW||ih!=outH then (let r:=resizeBicubicRgb(im0,outW,outH);let f:=imgFree(im0);r) else im0;
+  let nRefs:=ld(opts,13);let r0:=if nRefs>0 then ld(ld(opts,12),0) else 0;
+  let tSb0:=Clock.ns();
+  let im2:=if ld(opts,8)=1&&nRefs>0&&ld(im1,0)=ld(r0,0)&&ld(im1,1)=ld(r0,1) then (
+    let sn:=diffSnapback(im1,r0,ld(opts,15),1097859072,1090519040,1114636288);let f:=imgFree(im1);sn
+  ) else im1;
+  let uSb:=st(dims,5,cA(ld(dims,5),cS(Clock.ns(),tSb0)));
+  let w:=st(imgs,b,im2);pipeDecodeLoop(pipe,opts,zBuf,dims,imgs,cA(b,1))
+
+-- stE (24 words): [0]=pipe [1]=ws [2]=zBuf [3]=ditOut [4]=llmBuf [5]=refBuf [6]=indBuf [7]=posBuf
+--   [8]=segBuf [9]=meanB [10]=opts [11]=seqL [12]=condL [13]=sumT [14]=zTotEl [15]=startStep
+--   [16]=gW [17]=gH [18]=outW [19]=outH [20]=nText [21]=numRef [22]=textNs [23]=refNs
+partial def pipePrepText(stE:u64):u64 uses [Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let t0:=Clock.ns();let pipe:=ld(stE,0);let opts:=ld(stE,10);let ctx:=ld(pipe,0);
+  let pCfg:=ld(pipe,2);let dCfg:=ld(pipe,3);let tCfg:=ld(pipe,5);
+  let bCnt:=ld(opts,11);let nRefs:=ld(opts,13);let hasR:=if nRefs>0 then 1 else 0;
+  let tokPair:=if ld(opts,18)!=0 then pipeParseTokensFile(ld(opts,18),ld(tCfg,6)) else (
+    let outA:=Store.alloc(cM(ld(pCfg,8),4));
+    let nt:=encodeChatPrompt(ld(pipe,9),ld(opts,0),if hasR=1 then 0 else 1,outA);
+    let pr:=zalloc(16);let w0:=st(pr,0,outA);let w1:=st(pr,1,nt);pr
+  );
+  let tokIds:=ld(tokPair,0);let nText:=ld(tokPair,1);let ftp:=Store.free(tokPair);
+  if nText=0||nText>ld(pCfg,8) then die(Store.lit("bad text token count")) else
+  let numRef:=pipeCountRefToks(pCfg,ld(opts,12),nRefs,0,0);
+  if numRef>ld(pCfg,9) then die(Store.lit("too many ref tokens")) else
+  let sumT:=cM(bCnt,nText);let numImg:=cM(ld(stE,16)/16,ld(stE,17)/16);
+  let condL:=cA(sumT,cM(bCnt,numRef));let seqL:=cA(condL,cM(bCnt,numImg));
+  let llmOneB:=chkMulStrict(chkMulStrict(nText,ld(dCfg,7)),4);
+  let llmBuf:=mAllocFast(ctx,chkMulStrict(llmOneB,bCnt));
+  let encL:=if ld(opts,19)!=0 then (
+    let raw:=Files.readStore(ld(opts,19),0,Store.len(ld(opts,19)));
+    if raw=0||Store.len(raw)!=llmOneB then die(Store.lit("llm-file size mismatch")) else
+    let u:=mUpload(ctx,llmBuf,0,raw,0,llmOneB);Store.free(raw)
+  ) else textEncForward(ld(pipe,8),tokIds,nText,llmBuf,0);
+  let ft:=Store.free(tokIds);let rpL:=if bCnt>1 then pipeReplBuf(ctx,llmBuf,0,llmOneB,1,bCnt) else 0;
+  let dd:=ld(opts,17);let dmL:=if dd!=0 then dumpGpuSlice(ctx,dd,Store.lit("llm_features.f32"),llmBuf,0,llmOneB) else 0;
+  let w0:=st(stE,4,llmBuf);let w1:=st(stE,11,seqL);let w2:=st(stE,12,condL);
+  let w3:=st(stE,13,sumT);let w4:=st(stE,14,cM(cM(bCnt,numImg),ld(dCfg,5)));
+  let w5:=st(stE,20,nText);let w6:=st(stE,21,numRef);st(stE,22,cS(Clock.ns(),t0))
+
+partial def pipePrepCond(stE:u64):u64 uses [Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let t0:=Clock.ns();let pipe:=ld(stE,0);let opts:=ld(stE,10);let ctx:=ld(pipe,0);
+  let dCfg:=ld(pipe,3);let bCnt:=ld(opts,11);let nRefs:=ld(opts,13);let hasR:=if nRefs>0 then 1 else 0;
+  let seqL:=ld(stE,11);let condL:=ld(stE,12);let sumT:=ld(stE,13);
+  let nText:=ld(stE,20);let numRef:=ld(stE,21);let gh:=ld(stE,17)/16;let gw:=ld(stE,16)/16;
+  let posS:=Store.alloc(cM(seqL,12));let indS:=Store.alloc(cM(seqL,4));
+  let fpT:=pipeFillTextPos(posS,indS,0,bCnt,nText,0);
+  let refCh:=ld(dCfg,6);let refBufB:=if hasR=1 then chkMulStrict(chkMulStrict(seqL,refCh),4) else 64;
+  let refBuf:=mAlloc(ctx,refBufB);let zr:=mZero(ctx,refBuf,0,refBufB);
+  let dd:=ld(opts,17);
+  let eRef:=if hasR=1 then (
+    let mp:=zalloc(16);let w1:=st(mp,1,u64Max());
+    let rc:=zalloc(40);let c0:=st(rc,0,refBuf);let c1:=st(rc,1,sumT);let c2:=st(rc,2,posS);let c3:=st(rc,3,indS);let c4:=st(rc,4,mp);
+    let er:=pipeEncRefsLoop(pipe,ld(opts,12),nRefs,0,rc,0);let frc:=Store.free(rc);
+    let minP:=ld(mp,1);let fmp:=Store.free(mp);
+    let sh:=if nText>=minP then pipeShiftRefPos(posS,sumT,cA(sumT,numRef),cS(nText,minP),0)
+            else pipeShiftRefPos(posS,sumT,cA(sumT,numRef),0,cS(minP,nText));
+    let cpr:=pipeCopyRefReps(posS,indS,sumT,numRef,1,bCnt);
+    let rStartB:=cM(cM(sumT,refCh),4);let rOneB:=cM(cM(numRef,refCh),4);
+    let rpl:=if bCnt>1 then pipeReplBuf(ctx,refBuf,rStartB,rOneB,1,bCnt) else 0;
+    if dd!=0 then dumpGpuSlice(ctx,dd,Store.lit("ref_latents.f32"),refBuf,rStartB,rOneB) else 0
+  ) else 0;
+  let fpI:=pipeFillImgPos(posS,indS,condL,gh,gw,0,bCnt);
+  let posBuf:=mAllocFast(ctx,cM(seqL,12));let uPos:=mUpload(ctx,posBuf,0,posS,0,cM(seqL,12));
+  let indBuf:=mAllocFast(ctx,cM(seqL,4));let uInd:=mUpload(ctx,indBuf,0,indS,0,cM(seqL,4));
+  let segBuf:=if bCnt>1 then (
+    let sS:=Store.alloc(cM(seqL,4));let fs:=pipeFillSeg(sS,0,bCnt,nText,numRef,cM(gh,gw));
+    let sb:=mAllocFast(ctx,cM(seqL,4));let us:=mUpload(ctx,sb,0,sS,0,cM(seqL,4));let fr:=Store.free(sS);sb
+  ) else 0;
+  let dmP:=if dd!=0 then (let a:=dumpBytesFile(dd,Store.lit("position_ids.i32"),posS,cM(seqL,12));dumpBytesFile(dd,Store.lit("indicator.i32"),indS,cM(seqL,4))) else 0;
+  let fps:=Store.free(posS);let fis:=Store.free(indS);
+  let w5:=st(stE,5,refBuf);let w6:=st(stE,6,indBuf);let w7:=st(stE,7,posBuf);
+  let w8:=st(stE,8,segBuf);st(stE,23,cS(Clock.ns(),t0))
+
+partial def pipePrepNoise(stE:u64):u64 uses [Clock,Console.Write,Files.Read,Metal,Store]:=
+  let t0:=Clock.ns();let pipe:=ld(stE,0);let opts:=ld(stE,10);let ctx:=ld(pipe,0);
+  let gW:=ld(stE,16);let gH:=ld(stE,17);let numImg:=cM(gW/16,gH/16);let inCh:=ld(ld(pipe,3),5);
+  let zOneEl:=cM(numImg,inCh);let zOneB:=cM(zOneEl,4);
+  let condZB:=cM(cM(ld(stE,12),inCh),4);let totZB:=cM(cM(ld(stE,11),inCh),4);
+  let zBuf:=mAlloc(ctx,totZB);let zz:=mZero(ctx,zBuf,0,condZB);let ditOut:=mAllocFast(ctx,totZB);
+  let meanB:=getScheduleMean(gH,gW,ld(opts,4),ld(opts,6));
+  let tStart:=schedEval(meanB,ld(opts,5),Float.div(Float.fromU64(ld(stE,15)),Float.fromU64(ld(opts,3))));
+  let initImg:=ld(opts,14);
+  let initS:=if initImg!=0 then (
+    let uIm:=if ld(initImg,0)!=gW||ld(initImg,1)!=gH then resizeBicubicRgb(initImg,gW,gH) else initImg;
+    let ib:=mAllocFast(ctx,zOneB);let ei:=vaeEncode(ld(pipe,7),ld(uIm,2),gH,gW,ib,0,2);
+    let fi:=if uIm!=initImg then imgFree(uIm) else 0;
+    let tmp:=Store.alloc(zOneB);let dl:=mDownload(ctx,tmp,0,ib,0,zOneB);
+    let fb:=mFreeBuf(ctx,ib);tmp
+  ) else 0;
+  let fz:=if ld(opts,16)!=0 then (
+    if ld(opts,11)>1 then die(Store.lit("z0-file unsupported with batch>1")) else
+    let raw:=Files.readStore(ld(opts,16),0,Store.len(ld(opts,16)));
+    if raw=0||Store.len(raw)!=zOneB then die(Store.lit("z0-file size mismatch")) else
+    let u:=mUpload(ctx,zBuf,condZB,raw,0,zOneB);let fr:=Store.free(raw);
+    if initS!=0 then pipeBlendZ0(ctx,zBuf,condZB,zOneEl,tStart,initS) else 0
+  ) else pipeFillBatchNoise(ctx,zBuf,ld(stE,12),cA(cM(numImg,4294967296),inCh),ld(opts,11),ld(opts,7),tStart,initS);
+  let finit:=if initS!=0 then Store.free(initS) else 0;
+  let w2:=st(stE,2,zBuf);let w3:=st(stE,3,ditOut);let w9:=st(stE,9,meanB);
+  st(stE,23,cA(ld(stE,23),cS(Clock.ns(),t0)))
+
+partial def pipeRunDecodeAndFree(stE:u64,tAll0:u64,ditNs:u64):u64 uses [Clock,Console.Write,Disk.Write,Metal,Store]:=
+  let pipe:=ld(stE,0);let ctx:=ld(pipe,0);let opts:=ld(stE,10);let ws:=ld(stE,1);
+  let dd:=ld(opts,17);let gW:=ld(stE,16);let gH:=ld(stE,17);let bCnt:=ld(opts,11);
+  let condZB:=cM(cM(ld(stE,12),ld(ld(pipe,3),5)),4);
+  let dmZ:=if dd!=0 then dumpGpuSlice(ctx,dd,Store.lit("final_latents.f32"),ld(stE,2),condZB,cM(ld(stE,14),4)) else 0;
+  let tV0:=Clock.ns();let dims:=zalloc(48);
+  let q0:=st(dims,0,gW/16);let q1:=st(dims,1,gH/16);let q2:=st(dims,2,ld(stE,18));
+  let q3:=st(dims,3,ld(stE,19));let q4:=st(dims,4,ld(stE,12));
+  let imgs:=zalloc(cM(bCnt,8));let dc:=pipeDecodeLoop(pipe,opts,ld(stE,2),dims,imgs,0);
+  let sbNs:=ld(dims,5);let vaeNs:=cS(cS(Clock.ns(),tV0),sbNs);
+  let f0:=mFreeBuf(ctx,ld(stE,3));let f1:=mFreeBuf(ctx,ld(stE,2));let f2:=mFreeBuf(ctx,ld(stE,4));
+  let f3:=mFreeBuf(ctx,ld(stE,5));let f4:=mFreeBuf(ctx,ld(stE,7));let f5:=mFreeBuf(ctx,ld(stE,6));
+  let f6:=if ld(stE,8)!=0 then mFreeBuf(ctx,ld(stE,8)) else 0;let f7:=Store.free(dims);
+  let res:=zalloc(80);let r0b:=st(res,0,imgs);let r1b:=st(res,1,bCnt);
+  let r2:=st(res,2,ld(stE,22));let r3:=st(res,3,ld(stE,23));let r4:=st(res,4,ditNs);
+  let r5:=st(res,5,vaeNs);let r6:=st(res,6,sbNs);let r7:=st(res,7,cS(Clock.ns(),tAll0));
+  let r8:=st(res,8,if F32.lt(0,ld(opts,9))!=0 then ld(ws,37) else 0);let f8:=Store.free(stE);res
+
+-- Returns res (10 words): [0]=imgsArr [1]=nImgs [2]=textNs [3]=refNs [4]=ditNs [5]=vaeNs [6]=sbNs [7]=totalNs [8]=tcSkipped
+partial def pipeGenerate(pipe:u64,opts:u64):u64 uses [Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let tAll0:=Clock.ns();let ctx:=ld(pipe,0);let pCfg:=ld(pipe,2);
+  let nSteps:=ld(opts,3);let bCnt:=ld(opts,11);let nRefs:=ld(opts,13);let hasR:=if nRefs>0 then 1 else 0;
+  if nSteps=0||nSteps>10000||bCnt<1||bCnt>4 then die(Store.lit("bad steps/num_images")) else
+  let stBits:=ld(opts,10);let initImg:=ld(opts,14);let tcBits:=ld(opts,9);
+  if Bit.and(stBits,2139095040)>=2139095040||F32.le(stBits,0)!=0||F32.lt(1065353216,stBits)!=0 then die(Store.lit("bad strength (need 0<strength<=1)")) else
+  if Bit.and(tcBits,2139095040)>=2139095040||F32.lt(tcBits,0)!=0 then die(Store.lit("bad teacache (need >=0 finite)")) else
+  if F32.lt(stBits,1065353216)!=0&&initImg=0 then die(Store.lit("strength<1 needs init-image")) else
+  let stPm:=u64Min(1000,F32.toU64(F32.floor(F32.add(F32.mul(stBits,1148846080),1056964608))));
+  let startStep:=if initImg!=0 then img2imgStartStep(nSteps,stPm) else nSteps;
+  let dd:=ld(opts,17);let mk:=if dd!=0 then Disk.mkdirs(dd,0,Store.len(dd)) else 0;
+  let r0:=if hasR=1 then ld(ld(opts,12),0) else 0;let reqW:=ld(opts,1);let reqH:=ld(opts,2);
+  let maxS:=ld(pCfg,4);
+  if (reqW!=0||reqH!=0)&&(reqW>maxS||reqH>maxS||reqW=0||reqH=0) then die(Store.lit("bad image size")) else
+  let genSz:=if reqW>0&&reqH>0 then cA(cM(reqW,4294967296),reqH)
+             else if hasR=1 then snapReferenceSize(pCfg,ld(r0,0),ld(r0,1))
+             else die(Store.lit("missing width/height or ref"));
+  let gW:=genSz/4294967296;let gH:=genSz%4294967296;
+  if gW%16!=0||gH%16!=0 then die(Store.lit("size not multiple of 16")) else
+  let cG:=checkImageSize(pCfg,gW,gH);
+  let stE:=zalloc(192);let e0:=st(stE,0,pipe);let e10:=st(stE,10,opts);let e15:=st(stE,15,startStep);
+  let e16:=st(stE,16,gW);let e17:=st(stE,17,gH);
+  let e18:=st(stE,18,if reqW=0&&reqH=0&&hasR=1 then ld(r0,0) else gW);
+  let e19:=st(stE,19,if reqW=0&&reqH=0&&hasR=1 then ld(r0,1) else gH);
+  let pt:=pipePrepText(stE);let pc:=pipePrepCond(stE);let pn:=pipePrepNoise(stE);
+  let tD0:=Clock.ns();let ws:=pipeEnsureWs(pipe,ld(stE,11));let e1:=st(stE,1,ws);
+  let eu:=pipeEulerLoop(stE,startStep);let sy:=mSync(ctx);
+  pipeRunDecodeAndFree(stE,tAll0,cS(Clock.ns(),tD0))
