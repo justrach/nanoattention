@@ -8,7 +8,43 @@
 --  21=draftTree(1), 22=treeBudget(8), 23=repeats(1), 24=useHist(1),
 --  25=prefixCacheDir(0), 26=treeGammaX100(u64Max=auto: gs64->100, gs256->92), 27=treeTailX10(u64Max=auto: gs64->0, gs256->20),
 --  28=disableAne(0), 29=aneF(6144), 30=aneS(1024), 31=aneCacheDir("/tmp/nano-glimmer-ane"),
---  32=batchSize(1), 33=batchPromptsFile(0), 34=batchPromptTokensFile(0)
+--  32=batchSize(1), 33=batchPromptsFile(0), 34=batchPromptTokensFile(0),
+--  35=selRank(0=256), 36=selInt8(0), 37=dumpSelRanks(0),
+--  38=dumpLayerStatsPath(0), 39=skipLayersStr(0), 40=layerScheduleStr(0),
+--  41=loopScalePct(100), 42=skipDraftLayersStr(0)
+
+partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
+  if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing path for --dump-layer-stats"))
+    else
+      let w := st(opts, 38, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--skip-layers")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing CSV for --skip-layers"))
+    else
+      let w := st(opts, 39, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--layer-schedule")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing SPEC for --layer-schedule"))
+    else
+      let w := st(opts, 40, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--loop-scale")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing integer 10..200 for --loop-scale"))
+    else
+      let argS := Cli.argStore(chkAdd(i, 1));
+      let v := parseU64Strict(argS, 0, Store.len(argS));
+      if v = u64Max() || v < 10 || v > 200 then die(Store.lit("Invalid --loop-scale (must be integer 10..200)"))
+      else
+        let w := st(opts, 41, v);
+        chkAdd(i, 2)
+  else if strEq(a, Store.lit("--skip-draft-layers")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing CSV for --skip-draft-layers"))
+    else
+      let w := st(opts, 42, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else
+    chkAdd(i, 1)
 
 partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--disable-ane")) = 1 then
@@ -45,7 +81,7 @@ partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
     let w := st(opts, 37, 1);
     chkAdd(i, 1)
   else
-    chkAdd(i, 1)
+    parseCliArgsD(argc, i, opts, a, hasNext)
 
 partial def parseCliArgsB(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--warmup")) = 1 then
@@ -547,7 +583,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let dumpPath := ld(opts, 13);
   let dumpPosRaw := ld(opts, 14);
   let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
-  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 then 1 else 0;
+  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 && ld(eng, 232) = 1 && ld(eng, 240) = 1 then 1 else 0;
   let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
   let pcRes4 := zalloc(32);
 
@@ -590,10 +626,365 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let w0 := st(out2, 0, preNs);
   st(out2, 1, firstTok)
 
+-- ============================================================================
+-- Climb 14: General Layer Schedule Parser, Trace Remapper & Telemetry JSON Dump
+-- ============================================================================
+partial def findCharInRange(buf: u64, pos: u64, endP: u64, ch1: u64, ch2: u64) : u64 uses [Store] :=
+  if pos >= endP then endP
+  else
+    let c := ld8(buf, pos);
+    if c = ch1 || c = ch2 then pos
+    else findCharInRange(buf, chkAdd(pos, 1), endP, ch1, ch2)
+
+partial def parseSkipMaskLoop(buf: u64, n: u64, pos: u64, maxL: u64, mask: u64) : u64 uses [Console.Write, Store] :=
+  if pos >= n then mask
+  else
+    let comma := findCharInRange(buf, pos, n, 44, 44);
+    let tLen := chkSub(comma, pos);
+    let v := parseU64Strict(buf, pos, tLen);
+    if v = u64Max() || v >= maxL then die(Store.lit("Invalid layer index in --skip-layers / --skip-draft-layers"))
+    else
+      let nMask := maskSetBit(mask, v);
+      if comma >= n then nMask
+      else if chkAdd(comma, 1) >= n then die(Store.lit("Trailing comma in skip-layers CSV"))
+      else parseSkipMaskLoop(buf, n, chkAdd(comma, 1), maxL, nMask)
+
+partial def appendRangeLoop(arr: u64, sLen: u64, cur: u64, endInc: u64) : u64 uses [Console.Write, Store] :=
+  if cur > endInc then sLen
+  else if sLen >= 96 then die(Store.lit("--layer-schedule exceeds max 96 steps"))
+  else
+    let w := st(arr, sLen, cur);
+    appendRangeLoop(arr, chkAdd(sLen, 1), chkAdd(cur, 1), endInc)
+
+partial def appendRangeRepLoop(arr: u64, sLen: u64, a: u64, b: u64, rep: u64) : u64 uses [Console.Write, Store] :=
+  if rep = 0 then sLen
+  else
+    let nxtLen := appendRangeLoop(arr, sLen, a, b);
+    appendRangeRepLoop(arr, nxtLen, a, b, chkSub(rep, 1))
+
+partial def parseScheduleSpecLoop(buf: u64, n: u64, pos: u64, arr: u64, sLen: u64) : u64 uses [Console.Write, Store] :=
+  if pos >= n then sLen
+  else
+    let comma := findCharInRange(buf, pos, n, 44, 44);
+    let tLen := chkSub(comma, pos);
+    if tLen = 0 then die(Store.lit("Empty token in --layer-schedule"))
+    else
+      let xPos := findCharInRange(buf, pos, comma, 120, 88);
+      let rep := if xPos < comma then
+        let r := parseU64Strict(buf, chkAdd(xPos, 1), chkSub(comma, chkAdd(xPos, 1)));
+        if r = u64Max() || r = 0 || r > 96 then die(Store.lit("Invalid repeat count in --layer-schedule")) else r
+      else 1;
+      let dashPos := findCharInRange(buf, pos, xPos, 45, 45);
+      let a := if dashPos < xPos then parseU64Strict(buf, pos, chkSub(dashPos, pos))
+               else parseU64Strict(buf, pos, chkSub(xPos, pos));
+      let b := if dashPos < xPos then parseU64Strict(buf, chkAdd(dashPos, 1), chkSub(xPos, chkAdd(dashPos, 1)))
+               else a;
+      if a = u64Max() || b = u64Max() || a >= 52 || b >= 52 || a > b then
+        die(Store.lit("Invalid layer or range in --layer-schedule (expected 0<=A<=B<52)"))
+      else
+        let nxtLen := appendRangeRepLoop(arr, sLen, a, b, rep);
+        if comma >= n then nxtLen
+        else if chkAdd(comma, 1) >= n then die(Store.lit("Trailing comma in --layer-schedule"))
+        else parseScheduleSpecLoop(buf, n, chkAdd(comma, 1), arr, nxtLen)
+
+partial def fillNonSkippedLoop(arr: u64, l: u64, maxL: u64, skipMask: u64, sLen: u64) : u64 uses [Store] :=
+  if l >= maxL then sLen
+  else if maskHasBit(skipMask, l) = 1 then fillNonSkippedLoop(arr, chkAdd(l, 1), maxL, skipMask, sLen)
+  else
+    let w := st(arr, sLen, l);
+    fillNonSkippedLoop(arr, chkAdd(l, 1), maxL, skipMask, chkAdd(sLen, 1))
+
+partial def checkIdentityLoop(arr: u64, i: u64, n: u64) : u64 uses [Store] :=
+  if i >= n then 1
+  else if ld(arr, i) != i then 0
+  else checkIdentityLoop(arr, chkAdd(i, 1), n)
+
+partial def buildPassAndMaskLoop(schedPhys: u64, schedPass: u64, counts: u64, s: u64, sLen: u64, mask: u64) : u64 uses [Store] :=
+  if s >= sLen then mask
+  else
+    let p := ld(schedPhys, s);
+    let c := ld(counts, p);
+    let w0 := st(schedPass, s, c);
+    let w1 := st(counts, p, chkAdd(c, 1));
+    buildPassAndMaskLoop(schedPhys, schedPass, counts, chkAdd(s, 1), sLen, maskSetBit(mask, p))
+
+partial def initU64ArrLoop(arr: u64, i: u64, n: u64, val: u64) : u64 uses [Store] :=
+  if i >= n then 0
+  else
+    let w := st(arr, i, val);
+    initU64ArrLoop(arr, chkAdd(i, 1), n, val)
+
+partial def findLastPhysStep(schedPhys: u64, s: u64, wantPhys: u64) : u64 uses [Store] :=
+  if ld(schedPhys, s) = wantPhys then s
+  else if s = 0 then u64Max()
+  else findLastPhysStep(schedPhys, chkSub(s, 1), wantPhys)
+
+partial def findNearestFreeTraceStep(schedTrace: u64, sLen: u64, base: u64, dist: u64) : u64 uses [Store] :=
+  if dist >= sLen then base
+  else if chkAdd(base, dist) < sLen && ld(schedTrace, chkAdd(base, dist)) = 99 then chkAdd(base, dist)
+  else if base >= dist && ld(schedTrace, chkSub(base, dist)) = 99 then chkSub(base, dist)
+  else findNearestFreeTraceStep(schedTrace, sLen, base, chkAdd(dist, 1))
+
+partial def assignTraceStep(schedTrace: u64, sLen: u64, cand: u64, t: u64) : u64 uses [Store] :=
+  if sLen >= 5 then
+    let dst := if ld(schedTrace, cand) = 99 then cand else findNearestFreeTraceStep(schedTrace, sLen, cand, 1);
+    st(schedTrace, dst, t)
+  else
+    let cur := ld(schedTrace, cand);
+    let curMask := if cur = 99 then 0 else if cur < 5 then pow2(cur) else chkSub(cur, 128);
+    st(schedTrace, cand, chkAdd(128, bitOr(curMask, pow2(t))))
+
+-- Pass 1: reserve all exact physical tap matches first so fallback taps can never steal them!
+partial def buildTraceMapExactLoop(schedPhys: u64, schedTrace: u64, sLen: u64, t: u64) : u64 uses [Store] :=
+  if t >= 5 then 0
+  else
+    let tap := chkAdd(1, chkMul(t, 12));
+    let found := findLastPhysStep(schedPhys, chkSub(sLen, 1), tap);
+    let u := if found != u64Max() then assignTraceStep(schedTrace, sLen, found, t) else 0;
+    buildTraceMapExactLoop(schedPhys, schedTrace, sLen, chkAdd(t, 1))
+
+-- Pass 2: assign missing taps via proportional scaling onto remaining free steps!
+partial def buildTraceMapFallbackLoop(schedPhys: u64, schedTrace: u64, sLen: u64, t: u64) : u64 uses [Store] :=
+  if t >= 5 then 0
+  else
+    let tap := chkAdd(1, chkMul(t, 12));
+    let found := findLastPhysStep(schedPhys, chkSub(sLen, 1), tap);
+    let u := if found = u64Max() then
+      let cand := if sLen <= 1 then 0 else chkDiv(chkMul(tap, chkSub(sLen, 1)), 51);
+      assignTraceStep(schedTrace, sLen, cand, t)
+    else 0;
+    buildTraceMapFallbackLoop(schedPhys, schedTrace, sLen, chkAdd(t, 1))
+
+partial def buildTraceMapLoop(schedPhys: u64, schedTrace: u64, sLen: u64, t: u64) : u64 uses [Store] :=
+  let u1 := buildTraceMapExactLoop(schedPhys, schedTrace, sLen, t);
+  buildTraceMapFallbackLoop(schedPhys, schedTrace, sLen, t)
+
+-- schedCfg (128 B = 16 u64 words):
+--  0=schedLen, 1=schedIsIdentity, 2=schedPhys, 3=schedPass, 4=schedTrace, 5=activeTargetMask,
+--  6=loopScaleBits, 7=draftSchedLen, 8=draftSchedIsIdentity, 9=draftSchedPhys, 10=activeDraftMask, 11=dumpLayerStats
+partial def buildSchedCfg(opts: u64) : u64 uses [Console.Write, Store] :=
+  let skipS := ld(opts, 39);
+  let specS := ld(opts, 40);
+  if skipS != 0 && specS != 0 then die(Store.lit("Cannot specify both --skip-layers and --layer-schedule"))
+  else
+    let schedPhys := zalloc(chkMul(96, 8));
+    let sLen := if specS != 0 then
+      let n := Store.len(specS);
+      if n = 0 then die(Store.lit("Empty --layer-schedule"))
+      else parseScheduleSpecLoop(specS, n, 0, schedPhys, 0)
+    else if skipS != 0 then
+      let n := Store.len(skipS);
+      if n = 0 then die(Store.lit("Empty --skip-layers"))
+      else
+        let skMask := parseSkipMaskLoop(skipS, n, 0, 52, 0);
+        fillNonSkippedLoop(schedPhys, 0, 52, skMask, 0)
+    else
+      fillNonSkippedLoop(schedPhys, 0, 52, 0, 0);
+    if sLen = 0 || sLen > 96 then die(Store.lit("Target schedule must have 1..96 steps"))
+    else
+      let isId := if sLen = 52 then checkIdentityLoop(schedPhys, 0, 52) else 0;
+      let schedPass := zalloc(chkMul(sLen, 8));
+      let counts := zalloc(chkMul(52, 8));
+      let rawMask := buildPassAndMaskLoop(schedPhys, schedPass, counts, 0, sLen, 0);
+      let fc := Store.free(counts);
+      -- 2^52 - 1 = 4503599627370495 => all 52 target physical layers active (u64Max zero-cost fast path)
+      let actMask := if rawMask = 4503599627370495 then u64Max() else rawMask;
+      let schedTrace := zalloc(chkMul(sLen, 8));
+      let uInitT := initU64ArrLoop(schedTrace, 0, sLen, 99);
+      let uMapT := buildTraceMapLoop(schedPhys, schedTrace, sLen, 0);
+
+      let skipD := ld(opts, 42);
+      let dPhys := zalloc(chkMul(5, 8));
+      let dLen := if skipD != 0 then
+        let nd := Store.len(skipD);
+        if nd = 0 then die(Store.lit("Empty --skip-draft-layers"))
+        else
+          let skD := parseSkipMaskLoop(skipD, nd, 0, 5, 0);
+          fillNonSkippedLoop(dPhys, 0, 5, skD, 0)
+      else
+        fillNonSkippedLoop(dPhys, 0, 5, 0, 0);
+      if dLen = 0 || dLen > 5 then die(Store.lit("--skip-draft-layers cannot skip all 5 draft layers"))
+      else
+        let dIsId := if dLen = 5 then checkIdentityLoop(dPhys, 0, 5) else 0;
+        let dCounts := zalloc(chkMul(5, 8));
+        let dPassTmp := zalloc(chkMul(dLen, 8));
+        let rawDMask := buildPassAndMaskLoop(dPhys, dPassTmp, dCounts, 0, dLen, 0);
+        let fd1 := Store.free(dCounts);
+        let fd2 := Store.free(dPassTmp);
+        let actDMask := if rawDMask = 31 then u64Max() else rawDMask;
+
+        let sc := zalloc(128);
+        let w0 := st(sc, 0, sLen);
+        let w1 := st(sc, 1, isId);
+        let w2 := st(sc, 2, schedPhys);
+        let w3 := st(sc, 3, schedPass);
+        let w4 := st(sc, 4, schedTrace);
+        let w5 := st(sc, 5, actMask);
+        let w6 := st(sc, 6, pctToF32Bits(ld(opts, 41)));
+        let w7 := st(sc, 7, dLen);
+        let w8 := st(sc, 8, dIsId);
+        let w9 := st(sc, 9, dPhys);
+        let w10 := st(sc, 10, actDMask);
+        let w11 := st(sc, 11, if ld(opts, 38) != 0 then 1 else 0);
+        sc
+
+partial def resetActStats(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 243) = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let nSlots := chkAdd(chkMul(ld(eng, 231), 2), ld(eng, 239));
+    let uz := mZero(ctx, ld(eng, 245), 0, chkMul(nSlots, 64));
+    mBarrier(ctx)
+
+partial def sbPushJsonKey(sb: u64, comma: u64, keyH: u64) : u64 uses [Store] :=
+  let c := if comma = 1 then sbPushByte(sb, 44) else 0;
+  let q1 := sbPushByte(sb, 34);
+  let k := sbPushStr(sb, keyH);
+  let q2 := sbPushByte(sb, 34);
+  sbPushByte(sb, 58)
+
+partial def sbPushStatBucket(sb: u64, hostBuf: u64, slot: u64) : u64 uses [Store] :=
+  let b := chkMul(slot, 16);
+  let o0 := sbPushByte(sb, 123);
+  let u0 := sbPushJsonKey(sb, 0, Store.lit("count_rows"));
+  let u1 := sbPushU64(sb, ld(hostBuf, b));
+  let u2 := sbPushJsonKey(sb, 1, Store.lit("bi_attn"));
+  let u3 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 1)));
+  let u4 := sbPushJsonKey(sb, 1, Store.lit("bi_ffn"));
+  let u5 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 2)));
+  let u6 := sbPushJsonKey(sb, 1, Store.lit("bi_tot"));
+  let u7 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 3)));
+  let u8 := sbPushJsonKey(sb, 1, Store.lit("rel_attn"));
+  let u9 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 4)));
+  let u10 := sbPushJsonKey(sb, 1, Store.lit("rel_ffn"));
+  let u11 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 5)));
+  let u12 := sbPushJsonKey(sb, 1, Store.lit("rel_tot"));
+  let u13 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 6)));
+  let u14 := sbPushJsonKey(sb, 1, Store.lit("ang_dist"));
+  let u15 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 7)));
+  let u16 := sbPushJsonKey(sb, 1, Store.lit("mean_norm_in"));
+  let u17 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 8)));
+  let u18 := sbPushJsonKey(sb, 1, Store.lit("mean_norm_mid"));
+  let u19 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 9)));
+  let u20 := sbPushJsonKey(sb, 1, Store.lit("mean_norm_out"));
+  let u21 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 10)));
+  let u22 := sbPushJsonKey(sb, 1, Store.lit("mean_cos_attn"));
+  let u23 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 11)));
+  let u24 := sbPushJsonKey(sb, 1, Store.lit("mean_cos_ffn"));
+  let u25 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 12)));
+  let u26 := sbPushJsonKey(sb, 1, Store.lit("mean_cos_tot"));
+  let u27 := sbPushI64Fixed6(sb, ld(hostBuf, chkAdd(b, 13)));
+  let u28 := sbPushJsonKey(sb, 1, Store.lit("nonfinite_rows"));
+  let u29 := sbPushU64(sb, ld(hostBuf, chkAdd(b, 14)));
+  sbPushByte(sb, 125)
+
+partial def sbPushTargetStatsLoop(sb: u64, eng: u64, hostBuf: u64, s: u64, sLen: u64) : u64 uses [Store] :=
+  if s >= sLen then 0
+  else
+    let phys := ld(ld(eng, 233), s);
+    let passIdx := ld(ld(eng, 234), s);
+    let isSl := if chkMod(phys, 4) != 3 then 1 else 0;
+    let c0 := if s > 0 then sbPushByte(sb, 44) else 0;
+    let nl := sbPushByte(sb, 10);
+    let sp := sbPushStr(sb, Store.lit("    {"));
+    let u0 := sbPushJsonKey(sb, 0, Store.lit("step"));
+    let u1 := sbPushU64(sb, s);
+    let u2 := sbPushJsonKey(sb, 1, Store.lit("phys"));
+    let u3 := sbPushU64(sb, phys);
+    let u4 := sbPushJsonKey(sb, 1, Store.lit("is_sliding"));
+    let u5 := sbPushU64(sb, isSl);
+    let u6 := sbPushJsonKey(sb, 1, Store.lit("pass"));
+    let u7 := sbPushU64(sb, passIdx);
+    let u8 := sbPushJsonKey(sb, 1, Store.lit("prefill"));
+    let u9 := sbPushStatBucket(sb, hostBuf, s);
+    let u10 := sbPushJsonKey(sb, 1, Store.lit("decode"));
+    let u11 := sbPushStatBucket(sb, hostBuf, chkAdd(sLen, s));
+    let u12 := sbPushByte(sb, 125);
+    sbPushTargetStatsLoop(sb, eng, hostBuf, chkAdd(s, 1), sLen)
+
+partial def sbPushDraftStatsLoop(sb: u64, eng: u64, hostBuf: u64, sd: u64, dLen: u64, baseSlot: u64) : u64 uses [Store] :=
+  if sd >= dLen then 0
+  else
+    let phys := ld(ld(eng, 241), sd);
+    let c0 := if sd > 0 then sbPushByte(sb, 44) else 0;
+    let nl := sbPushByte(sb, 10);
+    let sp := sbPushStr(sb, Store.lit("    {"));
+    let u0 := sbPushJsonKey(sb, 0, Store.lit("step"));
+    let u1 := sbPushU64(sb, sd);
+    let u2 := sbPushJsonKey(sb, 1, Store.lit("phys"));
+    let u3 := sbPushU64(sb, phys);
+    let u4 := sbPushJsonKey(sb, 1, Store.lit("decode"));
+    let u5 := sbPushStatBucket(sb, hostBuf, chkAdd(baseSlot, sd));
+    let u6 := sbPushByte(sb, 125);
+    sbPushDraftStatsLoop(sb, eng, hostBuf, chkAdd(sd, 1), dLen, baseSlot)
+
+partial def dumpLayerStatsJson(eng: u64, pathH: u64) : u64 uses [Console.Write, Disk.Write, Metal, Store] :=
+  if pathH = 0 || ld(eng, 243) = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let sLen := ld(eng, 231);
+    let hasDraft := ld(eng, 18);
+    let dLen := if hasDraft = 1 then ld(eng, 239) else 0;
+    let nSlots := chkAdd(chkMul(sLen, 2), ld(eng, 239));
+    let b0 := mSetBuf(ctx, 0, ld(eng, 246), 0);
+    let b1 := mSetBuf(ctx, 1, ld(eng, 247), 0);
+    let b2 := mSetBuf(ctx, 2, ld(eng, 50), 0);
+    let b3 := mSetBuf(ctx, 3, ld(eng, 245), 0);
+    let b4 := mSetBuf(ctx, 4, ld(eng, 248), 0);
+    let p0 := mSetParam(ctx, 0, nSlots);
+    let p1 := mSetParam(ctx, 1, 0);
+    let p2 := mSetParam(ctx, 2, 0);
+    let p3 := mSetParam(ctx, 3, 1);
+    let ud := mDispatch(ctx, ld(eng, 244), 1, 1, 1, 256, 1, 1);
+    let sy := mSync(ctx);
+
+    let outBytes := chkMul(nSlots, 128);
+    let hostBuf := Store.alloc(outBytes);
+    let dl := Metal.download(ctx, hostBuf, 0, ld(eng, 248), 0, outBytes);
+
+    let sb := sbNew(16384);
+    let h0 := sbPushByte(sb, 123);
+    let n0 := sbPushByte(sb, 10);
+    let i0 := sbPushStr(sb, Store.lit("  "));
+    let h1 := sbPushJsonKey(sb, 0, Store.lit("sched_len"));
+    let h2 := sbPushU64(sb, sLen);
+    let c1 := sbPushByte(sb, 44);
+    let n1 := sbPushByte(sb, 10);
+    let i1 := sbPushStr(sb, Store.lit("  "));
+    let h3 := sbPushJsonKey(sb, 0, Store.lit("draft_sched_len"));
+    let h4 := sbPushU64(sb, dLen);
+    let c2 := sbPushByte(sb, 44);
+    let n2 := sbPushByte(sb, 10);
+    let i2 := sbPushStr(sb, Store.lit("  "));
+    let h5 := sbPushJsonKey(sb, 0, Store.lit("target"));
+    let o1 := sbPushByte(sb, 91);
+    let tL := sbPushTargetStatsLoop(sb, eng, hostBuf, 0, sLen);
+    let n3 := sbPushByte(sb, 10);
+    let i3 := sbPushStr(sb, Store.lit("  ],"));
+    let n4 := sbPushByte(sb, 10);
+    let i4 := sbPushStr(sb, Store.lit("  "));
+    let h6 := sbPushJsonKey(sb, 0, Store.lit("draft"));
+    let o2 := sbPushByte(sb, 91);
+    let dL := if dLen > 0 then sbPushDraftStatsLoop(sb, eng, hostBuf, 0, dLen, chkMul(sLen, 2)) else 0;
+    let n5 := sbPushByte(sb, 10);
+    let i5 := sbPushStr(sb, Store.lit("  ]"));
+    let n6 := sbPushByte(sb, 10);
+    let h7 := sbPushByte(sb, 125);
+    let n7 := sbPushByte(sb, 10);
+
+    let fh := Disk.openWrite(pathH, 0, Store.len(pathH));
+    if fh = 0 then die2(Store.lit("Failed opening --dump-layer-stats file: "), pathH)
+    else
+      let wr := Disk.writeStore(fh, ld(sb, 0), 0, ld(sb, 1));
+      let cl := Disk.closeWrite(fh);
+      let fs := sbFree(sb);
+      Store.free(hostBuf)
+
 partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let wPos0 := st(eng, 15, 0);
   let wDctx0 := st(eng, 19, 0);
+  let uRst := resetActStats(eng);
   let m3Start := Metal.stat(ctx, 0);
   let m4Start := Metal.stat(ctx, 1);
   let brStart := Metal.stat(ctx, 2);
@@ -607,6 +998,7 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let useHist := ld(opts, 24);
 
   let pr0 := profReset(eng);
+  let wPh0 := st(eng, 249, 0);
   let preOut2 := zalloc(16);
   let uPre := prefillWithCache(eng, promptIds, nPrompt, opts, preOut2);
   let preNs := ld(preOut2, 0);
@@ -622,6 +1014,7 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let statsBox := zalloc(16);
   let res3 := zalloc(24);
   let pr1 := if maxTok > 1 then profReset(eng) else 0;
+  let wPh1 := st(eng, 249, 1);
   let tDec0 := Clock.ns();
   let uDec := if maxTok > 1 then
     if ld(eng, 18) = 1 && ld(opts, 19) = 0 then
@@ -1491,6 +1884,7 @@ partial def freeGenBoxesLoop(genBoxes: u64, b: u64, bSize: u64) : u64 uses [Stor
 partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let bSize := ld(eng, 215);
+  let uRst := resetActStats(eng);
   let m3Start := Metal.stat(ctx, 0);
   let m4Start := Metal.stat(ctx, 1);
   let brStart := Metal.stat(ctx, 2);
@@ -1512,6 +1906,7 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
   let finLaneArr := zalloc(64);
 
   let tPre0 := Clock.ns();
+  let wPh0 := st(eng, 249, 0);
   let uPre := prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr);
   let tPre1 := Clock.ns();
   let preNs := chkSub(tPre1, tPre0);
@@ -1523,6 +1918,7 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
   let statsBox := zalloc(16);
   let res3 := zalloc(24);
   let pr1 := if maxTok > 1 then profReset(eng) else 0;
+  let wPh1 := st(eng, 249, 1);
   let tDec0 := Clock.ns();
   let uDec := if maxTok > 1 then
     if ld(eng, 18) = 1 && ld(opts, 19) = 0 then
@@ -1685,7 +2081,7 @@ partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBox
     else 0;
     runBatchRepeatsLoop(eng, repState, chkAdd(repIdx, 1), gbs)
 
-partial def runBatchMain(modelDir: u64, opts: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
+partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let bSize := ld(opts, 32);
   let wDisAne := st(opts, 28, 1);
   let pOut3 := zalloc(24);
@@ -1700,7 +2096,8 @@ partial def runBatchMain(modelDir: u64, opts: u64) : u64 uses [Clock, Console.Wr
   let tLoad0 := Clock.ns();
   let draftDir := ld(opts, 1);
   let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-  let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, ld(opts, 12), ld(opts, 11), wantDraft, bSize);
+  let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
+  let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
   let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
   let uCal := applyAutoTreeCal(eng, opts);
@@ -1741,11 +2138,12 @@ partial def runBatchMain(modelDir: u64, opts: u64) : u64 uses [Clock, Console.Wr
   let uOut := printBatchGenLanesLoop(genBoxes, 0, bSize);
   let uSt := printBatchStatsPrefixed(eng, Store.lit("STATS "), 0, loadNs, sumPrompt, sumGen, sumDec, metrics);
   let uPr := printProfile(eng);
+  let uDmp := dumpLayerStatsJson(eng, ld(opts, 38));
   let cl := Metal.close(ld(eng, 0));
   Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(320);
+  let opts := zalloc(400);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
@@ -1764,9 +2162,13 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let d30 := st(opts, 30, 0);
   let d31 := st(opts, 31, Store.lit("/tmp/nano-glimmer-ane"));
   let d32 := st(opts, 32, 1);
+  let d41 := st(opts, 41, 100);
   let up := parseCliArgs(Cli.argc(), 1, opts);
   let bSize := ld(opts, 32);
   let uChkB := if validBatchSize(bSize) = 0 then die(Store.lit("Unsupported --batch value (must be 1, 2, 4, or 8)")) else 0;
+  let schedCfg := buildSchedCfg(opts);
+  -- Auto-disable ANE when non-identity schedule or runtime layer telemetry is active (identity default untouched!)
+  let uNoAne := if ld(schedCfg, 1) = 0 || ld(schedCfg, 11) = 1 then st(opts, 28, 1) else 0;
   let effTree := if ld(opts, 22) > 0 then ld(opts, 22) else if bSize = 1 then 8 else if bSize = 2 then 4 else 2;
   let wTree := st(opts, 22, effTree);
   let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;
@@ -1800,7 +2202,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let fl := sbFlushFd(1, sb);
     Console.exit(0)
   else if bSize > 1 then
-    runBatchMain(modelDir, opts)
+    runBatchMain(modelDir, opts, schedCfg)
   else
     let pOut3 := zalloc(24);
     let uPrep := loadPromptAndBumpCtx(modelDir, opts, pOut3);
@@ -1821,7 +2223,8 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effMaxChunk, ld(opts, 12), ld(opts, 11), wantDraft, 1);
+    let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
+    let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effMaxChunk, flagsPack, 1, schedCfg);
     let uAneCfg := aneConfigure(eng, opts, modelDir);
     let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
@@ -1880,6 +2283,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
       let loadNs := chkAdd(baseLoadNs, ld(eng, 175));
       let uSt := printStatsPrefixed(eng, Store.lit("STATS "), 0, loadNs, nPrompt, nGen, metrics);
       let uPr := printProfile(eng);
+      let uDmp := dumpLayerStatsJson(eng, ld(opts, 38));
       let uAneSd := aneShutdown(eng);
       let cl := Metal.close(ld(eng, 0));
       Console.exit(0)

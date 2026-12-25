@@ -632,7 +632,7 @@ partial def dispQ4DownProjPartial(eng: u64, descIdx: u64, m: u64, kGpu: u64, gFu
   let p8 := eSetParam(eng, 8, 0);
   eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
 
-partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, writeAneX: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, writeAneX: u64, resScaleBits: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let b0 := eSetBuf(eng, 0, ld(eng, 50), 0);
@@ -653,6 +653,7 @@ partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   let p8 := eSetParam(eng, 8, 0);
   let p9 := eSetParam(eng, 9, 1);
   let p10 := eSetParam(eng, 10, 1040187392); -- 0.125f
+  let p11 := eSetParam(eng, 11, resScaleBits);
   let uN := eDisp(eng, ld(eng, 213), m, 1, 1, 1024);
   if writeAneX = 1 then
     let br := eBarrier(eng);
@@ -666,7 +667,7 @@ partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   else uN
 
 -- Fused PostNorm(1+w, eps=1e-8) + ResidualAdd(h_buf) (+ trace) + NextPreNorm(1+w, eps=1e-5) -> xn_bf16 + x_sum_buf + X_t16_A
-partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, resScaleBits: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let b0 := eSetBuf(eng, 0, ld(eng, 50), 0);
@@ -689,10 +690,32 @@ partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doN
   let p9 := eSetParam(eng, 9, 1);
   let useV4 := if ld(eng, 16) = 0 && m >= 2 && m <= 16 && hDim = 6656 then 1 else 0;
   let p10 := eSetParam(eng, 10, useV4);
+  let p11 := eSetParam(eng, 11, resScaleBits);
   if useV4 = 1 then
     eDisp(eng, ld(eng, 197), m, 1, 1, 256)
   else
     eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
+
+-- Opt-in runtime layer activation telemetry helpers (zero cost unless --dump-layer-stats / eng[243]=1)
+partial def snapActBuf(eng: u64, dstBuf: u64, nTok: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(ld(eng, 1), 0);
+  let bytes := chkMul(chkMul(nTok, hDim), 4);
+  let cp := eCopyBuf(eng, dstBuf, 0, ld(eng, 50), 0, bytes);
+  eBarrier(eng)
+
+partial def dispLayerActStats(eng: u64, nTok: u64, slotIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(ld(eng, 1), 0);
+  let b0 := eSetBuf(eng, 0, ld(eng, 246), 0);
+  let b1 := eSetBuf(eng, 1, ld(eng, 247), 0);
+  let b2 := eSetBuf(eng, 2, ld(eng, 50), 0);
+  let b3 := eSetBuf(eng, 3, ld(eng, 245), 0);
+  let b4 := eSetBuf(eng, 4, ld(eng, 248), 0);
+  let p0 := eSetParam(eng, 0, nTok);
+  let p1 := eSetParam(eng, 1, hDim);
+  let p2 := eSetParam(eng, 2, slotIdx);
+  let p3 := eSetParam(eng, 3, 0);
+  let d := eDisp(eng, ld(eng, 244), 1, 1, 1, 256);
+  eBarrier(eng)
 
 -- Climb 7/8A hybrid prefill PostNorm+Res+PreNorm with fused ANE X/8 write (aneFlags=2) or ANE Y join (aneFlags=1)
 partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, aneFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -917,20 +940,27 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
       let ap8 := eSetParam(eng, 8, 0);
       eDisp(eng, ld(eng, 35), 8, nTok, 1, 128)
 
-partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, useTreeMask: u64, aneWriteX: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def targetLayerAttn(eng: u64, stepIdx: u64, nTok: u64, basePos: u64, useTreeMask: u64, aneWriteX: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let layers := ld(eng, 3);
   let hDim := ld(cfg, 0);
-  let base := chkMul(layerIdx, 40);
-  let dBase := chkMul(layerIdx, 8);
-  let isSl := ld(layers, chkAdd(base, 38));
-  let kvCap := ld(layers, chkAdd(base, 39));
-  let kc := ld(layers, chkAdd(base, 36));
-  let vc := ld(layers, chkAdd(base, 37));
+  let phys := ld(ld(eng, 233), stepIdx);
+  let passIdx := ld(ld(eng, 234), stepIdx);
+  let resScale := if passIdx > 0 then ld(eng, 237) else 0;
+  let base := chkMul(phys, 40);
+  let dBase := chkMul(phys, 8);
+  let kvArr := ld(eng, 236);
+  let kvBase := chkMul(stepIdx, 4);
+  let kc := ld(kvArr, kvBase);
+  let vc := ld(kvArr, chkAdd(kvBase, 1));
+  let isSl := ld(kvArr, chkAdd(kvBase, 2));
+  let kvCap := ld(kvArr, chkAdd(kvBase, 3));
+
+  let uSn0 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 246), nTok) else 0;
 
   -- 1. Fused Q + K + V + self_attn.gate_proj
   let tp2 := profBegin(eng);
-  let uqkvg := dispTargetQkvg(eng, layerIdx, nTok);
+  let uqkvg := dispTargetQkvg(eng, phys, nTok);
   let b2 := eBarrier(eng);
   let pe2 := profEnd(eng, 2, tp2);
 
@@ -963,27 +993,31 @@ partial def targetLayerAttn(eng: u64, layerIdx: u64, nTok: u64, basePos: u64, us
   let b4 := eBarrier(eng);
   let pe4 := profEnd(eng, 4, tp4);
 
-  -- 4. o_proj -> post_attn_norm + res + pre_ffn_norm (writes FP16*0.125 directly to xn_buf when M>16 M4!)
+  -- 4. o_proj -> post_attn_norm + res + pre_ffn_norm (writes FP16*0.125 directly to xn_buf when M>64 M4!)
   let tp5 := profBegin(eng);
   let uo := dispQ4Desc(eng, ld(eng, 73), chkAdd(dBase, 4), 1, ld(eng, 51), nTok, hDim, 4096);
   let b6 := eBarrier(eng);
   let upa := if aneWriteX = 1 then
-    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 1)
+    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 1, resScale)
   else if ld(eng, 16) = 0 && nTok > 64 then
-    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 0)
+    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 0, resScale)
   else
-    dispPostResPreNorm(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 1, 99);
+    dispPostResPreNorm(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), nTok, 1, 99, resScale);
   let b7 := eBarrier(eng);
+  let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), nTok) else 0;
   profEnd(eng, 5, tp5)
 
-partial def targetLayerMlp(eng: u64, layerIdx: u64, nLayers: u64, nTok: u64, recordTrace: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def targetLayerMlp(eng: u64, stepIdx: u64, nSteps: u64, nTok: u64, recordTrace: u64, isDecode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let layers := ld(eng, 3);
   let descBuf := ld(eng, 73);
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
-  let base := chkMul(layerIdx, 40);
-  let dBase := chkMul(layerIdx, 8);
+  let phys := ld(ld(eng, 233), stepIdx);
+  let passIdx := ld(ld(eng, 234), stepIdx);
+  let resScale := if passIdx > 0 then ld(eng, 237) else 0;
+  let base := chkMul(phys, 40);
+  let dBase := chkMul(phys, 8);
 
   -- 5. Fused mlp.gate_proj + mlp.up_proj + SwiGLU -> ffn_act_bf16 (+ inline x_sum when M<=16!)
   let tp7 := profBegin(eng);
@@ -995,12 +1029,17 @@ partial def targetLayerMlp(eng: u64, layerIdx: u64, nLayers: u64, nTok: u64, rec
   let tp9 := profBegin(eng);
   let ud := dispQ4Desc(eng, descBuf, chkAdd(dBase, 7), 2, ld(eng, 51), nTok, hDim, ffnDim);
   let b4 := eBarrier(eng);
-  let tSlot := if recordTrace = 1 then traceSlotForLayer(layerIdx) else 99;
-  let hasNext := if chkAdd(layerIdx, 1) < nLayers then 1 else 0;
+  let tSlot := if recordTrace = 1 then ld(ld(eng, 235), stepIdx) else 99;
+  let hasNext := if chkAdd(stepIdx, 1) < nSteps then 1 else 0;
+  let nextPhys := if hasNext = 1 then ld(ld(eng, 233), chkAdd(stepIdx, 1)) else phys;
   let wPost := ld(layers, chkAdd(base, 3));
-  let wNext := if hasNext = 1 then ld(layers, chkMul(chkAdd(layerIdx, 1), 40)) else wPost;
-  let upf := dispPostResPreNorm(eng, wPost, wNext, nTok, hasNext, tSlot);
+  let wNext := if hasNext = 1 then ld(layers, chkMul(nextPhys, 40)) else wPost;
+  let upf := dispPostResPreNorm(eng, wPost, wNext, nTok, hasNext, tSlot, resScale);
   let b5 := eBarrier(eng);
+  let uSt := if ld(eng, 243) = 1 then
+    let stSlot := if isDecode = 1 then chkAdd(nSteps, stepIdx) else stepIdx;
+    dispLayerActStats(eng, nTok, stSlot)
+  else 0;
   profEnd(eng, 9, tp9)
 
 partial def targetLayerMlpHybrid(eng: u64, layerIdx: u64, nLayers: u64, nTok: u64, recordTrace: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -1124,6 +1163,7 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
     let p8 := eSetParam(eng, 8, rowBase);
     let p9 := eSetParam(eng, 9, 1);
     let p10 := eSetParam(eng, 10, 1040187392); -- 0.125f
+    let p11 := eSetParam(eng, 11, 0);
     let uNorm := eDisp(eng, ld(eng, 213), m, 1, 1, 1024);
     let br := eBarrier(eng);
     let w0 := eSetBuf(eng, 0, ld(eng, 52), xnOff);
@@ -1152,6 +1192,7 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
     let p8 := eSetParam(eng, 8, rowBase);
     let p9 := eSetParam(eng, 9, 1);
     let p10 := eSetParam(eng, 10, 0);
+    let p11 := eSetParam(eng, 11, 0);
     eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
 
 partial def aneHalfAttn(eng: u64, layerIdx: u64, halfIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -1381,12 +1422,12 @@ partial def targetLayersHybrid2Run(eng: u64, nTok: u64, basePos: u64, recordTrac
   let w1 := mAneWait(ctx, j1, 1);
   aneHalfJoin(eng, last, 1, nLayers)
 
-partial def targetLayersLoop(eng: u64, i: u64, nLayers: u64, nTok: u64, basePos: u64, recordTrace: u64, useTreeMask: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if i >= nLayers then 0
+partial def targetLayersLoop(eng: u64, stepIdx: u64, nSteps: u64, nTok: u64, basePos: u64, recordTrace: u64, useTreeMask: u64, isDecode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if stepIdx >= nSteps then 0
   else
-    let ua := targetLayerAttn(eng, i, nTok, basePos, useTreeMask, 0);
-    let um := targetLayerMlp(eng, i, nLayers, nTok, recordTrace);
-    targetLayersLoop(eng, chkAdd(i, 1), nLayers, nTok, basePos, recordTrace, useTreeMask)
+    let ua := targetLayerAttn(eng, stepIdx, nTok, basePos, useTreeMask, 0);
+    let um := targetLayerMlp(eng, stepIdx, nSteps, nTok, recordTrace, isDecode);
+    targetLayersLoop(eng, chkAdd(stepIdx, 1), nSteps, nTok, basePos, recordTrace, useTreeMask, isDecode)
 
 partial def targetLayersLoopHybrid(eng: u64, i: u64, nLayers: u64, nTok: u64, basePos: u64, recordTrace: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if i >= nLayers then 0
@@ -1396,15 +1437,18 @@ partial def targetLayersLoopHybrid(eng: u64, i: u64, nLayers: u64, nTok: u64, ba
     targetLayersLoopHybrid(eng, chkAdd(i, 1), nLayers, nTok, basePos, recordTrace)
 
 -- Forward pass for nTok tokens in tok_in_buf at tokByteOff, at basePos.
--- Executes the entire 52-layer forward via Metal.execBatch checked command tape!
+-- Executes the scheduled forward via Metal.execBatch checked command tape!
 partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, logitRowIdx: u64, recordTrace: u64, useTreeMask: u64, tokByteOff: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let layers := ld(eng, 3);
   let hDim := ld(cfg, 0);
   let nLayers := ld(cfg, 2);
+  let nSteps := ld(eng, 231);
+  let isId := ld(eng, 232);
+  let dumpStats := ld(eng, 243);
   let aneS := ld(eng, 160);
   let minHalf := chkDiv(aneS, 2);
-  let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 then 1 else 0;
+  let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 && isId = 1 && dumpStats = 0 then 1 else 0;
   let useAne2 := if aneReady = 1 && nTok >= chkAdd(aneS, minHalf) && nTok <= chkMul(aneS, 2) then 1 else 0;
   let useAne1 := if aneReady = 1 && useAne2 = 0 && nTok = aneS then 1 else 0;
 
@@ -1419,13 +1463,14 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
     targetLayersHybrid2Run(eng, nTok, basePos, recordTrace)
   else
     let tp1 := profBegin(eng);
-    let uIn0 := dispRmsNormBf16(eng, 0, ld(layers, 0), nTok, ld(cfg, 12), 1, 0, 0);
+    let phys0 := ld(ld(eng, 233), 0);
+    let uIn0 := dispRmsNormBf16(eng, 0, ld(layers, chkMul(phys0, 40)), nTok, ld(cfg, 12), 1, 0, 0);
     let b1 := eBarrier(eng);
     let pe1 := profEnd(eng, 1, tp1);
     if useAne1 = 1 then
       targetLayersLoopHybrid(eng, 0, nLayers, nTok, basePos, recordTrace)
     else
-      targetLayersLoop(eng, 0, nLayers, nTok, basePos, recordTrace, useTreeMask);
+      targetLayersLoop(eng, 0, nSteps, nTok, basePos, recordTrace, useTreeMask, ld(eng, 249));
 
   let uTail := if logitsMode = 2 then 0
   else if logitsMode = 1 then
@@ -1471,18 +1516,18 @@ partial def dispPackT16(eng: u64, srcBuf: u64, m: u64, k: u64, gs64Mode: u64) : 
   let d := eDisp(eng, ld(eng, 42), chkDiv(k, 256), m, 1, 256);
   eBarrier(eng)
 
-partial def targetQkRopeBatchLoop(eng: u64, layerIdx: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def targetQkRopeBatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
   if b >= bSize then 0
   else
     let mB := ld(bd, b);
     let u := if mB > 0 then
       let cfg := ld(eng, 1);
-      let layers := ld(eng, 3);
-      let base := chkMul(layerIdx, 40);
-      let kc := ld(layers, chkAdd(base, 36));
-      let vc := ld(layers, chkAdd(base, 37));
-      let isSl := ld(layers, chkAdd(base, 38));
-      let kvCap := ld(layers, chkAdd(base, 39));
+      let kvArr := ld(eng, 236);
+      let kvBase := chkMul(stepIdx, 4);
+      let kc := ld(kvArr, kvBase);
+      let vc := ld(kvArr, chkAdd(kvBase, 1));
+      let isSl := ld(kvArr, chkAdd(kvBase, 2));
+      let kvCap := ld(kvArr, chkAdd(kvBase, 3));
       let laneKvOff := chkMul(b, chkMul(kvCap, 512));
       let rowOff := ld(bd, chkAdd(8, b));
       let basePos := ld(bd, chkAdd(16, b));
@@ -1506,20 +1551,20 @@ partial def targetQkRopeBatchLoop(eng: u64, layerIdx: u64, bd: u64, b: u64, bSiz
       let p8 := eSetParam(eng, 8, packQ);
       eDisp(eng, ld(eng, 34), 17, mB, 1, 32)
     else 0;
-    targetQkRopeBatchLoop(eng, layerIdx, bd, chkAdd(b, 1), bSize)
+    targetQkRopeBatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize)
 
-partial def targetAttnPass1Lane(eng: u64, layerIdx: u64, bd: u64, b: u64, useTreeMask: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTreeMask: u64) : u64 uses [Console.Write, Metal, Store] :=
   let mB := ld(bd, b);
   if mB = 0 then
     let wm := st(bd, chkAdd(24, b), 0);
     0
   else
-    let layers := ld(eng, 3);
-    let base := chkMul(layerIdx, 40);
-    let kc := ld(layers, chkAdd(base, 36));
-    let vc := ld(layers, chkAdd(base, 37));
-    let isSl := ld(layers, chkAdd(base, 38));
-    let kvCap := ld(layers, chkAdd(base, 39));
+    let kvArr := ld(eng, 236);
+    let kvBase := chkMul(stepIdx, 4);
+    let kc := ld(kvArr, kvBase);
+    let vc := ld(kvArr, chkAdd(kvBase, 1));
+    let isSl := ld(kvArr, chkAdd(kvBase, 2));
+    let kvCap := ld(kvArr, chkAdd(kvBase, 3));
     let laneKvOff := chkMul(b, chkMul(kvCap, 512));
     let rowOff := ld(bd, chkAdd(8, b));
     let basePos := ld(bd, chkAdd(16, b));
@@ -1680,27 +1725,32 @@ partial def targetAttnPass2BatchLoop(eng: u64, bd: u64, b: u64, bSize: u64) : u6
     else 0;
     targetAttnPass2BatchLoop(eng, bd, chkAdd(b, 1), bSize)
 
-partial def targetLayerAttnBatch(eng: u64, layerIdx: u64, bd: u64, useTreeMask: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let layers := ld(eng, 3);
   let hDim := ld(cfg, 0);
-  let base := chkMul(layerIdx, 40);
-  let dBase := chkMul(layerIdx, 8);
+  let phys := ld(ld(eng, 233), stepIdx);
+  let passIdx := ld(ld(eng, 234), stepIdx);
+  let resScale := if passIdx > 0 then ld(eng, 237) else 0;
+  let base := chkMul(phys, 40);
+  let dBase := chkMul(phys, 8);
   let totalM := ld(bd, 42);
   let bSize := ld(eng, 215);
 
+  let uSn0 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 246), totalM) else 0;
+
   let tp2 := profBegin(eng);
-  let uqkvg := dispTargetQkvg(eng, layerIdx, totalM);
+  let uqkvg := dispTargetQkvg(eng, phys, totalM);
   let b2 := eBarrier(eng);
   let pe2 := profEnd(eng, 2, tp2);
 
   let tp3 := profBegin(eng);
-  let uqk := targetQkRopeBatchLoop(eng, layerIdx, bd, 0, bSize);
+  let uqk := targetQkRopeBatchLoop(eng, stepIdx, bd, 0, bSize);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
 
   let tp4 := profBegin(eng);
-  let anyMerge := targetAttnPass1BatchLoop(eng, layerIdx, bd, useTreeMask, 0, bSize, 0);
+  let anyMerge := targetAttnPass1BatchLoop(eng, stepIdx, bd, useTreeMask, 0, bSize, 0);
   let b4 := eBarrier(eng);
   let uM := if anyMerge != 0 then
     let u2 := targetAttnPass2BatchLoop(eng, bd, 0, bSize);
@@ -1712,19 +1762,20 @@ partial def targetLayerAttnBatch(eng: u64, layerIdx: u64, bd: u64, useTreeMask: 
   let uo := dispQ4Desc(eng, ld(eng, 73), chkAdd(dBase, 4), 1, ld(eng, 51), totalM, hDim, 4096);
   let b6 := eBarrier(eng);
   let upa := if ld(eng, 16) = 0 && totalM > 64 then
-    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), totalM, 0)
+    dispPostResPreNormF16(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), totalM, 0, resScale)
   else
-    dispPostResPreNorm(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), totalM, 1, 99);
+    dispPostResPreNorm(eng, ld(layers, chkAdd(base, 1)), ld(layers, chkAdd(base, 2)), totalM, 1, 99, resScale);
   let b7 := eBarrier(eng);
+  let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), totalM) else 0;
   profEnd(eng, 5, tp5)
 
-partial def targetLayersLoopBatch(eng: u64, i: u64, nLayers: u64, bd: u64, recordTrace: u64, useTreeMask: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  if i >= nLayers then 0
+partial def targetLayersLoopBatch(eng: u64, stepIdx: u64, nSteps: u64, bd: u64, recordTrace: u64, useTreeMask: u64, isDecode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if stepIdx >= nSteps then 0
   else
     let totalM := ld(bd, 42);
-    let ua := targetLayerAttnBatch(eng, i, bd, useTreeMask);
-    let um := targetLayerMlp(eng, i, nLayers, totalM, recordTrace);
-    targetLayersLoopBatch(eng, chkAdd(i, 1), nLayers, bd, recordTrace, useTreeMask)
+    let ua := targetLayerAttnBatch(eng, stepIdx, bd, useTreeMask);
+    let um := targetLayerMlp(eng, stepIdx, nSteps, totalM, recordTrace, isDecode);
+    targetLayersLoopBatch(eng, chkAdd(stepIdx, 1), nSteps, bd, recordTrace, useTreeMask, isDecode)
 
 partial def copyFinishRowsLoop(eng: u64, bd: u64, idx: u64, nFinish: u64, rowBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   if idx >= nFinish then 0
@@ -1740,7 +1791,9 @@ partial def targetForwardBatch(eng: u64, bd: u64, logitsMode: u64, recordTrace: 
     let cfg := ld(eng, 1);
     let layers := ld(eng, 3);
     let hDim := ld(cfg, 0);
-    let nLayers := ld(cfg, 2);
+    let nSteps := ld(eng, 231);
+    let phys0 := ld(ld(eng, 233), 0);
+    let isDecode := ld(eng, 249);
     let tb := tapeBegin(eng);
 
     let tp0 := profBegin(eng);
@@ -1749,11 +1802,11 @@ partial def targetForwardBatch(eng: u64, bd: u64, logitsMode: u64, recordTrace: 
     let pe0 := profEnd(eng, 0, tp0);
 
     let tp1 := profBegin(eng);
-    let uIn0 := dispRmsNormBf16(eng, 0, ld(layers, 0), totalM, ld(cfg, 12), 1, 0, 0);
+    let uIn0 := dispRmsNormBf16(eng, 0, ld(layers, chkMul(phys0, 40)), totalM, ld(cfg, 12), 1, 0, 0);
     let b1 := eBarrier(eng);
     let pe1 := profEnd(eng, 1, tp1);
 
-    let uLay := targetLayersLoopBatch(eng, 0, nLayers, bd, recordTrace, useTreeMask);
+    let uLay := targetLayersLoopBatch(eng, 0, nSteps, bd, recordTrace, useTreeMask, isDecode);
 
     let uTail := if logitsMode = 2 then 0
     else if logitsMode = 1 then

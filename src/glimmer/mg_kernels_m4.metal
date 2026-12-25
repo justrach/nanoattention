@@ -5000,6 +5000,7 @@ kernel void mg_m4_post_res_prenorm_pf(
     const uint do_next = p.u[6];
     const uint trace_slot = p.u[7];
     const uint trace_row_off = p.u[8];
+    const uint res_scale_bits = p.u[11];
     if (gid >= M) return;
 
     const uint64_t r4 = uint64_t(gid) * 1664ull;
@@ -5008,8 +5009,9 @@ kernel void mg_m4_post_res_prenorm_pf(
     device const bfloat4 *wp4 = (device const bfloat4 *)w_post;
     device const bfloat4 *wn4 = (device const bfloat4 *)w_next;
     device bfloat4       *ob4 = (device bfloat4 *)out_bf16 + r4;
+    const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
     device bfloat4       *tr4 = (device bfloat4 *)trace_buf +
-        (uint64_t(trace_row_off + gid) * 5ull + uint64_t(trace_slot)) * 1664ull;
+        (uint64_t(trace_row_off + gid) * 5ull + tr_slot_safe) * 1664ull;
 
     float4 reg0[4], reg1[4];
     float sum_sq1 = 0.0f;
@@ -5033,7 +5035,8 @@ kernel void mg_m4_post_res_prenorm_pf(
     if (lane == 0u) sg_buf1[sg] = s1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot1 = simd8_sum(sg_buf1[lane & 7u]);
-    const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1_0 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1 = (res_scale_bits != 0u && res_scale_bits != 1065353216u) ? (inv1_0 * as_type<float>(res_scale_bits)) : inv1_0;
 
     float sum_sq2 = 0.0f;
     #pragma unroll
@@ -5051,6 +5054,16 @@ kernel void mg_m4_post_res_prenorm_pf(
             if (trace_slot < 5u) {
                 tr4[base4]       = bfloat4(hn0);
                 tr4[base4 + 32u] = bfloat4(hn1);
+            } else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                device bfloat4 *tr_all4 = (device bfloat4 *)trace_buf;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        const uint64_t tb = (uint64_t(trace_row_off + gid) * 5ull + uint64_t(ts)) * 1664ull;
+                        tr_all4[tb + base4]       = bfloat4(hn0);
+                        tr_all4[tb + base4 + 32u] = bfloat4(hn1);
+                    }
+                }
             }
             reg0[k] = hn0;
             reg1[k] = hn1;
@@ -5733,6 +5746,7 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
     const uint trace_row_off = p.u[8];
     const uint write_ane_tmp = p.u[9];
     const float ane_in_scale = as_type<float>(p.u[10]);
+    const uint res_scale_bits = p.u[11];
     if (gid >= M) return;
 
     threadgroup float sg_buf1[32];
@@ -5742,8 +5756,9 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
     device float        *hr = h + r0;
     device const float  *xr = x_in + r0;
     device bfloat       *ob = out_bf16 + r0;
+    const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
     device bfloat       *tr = trace_buf +
-        (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 6656u;
+        (uint64_t(trace_row_off + gid) * 5u + tr_slot_safe) * 6656u;
 
     float reg[7];
     float sum_sq1 = 0.0f;
@@ -5763,7 +5778,8 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
     if (simd_lane == 0u) sg_buf1[simd_id] = s1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot1 = simd_sum(sg_buf1[simd_lane]);
-    const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1_0 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1 = (res_scale_bits != 0u && res_scale_bits != 1065353216u) ? (inv1_0 * as_type<float>(res_scale_bits)) : inv1_0;
 
     float sum_sq2 = 0.0f;
     #pragma unroll
@@ -5774,6 +5790,14 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
         const float hn = hr[idx] + reg[i] * inv1 * w1;
         hr[idx] = hn;
         if (trace_slot < 5u) tr[idx] = bfloat(hn);
+        else if (trace_slot >= 128u) {
+            const uint tmask = trace_slot & 31u;
+            for (uint ts = 0u; ts < 5u; ++ts) {
+                if ((tmask & (1u << ts)) != 0u) {
+                    trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                }
+            }
+        }
         reg[i] = hn;
         sum_sq2 = fma(hn, hn, sum_sq2);
     }
@@ -5784,6 +5808,14 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
         const float hn = hr[idx] + reg[6] * inv1 * w1;
         hr[idx] = hn;
         if (trace_slot < 5u) tr[idx] = bfloat(hn);
+        else if (trace_slot >= 128u) {
+            const uint tmask = trace_slot & 31u;
+            for (uint ts = 0u; ts < 5u; ++ts) {
+                if ((tmask & (1u << ts)) != 0u) {
+                    trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                }
+            }
+        }
         reg[6] = hn;
         sum_sq2 = fma(hn, hn, sum_sq2);
     }

@@ -472,6 +472,7 @@ kernel void mg_post_res_prenorm_f32(
     const uint trace_row_off = p.u[8];
     const uint SK = (p.u[9] > 1u) ? p.u[9] : 1u;
     const uint skip_ob = p.u[10];
+    const uint res_scale_bits = p.u[11];
     threadgroup float sg_buf1[32];
     threadgroup float sg_buf2[32];
     threadgroup float sg_gsum[7][32];
@@ -483,8 +484,9 @@ kernel void mg_post_res_prenorm_f32(
         device float        *hr = h + r0;
         device const float  *xr = x_in + r0;
         device bfloat       *ob = out_bf16 + r0;
+        const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
         device bfloat       *tr = trace_buf +
-            (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 6656u;
+            (uint64_t(trace_row_off + gid) * 5u + tr_slot_safe) * 6656u;
 
         // Climb 8B: tpg=1024 (32 SGs, 6.5 elems/thread vs 13 -> half regs, half loop iters, 1-shot simd_sum!)
         float reg[7];
@@ -523,7 +525,8 @@ kernel void mg_post_res_prenorm_f32(
         if (simd_lane == 0u) sg_buf1[simd_id] = s1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float tot1 = simd_sum(sg_buf1[simd_lane]);
-        const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+        const float inv1_0 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+        const float inv1 = (res_scale_bits != 0u && res_scale_bits != 1065353216u) ? (inv1_0 * as_type<float>(res_scale_bits)) : inv1_0;
 
         float sum_sq2 = 0.0f;
         #pragma unroll
@@ -534,6 +537,14 @@ kernel void mg_post_res_prenorm_f32(
             const float hn = hr[idx] + reg[i] * inv1 * w1;
             hr[idx] = hn;
             if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                    }
+                }
+            }
             reg[i] = hn;
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
@@ -544,6 +555,14 @@ kernel void mg_post_res_prenorm_f32(
             const float hn = hr[idx] + reg[6] * inv1 * w1;
             hr[idx] = hn;
             if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                    }
+                }
+            }
             reg[6] = hn;
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
@@ -623,7 +642,8 @@ kernel void mg_post_res_prenorm_f32(
         }
     } else {
         const uint64_t row_off = uint64_t(gid) * uint64_t(H);
-        const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(trace_slot) * uint64_t(H);
+        const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
+        const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + tr_slot_safe * uint64_t(H);
         float sum_sq1 = 0.0f;
         for (uint d = tid; d < H; d += 1024u) {
             const float v = x_in[row_off + d];
@@ -633,7 +653,8 @@ kernel void mg_post_res_prenorm_f32(
         if (simd_lane == 0u) sg_buf1[simd_id] = s1;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float tot1 = simd_sum(sg_buf1[simd_lane]);
-        const float inv1 = rsqrt(tot1 / float(H) + eps1);
+        const float inv1_0 = rsqrt(tot1 / float(H) + eps1);
+        const float inv1 = (res_scale_bits != 0u && res_scale_bits != 1065353216u) ? (inv1_0 * as_type<float>(res_scale_bits)) : inv1_0;
 
         float sum_sq2 = 0.0f;
         for (uint d = tid; d < H; d += 1024u) {
@@ -641,6 +662,14 @@ kernel void mg_post_res_prenorm_f32(
             const float hn = h[row_off + d] + x_in[row_off + d] * inv1 * wt1;
             h[row_off + d] = hn;
             if (trace_slot < 5u) trace_buf[t_base + d] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(ts) * uint64_t(H) + d] = bfloat(hn);
+                    }
+                }
+            }
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
         if (do_next != 0u) {
@@ -684,6 +713,7 @@ kernel void mg_post_res_prenorm_dec_v4(
     const uint trace_slot = p.u[7];
     const uint trace_row_off = p.u[8];
     const uint skip_ob = p.u[10];
+    const uint res_scale_bits = p.u[11];
     threadgroup float sg_buf1[8];
     threadgroup float sg_buf2[8];
     threadgroup float sg_gsum[7][8];
@@ -695,8 +725,9 @@ kernel void mg_post_res_prenorm_dec_v4(
     device const bfloat4 *wp4 = reinterpret_cast<device const bfloat4 *>(w_post);
     device const bfloat4 *wn4 = reinterpret_cast<device const bfloat4 *>(w_next);
     device bfloat4       *ob4 = reinterpret_cast<device bfloat4 *>(out_bf16) + r0;
+    const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
     device bfloat4       *tr4 = reinterpret_cast<device bfloat4 *>(trace_buf) +
-        (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 1664u;
+        (uint64_t(trace_row_off + gid) * 5u + tr_slot_safe) * 1664u;
 
     float4 reg[7];
     float sum_sq1 = 0.0f;
@@ -716,7 +747,8 @@ kernel void mg_post_res_prenorm_dec_v4(
     if (simd_lane == 0u) sg_buf1[simd_id] = s1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot1 = simd_sum((simd_lane < 8u) ? sg_buf1[simd_lane] : 0.0f);
-    const float inv1 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1_0 = rsqrt(tot1 * (1.0f / 6656.0f) + eps1);
+    const float inv1 = (res_scale_bits != 0u && res_scale_bits != 1065353216u) ? (inv1_0 * as_type<float>(res_scale_bits)) : inv1_0;
 
     const float c1 = (centered1 != 0u) ? 1.0f : 0.0f;
     float sum_sq2 = 0.0f;
@@ -727,6 +759,15 @@ kernel void mg_post_res_prenorm_dec_v4(
         const float4 hn = hr4[idx4] + reg[i] * inv1 * w1;
         hr4[idx4] = hn;
         if (trace_slot < 5u) tr4[idx4] = bfloat4(hn);
+        else if (trace_slot >= 128u) {
+            const uint tmask = trace_slot & 31u;
+            device bfloat4 *tr_all4 = reinterpret_cast<device bfloat4 *>(trace_buf);
+            for (uint ts = 0u; ts < 5u; ++ts) {
+                if ((tmask & (1u << ts)) != 0u) {
+                    tr_all4[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 1664u + idx4] = bfloat4(hn);
+                }
+            }
+        }
         reg[i] = hn;
         sum_sq2 = fma(hn.x, hn.x, fma(hn.y, hn.y, fma(hn.z, hn.z, fma(hn.w, hn.w, sum_sq2))));
     }
@@ -736,6 +777,15 @@ kernel void mg_post_res_prenorm_dec_v4(
         const float4 hn = hr4[idx4] + reg[6] * inv1 * w1;
         hr4[idx4] = hn;
         if (trace_slot < 5u) tr4[idx4] = bfloat4(hn);
+        else if (trace_slot >= 128u) {
+            const uint tmask = trace_slot & 31u;
+            device bfloat4 *tr_all4 = reinterpret_cast<device bfloat4 *>(trace_buf);
+            for (uint ts = 0u; ts < 5u; ++ts) {
+                if ((tmask & (1u << ts)) != 0u) {
+                    tr_all4[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 1664u + idx4] = bfloat4(hn);
+                }
+            }
+        }
         reg[6] = hn;
         sum_sq2 = fma(hn.x, hn.x, fma(hn.y, hn.y, fma(hn.z, hn.z, fma(hn.w, hn.w, sum_sq2))));
     }
@@ -4824,5 +4874,187 @@ kernel void mg_compact_selector_latents(
     if (tid == 0u) {
         device half *dst_sc = (device half *)(dst + uint64_t(dim) * uint64_t(R));
         dst_sc[gid] = sc_h;
+    }
+}
+
+// ============================================================================
+// Climb 14: Runtime Layer Activation Telemetry (Opt-in --dump-layer-stats)
+//   mode == 0: 1 TG (256 threads) reduces all M rows of (h_in, h_mid, h_out)
+//              deterministically (0 atomics) into stats[slot * 16 + 0..10].
+//   mode == 1: finalize n_slots float accumulators -> int64_t fixed-point (x1e6)
+//              in out_i64[slot * 16 + 0..13] for exact Firelang JSON output.
+// ============================================================================
+inline int64_t mg_stats_to_i64_1e6(float v) {
+    if (!isfinite(v)) return 0ll;
+    const float sc = clamp(v * 1000000.0f, -9.0e15f, 9.0e15f);
+    return int64_t(rint(sc));
+}
+
+kernel void mg_layer_act_stats(
+    device const float *h_in     [[buffer(0)]],
+    device const float *h_mid    [[buffer(1)]],
+    device const float *h_out    [[buffer(2)]],
+    device float       *stats    [[buffer(3)]],
+    device int64_t     *out_i64  [[buffer(4)]],
+    constant MGParams  &p        [[buffer(11)]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+{
+    const uint mode = p.u[3];
+    if (mode == 1u) {
+        const uint n_slots = p.u[0];
+        for (uint s = tid; s < n_slots; s += 256u) {
+            const uint64_t sb = uint64_t(s) * 16ull;
+            device int64_t *dst = out_i64 + sb;
+            const float cnt = stats[sb + 0u];
+            if (!(cnt > 0.0f) || !isfinite(cnt)) {
+                for (uint k = 0u; k < 16u; ++k) dst[k] = 0ll;
+                const float nf = stats[sb + 11u];
+                if (isfinite(nf) && nf > 0.0f) dst[14] = int64_t(rint(nf));
+            } else {
+                const float inv_c = 1.0f / cnt;
+                const float s_ni = stats[sb + 1u];
+                const float s_nm = stats[sb + 2u];
+                const float s_no = stats[sb + 3u];
+                const float s_da = stats[sb + 4u];
+                const float s_df = stats[sb + 5u];
+                const float s_dt = stats[sb + 6u];
+                const float m_ca = stats[sb + 7u] * inv_c;
+                const float m_cf = stats[sb + 8u] * inv_c;
+                const float m_ct = stats[sb + 9u] * inv_c;
+                const float m_ang = stats[sb + 10u] * inv_c;
+                const float bi_a = 1.0f - m_ca;
+                const float bi_f = 1.0f - m_cf;
+                const float bi_t = 1.0f - m_ct;
+                const float rel_a = (s_ni > 1e-12f) ? (s_da / s_ni) : 0.0f;
+                const float rel_f = (s_nm > 1e-12f) ? (s_df / s_nm) : 0.0f;
+                const float rel_t = (s_ni > 1e-12f) ? (s_dt / s_ni) : 0.0f;
+                const float nf = stats[sb + 11u];
+                dst[0]  = int64_t(rint(cnt));
+                dst[1]  = mg_stats_to_i64_1e6(bi_a);
+                dst[2]  = mg_stats_to_i64_1e6(bi_f);
+                dst[3]  = mg_stats_to_i64_1e6(bi_t);
+                dst[4]  = mg_stats_to_i64_1e6(rel_a);
+                dst[5]  = mg_stats_to_i64_1e6(rel_f);
+                dst[6]  = mg_stats_to_i64_1e6(rel_t);
+                dst[7]  = mg_stats_to_i64_1e6(m_ang);
+                dst[8]  = mg_stats_to_i64_1e6(s_ni * inv_c);
+                dst[9]  = mg_stats_to_i64_1e6(s_nm * inv_c);
+                dst[10] = mg_stats_to_i64_1e6(s_no * inv_c);
+                dst[11] = mg_stats_to_i64_1e6(m_ca);
+                dst[12] = mg_stats_to_i64_1e6(m_cf);
+                dst[13] = mg_stats_to_i64_1e6(m_ct);
+                dst[14] = (isfinite(nf) && nf > 0.0f) ? int64_t(rint(nf)) : 0ll;
+                dst[15] = 0ll;
+            }
+        }
+        return;
+    }
+
+    const uint M = p.u[0];
+    const uint H = p.u[1];
+    const uint slot = p.u[2];
+    threadgroup float sg_red[9][8];
+    float acc[10];
+    for (uint k = 0u; k < 10u; ++k) acc[k] = 0.0f;
+    float valid_rows = 0.0f;
+    float nonfinite_rows = 0.0f;
+
+    for (uint r = 0u; r < M; ++r) {
+        const uint64_t row_off = uint64_t(r) * uint64_t(H);
+        float n2_in = 0.0f, n2_mid = 0.0f, n2_out = 0.0f;
+        float d2_attn = 0.0f, d2_ffn = 0.0f, d2_tot = 0.0f;
+        float dot_attn = 0.0f, dot_ffn = 0.0f, dot_tot = 0.0f;
+
+        for (uint d = tid; d < H; d += 256u) {
+            const float a = h_in[row_off + d];
+            const float b = h_mid[row_off + d];
+            const float c = h_out[row_off + d];
+            const float da = b - a;
+            const float df = c - b;
+            const float dt = c - a;
+            n2_in    = fma(a, a, n2_in);
+            n2_mid   = fma(b, b, n2_mid);
+            n2_out   = fma(c, c, n2_out);
+            d2_attn  = fma(da, da, d2_attn);
+            d2_ffn   = fma(df, df, d2_ffn);
+            d2_tot   = fma(dt, dt, d2_tot);
+            dot_attn = fma(a, b, dot_attn);
+            dot_ffn  = fma(b, c, dot_ffn);
+            dot_tot  = fma(a, c, dot_tot);
+        }
+
+        const float r0 = simd_sum(n2_in);
+        const float r1 = simd_sum(n2_mid);
+        const float r2 = simd_sum(n2_out);
+        const float r3 = simd_sum(d2_attn);
+        const float r4 = simd_sum(d2_ffn);
+        const float r5 = simd_sum(d2_tot);
+        const float r6 = simd_sum(dot_attn);
+        const float r7 = simd_sum(dot_ffn);
+        const float r8 = simd_sum(dot_tot);
+        if (simd_lane == 0u) {
+            sg_red[0][simd_id] = r0;
+            sg_red[1][simd_id] = r1;
+            sg_red[2][simd_id] = r2;
+            sg_red[3][simd_id] = r3;
+            sg_red[4][simd_id] = r4;
+            sg_red[5][simd_id] = r5;
+            sg_red[6][simd_id] = r6;
+            sg_red[7][simd_id] = r7;
+            sg_red[8][simd_id] = r8;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float t[9];
+            #pragma unroll
+            for (uint k = 0u; k < 9u; ++k) {
+                t[k] = ((sg_red[k][0] + sg_red[k][1]) + (sg_red[k][2] + sg_red[k][3])) +
+                       ((sg_red[k][4] + sg_red[k][5]) + (sg_red[k][6] + sg_red[k][7]));
+            }
+            const float ni = sqrt(max(t[0], 0.0f));
+            const float nm = sqrt(max(t[1], 0.0f));
+            const float no = sqrt(max(t[2], 0.0f));
+            const float da = sqrt(max(t[3], 0.0f));
+            const float df = sqrt(max(t[4], 0.0f));
+            const float dt = sqrt(max(t[5], 0.0f));
+            const bool fin = isfinite(ni) && isfinite(nm) && isfinite(no) &&
+                             isfinite(da) && isfinite(df) && isfinite(dt) &&
+                             isfinite(t[6]) && isfinite(t[7]) && isfinite(t[8]);
+            if (!fin) {
+                nonfinite_rows += 1.0f;
+            } else {
+                const bool zi = (ni <= 1e-12f);
+                const bool zm = (nm <= 1e-12f);
+                const bool zo = (no <= 1e-12f);
+                const float ca = (!zi && !zm) ? clamp(t[6] / (ni * nm), -1.0f, 1.0f) : ((zi && zm) ? 1.0f : 0.0f);
+                const float cf = (!zm && !zo) ? clamp(t[7] / (nm * no), -1.0f, 1.0f) : ((zm && zo) ? 1.0f : 0.0f);
+                const float ct = (!zi && !zo) ? clamp(t[8] / (ni * no), -1.0f, 1.0f) : ((zi && zo) ? 1.0f : 0.0f);
+                const float ang = acos(ct) * 0.3183098861837907f;
+                valid_rows += 1.0f;
+                acc[0] += ni;
+                acc[1] += nm;
+                acc[2] += no;
+                acc[3] += da;
+                acc[4] += df;
+                acc[5] += dt;
+                acc[6] += ca;
+                acc[7] += cf;
+                acc[8] += ct;
+                acc[9] += ang;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u && M > 0u) {
+        const uint64_t sb = uint64_t(slot) * 16ull;
+        stats[sb + 0u] += valid_rows;
+        for (uint k = 0u; k < 10u; ++k) {
+            stats[sb + 1u + k] += acc[k];
+        }
+        stats[sb + 11u] += nonfinite_rows;
     }
 }

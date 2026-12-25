@@ -91,6 +91,31 @@ partial def isBf16DraftLinear(buf: u64, off: u64, slen: u64) : u64 uses [Store] 
   else if isDraftKernelProj(buf, off, slen) = 1 then 1
   else 0
 
+partial def parseLayerIdxAfterPrefix(buf: u64, off: u64, slen: u64, prefLen: u64) : u64 uses [Store] :=
+  if slen <= chkAdd(prefLen, 1) then u64Max()
+  else
+    let p0 := chkAdd(off, prefLen);
+    let endP := chkAdd(off, slen);
+    if isDigit(ld8(buf, p0)) = 0 then u64Max()
+    else
+      let pEnd := skipDigits(buf, endP, p0);
+      if pEnd >= endP || ld8(buf, pEnd) != 46 then u64Max()
+      else parseU64Slice(buf, p0, chkSub(pEnd, p0))
+
+-- Conditional layer-weight skipping: returns 1 iff key belongs to a physical layer with bit=0 in activeMask.
+-- Zero-cost fast path when activeMask == u64Max() (all layers active).
+partial def isSkippedLayerKey(buf: u64, off: u64, slen: u64, activeMask: u64) : u64 uses [Store] :=
+  if activeMask = u64Max() then 0
+  else
+    let idx := if sliceHasPrefix(buf, off, slen, Store.lit("model.language_model.layers.")) = 1 then
+      parseLayerIdxAfterPrefix(buf, off, slen, 28)
+    else if sliceHasPrefix(buf, off, slen, Store.lit("layers.")) = 1 then
+      parseLayerIdxAfterPrefix(buf, off, slen, 7)
+    else u64Max();
+    if idx = u64Max() || idx >= 64 then 0
+    else if maskHasBit(activeMask, idx) = 0 then 1
+    else 0
+
 -- Parse 2-element u64 JSON array [v0, v1] for keyH inside objPos into out2[0..1]
 partial def stParsePair(hdr: u64, hLen: u64, objPos: u64, keyH: u64, out2: u64) : u64 uses [Store] :=
   let kp := jsonFindKey(hdr, hLen, objPos, keyH);
@@ -121,7 +146,7 @@ partial def buildPrefSuf(hdr: u64, kOff: u64, prefLen: u64, sufH: u64) : u64 use
   out
 
 -- Parse shard header into entries array (6 words/entry: kOff, kLen, dataOff, byteLen, d0, d1)
--- state6: [0]=hdr, [1]=hLen, [2]=baseOff, [3]=skipVis, [4]=entries, [5]=meta4([0]=nEnt,[1]=hasQ4,[2]=shardHt,[3]=span3)
+-- state7: [0]=hdr, [1]=hLen, [2]=baseOff, [3]=skipVis, [4]=entries, [5]=meta4([0]=nEnt,[1]=hasQ4,[2]=shardHt,[3]=span3), [6]=activeMask
 partial def stParseHdrLoop(st6: u64, pos0: u64, pair2: u64) : u64 uses [Store] :=
   let hdr := ld(st6, 0);
   let hLen := ld(st6, 1);
@@ -146,7 +171,11 @@ partial def stParseHdrLoop(st6: u64, pos0: u64, pair2: u64) : u64 uses [Store] :
           let valPos := jsonSkipWs(hdr, hLen, chkAdd(pCol, 1));
           let isMeta := sliceEqLit(hdr, kOff, kLen, Store.lit("__metadata__"));
           let isVis := if ld(st6, 3) = 1 then isVisionKey(hdr, kOff, kLen) else 0;
-          let rec := if isMeta = 0 && isVis = 0 then
+          let uQ4All := if isMeta = 0 && isVis = 0 && sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then
+            st(meta4, 1, 1)
+          else 0;
+          let isSkp := if isMeta = 0 && isVis = 0 then isSkippedLayerKey(hdr, kOff, kLen, ld(st6, 6)) else 0;
+          let rec := if isMeta = 0 && isVis = 0 && isSkp = 0 then
             let idx := ld(meta4, 0);
             let entries := ld(st6, 4);
             let eb := chkMul(idx, 6);
@@ -161,7 +190,6 @@ partial def stParseHdrLoop(st6: u64, pos0: u64, pair2: u64) : u64 uses [Store] :
             let w4 := st(entries, chkAdd(eb, 4), ld(pair2, 0));
             let w5 := st(entries, chkAdd(eb, 5), ld(pair2, 1));
             let uHt := htPut(ld(meta4, 2), hdr, kOff, kLen, chkAdd(idx, 1));
-            let uQ4 := if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight_packed")) = 1 then st(meta4, 1, 1) else 0;
             st(meta4, 0, chkAdd(idx, 1))
           else 0;
           let nextPos := jsonSkipValue(hdr, hLen, valPos);
@@ -350,13 +378,14 @@ partial def stProcessOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64)
         let meta4 := zalloc(32);
         let m2 := st(meta4, 2, shardHt);
         let m3 := st(meta4, 3, span3);
-        let st6 := zalloc(48);
+        let st6 := zalloc(56);
         let s0 := st(st6, 0, hdr);
         let s1 := st(st6, 1, hdrLen);
         let s2 := st(st6, 2, chkAdd(8, hdrLen));
         let s3 := st(st6, 3, skipVis);
         let s4 := st(st6, 4, entries);
         let s5 := st(st6, 5, meta4);
+        let s6 := st(st6, 6, ld(storeObj, 23));
 
         let p0 := jsonSkipWs(hdr, hdrLen, 0);
         let lp := if p0 < hdrLen && ld8(hdr, p0) = 123 then
@@ -364,7 +393,7 @@ partial def stProcessOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64)
         else 0;
         let nEnt := ld(meta4, 0);
         let hasQ4 := ld(meta4, 1);
-        let wGs := if hasQ4 = 0 then st(storeObj, 10, 1) else 0;
+        let wSawQ4 := if hasQ4 = 1 then st(storeObj, 24, 1) else 0;
 
         let miscBytes := sumMiscBytesLoop(hdr, entries, 0, nEnt, hasQ4, shardHt, 0);
         let miscBuf := if miscBytes > 0 then mAllocPrivate(ctx, miscBytes) else 0;
@@ -462,7 +491,8 @@ partial def collectShardsLoop(buf: u64, n: u64, pos0: u64, skipVis: u64, listArr
             let vLen := ld(span3, 1);
             let nextPos := ld(span3, 2);
             let isVis := if skipVis = 1 then isVisionKey(buf, kOff, kLen) else 0;
-            let addIt := if isVis = 0 then
+            let isSkp := if isVis = 0 then isSkippedLayerKey(buf, kOff, kLen, ld(cntBox, 1)) else 0;
+            let addIt := if isVis = 0 && isSkp = 0 then
               let curCnt := ld(cntBox, 0);
               if shardInList(listArr, curCnt, 0, buf, vOff, vLen) = 0 && curCnt < 8 then
                 let sDup := sliceDup(buf, vOff, vLen);
@@ -488,12 +518,13 @@ partial def freeCrossBufsLoop(ctx: u64, storeObj: u64, i: u64, cnt: u64) : u64 u
     let fb := mFreeBuf(ctx, ld(storeObj, chkAdd(12, i)));
     freeCrossBufsLoop(ctx, storeObj, chkAdd(i, 1), cnt)
 
-partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, psoQuant64: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, psoQuant64: u64, activeMask: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let storeObj := zalloc(256);
   let ht := htNew(8192);
   let s0 := st(storeObj, 0, ht);
   let s20 := st(storeObj, 20, psoRepack);
   let s21 := st(storeObj, 21, psoQuant64);
+  let s23 := st(storeObj, 23, activeMask);
   let idxPath := joinPath(dirH, Store.lit("model.safetensors.index.json"));
   let idxBuf := Files.readStore(idxPath, 0, Store.len(idxPath));
   let fp := Store.free(idxPath);
@@ -504,7 +535,8 @@ partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, ps
     else
       let wmStart := jsonSkipWs(idxBuf, n, wmPos);
       let listArr := zalloc(64);
-      let cntBox := zalloc(8);
+      let cntBox := zalloc(16);
+      let cm := st(cntBox, 1, activeMask);
       let span3 := zalloc(24);
       let u1 := if wmStart < n && ld8(idxBuf, wmStart) = 123 then
         collectShardsLoop(idxBuf, n, chkAdd(wmStart, 1), skipVis, listArr, cntBox, span3)
@@ -512,6 +544,7 @@ partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, ps
       let cnt := ld(cntBox, 0);
       let uSort := sortShardList(listArr, 1, cnt);
       let u2 := processShardList(ctx, storeObj, dirH, listArr, cnt, 0, skipVis);
+      let wGsAll := st(storeObj, 10, if ld(storeObj, 24) = 0 then 1 else 0);
       let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
       let f1 := Store.free(span3);
       let f2 := Store.free(cntBox);
@@ -521,6 +554,7 @@ partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, ps
   else
     let singleP := joinPath(dirH, Store.lit("model.safetensors"));
     let u3 := stProcessOneShard(ctx, storeObj, singleP, skipVis);
+    let wGsAll := st(storeObj, 10, if ld(storeObj, 24) = 0 then 1 else 0);
     let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
     let f5 := Store.free(singleP);
     storeObj

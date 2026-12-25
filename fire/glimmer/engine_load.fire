@@ -102,36 +102,55 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let umd := stLoadLinear(stObj, kMd, layersArr, chkAdd(base, 32));
   let fmd := Store.free(kMd);
   let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
+  1
 
-  let isSl := if chkMod(i, 4) != 3 then 1 else 0;
+partial def loadTargetLayersLoop(eng: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= nLayers then 0
+  else
+    let mask := ld(eng, 238);
+    let u := if mask = u64Max() || maskHasBit(mask, i) = 1 then loadTargetLayer(eng, i) else 0;
+    loadTargetLayersLoop(eng, chkAdd(i, 1), nLayers)
+
+partial def allocSchedKvStep(eng: u64, s: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let layersArr := ld(eng, 3);
+  let kvDescBuf := ld(eng, 78);
+  let maxCtx := ld(eng, 13);
+  let bSize := ld(eng, 215);
+  let schedKvArr := ld(eng, 236);
+  let phys := ld(ld(eng, 233), s);
+  let isSl := if chkMod(phys, 4) != 3 then 1 else 0;
   -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
   let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
-  let bSize := ld(eng, 215);
-  let nLayers := ld(cfg, 2);
-  -- KV cache: [B, kvCap, 2, 128] BF16 = B * kvCap * 512 bytes (exact v0.3.91 size when B=1!)
   let laneKvBytes := chkMul(kvCap, 512);
   let kvBytes := chkMul(bSize, laneKvBytes);
   let kc := mAllocPrivate(ctx, kvBytes);
   let vc := mAllocPrivate(ctx, kvBytes);
   let zk := mZero(ctx, kc, 0, kvBytes);
   let zv := mZero(ctx, vc, 0, kvBytes);
-  let w36 := st(layersArr, chkAdd(base, 36), kc);
-  let w37 := st(layersArr, chkAdd(base, 37), vc);
-  let w38 := st(layersArr, chkAdd(base, 38), isSl);
-  let w39 := st(layersArr, chkAdd(base, 39), kvCap);
-
-  -- Write 24-byte MGKvDesc { kc, vc, is_sliding, pad } per lane for 1-dispatch mg_compact_kv_all
+  let kvBase := chkMul(s, 4);
+  let k0 := st(schedKvArr, kvBase, kc);
+  let k1 := st(schedKvArr, chkAdd(kvBase, 1), vc);
+  let k2 := st(schedKvArr, chkAdd(kvBase, 2), isSl);
+  let k3 := st(schedKvArr, chkAdd(kvBase, 3), kvCap);
+  let uId := if ld(eng, 232) = 1 then
+    let base := chkMul(s, 40);
+    let w36 := st(layersArr, chkAdd(base, 36), kc);
+    let w37 := st(layersArr, chkAdd(base, 37), vc);
+    let w38 := st(layersArr, chkAdd(base, 38), isSl);
+    st(layersArr, chkAdd(base, 39), kvCap)
+  else 0;
   let kcAddr := Metal.bufGpuAddr(ctx, kc);
   let vcAddr := Metal.bufGpuAddr(ctx, vc);
   let pack0 := chkAdd(chkMul(bSize, 256), isSl);
-  let uwk := writeKvDescsLoop(ctx, kvDescBuf, nLayers, i, kcAddr, vcAddr, laneKvBytes, pack0);
+  let uwk := writeKvDescsLoop(ctx, kvDescBuf, schedLen, s, kcAddr, vcAddr, laneKvBytes, pack0);
   1
 
-partial def loadTargetLayersLoop(eng: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if i >= nLayers then 0
+partial def allocSchedKvLoop(eng: u64, s: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if s >= schedLen then 0
   else
-    let u := loadTargetLayer(eng, i);
-    loadTargetLayersLoop(eng, chkAdd(i, 1), nLayers)
+    let u := allocSchedKvStep(eng, s, schedLen);
+    allocSchedKvLoop(eng, chkAdd(s, 1), schedLen)
 
 partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s20 := st(eng, 20, mPipe(ctx, l3, Store.lit("mg_embed_q4")));
@@ -177,6 +196,7 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s220 := st(eng, 220, mPipe(ctx, l3, Store.lit("mg_selector_energy_part")));
   let s221 := st(eng, 221, mPipe(ctx, l3, Store.lit("mg_selector_energy_rank")));
   let s222 := st(eng, 222, mPipe(ctx, l3, Store.lit("mg_compact_selector_latents")));
+  let s244 := st(eng, 244, mPipe(ctx, l3, Store.lit("mg_layer_act_stats")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -328,9 +348,38 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s108 := st(eng, 108, b108);
   let b61 := allocClimb6Scratch(eng, ctx);
   let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108, metaBytes);
+  let uStats := if ld(eng, 243) = 1 then
+    let nSlots := chkAdd(chkMul(ld(eng, 231), 2), ld(eng, 239));
+    let stBytes := chkMul(nSlots, 64);
+    let stBuf := mAllocPrivate(ctx, stBytes);
+    let zs := mZero(ctx, stBuf, 0, stBytes);
+    let snapBytes := chkMul(chkMul(maxChunk, hDim), 4);
+    let w245 := st(eng, 245, stBuf);
+    let w246 := st(eng, 246, mAllocPrivate(ctx, snapBytes));
+    let w247 := st(eng, 247, mAllocPrivate(ctx, snapBytes));
+    let w248 := st(eng, 248, mAlloc(ctx, chkMul(nSlots, 128)));
+    mBarrier(ctx)
+  else 0;
   1
 
-partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, forceM3: u64, profile: u64, wantDraft: u64, batchSize: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def storeSchedIntoEng(eng: u64, schedCfg: u64) : u64 uses [Store] :=
+  let s231 := st(eng, 231, ld(schedCfg, 0));
+  let s232 := st(eng, 232, ld(schedCfg, 1));
+  let s233 := st(eng, 233, ld(schedCfg, 2));
+  let s234 := st(eng, 234, ld(schedCfg, 3));
+  let s235 := st(eng, 235, ld(schedCfg, 4));
+  let s238 := st(eng, 238, ld(schedCfg, 5));
+  let s237 := st(eng, 237, ld(schedCfg, 6));
+  let s239 := st(eng, 239, ld(schedCfg, 7));
+  let s240 := st(eng, 240, ld(schedCfg, 8));
+  let s241 := st(eng, 241, ld(schedCfg, 9));
+  let s242 := st(eng, 242, ld(schedCfg, 10));
+  st(eng, 243, ld(schedCfg, 11))
+
+partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, flagsPack: u64, batchSize: u64, schedCfg: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let forceM3 := chkMod(flagsPack, 2);
+  let profile := chkMod(chkDiv(flagsPack, 2), 2);
+  let wantDraft := chkDiv(flagsPack, 4);
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1, 2, 4, or 8)"))
   else
   let minChunk := if batchSize = 1 then 64 else u64Max2(64, chkMul(batchSize, 16));
@@ -349,6 +398,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let w17 := st(eng, 17, profile);
     let w215 := st(eng, 215, batchSize);
     let w104 := st(eng, 104, zalloc(128));
+    let uSc := storeSchedIntoEng(eng, schedCfg);
 
     let l3 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m3.metallib"), Store.lit("mg_kernels_m3.metal"), 3);
     let l4 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
@@ -358,8 +408,8 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
 
-    -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
-    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
+    -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238));
     let w2 := st(eng, 2, stObj);
 
     let uEmb := stLoadEmbed(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
@@ -367,17 +417,21 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let uLm := stLoadLinear(stObj, Store.lit("lm_head"), eng, 9);
 
     let nLayers := ld(cfg, 2);
+    let schedLen := ld(eng, 231);
     let hDim := ld(cfg, 0);
     let vSize := ld(cfg, 6);
     let descBuf := mAlloc(ctx, chkMul(chkAdd(chkMul(nLayers, 8), 4), 32));
     let w73 := st(eng, 73, descBuf);
     let dLm := mWriteDesc(ctx, descBuf, chkMul(nLayers, 8), eng, 9, vSize, hDim);
 
-    let kvDescBuf := mAlloc(ctx, chkMul(chkMul(batchSize, nLayers), 24));
+    let kvDescBuf := mAlloc(ctx, chkMul(chkMul(batchSize, schedLen), 24));
     let w78 := st(eng, 78, kvDescBuf);
 
     let layersArr := zalloc(chkMul(chkMul(nLayers, 40), 8));
     let w3 := st(eng, 3, layersArr);
+    let schedKvArr := zalloc(chkMul(chkMul(schedLen, 4), 8));
+    let w236 := st(eng, 236, schedKvArr);
     let uLay := loadTargetLayersLoop(eng, 0, nLayers);
+    let uKv := allocSchedKvLoop(eng, 0, schedLen);
     let uScr := allocTargetScratch(eng, ctx, cfg, maxChunk, wantDraft);
     eng

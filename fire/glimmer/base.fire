@@ -578,3 +578,69 @@ partial def tagLanePos(lane: u64, pos: u64, bSize: u64) : u64 uses [Console.Writ
 
 def untagLane(tagged: u64) : u64 := tagged / 16777216
 def untagPos(tagged: u64) : u64 := tagged % 16777216
+
+-- Bitmask, strict integer parsing, exact IEEE-754 pct/100 FP32 bits, and signed fixed6 JSON helpers
+partial def pow2Loop(k: u64, acc: u64) : u64 :=
+  if k = 0 then acc else pow2Loop(chkSub(k, 1), chkMul(acc, 2))
+
+partial def pow2(k: u64) : u64 :=
+  if k >= 64 then 0 else pow2Loop(k, 1)
+
+partial def maskHasBit(mask: u64, bit: u64) : u64 :=
+  if bit >= 64 then 0 else chkMod(chkDiv(mask, pow2(bit)), 2)
+
+partial def maskSetBit(mask: u64, bit: u64) : u64 :=
+  if bit >= 64 then mask else bitOr(mask, pow2(bit))
+
+partial def skipDigits(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
+  if pos >= n then n
+  else if isDigit(ld8(buf, pos)) = 1 then skipDigits(buf, n, chkAdd(pos, 1))
+  else pos
+
+partial def parseU64StrictLoop(buf: u64, pos: u64, endP: u64, acc: u64) : u64 uses [Store] :=
+  if pos >= endP then acc
+  else
+    let c := ld8(buf, pos);
+    if isDigit(c) = 0 then u64Max()
+    else if acc > 1844674407370955161 then u64Max()
+    else parseU64StrictLoop(buf, chkAdd(pos, 1), endP, chkAdd(chkMul(acc, 10), chkSub(c, 48)))
+
+partial def parseU64Strict(buf: u64, off: u64, len: u64) : u64 uses [Store] :=
+  if len = 0 then u64Max() else parseU64StrictLoop(buf, off, chkAdd(off, len), 0)
+
+partial def pctNormLow(num: u64, den: u64, exp: u64) : u64 :=
+  if num >= den then
+    let scaled := chkMul(num, 8388608);
+    let q0 := chkDiv(scaled, den);
+    let rem := chkMod(scaled, den);
+    let rem2 := chkMul(rem, 2);
+    let q1 := if rem2 > den || (rem2 = den && chkMod(q0, 2) = 1) then chkAdd(q0, 1) else q0;
+    let expF := if q1 >= 16777216 then chkAdd(exp, 1) else exp;
+    let mant := if q1 >= 16777216 then 0 else chkSub(q1, 8388608);
+    chkAdd(chkMul(expF, 8388608), mant)
+  else
+    pctNormLow(chkMul(num, 2), den, chkSub(exp, 1))
+
+partial def pctNormHigh(num: u64, den: u64, exp: u64) : u64 :=
+  if num < chkMul(den, 2) then pctNormLow(num, den, exp)
+  else pctNormHigh(num, chkMul(den, 2), chkAdd(exp, 1))
+
+partial def pctToF32Bits(pct: u64) : u64 :=
+  if pct = 100 then 1065353216
+  else if pct = 0 then 0
+  else pctNormHigh(pct, 100, 127)
+
+partial def sbPushI64Fixed6(sb: u64, bits: u64) : u64 uses [Store] :=
+  let isNeg := if bits >= 9223372036854775808 then 1 else 0;
+  let mag := if isNeg = 1 then chkAdd(chkSub(18446744073709551615, bits), 1) else bits;
+  let whole := chkDiv(mag, 1000000);
+  let frac := chkMod(mag, 1000000);
+  let u0 := if isNeg = 1 && mag > 0 then sbPushByte(sb, 45) else 0;
+  let u1 := sbPushU64(sb, whole);
+  let u2 := sbPushByte(sb, 46);
+  let u3 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 100000), 10)));
+  let u4 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 10000), 10)));
+  let u5 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 1000), 10)));
+  let u6 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 100), 10)));
+  let u7 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 10), 10)));
+  sbPushByte(sb, chkAdd(48, chkMod(frac, 10)))
