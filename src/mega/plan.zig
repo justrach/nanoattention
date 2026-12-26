@@ -31,9 +31,11 @@ pub const Fusion = struct {
     relative_gate: bool = false,
     qkvr_prep: bool = false,
     merge_norm: bool = false,
+    /// wide_read + rmsnorm (and dual wide_read + rmsnorm pairs sharing one stream view).
+    wide_fuse: bool = false,
 
     pub fn any(self: Fusion) bool {
-        return self.projections or self.glu or self.norms or self.add_norm or self.conv or self.gate or self.attn_prep or self.bf16_cast or self.controller_merge or self.bf16_projections or self.head_softcap or self.depth_norm or self.inkling_conv or self.relative_gate or self.qkvr_prep or self.merge_norm;
+        return self.projections or self.glu or self.norms or self.add_norm or self.conv or self.gate or self.attn_prep or self.bf16_cast or self.controller_merge or self.bf16_projections or self.head_softcap or self.depth_norm or self.inkling_conv or self.relative_gate or self.qkvr_prep or self.merge_norm or self.wide_fuse;
     }
 };
 
@@ -71,10 +73,14 @@ pub const Step = union(enum) {
     hyper_up_mix: u32,
     hyper_combine_norm: u32,
     shared_combine_norm: u32,
+    wide_read_norm: u32,
+    wide_read2_norm: u32,
+    wide_write_read_norm: u32,
+    wide_write_read2_norm: u32,
 
     pub fn first(self: Step) u32 {
         return switch (self) {
-            .op, .glu, .norms, .conv, .gate, .attn_prep, .attn_prep_nonorm, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
+            .op, .glu, .norms, .conv, .gate, .attn_prep, .attn_prep_nonorm, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm, .wide_read_norm, .wide_read2_norm, .wide_write_read_norm, .wide_write_read2_norm => |i| i,
             .add_norm => |m| m.first,
             .projections => |m| m.first,
             .bf16_projections => |m| m.first,
@@ -86,10 +92,11 @@ pub const Step = union(enum) {
         return switch (self) {
             .op => 1,
             .projections => |m| m.count,
-            .glu, .norms, .controller_merge, .head_softcap, .gdn_prep_conv_silu => 3,
+            .glu, .norms, .controller_merge, .head_softcap, .gdn_prep_conv_silu, .wide_write_read_norm => 3,
             .head_softcap_loopcd => 7,
-            .conv, .relative_gate, .shared_combine_norm, .gdn_conv_delta => 4,
-            .gate, .bf16_cast, .inkling_conv, .router_topk, .sh_scalar_route_softmax, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm => 2,
+            .conv, .relative_gate, .shared_combine_norm, .gdn_conv_delta, .wide_read2_norm => 4,
+            .wide_write_read2_norm => 5,
+            .gate, .bf16_cast, .inkling_conv, .router_topk, .sh_scalar_route_softmax, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .wide_read_norm => 2,
             .attn_prep => 6,
             .attn_prep_nonorm => 4,
             .add_norm => |m| m.ops_len,
@@ -127,7 +134,15 @@ fn covers(a: ir.View, b: ir.View) bool {
 
 /// Views an op reads and writes (scratch/tokens only; caches are persistent).
 pub fn access(op: ir.Op, reads: *[3]?ir.View, writes: *?ir.View) void {
-    reads.* = .{ null, null, null };
+    var all_reads: [6]?ir.View = undefined;
+    accessAll(op, &all_reads, writes);
+    reads.* = all_reads[0..3].*;
+}
+
+/// Full view access list (covers ops with up to 6 scratch/token read views, such as
+/// `gdp_recurrence` and `dsa_sparse_mqa`).
+pub fn accessAll(op: ir.Op, reads: *[6]?ir.View, writes: *?ir.View) void {
+    reads.* = @splat(null);
     writes.* = null;
     switch (op) {
         .embed => |e| {
@@ -330,11 +345,57 @@ pub fn access(op: ir.Op, reads: *[3]?ir.View, writes: *?ir.View) void {
             reads[1] = e.routes;
             writes.* = e.out;
         },
+        .layernorm => |n| {
+            reads[0] = n.x;
+            writes.* = n.out;
+        },
+        .wide_read => |wr| {
+            reads[0] = wr.streams;
+            writes.* = wr.out;
+        },
+        .wide_write => |ww| {
+            reads[0] = ww.streams;
+            reads[1] = ww.delta;
+            reads[2] = ww.delta2;
+            writes.* = ww.streams;
+        },
+        .clamped_relu2 => |c| {
+            reads[0] = c.x;
+            writes.* = c.out;
+        },
+        .gdp_recurrence => |g| {
+            reads[0] = g.q;
+            reads[1] = g.k;
+            reads[2] = g.v;
+            reads[3] = g.beta;
+            reads[4] = g.decay;
+            reads[5] = g.gate;
+            writes.* = g.out;
+        },
+        .mxfp4_expert_up => |e| {
+            reads[0] = e.x;
+            reads[1] = e.routes;
+            writes.* = e.out;
+        },
+        .mxfp4_expert_down => |e| {
+            reads[0] = e.x;
+            reads[1] = e.routes;
+            writes.* = e.out;
+        },
+        .dsa_sparse_mqa => |a| {
+            reads[0] = a.q;
+            reads[1] = a.k;
+            reads[2] = a.v;
+            reads[3] = a.idx_q;
+            reads[4] = a.idx_k;
+            reads[5] = a.idx_weights;
+            writes.* = a.out;
+        },
     }
 }
 
 const LaunchAccess = struct {
-    reads: [6]?ir.View = @splat(null),
+    reads: [10]?ir.View = @splat(null),
     writes: [6]?ir.View = @splat(null),
 
     fn overlapsWrites(a: LaunchAccess, b: LaunchAccess) bool {
@@ -359,20 +420,14 @@ fn launchAccess(step: Step, p: *const ir.Program, info: []const WeightInfo) ?Lau
         .op, .bf16_cast => |i| {
             const op = p.ops[i];
             switch (op) {
-                .linear, .embed, .rmsnorm, .binary, .row_transform, .grouped_project, .concat, .activate,
-                .softcapped_swiglu, .depth_attention, .inkling_message_merge, .loopcd_contrast, .l2_clip, .route_topk,
-                .route_topk_softmax, .hyper_init, .hyper_low_gate, .hyper_mix, .hyper_combine,
-                .select_halves, .gated_delta_net, .mlx_expert_gate_up, .mlx_expert_down,
-                .store, .conv, .inkling_short_conv, .inkling_dynamic_conv => {},
+                .linear, .embed, .rmsnorm, .binary, .row_transform, .grouped_project, .concat, .activate, .softcapped_swiglu, .depth_attention, .inkling_message_merge, .loopcd_contrast, .l2_clip, .route_topk, .route_topk_softmax, .hyper_init, .hyper_low_gate, .hyper_mix, .hyper_combine, .select_halves, .gated_delta_net, .gdp_recurrence, .mlx_expert_gate_up, .mlx_expert_down, .layernorm, .wide_read, .wide_write, .clamped_relu2, .mxfp4_expert_up, .mxfp4_expert_down, .store, .conv, .inkling_short_conv, .inkling_dynamic_conv => {},
                 else => return null,
             }
-            var reads: [3]?ir.View = undefined;
+            var reads: [6]?ir.View = undefined;
             var write: ?ir.View = null;
-            access(op, &reads, &write);
+            accessAll(op, &reads, &write);
             var out: LaunchAccess = .{};
-            out.reads[0] = reads[0];
-            out.reads[1] = reads[1];
-            out.reads[2] = reads[2];
+            out.reads[0..reads.len].* = reads;
             // Persistent caches occupy distinct buffers. Conservatively mark a
             // whole cache as read or written, even when only one position is used.
             switch (op) {
@@ -380,6 +435,16 @@ fn launchAccess(step: Step, p: *const ir.Program, info: []const WeightInfo) ?Lau
                 .gated_delta_net => |o| {
                     out.reads[3] = cacheView(p, o.state);
                     out.writes[1] = cacheView(p, o.state);
+                },
+                .gdp_recurrence => |o| {
+                    out.reads[6] = cacheView(p, o.state);
+                    out.reads[7] = cacheView(p, o.q_conv_ring);
+                    out.reads[8] = cacheView(p, o.k_conv_ring);
+                    out.reads[9] = cacheView(p, o.v_conv_ring);
+                    out.writes[1] = cacheView(p, o.state);
+                    out.writes[2] = cacheView(p, o.q_conv_ring);
+                    out.writes[3] = cacheView(p, o.k_conv_ring);
+                    out.writes[4] = cacheView(p, o.v_conv_ring);
                 },
                 .conv => |o| out.reads[2] = cacheView(p, o.src),
                 .inkling_short_conv => |o| out.reads[2] = cacheView(p, o.src),
@@ -598,6 +663,48 @@ fn launchAccess(step: Step, p: *const ir.Program, info: []const WeightInfo) ?Lau
             out.writes[1] = n.out;
             return out;
         },
+        .wide_read_norm => |i| {
+            const wr = p.ops[i].wide_read;
+            const n = p.ops[i + 1].rmsnorm;
+            var out: LaunchAccess = .{};
+            out.reads[0] = wr.streams;
+            out.writes[0] = n.out;
+            return out;
+        },
+        .wide_read2_norm => |i| {
+            const wr0 = p.ops[i].wide_read;
+            const n0 = p.ops[i + 1].rmsnorm;
+            const n1 = p.ops[i + 3].rmsnorm;
+            var out: LaunchAccess = .{};
+            out.reads[0] = wr0.streams;
+            out.writes[0] = n0.out;
+            out.writes[1] = n1.out;
+            return out;
+        },
+        .wide_write_read_norm => |i| {
+            const ww = p.ops[i].wide_write;
+            const n1 = p.ops[i + 2].rmsnorm;
+            var out: LaunchAccess = .{};
+            out.reads[0] = ww.streams;
+            out.reads[1] = ww.delta;
+            out.reads[2] = ww.delta2;
+            out.writes[0] = ww.streams;
+            out.writes[1] = n1.out;
+            return out;
+        },
+        .wide_write_read2_norm => |i| {
+            const ww = p.ops[i].wide_write;
+            const n1 = p.ops[i + 2].rmsnorm;
+            const n2 = p.ops[i + 4].rmsnorm;
+            var out: LaunchAccess = .{};
+            out.reads[0] = ww.streams;
+            out.reads[1] = ww.delta;
+            out.reads[2] = ww.delta2;
+            out.writes[0] = ww.streams;
+            out.writes[1] = n1.out;
+            out.writes[2] = n2.out;
+            return out;
+        },
         else => return null,
     }
 }
@@ -646,9 +753,9 @@ pub fn deadAfter(p: *const ir.Program, v: ir.View, last_reader: u32) bool {
     if (p.draft_final_norm) |dfn| if (dfn.view.state == v.state) return false;
     var i = last_reader + 1;
     while (i < p.ops.len) : (i += 1) {
-        var reads: [3]?ir.View = undefined;
+        var reads: [6]?ir.View = undefined;
         var writes: ?ir.View = null;
-        access(p.ops[i], &reads, &writes);
+        accessAll(p.ops[i], &reads, &writes);
         for (reads) |r| if (r) |rv| if (overlaps(rv, v)) return false;
         if (writes) |w| if (covers(w, v)) return true;
     }
@@ -971,6 +1078,69 @@ fn matchHyperUpMix(p: *const ir.Program, info: []const WeightInfo, i: u32) bool 
     if (!sameView(hm.gate, l.out) or overlaps(hm.out, l.x) or overlaps(hm.out, hm.normed)) return false;
     if (overlaps(l.out, l.x) or overlaps(l.out, hm.normed)) return false;
     return deadAfter(p, l.out, i + 1);
+}
+
+fn matchWideReadNorm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const wr = switch (p.ops[i]) {
+        .wide_read => |v| v,
+        else => return false,
+    };
+    if (wr.stream_count == 0 or wr.stream_count > 8) return false;
+    const n = switch (p.ops[i + 1]) {
+        .rmsnorm => |v| v,
+        else => return false,
+    };
+    if (n.weight == null or n.add_one or n.per_group_weight or n.per_channel or n.round_normalized != .none) return false;
+    if (n.group != n.x.width or !sameView(n.x, wr.out)) return false;
+    if (overlaps(n.out, wr.streams) or overlaps(n.out, wr.out)) return false;
+    return deadAfter(p, wr.out, i + 1);
+}
+
+fn matchWideRead2Norm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 4) or hasTraceBetween(p, i, i + 3)) return false;
+    if (!matchWideReadNorm(p, i) or !matchWideReadNorm(p, i + 2)) return false;
+    const wr0 = p.ops[i].wide_read;
+    const n0 = p.ops[i + 1].rmsnorm;
+    const wr1 = p.ops[i + 2].wide_read;
+    const n1 = p.ops[i + 3].rmsnorm;
+    if (!sameView(wr0.streams, wr1.streams) or wr0.stream_count != wr1.stream_count) return false;
+    if (overlaps(n0.out, wr1.streams) or overlaps(n0.out, wr1.out) or overlaps(n0.out, n1.out)) return false;
+    if (overlaps(n1.out, wr0.streams) or overlaps(n1.out, wr0.out)) return false;
+    return true;
+}
+
+fn matchWideWriteReadNorm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 3) or hasTraceBetween(p, i, i + 2)) return false;
+    const ww = switch (p.ops[i]) {
+        .wide_write => |v| v,
+        else => return false,
+    };
+    if (ww.stream_count == 0 or ww.stream_count > 8) return false;
+    if (!matchWideReadNorm(p, i + 1)) return false;
+    const wr1 = p.ops[i + 1].wide_read;
+    const n1 = p.ops[i + 2].rmsnorm;
+    if (!sameView(ww.streams, wr1.streams) or ww.stream_count != wr1.stream_count or ww.delta.width != wr1.out.width) return false;
+    if (overlaps(n1.out, ww.streams) or overlaps(n1.out, ww.delta)) return false;
+    if (ww.delta2) |d2| if (overlaps(n1.out, d2)) return false;
+    return true;
+}
+
+fn matchWideWriteRead2Norm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 5) or hasTraceBetween(p, i, i + 4)) return false;
+    const ww = switch (p.ops[i]) {
+        .wide_write => |v| v,
+        else => return false,
+    };
+    if (ww.stream_count == 0 or ww.stream_count > 8) return false;
+    if (!matchWideRead2Norm(p, i + 1)) return false;
+    const wr1 = p.ops[i + 1].wide_read;
+    const n1 = p.ops[i + 2].rmsnorm;
+    const n2 = p.ops[i + 4].rmsnorm;
+    if (!sameView(ww.streams, wr1.streams) or ww.stream_count != wr1.stream_count or ww.delta.width != wr1.out.width) return false;
+    if (overlaps(n1.out, ww.streams) or overlaps(n1.out, ww.delta) or overlaps(n2.out, ww.streams) or overlaps(n2.out, ww.delta)) return false;
+    if (ww.delta2) |d2| if (overlaps(n1.out, d2) or overlaps(n2.out, d2)) return false;
+    return true;
 }
 
 fn matchHyperCombineNorm(p: *const ir.Program, i: u32) bool {
@@ -1480,6 +1650,12 @@ pub fn build(a: std.mem.Allocator, p: *const ir.Program, fusion: Fusion, info: [
             }
             if (fusion.bf16_projections and !(fusion.glu and matchGlu(p, info, i))) if (matchBf16Projections(p, info, i)) |m| break :blk .{ .bf16_projections = m };
             if (fusion.add_norm) if (matchAddNorm(p, i)) |m| break :blk .{ .add_norm = m };
+            if (fusion.wide_fuse) {
+                if (matchWideWriteRead2Norm(p, i)) break :blk .{ .wide_write_read2_norm = i };
+                if (matchWideWriteReadNorm(p, i)) break :blk .{ .wide_write_read_norm = i };
+                if (matchWideRead2Norm(p, i)) break :blk .{ .wide_read2_norm = i };
+                if (matchWideReadNorm(p, i)) break :blk .{ .wide_read_norm = i };
+            }
             if (fusion.qkvr_prep) {
                 if (matchQkvrSconvPrepImpl(p, i, true)) break :blk .{ .qkvr_sconv_prep = i };
                 if (matchQkvrDynPrepImpl(p, i, true)) break :blk .{ .qkvr_dyn_prep = i };
@@ -1656,4 +1832,316 @@ test "extended independentLaunches handles fused steps and enforces op_span <= 3
     try std.testing.expect(!indep[2]); // conflicts on r1 (run_start_op = 4)
     for (3..14) |idx| try std.testing.expect(indep[idx]); // ops 4..39 (span <= 36, count <= 12)
     try std.testing.expect(!indep[14]); // op span 4..43 = 39 > 36 forces a barrier even with count == 12 < 16!
+}
+
+test "wide_fuse fuses wide_read_norm and wide_read2_norm; reference leaves them unfused" {
+    var b = ir.Builder.init(std.testing.allocator);
+    const tok = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+    const streams = try b.state(.{ .name = "streams", .kind = .scratch, .width = 12 });
+    const tmp0 = try b.state(.{ .name = "tmp0", .kind = .scratch, .width = 4 });
+    const tmp1 = try b.state(.{ .name = "tmp1", .kind = .scratch, .width = 4 });
+    const out0 = try b.state(.{ .name = "out0", .kind = .scratch, .width = 4 });
+    const out1 = try b.state(.{ .name = "out1", .kind = .scratch, .width = 4 });
+    const out2 = try b.state(.{ .name = "out2", .kind = .scratch, .width = 4 });
+    const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = 4 });
+    const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+    const rl0 = try b.weight("r0.logit", &.{3});
+    const rl1 = try b.weight("r1.logit", &.{3});
+    const rl2 = try b.weight("r2.logit", &.{3});
+    const nw0 = try b.weight("n0.w", &.{4});
+    const nw1 = try b.weight("n1.w", &.{4});
+    const nw2 = try b.weight("n2.w", &.{4});
+
+    // Dual read sharing `streams` (should fuse to wide_read2_norm).
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl1, .out = b.view(tmp1), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp1), .weight = nw1, .out = b.view(out1), .group = 4, .eps = 1e-5 } });
+    // Single read (should fuse to wide_read_norm).
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl2, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw2, .out = b.view(out2), .group = 4, .eps = 1e-5 } });
+
+    var p = try b.finish(.{ .model_type = "tiny_wide", .vocab = 4, .eos = &.{}, .max_context = 4 }, b.mark(), b.view(tok), b.view(logits), b.view(next));
+    defer p.deinit();
+    const info = try std.testing.allocator.alloc(WeightInfo, p.weights.len);
+    defer std.testing.allocator.free(info);
+    @memset(info, .{ .q4 = false, .buffer = 1, .dense = true });
+
+    const ref = try build(std.testing.allocator, &p, .{}, info);
+    defer std.testing.allocator.free(ref);
+    try std.testing.expectEqual(@as(usize, 6), ref.len);
+    for (ref) |s| try std.testing.expect(s == .op);
+
+    const fused = try build(std.testing.allocator, &p, .{ .wide_fuse = true }, info);
+    defer std.testing.allocator.free(fused);
+    try std.testing.expectEqual(@as(usize, 2), fused.len);
+    try std.testing.expect(fused[0] == .wide_read2_norm and fused[0].first() == 0 and fused[0].len() == 4);
+    try std.testing.expect(fused[1] == .wide_read_norm and fused[1].first() == 4 and fused[1].len() == 2);
+}
+
+test "wide_fuse fuses wide_write_read_norm and wide_write_read2_norm; refuses across trace" {
+    var b = ir.Builder.init(std.testing.allocator);
+    const tok = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+    const streams = try b.state(.{ .name = "streams", .kind = .scratch, .width = 12 });
+    const delta = try b.state(.{ .name = "delta", .kind = .scratch, .width = 4 });
+    const tmp0 = try b.state(.{ .name = "tmp0", .kind = .scratch, .width = 4 });
+    const tmp1 = try b.state(.{ .name = "tmp1", .kind = .scratch, .width = 4 });
+    const out0 = try b.state(.{ .name = "out0", .kind = .scratch, .width = 4 });
+    const out1 = try b.state(.{ .name = "out1", .kind = .scratch, .width = 4 });
+    const out2 = try b.state(.{ .name = "out2", .kind = .scratch, .width = 4 });
+    const out3 = try b.state(.{ .name = "out3", .kind = .scratch, .width = 4 });
+    const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = 4 });
+    const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+    const wl = try b.weight("w.logit", &.{3});
+    const ret = try b.weight("ret.logit", &.{3});
+    const rl0 = try b.weight("r0.logit", &.{3});
+    const rl1 = try b.weight("r1.logit", &.{3});
+    const nw0 = try b.weight("n0.w", &.{4});
+    const nw1 = try b.weight("n1.w", &.{4});
+
+    // Write + dual read + norm (no trace -> wide_write_read2_norm).
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl1, .out = b.view(tmp1), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp1), .weight = nw1, .out = b.view(out1), .group = 4, .eps = 1e-5 } });
+    // Write + single read + norm (no trace -> wide_write_read_norm).
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out2), .group = 4, .eps = 1e-5 } });
+    // Write + trace + read + norm (must NOT fuse across trace!).
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.trace(b.view(streams));
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out3), .group = 4, .eps = 1e-5 } });
+
+    var p = try b.finish(.{ .model_type = "tiny_wwr", .vocab = 4, .eos = &.{}, .max_context = 4 }, b.mark(), b.view(tok), b.view(logits), b.view(next));
+    defer p.deinit();
+    const info = try std.testing.allocator.alloc(WeightInfo, p.weights.len);
+    defer std.testing.allocator.free(info);
+    @memset(info, .{ .q4 = false, .buffer = 1, .dense = true });
+
+    const fused = try build(std.testing.allocator, &p, .{ .wide_fuse = true }, info);
+    defer std.testing.allocator.free(fused);
+    try std.testing.expectEqual(@as(usize, 4), fused.len);
+    try std.testing.expect(fused[0] == .wide_write_read2_norm and fused[0].first() == 0 and fused[0].len() == 5);
+    try std.testing.expect(fused[1] == .wide_write_read_norm and fused[1].first() == 5 and fused[1].len() == 3);
+    try std.testing.expect(fused[2] == .op and fused[2].first() == 8);
+    try std.testing.expect(fused[3] == .wide_read_norm and fused[3].first() == 9 and fused[3].len() == 2);
+}
+
+test "independentLaunches barriers all hazards for wide_read* and forces barriers around wide_write_read*" {
+    var b = ir.Builder.init(std.testing.allocator);
+    const tok = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+    const streams = try b.state(.{ .name = "streams", .kind = .scratch, .width = 12 });
+    const delta = try b.state(.{ .name = "delta", .kind = .scratch, .width = 4 });
+    const delta2 = try b.state(.{ .name = "delta2", .kind = .scratch, .width = 4 });
+    const tmp0 = try b.state(.{ .name = "tmp0", .kind = .scratch, .width = 4 });
+    const tmp1 = try b.state(.{ .name = "tmp1", .kind = .scratch, .width = 4 });
+    const out0 = try b.state(.{ .name = "out0", .kind = .scratch, .width = 4 });
+    const out1 = try b.state(.{ .name = "out1", .kind = .scratch, .width = 4 });
+    const other_a = try b.state(.{ .name = "other_a", .kind = .scratch, .width = 4 });
+    const other_b = try b.state(.{ .name = "other_b", .kind = .scratch, .width = 4 });
+    const other_c = try b.state(.{ .name = "other_c", .kind = .scratch, .width = 4 });
+    const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = 4 });
+    const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+    const wl = try b.weight("w.logit", &.{3});
+    const ret = try b.weight("ret.logit", &.{3});
+    const rl0 = try b.weight("r0.logit", &.{3});
+    const rl1 = try b.weight("r1.logit", &.{3});
+    const nw0 = try b.weight("n0.w", &.{4});
+    const nw1 = try b.weight("n1.w", &.{4});
+
+    // step 0 (op 0): disjoint seed -> step 1 may overlap
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(other_b) } });
+    // step 1 (ops 1..2): wide_read_norm(streams -> out0)
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    // step 2 (op 3): pure RAW on out0 (other_c disjoint from other_a/other_b)
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(out0), .b = b.view(other_a), .out = b.view(other_c) } });
+    // step 3 (ops 4..5): wide_read_norm(streams -> out0) pure WAR on out0
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    // step 4 (op 6): pure WAW on out0
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(out0) } });
+    // step 5 (ops 7..8): wide_read_norm(streams -> out0) pure WAW on out0
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    // step 6 (op 9): pure WAR on streams
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    // step 7 (op 10): disjoint op preventing wide_write_read2_norm fusion while keeping step 6 in active[]
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(other_c) } });
+    // step 8 (ops 11..14): wide_read2_norm(streams -> out0, out1) pure RAW on streams
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl1, .out = b.view(tmp1), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp1), .weight = nw1, .out = b.view(out1), .group = 4, .eps = 1e-5 } });
+    // step 9 (op 15): disjoint op alongside wide_read2_norm
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(other_b) } });
+    // step 10 (op 16): pure RAW on out1 (other_c disjoint from other_a/other_b)
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(out1), .b = b.view(other_a), .out = b.view(other_c) } });
+    // step 11 (ops 17..19): wide_write_read_norm(streams, delta, delta2 -> streams, out0) (fail-safe barrier before & after)
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = b.view(delta2), .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    // step 12 (op 20): disjoint op right after wide_write_read_norm (must barrier)
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(other_b) } });
+    // step 13 (ops 21..25): wide_write_read2_norm(streams, delta, delta2 -> streams, out0, out1) (fail-safe barrier before & after)
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = b.view(delta2), .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl1, .out = b.view(tmp1), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp1), .weight = nw1, .out = b.view(out1), .group = 4, .eps = 1e-5 } });
+    // step 14 (op 26): disjoint op right after wide_write_read2_norm (must barrier)
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(other_b) } });
+    // step 15 (op 27): disjoint write to delta (may overlap step 14)
+    try b.op(.{ .binary = .{ .kind = .add, .a = b.view(other_a), .b = b.view(other_a), .out = b.view(delta) } });
+    // step 16 (ops 28..30): wide_write_read_norm after delta write (fail-safe barrier before & after)
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+    try b.op(.{ .wide_read = .{ .streams = b.view(streams), .read_logit = rl0, .out = b.view(tmp0), .stream_count = 3 } });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(tmp0), .weight = nw0, .out = b.view(out0), .group = 4, .eps = 1e-5 } });
+    // step 17 (op 31): WAW on streams (fail-safe barrier after step 16)
+    try b.op(.{ .wide_write = .{ .streams = b.view(streams), .delta = b.view(delta), .delta2 = null, .write_logit = wl, .retention_logit = ret, .stream_count = 3, .max_forget = 0.1 } });
+
+    var p = try b.finish(.{ .model_type = "tiny_wide_indep", .vocab = 4, .eos = &.{}, .max_context = 4 }, b.mark(), b.view(tok), b.view(logits), b.view(next));
+    defer p.deinit();
+    const info = try std.testing.allocator.alloc(WeightInfo, p.weights.len);
+    defer std.testing.allocator.free(info);
+    @memset(info, .{ .q4 = false, .buffer = 1, .dense = true });
+
+    const steps = try build(std.testing.allocator, &p, .{ .wide_fuse = true }, info);
+    defer std.testing.allocator.free(steps);
+    try std.testing.expectEqual(@as(usize, 18), steps.len);
+    try std.testing.expect(steps[1] == .wide_read_norm);
+    try std.testing.expect(steps[3] == .wide_read_norm);
+    try std.testing.expect(steps[5] == .wide_read_norm);
+    try std.testing.expect(steps[8] == .wide_read2_norm);
+    try std.testing.expect(steps[11] == .wide_write_read_norm);
+    try std.testing.expect(steps[13] == .wide_write_read2_norm);
+    try std.testing.expect(steps[16] == .wide_write_read_norm);
+    try std.testing.expect(steps[17] == .op);
+
+    const indep = try independentLaunches(std.testing.allocator, steps, &p, info);
+    defer std.testing.allocator.free(indep);
+    try std.testing.expect(!indep[0]); // first step
+    try std.testing.expect(indep[1]); // wide_read_norm disjoint from step 0
+    try std.testing.expect(!indep[2]); // pure RAW on out0
+    try std.testing.expect(!indep[3]); // wide_read_norm pure WAR on out0
+    try std.testing.expect(!indep[4]); // pure WAW on out0
+    try std.testing.expect(!indep[5]); // wide_read_norm pure WAW on out0
+    try std.testing.expect(!indep[6]); // pure WAR on streams
+    try std.testing.expect(indep[7]); // disjoint op alongside wide_write
+    try std.testing.expect(!indep[8]); // wide_read2_norm pure RAW on streams
+    try std.testing.expect(indep[9]); // disjoint op alongside wide_read2_norm
+    try std.testing.expect(!indep[10]); // pure RAW on out1
+    try std.testing.expect(indep[11]); // wide_write_read_norm disjoint from step 10
+    try std.testing.expect(indep[12]); // disjoint op alongside wide_write_read_norm
+    try std.testing.expect(!indep[13]); // wide_write_read2_norm WAW/RAW on streams & out0
+    try std.testing.expect(indep[14]); // disjoint op alongside wide_write_read2_norm
+    try std.testing.expect(!indep[15]); // WAR on delta against step 13
+    try std.testing.expect(!indep[16]); // wide_write_read_norm RAW on delta against step 15
+    try std.testing.expect(!indep[17]); // wide_write WAW/RAW on streams against step 16
+}
+
+test "independentLaunches overlaps gdp_recurrence with route_topk and barriers linear hazards" {
+    var b = ir.Builder.init(std.testing.allocator);
+    const tok = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+    const x = try b.state(.{ .name = "x", .kind = .scratch, .width = 64 });
+    const q = try b.state(.{ .name = "q", .kind = .scratch, .width = 128 });
+    const k = try b.state(.{ .name = "k", .kind = .scratch, .width = 128 });
+    const v = try b.state(.{ .name = "v", .kind = .scratch, .width = 32 });
+    const beta = try b.state(.{ .name = "beta", .kind = .scratch, .width = 1 });
+    const decay = try b.state(.{ .name = "decay", .kind = .scratch, .width = 1 });
+    const gate = try b.state(.{ .name = "gate", .kind = .scratch, .width = 32 });
+    const g_out = try b.state(.{ .name = "g_out", .kind = .scratch, .width = 32 });
+    const o_out = try b.state(.{ .name = "o_out", .kind = .scratch, .width = 64 });
+    const r_logits = try b.state(.{ .name = "r_logits", .kind = .scratch, .width = 8 });
+    const r_out = try b.state(.{ .name = "r_out", .kind = .scratch, .width = 4 });
+    const gdp_st = try b.state(.{ .name = "gdp_st", .kind = .recurrent, .width = 128 * 32 });
+    const q_ring = try b.state(.{ .name = "q_ring", .kind = .ring, .width = 128, .horizon = 4 });
+    const k_ring = try b.state(.{ .name = "k_ring", .kind = .ring, .width = 128, .horizon = 4 });
+    const v_ring = try b.state(.{ .name = "v_ring", .kind = .ring, .width = 32, .horizon = 4 });
+    const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = 4 });
+    const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+    const wq = try b.weight("wq", &.{ 128, 64 });
+    const wo = try b.weight("wo", &.{ 64, 32 });
+    const qcw = try b.weight("qcw", &.{ 128, 4 });
+    const kcw = try b.weight("kcw", &.{ 128, 4 });
+    const vcw = try b.weight("vcw", &.{ 32, 4 });
+    const alog = try b.weight("alog", &.{1});
+    const dtb = try b.weight("dtb", &.{1});
+    const nw = try b.weight("nw", &.{32});
+    const corr = try b.weight("corr", &.{8});
+
+    // step 0: disjoint route_topk (does NOT touch gdp inputs/outputs/state)
+    try b.op(.{ .route_topk = .{ .logits = b.view(r_logits), .correction = corr, .out = b.view(r_out), .experts = 8, .top_k = 2, .eps = 1e-6, .scale = 1.0 } });
+    // step 1: gdp_recurrence -> may overlap step 0 (route_topk)
+    try b.op(.{ .gdp_recurrence = .{ .q = b.view(q), .k = b.view(k), .v = b.view(v), .beta = b.view(beta), .decay = b.view(decay), .gate = b.view(gate), .q_conv_w = qcw, .k_conv_w = kcw, .v_conv_w = vcw, .fused_conv_w = null, .a_log = alog, .dt_bias = dtb, .norm_weight = nw, .state = gdp_st, .q_conv_ring = q_ring, .k_conv_ring = k_ring, .v_conv_ring = v_ring, .out = b.view(g_out), .k_heads = 1, .v_heads = 1, .k_head_dim = 128, .v_head_dim = 32, .num_householder = 1, .conv_taps = 4, .eps = 1e-6, .norm_eps = 1e-6, .decay_lb = 0.0 } });
+    // step 2: o_proj linear reads g_out -> RAW hazard, MUST barrier
+    try b.op(.{ .linear = .{ .w = wo, .x = b.view(g_out), .out = b.view(o_out) } });
+    // step 3: wqkv_gate linear writes q -> must feed step 4
+    try b.op(.{ .linear = .{ .w = wq, .x = b.view(x), .out = b.view(q) } });
+    // step 4: gdp_recurrence reads q -> RAW hazard against wqkv_gate, MUST barrier
+    try b.op(.{ .gdp_recurrence = .{ .q = b.view(q), .k = b.view(k), .v = b.view(v), .beta = b.view(beta), .decay = b.view(decay), .gate = b.view(gate), .q_conv_w = qcw, .k_conv_w = kcw, .v_conv_w = vcw, .fused_conv_w = null, .a_log = alog, .dt_bias = dtb, .norm_weight = nw, .state = gdp_st, .q_conv_ring = q_ring, .k_conv_ring = k_ring, .v_conv_ring = v_ring, .out = b.view(g_out), .k_heads = 1, .v_heads = 1, .k_head_dim = 128, .v_head_dim = 32, .num_householder = 1, .conv_taps = 4, .eps = 1e-6, .norm_eps = 1e-6, .decay_lb = 0.0 } });
+    // step 5: disjoint route_topk right after gdp_recurrence -> may overlap step 4
+    try b.op(.{ .route_topk = .{ .logits = b.view(r_logits), .correction = corr, .out = b.view(r_out), .experts = 8, .top_k = 2, .eps = 1e-6, .scale = 1.0 } });
+
+    var p = try b.finish(.{ .model_type = "tiny_gdp_indep", .vocab = 4, .eos = &.{}, .max_context = 4 }, b.mark(), b.view(tok), b.view(logits), b.view(next));
+    defer p.deinit();
+    const info = try std.testing.allocator.alloc(WeightInfo, p.weights.len);
+    defer std.testing.allocator.free(info);
+    @memset(info, .{ .q4 = false, .buffer = 1, .dense = true });
+    const steps = try build(std.testing.allocator, &p, .{}, info);
+    defer std.testing.allocator.free(steps);
+    const indep = try independentLaunches(std.testing.allocator, steps, &p, info);
+    defer std.testing.allocator.free(indep);
+    try std.testing.expect(!indep[0]);
+    try std.testing.expect(indep[1]); // gdp_recurrence overlaps route_topk
+    try std.testing.expect(!indep[2]); // o_proj RAW on g_out
+    try std.testing.expect(indep[3]); // wqkv_gate disjoint from o_proj
+    try std.testing.expect(!indep[4]); // gdp_recurrence RAW on q from wqkv_gate
+    try std.testing.expect(indep[5]); // route_topk overlaps gdp_recurrence
+}
+
+test "bf16_projections groups 6 GDP and 4 MQA projections; reference leaves them unfused" {
+    var b = ir.Builder.init(std.testing.allocator);
+    const tok = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+    _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+    const x = try b.state(.{ .name = "x", .kind = .scratch, .width = 128 });
+    const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = 4 });
+    const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+    const gdp_widths = [_]u32{ 128, 384, 192, 72, 24, 64 };
+    for (gdp_widths, 0..) |ow, k| {
+        const out = try b.state(.{ .name = try b.print("g{d}", .{k}), .kind = .scratch, .width = ow });
+        const w = try b.weight(try b.print("wg{d}", .{k}), &.{ ow, 128 });
+        try b.op(.{ .linear = .{ .w = w, .x = b.view(x), .out = b.view(out), .input_bf16 = true } });
+    }
+    const bar = try b.state(.{ .name = "bar", .kind = .scratch, .width = 128 });
+    try b.op(.{ .rmsnorm = .{ .x = b.view(x), .weight = null, .out = b.view(bar), .group = 128, .eps = 1e-5 } });
+    const mqa_widths = [_]u32{ 256, 16, 16, 128 };
+    for (mqa_widths, 0..) |ow, k| {
+        const out = try b.state(.{ .name = try b.print("m{d}", .{k}), .kind = .scratch, .width = ow });
+        const w = try b.weight(try b.print("wm{d}", .{k}), &.{ ow, 128 });
+        try b.op(.{ .linear = .{ .w = w, .x = b.view(bar), .out = b.view(out), .input_bf16 = true } });
+    }
+    var p = try b.finish(.{ .model_type = "tiny_proj", .vocab = 4, .eos = &.{}, .max_context = 4 }, b.mark(), b.view(tok), b.view(logits), b.view(next));
+    defer p.deinit();
+    const info = try std.testing.allocator.alloc(WeightInfo, p.weights.len);
+    defer std.testing.allocator.free(info);
+    @memset(info, .{ .q4 = false, .buffer = 1, .dense = true });
+
+    const ref = try build(std.testing.allocator, &p, .{}, info);
+    defer std.testing.allocator.free(ref);
+    try std.testing.expectEqual(@as(usize, 11), ref.len);
+
+    const fused = try build(std.testing.allocator, &p, .{ .bf16_projections = true }, info);
+    defer std.testing.allocator.free(fused);
+    try std.testing.expectEqual(@as(usize, 3), fused.len);
+    try std.testing.expect(fused[0] == .bf16_projections and fused[0].bf16_projections.count == 6 and fused[0].len() == 6);
+    try std.testing.expect(fused[1] == .op and fused[1].first() == 6);
+    try std.testing.expect(fused[2] == .bf16_projections and fused[2].bf16_projections.count == 4 and fused[2].len() == 4);
 }

@@ -112,31 +112,37 @@ pub const Store = struct {
     pub fn init(allocator: std.mem.Allocator, ctx: metal.Context, directory: []const u8, group_size: u32) !Store {
         var self: Store = .{ .allocator = allocator, .group_size = group_size };
         errdefer self.deinit();
-        const index_path = try std.fs.path.join(allocator, &.{ directory, "model.safetensors.index.json" });
-        defer allocator.free(index_path);
-        const index = metal.Mapping.open(allocator, index_path) catch {
-            self.add(ctx, directory, "model.safetensors") catch |err| {
-                if (err != error.FileMappingFailed) return err;
-                // Official MLX export uses contiguous model-00000.safetensors shards without an index.
-                var i: usize = 0;
-                while (i < 1024) : (i += 1) {
-                    var name_buf: [64]u8 = undefined;
-                    const name = try std.fmt.bufPrint(&name_buf, "model-{d:0>5}.safetensors", .{i});
-                    self.add(ctx, directory, name) catch |shard_error| {
-                        if (shard_error == error.FileMappingFailed and i > 0) break;
-                        return shard_error;
-                    };
-                }
-            };
-            return self;
+        if (try self.openIndex(ctx, directory, "model.safetensors.index.json")) return self;
+        if (try self.openIndex(ctx, directory, "consolidated.safetensors.index.json")) return self;
+        self.add(ctx, directory, "model.safetensors") catch |err| {
+            if (err != error.FileMappingFailed) return err;
+            // Official MLX export uses contiguous model-00000.safetensors shards without an index.
+            var i: usize = 0;
+            while (i < 1024) : (i += 1) {
+                var name_buf: [64]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buf, "model-{d:0>5}.safetensors", .{i});
+                self.add(ctx, directory, name) catch |shard_error| {
+                    if (shard_error == error.FileMappingFailed and i > 0) break;
+                    return shard_error;
+                };
+            }
+        };
+        return self;
+    }
+    fn openIndex(self: *Store, ctx: metal.Context, directory: []const u8, index_name: []const u8) !bool {
+        const index_path = try std.fs.path.join(self.allocator, &.{ directory, index_name });
+        defer self.allocator.free(index_path);
+        const index = metal.Mapping.open(self.allocator, index_path) catch |err| {
+            if (err == error.FileMappingFailed) return false;
+            return err;
         };
         defer index.deinit();
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, index.bytes, .{});
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, index.bytes, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidWeightIndex;
         const map = parsed.value.object.get("weight_map") orelse return error.InvalidWeightIndex;
         if (map != .object or map.object.count() == 0) return error.InvalidWeightIndex;
-        var names: std.StringHashMap(void) = .init(allocator);
+        var names: std.StringHashMap(void) = .init(self.allocator);
         defer names.deinit();
         var iter = map.object.iterator();
         while (iter.next()) |entry| {
@@ -147,7 +153,7 @@ pub const Store = struct {
             const result = try names.getOrPut(name);
             if (!result.found_existing) try self.add(ctx, directory, name);
         }
-        return self;
+        return true;
     }
     fn add(self: *Store, ctx: metal.Context, directory: []const u8, name: []const u8) !void {
         const path = try std.fs.path.join(self.allocator, &.{ directory, name });

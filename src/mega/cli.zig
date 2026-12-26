@@ -13,6 +13,7 @@ const chat = @import("chat.zig");
 const tokenizer = @import("tokenizer.zig");
 const sample = @import("sample.zig");
 const dflash2 = @import("dflash2.zig");
+const nemo_spec = @import("nemo_spec.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const vision_mod = @import("vision.zig");
@@ -63,6 +64,7 @@ const run_help =
     \\  --max-tokens N           reply length limit (default 1024)
     \\  --raw                    no chat template: the prompt text is the model's input
     \\  --think, --no-think      the chat template's thinking switch (default off)
+    \\  --effort LEVEL           reasoning effort: low, high, or max
     \\  --no-thinking-output     leave out the model's thinking (shown dimmed on a terminal)
     \\  --json                   one JSON object at the end (text, ids, counts, timings)
     \\  --stats                  timings on standard error: load, prompt tokens and tokens a
@@ -75,6 +77,10 @@ const run_help =
     \\  --loopcd-weak-pass N     1-based weak pass index < loop passes (default 1)
     \\  --nope MODE              Inkling relative position bias ablation: off, global, all
     \\  --draft PATH             DFlash 2 speculative draft folder (greedy decoding only)
+    \\  --mtp                    Mistral 5 Lightning MTP speculative decoding
+    \\  --mtp-depth N|auto       MTP draft depth (0..3 or auto; default auto)
+    \\  --mtp-draft-vocab N      MTP draft lm_head prefix vocab (0 = full, multiple of 64; default 65536 on 262K models)
+    \\  --no-context-copy        disable 3-gram context copy during MTP decoding
     \\  --image SOURCE           attach an image path, file://, data:...;base64,..., or http(s):// URL (repeatable)
     \\  --max-image-tokens N     visual token budget per image (default 1024)
     \\  --knobs FILE.json, --knob name=value   engine knobs instead of / over the preset
@@ -99,15 +105,15 @@ const chat_help =
     \\terminal, each non-empty line is one turn. The model keeps its state between turns and
     \\reads only the new tokens.
     \\Options: --system TEXT, --max-tokens N (per reply, default 1024), --think, --no-think,
-    \\--no-thinking-output, --json (one JSON line per turn: fed ids, reply ids, text, timings),
-    \\--stats (after every reply), --context N, --prefill exact|mlx, --loop-passes,
-    \\--loopcd, --loopcd-omega, --loopcd-weak-pass, --nope, --draft, --knobs, --knob, and the
-    \\sampling options of `nano run --help`.
+    \\--effort LEVEL, --no-thinking-output, --json (one JSON line per turn: fed ids, reply ids,
+    \\text, timings), --stats (after every reply), --context N, --prefill exact|mlx, --loop-passes,
+    \\--loopcd, --loopcd-omega, --loopcd-weak-pass, --nope, --draft, --mtp, --mtp-depth N|auto,
+    \\--mtp-draft-vocab N, --no-context-copy, --knobs, --knob, and the sampling options of `nano run --help`.
     \\
 ;
 
 const tokenize_help =
-    \\usage: nano tokenize [MODEL] [TEXT] [--chat [--system TEXT] [--think]]
+    \\usage: nano tokenize [MODEL] [TEXT] [--chat [--system TEXT] [--think] [--effort LEVEL]]
     \\Prints the token ids of TEXT (or standard input) as a JSON array, as the Hugging Face
     \\tokenizers library encodes them (added and special tokens in the text included). --chat
     \\wraps TEXT as one user turn in the model's chat template with the generation prompt.
@@ -236,6 +242,7 @@ const Options = struct {
     json: bool = false,
     stats: bool = false,
     thinking: bool = false,
+    effort: ?[]const u8 = null,
     thinking_output: bool = true,
     context: u32 = 4096,
     prefill: Prefill = .exact,
@@ -245,6 +252,10 @@ const Options = struct {
     loopcd_weak_pass: u32 = 1,
     nope: frontend.NoPeMode = .off,
     draft: ?[]const u8 = null,
+    mtp: bool = false,
+    mtp_depth: ?u32 = null,
+    mtp_draft_vocab: ?u32 = null,
+    context_copy: bool = true,
     images: std.ArrayList([]const u8) = .empty,
     max_image_tokens: u32 = vision_mod.default_max_image_tokens,
     knobs_file: ?[]const u8 = null,
@@ -262,17 +273,17 @@ const Options = struct {
 };
 
 const generation_options = [_][]const u8{
-    "--system",       "--max-tokens",   "--raw",          "--json",               "--stats",           "--think",      "--no-think", "--no-thinking-output",
-    "--context",      "--prefill",      "--loop-passes",  "--loopcd",             "--loopcd-omega",    "--loopcd-weak-pass", "--nope",
-    "--draft",        "--image",        "--max-image-tokens", "--knobs",          "--knob",            "--sampling",   "--temperature",
-    "--top-k",        "--top-p",        "--repetition-penalty", "--seed",
+    "--system",    "--max-tokens",      "--raw",                "--json",   "--stats",            "--think",            "--no-think", "--effort",   "--no-thinking-output",
+    "--context",   "--prefill",         "--loop-passes",        "--loopcd", "--loopcd-omega",     "--loopcd-weak-pass", "--nope",     "--draft",    "--mtp",
+    "--mtp-depth", "--mtp-draft-vocab", "--no-context-copy",    "--image",  "--max-image-tokens", "--knobs",            "--knob",     "--sampling", "--temperature",
+    "--top-k",     "--top-p",           "--repetition-penalty", "--seed",
 };
 
 fn allowed(command: Command, name: []const u8) bool {
     const list: []const []const u8 = switch (command) {
         .run => &(generation_options ++ [_][]const u8{ "--prompt", "--file" }),
         .chat => &generation_options,
-        .tokenize => &.{ "--chat", "--system", "--think", "--no-think", "--batch" },
+        .tokenize => &.{ "--chat", "--system", "--think", "--no-think", "--effort", "--batch" },
         .detokenize => &.{"--special"},
     };
     for (list) |item| if (eql(item, name)) return true;
@@ -280,9 +291,16 @@ fn allowed(command: Command, name: []const u8) bool {
 }
 
 fn takesValue(name: []const u8) bool {
-    for ([_][]const u8{ "--system", "--max-tokens", "--context", "--prefill", "--loop-passes", "--loopcd", "--loopcd-omega", "--loopcd-weak-pass", "--nope", "--draft", "--image", "--max-image-tokens", "--knobs", "--knob", "--sampling", "--temperature", "--top-k", "--top-p", "--repetition-penalty", "--seed", "--prompt", "--file", "--batch" }) |v|
+    for ([_][]const u8{ "--system", "--max-tokens", "--effort", "--context", "--prefill", "--loop-passes", "--loopcd", "--loopcd-omega", "--loopcd-weak-pass", "--nope", "--draft", "--mtp-depth", "--mtp-draft-vocab", "--image", "--max-image-tokens", "--knobs", "--knob", "--sampling", "--temperature", "--top-k", "--top-p", "--repetition-penalty", "--seed", "--prompt", "--file", "--batch" }) |v|
         if (eql(v, name)) return true;
     return false;
+}
+
+fn normalizeEffort(value: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(value, "low") or std.ascii.eqlIgnoreCase(value, "off") or std.ascii.eqlIgnoreCase(value, "none") or std.ascii.eqlIgnoreCase(value, "minimal")) return "low";
+    if (std.ascii.eqlIgnoreCase(value, "high") or std.ascii.eqlIgnoreCase(value, "medium") or std.ascii.eqlIgnoreCase(value, "moderate")) return "high";
+    if (std.ascii.eqlIgnoreCase(value, "max") or std.ascii.eqlIgnoreCase(value, "xhigh") or std.ascii.eqlIgnoreCase(value, "maximum") or std.ascii.eqlIgnoreCase(value, "ultra")) return "max";
+    return null;
 }
 
 fn parseNumber(comptime T: type, name: []const u8, value: []const u8) !T {
@@ -344,6 +362,8 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.thinking = true;
         } else if (eql(name, "--no-think")) {
             o.thinking = false;
+        } else if (eql(name, "--effort")) {
+            o.effort = normalizeEffort(value) orelse return usageError("--effort is low, high, or max, not \"{s}\"", .{value});
         } else if (eql(name, "--no-thinking-output")) {
             o.thinking_output = false;
         } else if (eql(name, "--context")) {
@@ -368,6 +388,22 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.nope = frontend.parseNoPeMode(value) orelse return usageError("--nope is off, global, or all, not \"{s}\"", .{value});
         } else if (eql(name, "--draft")) {
             o.draft = value;
+        } else if (eql(name, "--mtp")) {
+            o.mtp = true;
+        } else if (eql(name, "--mtp-depth")) {
+            if (eql(value, "auto")) {
+                o.mtp_depth = null;
+            } else {
+                const d = parseNumber(u32, name, value) catch return usageError("--mtp-depth is 0..3 or auto, not \"{s}\"", .{value});
+                if (d > 3) return usageError("--mtp-depth is 0..3 or auto, not \"{s}\"", .{value});
+                o.mtp_depth = d;
+            }
+        } else if (eql(name, "--mtp-draft-vocab")) {
+            const dv = parseNumber(u32, name, value) catch return usageError("--mtp-draft-vocab must be 0 or a multiple of 64, not \"{s}\"", .{value});
+            if (dv != 0 and dv % 64 != 0) return usageError("--mtp-draft-vocab must be 0 or a multiple of 64, not \"{s}\"", .{value});
+            o.mtp_draft_vocab = dv;
+        } else if (eql(name, "--no-context-copy")) {
+            o.context_copy = false;
         } else if (eql(name, "--image")) {
             try o.images.append(a, value);
         } else if (eql(name, "--max-image-tokens")) {
@@ -507,18 +543,18 @@ fn cmdTokenize(ctx: *Context, dir: []const u8, o: *Options) !void {
     var text: []const u8 = if (o.positionals.items.len == 1) o.positionals.items[0] else if (!tty(0)) try readAll(ctx.a, 0) else return usageError("no text: nano tokenize [MODEL] \"text\" (or text on standard input)", .{});
     if (o.chat) {
         const template = try templateFor(ctx, dir);
-        text = try renderTurn(ctx.a, template, o.system, try sanitize(ctx.a, text), o.thinking);
+        text = try renderTurn(ctx.a, template, o.system, try sanitize(ctx.a, text), o.thinking, o.effort);
     }
     var ids: std.ArrayList(u32) = .empty;
     try tok.encode(ctx.a, text, &ids);
     try writeJsonIds(ctx.a, ids.items);
 }
 
-fn renderTurn(a: Allocator, template: chat.Template, system: ?[]const u8, user: []const u8, thinking: bool) ![]u8 {
+fn renderTurn(a: Allocator, template: chat.Template, system: ?[]const u8, user: []const u8, thinking: bool, effort: ?[]const u8) ![]u8 {
     var messages: std.ArrayList(chat.Message) = .empty;
     if (system) |s| try messages.append(a, .{ .role = .system, .content = try sanitize(a, s) });
     try messages.append(a, .{ .role = .user, .content = user });
-    return template.render(a, messages.items, .{ .thinking = thinking, .generate = true });
+    return template.render(a, messages.items, .{ .thinking = thinking, .effort = effort, .generate = true });
 }
 
 fn cmdDetokenize(ctx: *Context, dir: []const u8, o: *Options) !void {
@@ -776,6 +812,7 @@ const StreamCtx = struct {
 const Generator = struct {
     engine: *exec.Engine,
     draft: ?*dflash2.Draft = null,
+    spec: ?*nemo_spec.SpecEngine = null,
     tok: *const tokenizer.Tokenizer,
     sampler: ?*sample.Sampler,
     display: *Display,
@@ -803,6 +840,38 @@ const Generator = struct {
         t.speculative_accepted = 0;
         if (self.sampler) |s| s.observe(prompt);
         const start = try io.now();
+        if (self.spec) |sp| {
+            const pf = try sp.prefill(engine, prompt);
+            t.prefill_seconds = try io.now() - start;
+            t.stop = .max_tokens;
+            if (max_tokens > 0) {
+                const first_id = if (self.sampler) |s| try s.sample(self.gpa, try engine.logits(pf.last_row)) else try engine.next(pf.last_row);
+                const first = try io.now();
+                t.first_token_seconds = first - start;
+                var out_list: std.ArrayList(u32) = .empty;
+                defer out_list.deinit(self.gpa);
+                var sctx: StreamCtx = .{ .display = self.display, .a = a, .tok = self.tok };
+                const res = try sp.decodeWithOptions(engine, self.sampler, first_id, max_tokens, .{
+                    .stop_on_eos = true,
+                    .commit_all = commit,
+                    .stream = .{ .ctx = &sctx, .on_token = StreamCtx.onToken, .should_stop = StreamCtx.shouldStop },
+                }, &out_list);
+                t.decode_seconds = (try io.now()) - first;
+                try t.reply.appendSlice(a, out_list.items);
+                t.speculative_batches = res.batches;
+                t.speculative_proposed = res.proposed;
+                t.speculative_accepted = res.accepted;
+                if (res.interrupted) {
+                    t.stop = .interrupted;
+                } else if (res.eos) {
+                    t.stop = .eos;
+                } else if (res.context_full) {
+                    t.stop = .context;
+                }
+            }
+            try self.display.end(a);
+            return;
+        }
         if (self.draft) |d| {
             const pf = try d.prefillWithVision(engine, prompt, vis);
             t.prefill_seconds = try io.now() - start;
@@ -890,19 +959,19 @@ const Engine = struct {
 fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
     var preset_bytes: []const u8 = if (o.prefill == .mlx) presets.mlx_prefill else presets.exact;
     if (o.knobs_file == null) {
-        const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
-        if (loader.readFile(ctx.a, cfg_path)) |cfg| {
-            if (exec.modelType(ctx.a, cfg)) |mt| {
-                if (std.mem.eql(u8, mt, "inkling2_loop")) {
-                    preset_bytes = if (metal.is_cuda) presets.inkling_cuda else presets.inkling;
-                } else if (std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) {
-                    preset_bytes = if (metal.is_cuda) presets.qwen4_cuda else presets.qwen4;
-                } else if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) {
-                    preset_bytes = presets.qwen38;
-                } else if (std.mem.eql(u8, mt, "nanbeige")) {
-                    preset_bytes = presets.nanbeige;
-                }
-            } else |_| {}
+        if (loader.readModelConfig(ctx.a, dir)) |mc| {
+            const mt = mc.model_type;
+            if (std.mem.eql(u8, mt, "inkling2_loop")) {
+                preset_bytes = if (metal.is_cuda) presets.inkling_cuda else presets.inkling;
+            } else if (std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) {
+                preset_bytes = if (metal.is_cuda) presets.qwen4_cuda else presets.qwen4;
+            } else if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) {
+                preset_bytes = presets.qwen38;
+            } else if (std.mem.eql(u8, mt, "nanbeige")) {
+                preset_bytes = presets.nanbeige;
+            } else if (std.mem.eql(u8, mt, "mistral_large5") or std.mem.eql(u8, mt, "nemochonk")) {
+                preset_bytes = presets.nemo_oq4e;
+            }
         } else |_| {}
     }
     var knobs = if (o.knobs_file) |path| blk: {
@@ -913,7 +982,7 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return usageError("--knob takes name=value, got \"{s}\"", .{value});
         knobs.set(value[0..eq], value[eq + 1 ..]) catch |err| return fail("--knob {s}: {s}", .{ value, @errorName(err) });
     }
-    if (o.draft != null) knobs.d2_gate = false;
+    if (o.draft != null or o.mtp) knobs.d2_gate = false;
     knobs.validate() catch |err| return fail("knobs: {s}", .{@errorName(err)});
     return knobs;
 }
@@ -950,6 +1019,16 @@ fn loadDraft(ctx: *Context, engine: *exec.Engine, o: *const Options) !?*dflash2.
     const dd = o.draft orelse return null;
     if (engine.batch < 8 and o.context >= 8) return fail("--draft requires batch >= 8 (check --knobs)", .{});
     return dflash2.Draft.init(ctx.gpa, engine, dd) catch |err| return fail("cannot load draft {s}: {s}", .{ dd, @errorName(err) });
+}
+
+fn loadMtp(ctx: *Context, dir: []const u8, loaded: *loader.Loaded, o: *const Options) !?*nemo_spec.SpecEngine {
+    if (!o.mtp) return null;
+    const cfg = loader.readModelConfig(ctx.a, dir) catch |err| return fail("cannot read model config for {s}: {s}", .{ dir, @errorName(err) });
+    return nemo_spec.SpecEngine.init(ctx.gpa, &loaded.engine, loaded.store, cfg.bytes, .{
+        .fixed_depth = o.mtp_depth,
+        .enable_context_copy = o.context_copy,
+        .draft_vocab = o.mtp_draft_vocab,
+    }) catch |err| return fail("cannot load MTP for {s}: {s}", .{ dir, @errorName(err) });
 }
 
 fn loadVision(ctx: *Context, dir: []const u8, loaded: *const loader.Loaded, required: bool) !?vision_mod.VisionEncoder {
@@ -1063,7 +1142,9 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var template: ?chat.Template = null;
     if (!o.raw) template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
+    if (o.draft != null and o.mtp) return usageError("--draft and --mtp cannot be used together", .{});
     if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
+    if (o.mtp and o.images.items.len > 0) return fail("--mtp with --image is not supported", .{});
 
     const loaded = try loadEngine(ctx, dir, o);
     defer {
@@ -1072,6 +1153,8 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     }
     const draft = try loadDraft(ctx, &loaded.engine, o);
     defer if (draft) |d| d.deinit();
+    const spec = try loadMtp(ctx, dir, loaded, o);
+    defer if (spec) |sp| sp.deinit();
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
     var sampler: ?sample.Sampler = if (params.greedy()) null else try sample.Sampler.init(ctx.gpa, params, loaded.program.meta.vocab);
@@ -1099,7 +1182,7 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
         else
             try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking))
     else
-        try renderTurn(ctx.a, template.?, o.system, try sanitize(ctx.a, prompt_text), o.thinking);
+        try renderTurn(ctx.a, template.?, o.system, try sanitize(ctx.a, prompt_text), o.thinking, o.effort);
 
     var ids: std.ArrayList(u32) = .empty;
     try tok.encode(ctx.a, text, &ids);
@@ -1124,7 +1207,7 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
         .think_close = if (template) |t| tok.addedId(t.think_close) else null,
     };
     display.begin(template != null and template.?.starts_in_think and o.thinking);
-    var gen: Generator = .{ .engine = &loaded.engine, .draft = draft, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
+    var gen: Generator = .{ .engine = &loaded.engine, .draft = draft, .spec = spec, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
     var turn: Turn = .{ .vision_seconds = vision_seconds };
     try gen.turnWithVision(ctx.a, ids.items, if (vis_stream) |*vs| vs else null, o.max_tokens, false, &turn);
     if (o.json) {
@@ -1175,7 +1258,9 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     defer tok.deinit();
     const template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
+    if (o.draft != null and o.mtp) return usageError("--draft and --mtp cannot be used together", .{});
     if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
+    if (o.mtp and o.images.items.len > 0) return fail("--mtp with --image is not supported", .{});
     const loaded = try loadEngine(ctx, dir, o);
     defer {
         loaded.deinit();
@@ -1183,6 +1268,8 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     }
     const draft = try loadDraft(ctx, &loaded.engine, o);
     defer if (draft) |d| d.deinit();
+    const spec = try loadMtp(ctx, dir, loaded, o);
+    defer if (spec) |sp| sp.deinit();
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
     var sampler: ?sample.Sampler = if (params.greedy()) null else try sample.Sampler.init(ctx.gpa, params, loaded.program.meta.vocab);
@@ -1199,7 +1286,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         .think_open = tok.addedId(template.think_open),
         .think_close = tok.addedId(template.think_close),
     };
-    var gen: Generator = .{ .engine = engine, .draft = draft, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
+    var gen: Generator = .{ .engine = engine, .draft = draft, .spec = spec, .tok = &tok, .sampler = if (sampler) |*s| s else null, .display = &display, .eos = loaded.program.meta.eos, .gpa = ctx.gpa };
     catchInterrupt();
     if (in_tty) printErr("nano chat: {s} (load {d:.2} s). /help for commands, Ctrl-D to leave.\n", .{ dir, load_seconds });
 
@@ -1237,6 +1324,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
                 } else if (eql(cmd, "/reset")) {
                     engine.reset();
                     if (draft) |d| d.reset();
+                    if (spec) |sp| sp.reset();
                     if (sampler) |*s| s.reset();
                     pending_images.clearRetainingCapacity();
                     started = false;
@@ -1247,12 +1335,17 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
                     system = if (rest.len > 0) try ctx.a.dupe(u8, rest) else null;
                     engine.reset();
                     if (draft) |d| d.reset();
+                    if (spec) |sp| sp.reset();
                     if (sampler) |*s| s.reset();
                     pending_images.clearRetainingCapacity();
                     started = false;
                     full = false;
                     printErr("(system message {s}; conversation reset)\n", .{if (system != null) "set" else "cleared"});
                 } else if (eql(cmd, "/image")) {
+                    if (spec != null) {
+                        printErr("nano: --mtp with --image is not supported\n", .{});
+                        continue;
+                    }
                     if (vision == null) {
                         printErr("nano: this model has no vision encoder\n", .{});
                         continue;
@@ -1302,9 +1395,9 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
                 else
                     try inkling2_loop.renderImageNextTurn(ctx.a, closed, user, eb.counts)))
         else if (!started)
-            try renderTurn(ctx.a, template, system, user, o.thinking)
+            try renderTurn(ctx.a, template, system, user, o.thinking, o.effort)
         else
-            try template.next_turn(ctx.a, closed, user, .{ .thinking = o.thinking });
+            try template.next_turn(ctx.a, closed, user, .{ .thinking = o.thinking, .effort = o.effort });
         var ids: std.ArrayList(u32) = .empty;
         try tok.encode(ctx.a, text, &ids);
         if (@as(u64, engine.position) + ids.items.len >= engine.context) {
@@ -1314,6 +1407,8 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         if (engine.failed) {
             engine.reset();
             if (draft) |d| d.reset();
+            if (spec) |sp| sp.reset();
+            if (sampler) |*s| s.reset();
         }
         if (encoded_batch) |eb| {
             if (eb.uses_mrope) try engine.enableMrope();
@@ -1329,6 +1424,8 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
             printErr("\nnano: {s}; the conversation was reset\n", .{@errorName(err)});
             engine.reset();
             if (draft) |d| d.reset();
+            if (spec) |sp| sp.reset();
+            if (sampler) |*s| s.reset();
             started = false;
             continue;
         };
@@ -1382,6 +1479,34 @@ test "options: model-free parsing, values, unknown options" {
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loopcd-omega", "-0.5" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loopcd-weak-pass", "0" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--nope", "local" }));
+
+    // --effort (canonical + aliases + invalid) on run, chat, tokenize.
+    for ([_][]const u8{ "low", "off", "none", "minimal" }) |v| {
+        const eo = try parseOptions(a, .run, &.{ "hi", "--effort", v });
+        try std.testing.expectEqualStrings("low", eo.effort.?);
+    }
+    for ([_][]const u8{ "high", "medium", "moderate" }) |v| {
+        const eo = try parseOptions(a, .chat, &.{ "--effort", v });
+        try std.testing.expectEqualStrings("high", eo.effort.?);
+    }
+    for ([_][]const u8{ "max", "xhigh", "maximum", "ultra" }) |v| {
+        const eo = try parseOptions(a, .tokenize, &.{ "--chat", "--effort", v });
+        try std.testing.expectEqualStrings("max", eo.effort.?);
+    }
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--effort", "extreme" }));
+    try std.testing.expectError(error.Usage, parseOptions(a, .detokenize, &.{ "--effort", "low" }));
+
+    // --mtp, --mtp-depth, --no-context-copy on run and chat.
+    const mo = try parseOptions(a, .run, &.{ "hi", "--mtp", "--mtp-depth", "2", "--no-context-copy" });
+    try std.testing.expect(mo.mtp);
+    try std.testing.expectEqual(@as(u32, 2), mo.mtp_depth.?);
+    try std.testing.expect(!mo.context_copy);
+    const ma = try parseOptions(a, .chat, &.{ "--mtp", "--mtp-depth=auto" });
+    try std.testing.expect(ma.mtp);
+    try std.testing.expect(ma.mtp_depth == null);
+    try std.testing.expect(ma.context_copy);
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--mtp-depth", "4" }));
+    try std.testing.expectError(error.Usage, parseOptions(a, .tokenize, &.{"--mtp"}));
 }
 
 test "the embedded presets are valid knob sets" {
@@ -1392,4 +1517,5 @@ test "the embedded presets are valid knob sets" {
     _ = try Knobs.parseJson(arena.allocator(), presets.inkling);
     _ = try Knobs.parseJson(arena.allocator(), presets.qwen4);
     _ = try Knobs.parseJson(arena.allocator(), presets.nanbeige);
+    _ = try Knobs.parseJson(arena.allocator(), presets.nemo_oq4e);
 }

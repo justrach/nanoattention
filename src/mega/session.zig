@@ -4,6 +4,7 @@
 const std = @import("std");
 const exec = @import("exec.zig");
 const dflash2 = @import("dflash2.zig");
+const nemo_spec = @import("nemo_spec.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
@@ -246,6 +247,7 @@ fn saveCartridgeOut(
     gpa: Allocator,
     a: Allocator,
     draft: ?*dflash2.Draft,
+    spec: ?*nemo_spec.SpecEngine,
     kv_writer: *kv_cartridge.AsyncWriter,
     out_path: []const u8,
     dtype: kv_cartridge.DType,
@@ -261,12 +263,25 @@ fn saveCartridgeOut(
             try engine.ctx.finish();
             df_path_opt = try std.fmt.allocPrint(a, "{s}.df2", .{out_path});
             df_bytes_opt = try d.serializeCartridge(gpa);
+        } else if (spec) |sp| {
+            const digest = kv_cartridge.headerDigest(ser.bytes);
+            df_path_opt = try std.fmt.allocPrint(a, "{s}.mtp", .{out_path});
+            df_bytes_opt = try sp.serializeCartridge(engine, gpa, dtype, digest);
         }
         const total_bytes: u64 = ser.bytes.len + (if (df_bytes_opt) |b| b.len else 0);
         try kv_writer.enqueue(out_path, ser.bytes, df_path_opt, df_bytes_opt);
         return total_bytes;
     } else {
         kv_writer.drain();
+        if (spec) |sp| {
+            const ser = try kv_cartridge.serializeToBytes(engine, gpa, dtype, "{}");
+            defer gpa.free(ser.bytes);
+            const digest = kv_cartridge.headerDigest(ser.bytes);
+            const mtp_path = try std.fmt.allocPrint(a, "{s}.mtp", .{out_path});
+            const mtp_bytes = try sp.saveCartridge(engine, gpa, a, mtp_path, dtype, digest);
+            try kv_cartridge.writeFileAtomic(a, out_path, ser.bytes);
+            return @as(u64, ser.bytes.len) + mtp_bytes;
+        }
         const sum = try kv_cartridge.save(engine, a, out_path, dtype, "{}");
         var total_bytes: u64 = sum.bytes;
         if (draft) |d| {
@@ -281,18 +296,18 @@ fn saveCartridgeOut(
     }
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
+fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, spec: ?*nemo_spec.SpecEngine, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const request = try parse(a, line);
-    // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2 cartridge support.
+    // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2/MTP cartridge support.
     if (request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
         if (engine.failed) return error.ModelNeedsReset;
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
         const out_path = request.kv_out.?;
-        const out_bytes = try saveCartridgeOut(engine, gpa, a, draft, kv_writer, out_path, dtype, request.kv_async);
+        const out_bytes = try saveCartridgeOut(engine, gpa, a, draft, spec, kv_writer, out_path, dtype, request.kv_async);
         const bytes = engine.stateBytes(engine.position);
         const response: Response = .{
             .id = request.id,
@@ -308,6 +323,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
             .kv_allocated_bytes = bytes.allocated,
             .kv_valid_bytes = bytes.valid,
             .kv_out_bytes = out_bytes,
+            .kv_storage = if (engine.nemo_dsa_bf16) "bf16" else "fp32",
             .speculative_batches = 0,
             .speculative_proposed = 0,
             .speculative_accepted = 0,
@@ -327,6 +343,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
     var prompt_tokens: []const u32 = request.tokens;
     if (request.images.len > 0) {
+        if (spec != null) return error.MtpVisionUnsupported;
         if (request.max_image_tokens == 0) return error.InvalidRequestInteger;
         const enc = vision orelse return error.VisionUnsupported;
         encoded_batch = try enc.encodeFiles(a, request.images, request.max_image_tokens);
@@ -336,16 +353,32 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     if (request.kv_in) |kv_path| {
         const DraftLoader = struct {
             d: ?*dflash2.Draft,
+            sp: ?*nemo_spec.SpecEngine,
+            eng: *exec.Engine,
+            alloc: Allocator,
             pub fn load(self: @This(), raw: []const u8, expected_pos: u32) !void {
                 if (self.d) |dr| try dr.loadCartridgeFromBytes(raw, expected_pos);
+                if (self.sp) |s| try s.loadCartridgeFromBytes(self.eng, self.alloc, raw, expected_pos, null);
+            }
+            pub fn loadWithDigest(self: @This(), raw: []const u8, expected_pos: u32, digest: u64) !void {
+                if (self.d) |dr| try dr.loadCartridgeFromBytes(raw, expected_pos);
+                if (self.sp) |s| try s.loadCartridgeFromBytes(self.eng, self.alloc, raw, expected_pos, digest);
+            }
+            pub fn onMissing(self: @This()) !void {
+                if (self.sp != null) return error.MissingMtpSidecar;
             }
         };
-        const pending_hit = try kv_writer.loadPending(kv_path, engine, a, DraftLoader{ .d = draft });
+        const pending_hit = try kv_writer.loadPending(kv_path, engine, a, DraftLoader{ .d = draft, .sp = spec, .eng = engine, .alloc = a });
         if (pending_hit == null) {
             _ = try kv_cartridge.load(engine, a, kv_path);
             if (draft) |d| {
                 const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
                 try d.loadCartridge(a, df_path, engine.position);
+            }
+            if (spec) |sp| {
+                const digest = try kv_cartridge.fileHeaderDigest(a, kv_path);
+                const mtp_path = try std.fmt.allocPrint(a, "{s}.mtp", .{kv_path});
+                try sp.loadCartridge(engine, a, mtp_path, engine.position, digest);
             }
         }
     }
@@ -361,6 +394,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     if (request.kv_in == null and request.reset) {
         engine.reset();
         if (draft) |d| d.reset();
+        if (spec) |sp| sp.reset();
     }
     if (encoded_batch) |eb| {
         if (eb.uses_mrope) try engine.enableMrope();
@@ -376,7 +410,13 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var forwards: usize = 0;
     const prefill_start = try io.now();
     var row: u32 = 0;
-    if (draft) |d| {
+    if (spec) |sp| {
+        if (vis_stream != null) return error.MtpVisionUnsupported;
+        const pf = try sp.prefill(engine, prompt_tokens);
+        dispatches += pf.dispatches;
+        forwards += pf.forwards;
+        row = pf.last_row;
+    } else if (draft) |d| {
         const pf = try d.prefillWithVision(engine, prompt_tokens, if (vis_stream) |*vs| vs else null);
         dispatches += pf.dispatches;
         forwards += pf.forwards;
@@ -469,7 +509,29 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         const stop_tok: ?u32 = if (is_think_phase) request.think_end_token else null;
 
         if (count < phase_end) {
-            if (draft) |d| {
+            if (spec) |sp| {
+                const first_tok = if (sampler_val) |*s|
+                    try s.sample(gpa, try engine.logits(row))
+                else
+                    try engine.next(row);
+                var spec_out: std.ArrayList(u32) = .empty;
+                defer spec_out.deinit(gpa);
+                const res = try sp.decodeWithOptions(engine, if (sampler_val) |*s| s else null, first_tok, @intCast(phase_end - count), .{
+                    .stop_on_eos = true,
+                    .commit_all = true,
+                    .stream = stream_hook,
+                    .stop_token = stop_tok,
+                }, &spec_out);
+                @memcpy(generated[count..][0..spec_out.items.len], spec_out.items);
+                count += spec_out.items.len;
+                eos = res.eos;
+                if (res.interrupted) cancelled = true;
+                row = res.last_row;
+                spec_batches += res.batches;
+                spec_proposed += res.proposed;
+                spec_accepted += res.accepted;
+                dispatches += res.dispatches;
+            } else if (draft) |d| {
                 const first_tok = if (sampler_val) |*s|
                     try s.sample(gpa, try engine.logits(row))
                 else
@@ -525,16 +587,19 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 const end_tok = request.think_end_token;
                 if (sampler_val) |*s| s.observeGenerated(&.{end_tok});
                 if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), end_tok, false);
-                if (draft) |d| {
+                if (spec) |sp| {
+                    dispatches += try sp.commitSingle(engine, end_tok);
+                } else if (draft) |d| {
                     var cap = d.makeCapture(0, 1, 0);
                     engine.capture = &cap;
                     defer engine.capture = null;
                     try engine.forward(&.{end_tok}, 0);
                     try d.commitContext(engine.ctx, 1, true);
+                    dispatches += engine.last.dispatches;
                 } else {
                     try engine.forward(&.{end_tok}, 0);
+                    dispatches += engine.last.dispatches;
                 }
-                dispatches += engine.last.dispatches;
                 row = 0;
                 generated[count] = end_tok;
                 count += 1;
@@ -548,7 +613,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var kv_out_bytes: u64 = 0;
     if (request.kv_out) |out_path| {
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
-        kv_out_bytes = try saveCartridgeOut(engine, gpa, a, draft, kv_writer, out_path, dtype, request.kv_async);
+        kv_out_bytes = try saveCartridgeOut(engine, gpa, a, draft, spec, kv_writer, out_path, dtype, request.kv_async);
     }
     const bytes = engine.stateBytes(engine.position);
     const response: Response = .{
@@ -566,6 +631,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .kv_allocated_bytes = bytes.allocated,
         .kv_valid_bytes = bytes.valid,
         .kv_out_bytes = kv_out_bytes,
+        .kv_storage = if (engine.nemo_dsa_bf16) "bf16" else "fp32",
         .speculative_batches = spec_batches,
         .speculative_proposed = spec_proposed,
         .speculative_accepted = spec_accepted,
@@ -581,21 +647,25 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
 }
 
 pub fn run(engine: *exec.Engine, gpa: Allocator) !void {
-    return runWithVision(engine, gpa, null, null);
+    return runWithSpec(engine, gpa, null, null, null);
 }
 
 pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft) !void {
-    return runWithVision(engine, gpa, draft, null);
+    return runWithSpec(engine, gpa, draft, null, null);
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runImpl(engine, gpa, draft, vision) catch |err| {
+    return runWithSpec(engine, gpa, draft, null, vision);
+}
+
+pub fn runWithSpec(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, spec: ?*nemo_spec.SpecEngine, vision: ?*const vision_mod.VisionEncoder) !void {
+    return runImpl(engine, gpa, draft, spec, vision) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, spec: ?*nemo_spec.SpecEngine, vision: ?*const vision_mod.VisionEncoder) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
@@ -606,12 +676,12 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
     while (true) {
         const n = read(0, &chunk, chunk.len);
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.InputFailed;
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+                try handle(engine, gpa, line_buf.items, draft, spec, vision, &kv_writer);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -622,7 +692,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+            try handle(engine, gpa, line_buf.items, draft, spec, vision, &kv_writer);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }

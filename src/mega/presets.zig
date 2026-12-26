@@ -12,6 +12,8 @@ pub const qwen4 = @embedFile("presets/qwen4.json");
 pub const qwen4_cuda = if (metal.is_cuda) @embedFile("presets/qwen4-cuda.json") else qwen4;
 pub const qwen38 = @embedFile("presets/qwen38.json");
 pub const nanbeige = @embedFile("presets/nanbeige.json");
+pub const nemo = @embedFile("presets/nemo.json");
+pub const nemo_oq4e = @embedFile("presets/nemo-oq4e.json");
 pub const lfm_ios = @embedFile("presets/lfm-ios.json");
 pub const reference = "{}";
 
@@ -23,6 +25,8 @@ pub fn byName(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "qwen4")) return if (metal.is_cuda) qwen4_cuda else qwen4;
     if (std.mem.eql(u8, name, "qwen38")) return qwen38;
     if (std.mem.eql(u8, name, "nanbeige")) return nanbeige;
+    if (std.mem.eql(u8, name, "nemo")) return nemo;
+    if (std.mem.eql(u8, name, "nemo-oq4e")) return nemo_oq4e;
     if (std.mem.eql(u8, name, "lfm-ios")) return lfm_ios;
     return null;
 }
@@ -32,6 +36,7 @@ pub fn defaultNameForModel(model_type: []const u8) []const u8 {
     if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return "qwen4";
     if (std.mem.eql(u8, model_type, "qwen3_5") or std.mem.eql(u8, model_type, "qwen3_5_text")) return "qwen38";
     if (std.mem.eql(u8, model_type, "nanbeige")) return "nanbeige";
+    if (std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk")) return "nemo-oq4e";
     if (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm2")) {
         return if (builtin.os.tag == .ios) "lfm-ios" else "exact";
     }
@@ -46,7 +51,7 @@ test "all built-in presets parse and validate" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ "reference", "exact", "mlx-prefill", "inkling", "qwen4", "qwen38", "nanbeige", "lfm-ios" }) |name| {
+    for ([_][]const u8{ "reference", "exact", "mlx-prefill", "inkling", "qwen4", "qwen38", "nanbeige", "nemo", "nemo-oq4e", "lfm-ios" }) |name| {
         const json = byName(name) orelse return error.MissingPreset;
         _ = try Knobs.parseJson(a, json);
     }
@@ -57,6 +62,8 @@ test "all built-in presets parse and validate" {
     try std.testing.expectEqualStrings("qwen38", defaultNameForModel("qwen3_5"));
     try std.testing.expectEqualStrings("qwen38", defaultNameForModel("qwen3_5_text"));
     try std.testing.expectEqualStrings("nanbeige", defaultNameForModel("nanbeige"));
+    try std.testing.expectEqualStrings("nemo-oq4e", defaultNameForModel("mistral_large5"));
+    try std.testing.expectEqualStrings("nemo-oq4e", defaultNameForModel("nemochonk"));
     const expected_lfm = if (builtin.os.tag == .ios) "lfm-ios" else "exact";
     try std.testing.expectEqualStrings(expected_lfm, defaultNameForModel("lfm3"));
     try std.testing.expectEqualStrings(expected_lfm, defaultNameForModel("lfm2"));

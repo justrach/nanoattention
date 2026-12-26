@@ -11,6 +11,8 @@ pub const Message = struct { role: Role, content: []const u8 };
 pub const Options = struct {
     /// The template's thinking switch (enable_thinking).
     thinking: bool = false,
+    /// Optional explicit reasoning effort override (e.g. "low", "high", "max").
+    effort: ?[]const u8 = null,
     /// Append the generation prompt (add_generation_prompt).
     generate: bool = true,
 };

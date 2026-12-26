@@ -36,11 +36,35 @@ pub const Loaded = struct {
     }
 };
 
+pub const ModelConfig = struct {
+    bytes: []u8,
+    model_type: []const u8,
+    is_params: bool,
+};
+
+pub fn readModelConfig(a: std.mem.Allocator, directory: []const u8) !ModelConfig {
+    const config_path = try std.fs.path.join(a, &.{ directory, "config.json" });
+    defer a.free(config_path);
+    const config = readFile(a, config_path) catch |err| {
+        if (err != error.FileMappingFailed) return err;
+        // Native Mistral 5 release checkpoints ship params.json (BF16 + explicit raw MXFP4).
+        const params_path = try std.fs.path.join(a, &.{ directory, "params.json" });
+        defer a.free(params_path);
+        const params = try readFile(a, params_path);
+        return .{ .bytes = params, .model_type = "mistral_large5", .is_params = true };
+    };
+    errdefer a.free(config);
+    return .{
+        .bytes = config,
+        .model_type = try exec.modelType(a, config),
+        .is_params = false,
+    };
+}
+
 /// The program is also returned unbound by `buildProgram`, for `inspect`.
 pub fn buildProgram(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, store: *const weights.Store, options: frontend.Options) !ir.Program {
-    const config = try readFile(a, try std.fs.path.join(a, &.{ directory, "config.json" }));
-    const model_type = try exec.modelType(a, config);
-    return frontend.build(gpa, model_type, config, .{ .context = store, .has = storeHas }, options);
+    const cfg = try readModelConfig(a, directory);
+    return frontend.build(gpa, cfg.model_type, cfg.bytes, .{ .context = store, .has = storeHas }, options);
 }
 
 pub fn load(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, knobs: Knobs, context: u32, options: frontend.Options) !*Loaded {
@@ -48,17 +72,17 @@ pub fn load(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8,
 }
 
 pub fn loadWithSlots(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, knobs: Knobs, context: u32, options: frontend.Options, slots: u32) !*Loaded {
-    const config = try readFile(a, try std.fs.path.join(a, &.{ directory, "config.json" }));
-    const model_type = try exec.modelType(a, config);
-    const ctx = try gpu.openForModel(model_type);
+    const cfg = try readModelConfig(a, directory);
+    const quant_group: u32 = if (cfg.is_params) 0 else try exec.quantGroup(a, cfg.bytes);
+    const ctx = try gpu.openForModel(cfg.model_type);
     errdefer ctx.deinit();
     const store = try gpa.create(weights.Store);
     errdefer gpa.destroy(store);
-    store.* = try weights.Store.init(a, ctx, directory, try exec.quantGroup(a, config));
+    store.* = try weights.Store.init(a, ctx, directory, quant_group);
     errdefer store.deinit();
     const program = try gpa.create(ir.Program);
     errdefer gpa.destroy(program);
-    program.* = try buildProgram(gpa, a, directory, store, options);
+    program.* = try frontend.build(gpa, cfg.model_type, cfg.bytes, .{ .context = store, .has = storeHas }, options);
     errdefer program.deinit();
     const loaded = try gpa.create(Loaded);
     errdefer gpa.destroy(loaded);

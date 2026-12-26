@@ -1,0 +1,21 @@
+{
+ "batch": 512,
+ "scratch_reuse": true,
+ "concurrent_scratch": true,
+ "head_trim": true,
+ "fuse_projections": true,
+ "rmsnorm_fast": true,
+ "bf16_linear_tile": true,
+ "bf16_decode_vec": true,
+ "bf16_decode_wide": true,
+ "bf16_decode_splitk": true,
+ "fuse_bf16_projections": true,
+ "decode_argmax": 1,
+ "d2_gate": false,
+ "d2_spin": true,
+ "wide_fuse": true,
+ "gdp_wy": true,
+ "mxfp4_fused": true,
+ "dsa_nax": true,
+ "nemo_metal4": true
+}

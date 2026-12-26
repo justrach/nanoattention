@@ -201,11 +201,24 @@ kernel void mk_route_topk(device float *arena [[buffer(0)]], device const uchar 
     if (local_row >= p.rows) return;
     uint row = p.row0 + local_row;
     float score[4], biased[4];
+    bool alive[4];
     for (uint i = 0; i < 4; ++i) {
         uint expert = lane + 32 * i;
-        float raw = mk_sigmoid(arena[p.x + row * p.xs + expert]);
-        score[i] = raw;
-        biased[i] = raw + mk_load(correction, p.s, 0, expert);
+        if (expert < p.n) {
+            float raw = mk_sigmoid(arena[p.x + row * p.xs + expert]);
+            float b = raw + mk_load(correction, p.s, 0, expert);
+            if (!isfinite(b) || !isfinite(raw)) {
+                b = -INFINITY;
+                raw = 0.0f;
+            }
+            score[i] = raw;
+            biased[i] = b;
+            alive[i] = true;
+        } else {
+            score[i] = 0.0f;
+            biased[i] = -INFINITY;
+            alive[i] = false;
+        }
     }
     float chosen[32];
     uint winners[32];
@@ -214,7 +227,7 @@ kernel void mk_route_topk(device float *arena [[buffer(0)]], device const uchar 
         uint best_expert = p.n;
         for (uint i = 0; i < 4; ++i) {
             uint expert = lane + 32 * i;
-            if (biased[i] > best || (biased[i] == best && expert < best_expert)) {
+            if (alive[i] && (biased[i] > best || (biased[i] == best && expert < best_expert))) {
                 best = biased[i];
                 best_expert = expert;
             }
@@ -224,9 +237,9 @@ kernel void mk_route_topk(device float *arena [[buffer(0)]], device const uchar 
         float selected_score = 0.0f;
         for (uint i = 0; i < 4; ++i) {
             uint expert = lane + 32 * i;
-            if (expert == winner) {
+            if (alive[i] && expert == winner) {
                 selected_score = score[i];
-                biased[i] = -INFINITY;
+                alive[i] = false;
             }
         }
         chosen[k] = simd_sum(selected_score);

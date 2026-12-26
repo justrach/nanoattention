@@ -1,6 +1,8 @@
 //! Binary persistent KV/ring cartridge export & import (`NANOKV01`).
 //! Stores persistent state rows in chronological logical order (`first_pos .. first_pos + rows - 1`)
 //! so cartridges are independent of engine batch size and rebuild derived caches on load.
+//! `format_version = 1` uses uniform file-level `dtype` (40 B directory records);
+//! `format_version_v2 = 2` adds per-state `elem_bytes` (48 B directory records) for mixed BF16 + FP32 engines.
 const std = @import("std");
 const builtin = @import("builtin");
 const exec = @import("exec.zig");
@@ -21,8 +23,10 @@ extern "c" fn pthread_cond_broadcast(*std.c.pthread_cond_t) c_int;
 
 pub const magic = "NANOKV01";
 pub const format_version: u32 = 1;
+pub const format_version_v2: u32 = 2;
 const header_bytes: usize = 64;
-const dir_fixed_bytes: usize = 40;
+const dir_fixed_bytes_v1: usize = 40;
+const dir_fixed_bytes_v2: usize = 48;
 const zero_pad: [8]u8 = @splat(0);
 
 pub const DType = enum(u32) {
@@ -64,6 +68,16 @@ pub const LoadSummary = struct {
     dtype: DType,
 };
 
+pub fn headerDigest(nkv_bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, nkv_bytes[0..@min(nkv_bytes.len, 4096)]);
+}
+
+pub fn fileHeaderDigest(a: std.mem.Allocator, path: []const u8) !u64 {
+    const map = try metal.Mapping.open(a, path);
+    defer map.deinit();
+    return headerDigest(map.bytes);
+}
+
 fn align8(v: u64) u64 {
     return (v + 7) & ~@as(u64, 7);
 }
@@ -78,9 +92,63 @@ const SaveEntry = struct {
     s: ir.State,
     first_pos: u32,
     rows: u32,
+    src_elem_bytes: u8,
+    rec_elem_bytes: u8,
     data_offset: u64,
     data_bytes: u64,
 };
+
+fn hasMixedBf16(engine: *const exec.Engine) !bool {
+    var has_bf16 = false;
+    for (engine.program.states, 0..) |s, id| {
+        if (!s.persistent()) continue;
+        const eb = engine.cacheElemBytes(@intCast(id));
+        if (eb != 2 and eb != 4) return error.UnsupportedStateElemBytes;
+        if (eb == 2) has_bf16 = true;
+    }
+    return has_bf16;
+}
+
+fn saveRecordElemBytes(is_v2: bool, state_elem_bytes: u8, kind: ir.StateKind, dtype: DType) u8 {
+    if (!is_v2) return @intCast(dtype.elemBytes());
+    if (state_elem_bytes == 2) return 2;
+    // Preserve FP32 recurrent/ring states losslessly in mixed-precision v2 cartridges
+    // so resume stays bit-exact even when callers request `dtype = .bf16`.
+    return switch (kind) {
+        .recurrent, .ring => 4,
+        else => @intCast(dtype.elemBytes()),
+    };
+}
+
+fn writeDirRecord(out: []u8, e: SaveEntry, is_v2: bool) void {
+    @memset(out, 0);
+    std.mem.writeInt(u32, out[0..4], @intCast(e.s.name.len), .little);
+    std.mem.writeInt(u32, out[4..8], @backingInt(e.s.kind), .little);
+    std.mem.writeInt(u32, out[8..12], e.s.width, .little);
+    std.mem.writeInt(u32, out[12..16], e.s.horizon, .little);
+    std.mem.writeInt(u32, out[16..20], e.first_pos, .little);
+    std.mem.writeInt(u32, out[20..24], e.rows, .little);
+    std.mem.writeInt(u64, out[24..32], e.data_offset, .little);
+    std.mem.writeInt(u64, out[32..40], e.data_bytes, .little);
+    if (is_v2) {
+        std.mem.writeInt(u32, out[40..44], e.rec_elem_bytes, .little);
+        std.mem.writeInt(u32, out[44..48], 0, .little);
+    }
+}
+
+fn packF32RowToBf16(dst_row: []u8, src_row: []const u8, width: usize) void {
+    for (0..width) |ci| {
+        const bits = std.mem.readInt(u32, src_row[ci * 4 ..][0..4], .little);
+        std.mem.writeInt(u16, dst_row[ci * 2 ..][0..2], @truncate(bits >> 16), .little);
+    }
+}
+
+fn unpackBf16RowToF32(dst_row: []u8, src_row: []const u8, width: usize) void {
+    for (0..width) |ci| {
+        const h = std.mem.readInt(u16, src_row[ci * 2 ..][0..2], .little);
+        std.mem.writeInt(u32, dst_row[ci * 4 ..][0..4], @as(u32, h) << 16, .little);
+    }
+}
 
 /// Atomically write `bytes` to `path` via `path.tmp` + `rename`.
 pub fn writeFileAtomic(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
@@ -108,11 +176,13 @@ pub const SerializedCartridge = struct {
 /// Serialize all persistent `.sequence`, `.ring`, and `.recurrent` states from `engine` into a
 /// contiguous RAM buffer (Metal-safe on the inference thread) suitable for async background writes.
 pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType, meta_json: []const u8) !SerializedCartridge {
+    const is_v2 = try hasMixedBf16(engine);
+    const version: u32 = if (is_v2) format_version_v2 else format_version;
+    const dir_fixed: usize = if (is_v2) dir_fixed_bytes_v2 else dir_fixed_bytes_v1;
     try engine.d2Settle();
     if (engine.gdn_tape_active) try engine.flushGdnTape();
     const pos = engine.position;
     const model_type = engine.program.meta.model_type;
-    const elem_bytes = dtype.elemBytes();
 
     var entries: std.ArrayList(SaveEntry) = .empty;
     defer entries.deinit(a);
@@ -123,6 +193,8 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
 
     for (engine.program.states, 0..) |s, id| {
         if (!s.persistent()) continue;
+        const src_elem_bytes = engine.cacheElemBytes(@intCast(id));
+        const rec_elem_bytes = saveRecordElemBytes(is_v2, src_elem_bytes, s.kind, dtype);
         const rows: u32 = switch (s.kind) {
             .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
             .ring => @min(pos, s.horizon),
@@ -134,16 +206,19 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
             .ring => pos - rows,
             else => unreachable,
         };
-        const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
+        const elems = try std.math.mul(u64, rows, s.width);
+        const data_bytes = try std.math.mul(u64, elems, rec_elem_bytes);
         try entries.append(a, .{
             .state_id = id,
             .s = s,
             .first_pos = first_pos,
             .rows = rows,
+            .src_elem_bytes = src_elem_bytes,
+            .rec_elem_bytes = rec_elem_bytes,
             .data_offset = 0,
             .data_bytes = data_bytes,
         });
-        header_cursor += dir_fixed_bytes + align8(s.name.len);
+        header_cursor += dir_fixed + align8(s.name.len);
     }
 
     var data_cursor: u64 = align8(header_cursor);
@@ -157,7 +232,7 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
     @memset(out[0..@intCast(align8(header_cursor))], 0);
 
     @memcpy(out[0..8], magic);
-    std.mem.writeInt(u32, out[8..12], format_version, .little);
+    std.mem.writeInt(u32, out[8..12], version, .little);
     std.mem.writeInt(u32, out[12..16], @intFromEnum(dtype), .little);
     std.mem.writeInt(u32, out[16..20], pos, .little);
     std.mem.writeInt(u32, out[20..24], @intCast(entries.items.len), .little);
@@ -172,17 +247,8 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
     cur += @intCast(align8(meta_json.len));
 
     for (entries.items) |e| {
-        var rec: [dir_fixed_bytes]u8 = @splat(0);
-        std.mem.writeInt(u32, rec[0..4], @intCast(e.s.name.len), .little);
-        std.mem.writeInt(u32, rec[4..8], @backingInt(e.s.kind), .little);
-        std.mem.writeInt(u32, rec[8..12], e.s.width, .little);
-        std.mem.writeInt(u32, rec[12..16], e.s.horizon, .little);
-        std.mem.writeInt(u32, rec[16..20], e.first_pos, .little);
-        std.mem.writeInt(u32, rec[20..24], e.rows, .little);
-        std.mem.writeInt(u64, rec[24..32], e.data_offset, .little);
-        std.mem.writeInt(u64, rec[32..40], e.data_bytes, .little);
-        @memcpy(out[cur..][0..dir_fixed_bytes], &rec);
-        cur += dir_fixed_bytes;
+        writeDirRecord(out[cur..][0..dir_fixed], e, is_v2);
+        cur += dir_fixed;
         @memcpy(out[cur..][0..e.s.name.len], e.s.name);
         cur += @intCast(align8(e.s.name.len));
     }
@@ -190,38 +256,35 @@ pub fn serializeToBytes(engine: *exec.Engine, a: std.mem.Allocator, dtype: DType
     for (entries.items) |e| {
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-        const floats = if (metal.is_cuda) blk: {
-            const tmp_f = try a.alloc(f32, buf.wordLen());
-            try buf.download(engine.ctx, 0, std.mem.sliceAsBytes(tmp_f));
-            break :blk tmp_f;
-        } else buf.floats();
-        defer if (metal.is_cuda) a.free(floats);
+        const raw_bytes = if (metal.is_cuda) blk: {
+            const tmp_b = try a.alloc(u8, buf.len);
+            try buf.download(engine.ctx, 0, tmp_b);
+            break :blk tmp_b;
+        } else buf.structs(u8);
+        defer if (metal.is_cuda) a.free(raw_bytes);
         const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
         if (e.rows > cap) return error.CartridgeCapacityExceeded;
+        const src_row_bytes = width * e.src_elem_bytes;
+        const dst_row_bytes = width * e.rec_elem_bytes;
+        if (@as(usize, cap) * src_row_bytes > raw_bytes.len) return error.CartridgeCapacityExceeded;
         const dst_off: usize = @intCast(e.data_offset);
         const dst_slice = out[dst_off..][0..@intCast(e.data_bytes)];
-        if (dtype == .f32) {
+        if (e.src_elem_bytes == e.rec_elem_bytes) {
             if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
-                const total_floats = @as(usize, e.rows) * width;
-                @memcpy(dst_slice, std.mem.sliceAsBytes(floats[0..total_floats]));
+                @memcpy(dst_slice, raw_bytes[0..@intCast(e.data_bytes)]);
             } else {
-                const row_bytes = width * 4;
                 for (0..e.rows) |r| {
                     const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
-                    @memcpy(dst_slice[r * row_bytes ..][0..row_bytes], std.mem.sliceAsBytes(floats[slot * width ..][0..width]));
+                    @memcpy(dst_slice[r * dst_row_bytes ..][0..dst_row_bytes], raw_bytes[slot * src_row_bytes ..][0..src_row_bytes]);
                 }
             }
         } else {
-            const row_bytes = width * 2;
             for (0..e.rows) |r| {
                 const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
-                const src_row = floats[slot * width ..][0..width];
-                const dst_row = dst_slice[r * row_bytes ..][0..row_bytes];
-                for (src_row, 0..) |v, ci| {
-                    const h: u16 = @truncate(@as(u32, @bitCast(v)) >> 16);
-                    std.mem.writeInt(u16, dst_row[ci * 2 ..][0..2], h, .little);
-                }
+                const src_row = raw_bytes[slot * src_row_bytes ..][0..src_row_bytes];
+                const dst_row = dst_slice[r * dst_row_bytes ..][0..dst_row_bytes];
+                packF32RowToBf16(dst_row, src_row, width);
             }
         }
         const pad_len: usize = @intCast(align8(e.data_bytes) - e.data_bytes);
@@ -304,19 +367,19 @@ pub const AsyncWriter = struct {
             self.active = job;
             _ = pthread_mutex_unlock(&self.mutex);
 
-            // Write atomically to SSD outside the lock (active remains visible for RAM read-back).
+            // Write sidecar first so a crash or concurrent reader never sees `.nkv` without its sidecar.
             var ok = true;
-            writeFileAtomic(self.gpa, job.path, job.nkv_bytes) catch {
-                ok = false;
-            };
-            if (ok) {
-                if (job.df2_path) |dp| {
-                    if (job.df2_bytes) |db| {
-                        writeFileAtomic(self.gpa, dp, db) catch {
-                            ok = false;
-                        };
-                    }
+            if (job.df2_path) |dp| {
+                if (job.df2_bytes) |db| {
+                    writeFileAtomic(self.gpa, dp, db) catch {
+                        ok = false;
+                    };
                 }
+            }
+            if (ok) {
+                writeFileAtomic(self.gpa, job.path, job.nkv_bytes) catch {
+                    ok = false;
+                };
             }
 
             _ = pthread_mutex_lock(&self.mutex);
@@ -343,18 +406,19 @@ pub const AsyncWriter = struct {
     }
 
     /// Enqueue serialized `.nkv` (and optional `.df2`) buffers for background SSD write.
-    /// Takes ownership of `nkv_bytes` and `df2_bytes` (allocated with `self.gpa`).
+    /// Takes ownership of `nkv_bytes` and `df2_bytes` (allocated with `self.gpa`) on success only.
+    /// On error, caller retains ownership of both buffers.
     /// Falls back to synchronous disk write if the single job exceeds `max_pending_bytes`.
     pub fn enqueue(self: *AsyncWriter, path: []const u8, nkv_bytes: []u8, df2_path: ?[]const u8, df2_bytes: ?[]u8) !void {
         const total_bytes: u64 = nkv_bytes.len + (if (df2_bytes) |b| b.len else 0);
         if (self.max_pending_bytes == 0 or total_bytes > self.max_pending_bytes) {
-            defer self.gpa.free(nkv_bytes);
-            defer if (df2_bytes) |b| self.gpa.free(b);
             self.drain();
-            try writeFileAtomic(self.gpa, path, nkv_bytes);
             if (df2_path) |dp| {
                 if (df2_bytes) |db| try writeFileAtomic(self.gpa, dp, db);
             }
+            try writeFileAtomic(self.gpa, path, nkv_bytes);
+            self.gpa.free(nkv_bytes);
+            if (df2_bytes) |b| self.gpa.free(b);
             return;
         }
         const job = try self.gpa.create(Job);
@@ -374,11 +438,6 @@ pub const AsyncWriter = struct {
         _ = pthread_mutex_lock(&self.mutex);
         self.ensureStartedLocked() catch |err| {
             _ = pthread_mutex_unlock(&self.mutex);
-            self.gpa.free(path_copy);
-            if (df2_path_copy) |p| self.gpa.free(p);
-            self.gpa.destroy(job);
-            self.gpa.free(nkv_bytes);
-            if (df2_bytes) |b| self.gpa.free(b);
             return err;
         };
         while (self.queued_bytes + total_bytes > self.max_pending_bytes and (self.queue.items.len > 0 or self.active != null)) {
@@ -398,7 +457,6 @@ pub const AsyncWriter = struct {
         self.queue.append(self.gpa, job) catch |err| {
             _ = pthread_mutex_unlock(&self.mutex);
             if (dropped) |d| self.freeJob(d);
-            self.freeJob(job);
             return err;
         };
         self.queued_bytes += total_bytes;
@@ -447,7 +505,13 @@ pub const AsyncWriter = struct {
 
         const summary = try loadFromBytes(engine, a, job.nkv_bytes);
         if (job.df2_bytes) |db| {
-            try draft_loader.load(db, engine.position);
+            if (@hasDecl(@TypeOf(draft_loader), "loadWithDigest")) {
+                try draft_loader.loadWithDigest(db, engine.position, headerDigest(job.nkv_bytes));
+            } else {
+                try draft_loader.load(db, engine.position);
+            }
+        } else if (@hasDecl(@TypeOf(draft_loader), "onMissing")) {
+            try draft_loader.onMissing();
         }
         return summary;
     }
@@ -464,13 +528,15 @@ pub const AsyncWriter = struct {
     }
 };
 
-/// Atomically save all persistent `.sequence` and `.ring` states from `engine` to `path`.
+/// Atomically save all persistent `.sequence`, `.ring`, and `.recurrent` states from `engine` to `path`.
 pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype: DType, meta_json: []const u8) !SaveSummary {
+    const is_v2 = try hasMixedBf16(engine);
+    const version: u32 = if (is_v2) format_version_v2 else format_version;
+    const dir_fixed: usize = if (is_v2) dir_fixed_bytes_v2 else dir_fixed_bytes_v1;
     try engine.d2Settle();
     if (engine.gdn_tape_active) try engine.flushGdnTape();
     const pos = engine.position;
     const model_type = engine.program.meta.model_type;
-    const elem_bytes = dtype.elemBytes();
 
     var entries: std.ArrayList(SaveEntry) = .empty;
     defer entries.deinit(a);
@@ -481,6 +547,8 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
 
     for (engine.program.states, 0..) |s, id| {
         if (!s.persistent()) continue;
+        const src_elem_bytes = engine.cacheElemBytes(@intCast(id));
+        const rec_elem_bytes = saveRecordElemBytes(is_v2, src_elem_bytes, s.kind, dtype);
         const rows: u32 = switch (s.kind) {
             .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
             .ring => @min(pos, s.horizon),
@@ -492,16 +560,19 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
             .ring => pos - rows,
             else => unreachable,
         };
-        const data_bytes: u64 = @as(u64, rows) * s.width * elem_bytes;
+        const elems = try std.math.mul(u64, rows, s.width);
+        const data_bytes = try std.math.mul(u64, elems, rec_elem_bytes);
         try entries.append(a, .{
             .state_id = id,
             .s = s,
             .first_pos = first_pos,
             .rows = rows,
+            .src_elem_bytes = src_elem_bytes,
+            .rec_elem_bytes = rec_elem_bytes,
             .data_offset = 0,
             .data_bytes = data_bytes,
         });
-        header_cursor += dir_fixed_bytes + align8(s.name.len);
+        header_cursor += dir_fixed + align8(s.name.len);
     }
 
     var data_cursor: u64 = align8(header_cursor);
@@ -523,7 +594,7 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
 
     var hdr: [header_bytes]u8 = @splat(0);
     @memcpy(hdr[0..8], magic);
-    std.mem.writeInt(u32, hdr[8..12], format_version, .little);
+    std.mem.writeInt(u32, hdr[8..12], version, .little);
     std.mem.writeInt(u32, hdr[12..16], @intFromEnum(dtype), .little);
     std.mem.writeInt(u32, hdr[16..20], pos, .little);
     std.mem.writeInt(u32, hdr[20..24], @intCast(entries.items.len), .little);
@@ -537,16 +608,9 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
     try io.writeAll(fd, padBytes(meta_json.len));
 
     for (entries.items) |e| {
-        var rec: [dir_fixed_bytes]u8 = @splat(0);
-        std.mem.writeInt(u32, rec[0..4], @intCast(e.s.name.len), .little);
-        std.mem.writeInt(u32, rec[4..8], @backingInt(e.s.kind), .little);
-        std.mem.writeInt(u32, rec[8..12], e.s.width, .little);
-        std.mem.writeInt(u32, rec[12..16], e.s.horizon, .little);
-        std.mem.writeInt(u32, rec[16..20], e.first_pos, .little);
-        std.mem.writeInt(u32, rec[20..24], e.rows, .little);
-        std.mem.writeInt(u64, rec[24..32], e.data_offset, .little);
-        std.mem.writeInt(u64, rec[32..40], e.data_bytes, .little);
-        try io.writeAll(fd, &rec);
+        var rec: [dir_fixed_bytes_v2]u8 = undefined;
+        writeDirRecord(rec[0..dir_fixed], e, is_v2);
+        try io.writeAll(fd, rec[0..dir_fixed]);
         try io.writeAll(fd, e.s.name);
         try io.writeAll(fd, padBytes(e.s.name.len));
     }
@@ -558,38 +622,41 @@ pub fn save(engine: *exec.Engine, a: std.mem.Allocator, path: []const u8, dtype:
     for (entries.items) |e| {
         if (e.rows > 0) {
             const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-            const floats = if (metal.is_cuda) blk: {
-                const tmp_f = try a.alloc(f32, buf.wordLen());
-                try buf.download(engine.ctx, 0, std.mem.sliceAsBytes(tmp_f));
-                break :blk tmp_f;
-            } else buf.floats();
-            defer if (metal.is_cuda) a.free(floats);
+            const raw_bytes = if (metal.is_cuda) blk: {
+                const tmp_b = try a.alloc(u8, buf.len);
+                try buf.download(engine.ctx, 0, tmp_b);
+                break :blk tmp_b;
+            } else buf.structs(u8);
+            defer if (metal.is_cuda) a.free(raw_bytes);
             const cap = engine.stateCapacity(@intCast(e.state_id));
             const width: usize = e.s.width;
             if (e.rows > cap) return error.CartridgeCapacityExceeded;
-            if (dtype == .f32) {
+            const src_row_bytes = width * e.src_elem_bytes;
+            if (@as(usize, cap) * src_row_bytes > raw_bytes.len) return error.CartridgeCapacityExceeded;
+            if (e.src_elem_bytes == e.rec_elem_bytes) {
                 if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
-                    const total_floats = @as(usize, e.rows) * width;
-                    try io.writeAll(fd, std.mem.sliceAsBytes(floats[0..total_floats]));
+                    try io.writeAll(fd, raw_bytes[0..@intCast(e.data_bytes)]);
                 } else {
                     for (0..e.rows) |r| {
                         const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
-                        try io.writeAll(fd, std.mem.sliceAsBytes(floats[slot * width ..][0..width]));
+                        try io.writeAll(fd, raw_bytes[slot * src_row_bytes ..][0..src_row_bytes]);
                     }
                 }
             } else {
+                const dst_row_bytes = width * 2;
                 const chunk_rows: u32 = @max(@as(u32, 1), @as(u32, @intCast(max_stage_elems / @max(width, 1))));
                 try stage_u16.resize(a, @as(usize, @min(e.rows, chunk_rows)) * width);
+                const stage_bytes = std.mem.sliceAsBytes(stage_u16.items);
                 var r: u32 = 0;
                 while (r < e.rows) {
                     const take = @min(chunk_rows, e.rows - r);
                     for (0..take) |dr| {
                         const slot: usize = (e.first_pos + r + @as(u32, @intCast(dr))) % cap;
-                        const src_row = floats[slot * width ..][0..width];
-                        const dst_row = stage_u16.items[dr * width ..][0..width];
-                        for (src_row, dst_row) |v, *h| h.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+                        const src_row = raw_bytes[slot * src_row_bytes ..][0..src_row_bytes];
+                        const dst_row = stage_bytes[dr * dst_row_bytes ..][0..dst_row_bytes];
+                        packF32RowToBf16(dst_row, src_row, width);
                     }
-                    try io.writeAll(fd, std.mem.sliceAsBytes(stage_u16.items[0 .. @as(usize, take) * width]));
+                    try io.writeAll(fd, stage_bytes[0 .. @as(usize, take) * dst_row_bytes]);
                     r += take;
                 }
             }
@@ -613,6 +680,8 @@ const LoadEntry = struct {
     s: ir.State,
     first_pos: u32,
     rows: u32,
+    dst_elem_bytes: u8,
+    rec_elem_bytes: u8,
     data_offset: usize,
     data_bytes: usize,
 };
@@ -630,7 +699,9 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
     try engine.d2Settle();
     if (raw.len < header_bytes) return error.TruncatedCartridge;
     if (!std.mem.eql(u8, raw[0..8], magic)) return error.InvalidCartridgeMagic;
-    if (std.mem.readInt(u32, raw[8..12], .little) != format_version) return error.UnsupportedCartridgeVersion;
+    const version = std.mem.readInt(u32, raw[8..12], .little);
+    if (version != format_version and version != format_version_v2) return error.UnsupportedCartridgeVersion;
+    const dir_fixed: usize = if (version == format_version_v2) dir_fixed_bytes_v2 else dir_fixed_bytes_v1;
     const dtype_raw = std.mem.readInt(u32, raw[12..16], .little);
     const dtype: DType = switch (dtype_raw) {
         0 => .f32,
@@ -644,15 +715,18 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
     if (pos > engine.context) return error.ContextExhausted;
 
     var cursor: usize = header_bytes;
-    const model_padded: usize = @intCast(align8(model_type_len));
-    if (cursor + model_padded > raw.len) return error.TruncatedCartridge;
+    const model_padded_u64 = align8(model_type_len);
+    if (model_padded_u64 > raw.len - cursor) return error.TruncatedCartridge;
+    const model_padded: usize = @intCast(model_padded_u64);
     const model_type = raw[cursor..][0..model_type_len];
     if (!std.mem.eql(u8, model_type, engine.program.meta.model_type)) return error.CartridgeModelMismatch;
     cursor += model_padded;
 
-    const meta_padded: usize = @intCast(align8(meta_json_len));
-    if (cursor + meta_padded > raw.len) return error.TruncatedCartridge;
-    cursor += meta_padded;
+    const meta_padded_u64 = align8(meta_json_len);
+    if (meta_padded_u64 > raw.len - cursor) return error.TruncatedCartridge;
+    cursor += @intCast(meta_padded_u64);
+
+    if (@as(u64, state_count) * dir_fixed > raw.len - cursor) return error.TruncatedCartridge;
 
     const states = engine.program.states;
     const seen = try a.alloc(bool, states.len);
@@ -662,10 +736,9 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
     const entries = try a.alloc(LoadEntry, state_count);
     defer a.free(entries);
 
-    const elem_bytes = dtype.elemBytes();
     for (0..state_count) |i| {
-        if (cursor + dir_fixed_bytes > raw.len) return error.TruncatedCartridge;
-        const rec = raw[cursor..][0..dir_fixed_bytes];
+        if (raw.len - cursor < dir_fixed) return error.TruncatedCartridge;
+        const rec = raw[cursor..][0..dir_fixed];
         const name_len = std.mem.readInt(u32, rec[0..4], .little);
         const kind_raw = std.mem.readInt(u32, rec[4..8], .little);
         const width = std.mem.readInt(u32, rec[8..12], .little);
@@ -675,10 +748,19 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
         const data_offset = std.mem.readInt(u64, rec[24..32], .little);
         const data_bytes = std.mem.readInt(u64, rec[32..40], .little);
 
-        const name_padded: usize = @intCast(align8(name_len));
-        if (cursor + dir_fixed_bytes + name_padded > raw.len) return error.TruncatedCartridge;
-        const name = raw[cursor + dir_fixed_bytes ..][0..name_len];
-        cursor += dir_fixed_bytes + name_padded;
+        const rec_elem_bytes_u32: u32 = if (version == format_version_v2) blk: {
+            const eb = std.mem.readInt(u32, rec[40..44], .little);
+            const reserved = std.mem.readInt(u32, rec[44..48], .little);
+            if (reserved != 0) return error.InvalidCartridgeEntry;
+            if (eb != 2 and eb != 4) return error.UnsupportedStateElemBytes;
+            break :blk eb;
+        } else @intCast(dtype.elemBytes());
+
+        const name_padded_u64 = align8(name_len);
+        if (name_padded_u64 > raw.len - (cursor + dir_fixed)) return error.TruncatedCartridge;
+        const name_padded: usize = @intCast(name_padded_u64);
+        const name = raw[cursor + dir_fixed ..][0..name_len];
+        cursor += dir_fixed + name_padded;
 
         var matched_id: ?usize = null;
         for (states, 0..) |s, sid| {
@@ -693,6 +775,14 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
         if (seen[sid]) return error.DuplicateCartridgeState;
         seen[sid] = true;
 
+        const dst_elem_bytes = engine.cacheElemBytes(@intCast(sid));
+        if (dst_elem_bytes != 2 and dst_elem_bytes != 4) return error.UnsupportedStateElemBytes;
+        if (version == format_version) {
+            if (dst_elem_bytes != 4) return error.UnsupportedBf16Cartridge;
+        } else if (dst_elem_bytes == 2 and rec_elem_bytes_u32 != 2) {
+            return error.CartridgeElemBytesMismatch;
+        }
+
         if (kind_raw != @backingInt(s.kind) or width != s.width or horizon != s.horizon) return error.CartridgeStateMismatch;
         const max_rows: u32 = switch (s.kind) {
             .sequence => if (s.cap_div > 1) pos / s.cap_div else pos,
@@ -703,7 +793,8 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
         if (first_pos > max_rows or @as(u64, first_pos) + rows > max_rows) return error.InvalidCartridgeRange;
         const cap = if (s.kind == .sequence) s.capacity(engine.batch, engine.context) else engine.stateCapacity(@intCast(sid));
         if (rows > cap) return error.CartridgeCapacityExceeded;
-        const expected_bytes: u64 = @as(u64, rows) * width * elem_bytes;
+        const expected_elems = std.math.mul(u64, rows, width) catch return error.CartridgeDataSizeMismatch;
+        const expected_bytes = std.math.mul(u64, expected_elems, rec_elem_bytes_u32) catch return error.CartridgeDataSizeMismatch;
         if (data_bytes != expected_bytes) return error.CartridgeDataSizeMismatch;
         if (data_offset > raw.len or data_bytes > raw.len - data_offset) return error.TruncatedCartridge;
 
@@ -712,6 +803,8 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
             .s = s,
             .first_pos = first_pos,
             .rows = rows,
+            .dst_elem_bytes = dst_elem_bytes,
+            .rec_elem_bytes = @intCast(rec_elem_bytes_u32),
             .data_offset = @intCast(data_offset),
             .data_bytes = @intCast(data_bytes),
         };
@@ -728,35 +821,34 @@ pub fn loadFromBytes(engine: *exec.Engine, a: std.mem.Allocator, raw: []const u8
     for (entries) |e| {
         if (e.rows == 0) continue;
         const buf = engine.caches[e.state_id] orelse return error.MissingBackingCache;
-        const dst = if (metal.is_cuda) try a.alloc(f32, buf.wordLen()) else buf.floats();
+        const dst = if (metal.is_cuda) try a.alloc(u8, buf.len) else buf.structs(u8);
         defer if (metal.is_cuda) a.free(dst);
         if (metal.is_cuda) @memset(dst, 0);
         const cap = engine.stateCapacity(@intCast(e.state_id));
         const width: usize = e.s.width;
+        if (e.rows > cap) return error.CartridgeCapacityExceeded;
+        const dst_row_bytes = width * e.dst_elem_bytes;
+        const src_row_bytes = width * e.rec_elem_bytes;
+        if (@as(usize, cap) * dst_row_bytes > dst.len) return error.CartridgeCapacityExceeded;
         const src_bytes = raw[e.data_offset..][0..e.data_bytes];
-        if (dtype == .f32) {
+        if (e.dst_elem_bytes == e.rec_elem_bytes) {
             if ((e.s.kind == .sequence or e.s.kind == .recurrent) and e.first_pos == 0) {
-                @memcpy(std.mem.sliceAsBytes(dst[0 .. @as(usize, e.rows) * width]), src_bytes);
+                @memcpy(dst[0..e.data_bytes], src_bytes);
             } else {
-                const row_bytes = width * 4;
                 for (0..e.rows) |r| {
                     const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
-                    @memcpy(std.mem.sliceAsBytes(dst[slot * width ..][0..width]), src_bytes[r * row_bytes ..][0..row_bytes]);
+                    @memcpy(dst[slot * dst_row_bytes ..][0..dst_row_bytes], src_bytes[r * src_row_bytes ..][0..src_row_bytes]);
                 }
             }
         } else {
-            const row_bytes = width * 2;
             for (0..e.rows) |r| {
                 const slot: usize = (e.first_pos + @as(u32, @intCast(r))) % cap;
-                const d_row = dst[slot * width ..][0..width];
-                const s_row = src_bytes[r * row_bytes ..][0..row_bytes];
-                for (0..width) |c| {
-                    const h = std.mem.readInt(u16, s_row[c * 2 ..][0..2], .little);
-                    d_row[c] = @bitCast(@as(u32, h) << 16);
-                }
+                const d_row = dst[slot * dst_row_bytes ..][0..dst_row_bytes];
+                const s_row = src_bytes[r * src_row_bytes ..][0..src_row_bytes];
+                unpackBf16RowToF32(d_row, s_row, width);
             }
         }
-        if (metal.is_cuda) try buf.upload(engine.ctx, 0, std.mem.sliceAsBytes(dst));
+        if (metal.is_cuda) try buf.upload(engine.ctx, 0, dst);
     }
 
     try engine.syncDerivedCaches(pos);

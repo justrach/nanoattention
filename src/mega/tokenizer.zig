@@ -15,11 +15,12 @@ const std = @import("std");
 const tables = @import("unicode_tables.zig");
 const Allocator = std.mem.Allocator;
 
-/// Supported pre-tokenizer regexes (Llama 3 / LFM3, o200k_base / Inkling 2 Mini, and Qwen4).
+/// Supported pre-tokenizer regexes (Llama 3 / LFM3, o200k_base / Inkling 2 Mini, Qwen4, and Tekken v15).
 pub const split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const o200k_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const qwen4_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-pub const SplitPattern = enum { llama3, o200k, qwen4 };
+pub const tekken_v15_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+pub const SplitPattern = enum { llama3, o200k, qwen4, tekken_v15 };
 pub const Mode = enum { byte_level, metaspace };
 pub const PrependScheme = enum { first, always, never };
 
@@ -430,6 +431,95 @@ pub fn pieceEndO200k(s: []const u8, i: usize) usize {
     }
 
     // Alts 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    var j = j1;
+    var last = i;
+    var newline: ?usize = if (c0.cp == '\r' or c0.cp == '\n') i else null;
+    while (j < s.len) {
+        const c = cpAt(s, j);
+        if (o200kClassOf(c.cp) != .space) break;
+        if (c.cp == '\r' or c.cp == '\n') newline = j;
+        last = j;
+        j += c.len;
+    }
+    if (newline) |p| return p + 1;
+    if (j == s.len) return j;
+    if (last > i) return last;
+    return j;
+}
+
+/// Exact hand-matched Tekken v15 Split regex starting at `i` (< s.len) of valid UTF-8.
+pub fn pieceEndTekkenV15(s: []const u8, i: usize) usize {
+    var digit_run_end: usize = 0;
+    var digit_rem: usize = 0;
+    return pieceEndTekkenV15Cached(s, i, &digit_run_end, &digit_rem);
+}
+
+fn pieceEndTekkenV15Cached(s: []const u8, i: usize, digit_run_end: *usize, digit_rem: *usize) usize {
+    const c0 = cpAt(s, i);
+    const k0 = o200kClassOf(c0.cp);
+    const j1 = i + c0.len;
+
+    // Alt 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    if (isO200kPrefix(c0.cp, k0) and j1 < s.len) {
+        if (matchABPlus(s, j1)) |end| return end;
+    }
+    if (matchABPlus(s, i)) |end| return end;
+
+    // Alt 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    if (isO200kPrefix(c0.cp, k0) and j1 < s.len) {
+        if (matchAPlusBStar(s, j1)) |end| return end;
+    }
+    if (matchAPlusBStar(s, i)) |end| return end;
+
+    // Alts 3-4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+    // Right-aligned 3-digit grouping: cache the contiguous \p{N} run end and
+    // remaining codepoint count across consecutive pieces so long runs are O(N).
+    if (k0 == .number) {
+        if (i >= digit_run_end.*) {
+            var j = j1;
+            var rem: usize = 1;
+            while (j < s.len) {
+                const c = cpAt(s, j);
+                if (o200kClassOf(c.cp) != .number) break;
+                j += c.len;
+                rem += 1;
+            }
+            digit_run_end.* = j;
+            digit_rem.* = rem;
+        }
+        const take: usize = switch (digit_rem.* % 3) {
+            0 => 3,
+            else => |r| r,
+        };
+        var end = j1;
+        var n: usize = 1;
+        while (n < take) : (n += 1) {
+            end += cpAt(s, end).len;
+        }
+        digit_rem.* -= take;
+        return end;
+    }
+
+    // Alt 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    var other_start: ?usize = null;
+    if (isO200kNonWordNonSpace(k0)) {
+        other_start = j1;
+    } else if (c0.cp == ' ' and j1 < s.len) {
+        const c1 = cpAt(s, j1);
+        if (isO200kNonWordNonSpace(o200kClassOf(c1.cp))) other_start = j1 + c1.len;
+    }
+    if (other_start) |start| {
+        var j = start;
+        while (j < s.len) {
+            const c = cpAt(s, j);
+            if (!isO200kNonWordNonSpace(o200kClassOf(c.cp))) break;
+            j += c.len;
+        }
+        while (j < s.len and (s[j] == '\r' or s[j] == '\n' or s[j] == '/')) j += 1;
+        return j;
+    }
+
+    // Alts 6-8: \s*[\r\n]+ | \s+(?!\S) | \s+
     var j = j1;
     var last = i;
     var newline: ?usize = if (c0.cp == '\r' or c0.cp == '\n') i else null;
@@ -920,11 +1010,14 @@ pub const Tokenizer = struct {
             return;
         }
         var i: usize = 0;
+        var digit_run_end: usize = 0;
+        var digit_rem: usize = 0;
         while (i < text.len) {
             const end = switch (self.split) {
                 .llama3 => pieceEnd(text, i),
                 .o200k => pieceEndO200k(text, i),
                 .qwen4 => pieceEndQwen4(text, i),
+                .tekken_v15 => pieceEndTekkenV15Cached(text, i, &digit_run_end, &digit_rem),
             };
             try self.bpe(gpa, text[i..end], sc, out);
             i = end;
@@ -1200,17 +1293,14 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !PreTokSpec {
         var scheme: PrependScheme = .first;
         if (p.object.get("prepend_scheme")) |ps| {
             if (ps != .string) return diag.fail("Metaspace prepend_scheme must be a string", .{});
-            if (std.mem.eql(u8, ps.string, "first")) scheme = .first
-            else if (std.mem.eql(u8, ps.string, "always")) scheme = .always
-            else if (std.mem.eql(u8, ps.string, "never")) scheme = .never
-            else return diag.fail("Metaspace prepend_scheme \"{s}\" is not supported", .{trunc(ps.string)});
+            if (std.mem.eql(u8, ps.string, "first")) scheme = .first else if (std.mem.eql(u8, ps.string, "always")) scheme = .always else if (std.mem.eql(u8, ps.string, "never")) scheme = .never else return diag.fail("Metaspace prepend_scheme \"{s}\" is not supported", .{trunc(ps.string)});
         } else if (p.object.get("add_prefix_space")) |aps| {
             if (aps != .bool) return diag.fail("Metaspace add_prefix_space must be a boolean", .{});
             scheme = if (aps.bool) .always else .never;
         }
         return .{ .mode = .metaspace, .split = .llama3, .prepend_scheme = scheme };
     }
-    const unsupported = "pre_tokenizer: only Sequence[Split(Llama 3 or o200k_base regex, Isolated), ByteLevel(no prefix space, no regex)] is supported";
+    const unsupported = "pre_tokenizer: only Sequence[Split(Llama 3, o200k_base, Qwen4, or Tekken v15 regex, Isolated), ByteLevel(no prefix space, no regex)] is supported";
     if (!std.mem.eql(u8, ty, "Sequence")) return diag.fail("pre_tokenizer \"{s}\" is not supported; {s}", .{ ty, unsupported });
     const list = p.object.get("pretokenizers") orelse return diag.fail("{s}", .{unsupported});
     if (list != .array or list.array.items.len != 2) return diag.fail("{s}", .{unsupported});
@@ -1226,8 +1316,10 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !PreTokSpec {
         .o200k
     else if (std.mem.eql(u8, regex.?.string, qwen4_split_pattern))
         .qwen4
+    else if (std.mem.eql(u8, regex.?.string, tekken_v15_split_pattern))
+        .tekken_v15
     else
-        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, and Qwen4 patterns are)", .{trunc(regex.?.string)});
+        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, Qwen4, and Tekken v15 patterns are)", .{trunc(regex.?.string)});
     const behavior = split.object.get("behavior") orelse .null;
     if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated")) return diag.fail("Split behavior must be Isolated", .{});
     if (split.object.get("invert")) |inv| if (inv != .bool or inv.bool) return diag.fail("Split invert is not supported", .{});
@@ -1342,6 +1434,82 @@ test "o200k pre-tokenizer regex alternatives" {
         }
         try std.testing.expectEqual(case[0].len, i);
     }
+}
+
+test "tekken v15 pre-tokenizer regex alternatives" {
+    const cases = [_]struct { []const u8, []const []const u8 }{
+        // Right-aligned 3-digit grouping for 1..10 digits and Unicode \p{N}.
+        .{ "1", &.{"1"} },
+        .{ "12", &.{"12"} },
+        .{ "123", &.{"123"} },
+        .{ "1234", &.{ "1", "234" } },
+        .{ "12345", &.{ "12", "345" } },
+        .{ "123456", &.{ "123", "456" } },
+        .{ "1234567", &.{ "1", "234", "567" } },
+        .{ "12345678", &.{ "12", "345", "678" } },
+        .{ "123456789", &.{ "123", "456", "789" } },
+        .{ "1234567890", &.{ "1", "234", "567", "890" } },
+        .{ "\u{0661}\u{0662}\u{0663}\u{0664}", &.{ "\u{0661}", "\u{0662}\u{0663}\u{0664}" } },
+        .{ "\u{00B2}\u{00B3}\u{00B9}\u{00B2}", &.{ "\u{00B2}", "\u{00B3}\u{00B9}\u{00B2}" } },
+        // No English contraction branch: apostrophe acts as [^\r\n\p{L}\p{N}]? prefix on the following word.
+        .{ "don't", &.{ "don", "'t" } },
+        .{ "it's", &.{ "it", "'s" } },
+        .{ "don'ts", &.{ "don", "'ts" } },
+        .{ "I'VE", &.{ "I", "'VE" } },
+        .{ " 's", &.{ " '", "s" } },
+        // Punctuation with trailing '/' and '\r'/'\n'.
+        .{ "http://foo/bar\n", &.{ "http", "://", "foo", "/bar", "\n" } },
+        .{ "a + b\r\n", &.{ "a", " +", " b", "\r\n" } },
+        .{ "!\n/x", &.{ "!\n/", "x" } },
+        // Mixed case and Unicode letters/marks.
+        .{ "HelloWORLD", &.{ "Hello", "WORLD" } },
+        .{ "caf\u{00E9}", &.{"caf\u{00E9}"} },
+        .{ "\u{65E5}\u{672C}\u{8A9E}1234", &.{ "\u{65E5}\u{672C}\u{8A9E}", "1", "234" } },
+        .{ "e\u{0301}x \u{0301}A", &.{ "e\u{0301}x", " \u{0301}", "A" } },
+        // Whitespace runs.
+        .{ "   foo  \n  bar   ", &.{ "  ", " foo", "  \n", " ", " bar", "   " } },
+        .{ "x\t\ty", &.{ "x", "\t", "\ty" } },
+    };
+    for (cases) |case| {
+        var i: usize = 0;
+        for (case[1]) |want| {
+            const end = pieceEndTekkenV15(case[0], i);
+            try std.testing.expectEqualStrings(want, case[0][i..end]);
+            i = end;
+        }
+        try std.testing.expectEqual(case[0].len, i);
+    }
+
+    var diag: Diagnostic = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const spec_json = try std.fmt.allocPrint(
+        arena.allocator(),
+        \\{{"type":"Sequence","pretokenizers":[{{"type":"Split","pattern":{{"Regex":{f}}},"behavior":"Isolated","invert":false}},{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}}]}}
+    ,
+        .{std.json.fmt(tekken_v15_split_pattern, .{})},
+    );
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), spec_json, .{});
+    const pre = try checkPreTokenizer(parsed, &diag);
+    try std.testing.expectEqual(SplitPattern.tekken_v15, pre.split);
+
+    // 10,000-digit run uses cached run-end/remaining count: O(N) with 1 + 3333 * 3 grouping.
+    const digits = try arena.allocator().alloc(u8, 10_000);
+    for (digits, 0..) |*ch, idx| ch.* = @intCast('0' + (idx % 10));
+    var pos: usize = 0;
+    var run_end: usize = 0;
+    var rem: usize = 0;
+    var pieces: usize = 0;
+    while (pos < digits.len) {
+        const end = pieceEndTekkenV15Cached(digits, pos, &run_end, &rem);
+        const want_len: usize = if (pieces == 0) 1 else 3;
+        try std.testing.expectEqual(want_len, end - pos);
+        try std.testing.expectEqual(digits.len, run_end);
+        pos = end;
+        pieces += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3334), pieces);
+    try std.testing.expectEqual(@as(usize, 0), rem);
 }
 
 test "unsupported tokenizer features are named" {
