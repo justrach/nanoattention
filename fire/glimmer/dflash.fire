@@ -544,3 +544,70 @@ partial def compactKvAndTrace(eng: u64, basePos: u64, depth: u64) : u64 uses [Co
     let dt := eDisp(eng, ld(eng, 134), ceilDiv(rowElems, 256), 1, 1, 256);
     let b := eBarrier(eng);
     tapeEnd(eng)
+
+-- O(1) CLS rollback snapshots for the 5 DFlash2 draft KV ring layers (10 x 4 MiB = 40 MiB private GPU).
+-- Each draft layer's kr/vr is [2048, 8, 128] BF16 = 4,194,304 bytes.
+partial def draftAllocSnapLoop(ctx: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let kSnap := mAllocPrivate(ctx, 4194304);
+    let vSnap := mAllocPrivate(ctx, 4194304);
+    let w0 := st(snapBufs, chkMul(l, 2), kSnap);
+    let w1 := st(snapBufs, chkAdd(chkMul(l, 2), 1), vSnap);
+    draftAllocSnapLoop(ctx, snapBufs, chkAdd(l, 1))
+
+partial def draftAllocSnap(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 then 0
+  else
+    let snapBufs := zalloc(80);
+    let u := draftAllocSnapLoop(ld(eng, 0), snapBufs, 0);
+    snapBufs
+
+partial def draftSaveSnapLoop(ctx: u64, dLayers: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let base := chkMul(l, 28);
+    let kr := ld(dLayers, chkAdd(base, 26));
+    let vr := ld(dLayers, chkAdd(base, 27));
+    let ck := mCopyBuf(ctx, ld(snapBufs, chkMul(l, 2)), 0, kr, 0, 4194304);
+    let cv := mCopyBuf(ctx, ld(snapBufs, chkAdd(chkMul(l, 2), 1)), 0, vr, 0, 4194304);
+    draftSaveSnapLoop(ctx, dLayers, snapBufs, chkAdd(l, 1))
+
+partial def draftSaveSnap(eng: u64, snapBufs: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 || snapBufs = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let u := draftSaveSnapLoop(ctx, ld(eng, 96), snapBufs, 0);
+    let sy := mSync(ctx);
+    41943040
+
+partial def draftRestoreSnapLoop(ctx: u64, dLayers: u64, snapBufs: u64, l: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let base := chkMul(l, 28);
+    let kr := ld(dLayers, chkAdd(base, 26));
+    let vr := ld(dLayers, chkAdd(base, 27));
+    let ck := mCopyBuf(ctx, kr, 0, ld(snapBufs, chkMul(l, 2)), 0, 4194304);
+    let cv := mCopyBuf(ctx, vr, 0, ld(snapBufs, chkAdd(chkMul(l, 2), 1)), 0, 4194304);
+    draftRestoreSnapLoop(ctx, dLayers, snapBufs, chkAdd(l, 1))
+
+partial def draftRestoreSnap(eng: u64, snapBufs: u64, hippoPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 18) = 0 || snapBufs = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let u := draftRestoreSnapLoop(ctx, ld(eng, 96), snapBufs, 0);
+    let sy := mSync(ctx);
+    st(eng, 19, hippoPos)
+
+partial def draftFreeSnapLoop(ctx: u64, snapBufs: u64, l: u64) : u64 uses [Metal, Store] :=
+  if l >= 5 then 0
+  else
+    let f0 := mFreeBuf(ctx, ld(snapBufs, chkMul(l, 2)));
+    let f1 := mFreeBuf(ctx, ld(snapBufs, chkAdd(chkMul(l, 2), 1)));
+    draftFreeSnapLoop(ctx, snapBufs, chkAdd(l, 1))
+
+partial def draftFreeSnap(eng: u64, snapBufs: u64) : u64 uses [Metal, Store] :=
+  if snapBufs = 0 then 0
+  else
+    let u := draftFreeSnapLoop(ld(eng, 0), snapBufs, 0);
+    Store.free(snapBufs)

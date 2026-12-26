@@ -30,12 +30,14 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let s1 := st(pair, 1, got);
   pair
 
--- opts layout (25 * 8 = 200 bytes):
+-- opts layout (32 * 8 = 256 bytes):
 --  0: modelDir, 1: prompt, 2: promptCsv, 3: maxTok(64), 4: maxCtx(4096), 5: reasoning("low"),
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
 -- 11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
 -- 15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0),
--- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0)
+-- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0),
+-- 23: clsInPath(0), 24: clsOutPath(0), 25: clsChunk(0), 26: clsMaxSeq(0),
+-- 27: promptTokFile(0), 28: rawOutPath(0), 29: clsServe(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -114,6 +116,32 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
     parseCliArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--provision-check")) then
     let w := st(opts, 22, 1);
+    parseCliArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--cls-telemetry")) then
+    if i2 < argc then
+      let w0 := st(opts, 23, Cli.argStore(i1));
+      let w1 := st(opts, 24, Cli.argStore(i2));
+      parseCliArgs(argc, chkAdd(i, 3), opts)
+    else
+      die(Store.lit("--cls-telemetry requires <in_tokens_u32_le.bin> <out_stats_24b.bin>"))
+  else if strEq(arg, Store.lit("--chunk")) && i1 < argc then
+    let c := parseU64Strict(Cli.argStore(i1));
+    if c = 0 then die(Store.lit("--chunk must be >= 1")) else
+    let w := st(opts, 25, c);
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--max-seq")) && i1 < argc then
+    let m := parseU64Strict(Cli.argStore(i1));
+    if m = 0 then die(Store.lit("--max-seq must be >= 1")) else
+    let w := st(opts, 26, m);
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--prompt-tokens-file")) && i1 < argc then
+    let w := st(opts, 27, Cli.argStore(i1));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--raw-output")) && i1 < argc then
+    let w := st(opts, 28, Cli.argStore(i1));
+    parseCliArgs(argc, i2, opts)
+  else if strEq(arg, Store.lit("--cls-serve")) then
+    let w := st(opts, 29, 1);
     parseCliArgs(argc, i1, opts)
   else
     let a := errStr(Store.lit("unknown flag: "));
@@ -479,8 +507,410 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   let cs := Metal.close(ld(eng, 0));
   Console.exit(0)
 
-partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(25 * 8);
+partial def readTokensU32File(path: u64, allowEmpty: bool) : u64 uses [Console.Write, Files.Read, Store] :=
+  let raw := Files.readStore(path, 0, Store.len(path));
+  if raw = 0 then die(Store.lit("failed to read u32 token file")) else
+  let fBytes := Store.len(raw);
+  if chkMod(fBytes, 4) != 0 then die(Store.lit("token file byte length must be a multiple of 4")) else
+  let n := fBytes / 4;
+  if !allowEmpty && n = 0 then die(Store.lit("empty u32 token file")) else
+  let pair := zalloc(16);
+  let s0 := st(pair, 0, raw);
+  let s1 := st(pair, 1, n);
+  pair
+
+partial def writeAllFile(path: u64, bufH: u64, bytes: u64) : u64 uses [Console.Write, Disk.Write, Store] :=
+  let fh := Disk.openWrite(path, 0, Store.len(path));
+  if fh = 0 then die(Store.lit("cannot open output file for write")) else
+  let w := if bytes > 0 then Disk.writeStore(fh, bufH, 0, bytes) else 0;
+  let cl := Disk.closeWrite(fh);
+  if w != bytes then die(Store.lit("short write to output file")) else 0
+
+partial def runClsTelemetryCli(opts: u64, flags: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let pair := readTokensU32File(ld(opts, 23), true);
+  let tokH := ld(pair, 0);
+  let L := ld(pair, 1);
+  let fp := Store.free(pair);
+  let outBytes := chkMul(L, 24);
+  let outStatsH := zalloc(outBytes);
+  let maxSeqRaw := if ld(opts, 26) != 0 then ld(opts, 26) else ld(opts, 4);
+  if maxSeqRaw = 0 then die(Store.lit("--max-seq must be >= 1")) else
+  let kvMax := u64Min(1048576, maxSeqRaw);
+  let defChunk := if kvMax <= 131072 then 512 else 128;
+  let reqChunk := if ld(opts, 25) != 0 then ld(opts, 25) else defChunk;
+  let stepCap := u64Max2(1, u64Min(reqChunk, kvMax));
+  let tPrefillNs := if L <= 1 then 0 else (
+    let evalCap := u64Min(stepCap, chkSub(L, 1));
+    let mb := u64Max2(8, evalCap);
+    let eng := createEngine(ld(opts, 0), ld(opts, 14), 0, kvMax, false, flags, mb, 1);
+    let tp0 := Clock.ns();
+    let go := runClsTelemetryPass(eng, tokH, L, outStatsH, evalCap);
+    let dt := chkSub(Clock.ns(), tp0);
+    let pp := printProfile(eng);
+    let cs := Metal.close(ld(eng, 0));
+    dt
+  );
+  let wr := writeAllFile(ld(opts, 24), outStatsH, outBytes);
+  let sb := sbNew(128);
+  let a0 := sbStr(sb, Store.lit("CLS_TELEMETRY_OK tokens="));
+  let a1 := sbU64(sb, L);
+  let a2 := sbStr(sb, Store.lit(" prefill_ms="));
+  let a3 := sbFixed2(sb, chkDiv(tPrefillNs, 10000));
+  let nl := sbNl(sb);
+  let fl := sbFlush(sb, 1);
+  let fr0 := sbFree(sb);
+  let fr1 := Store.free(outStatsH);
+  let fr2 := Store.free(tokH);
+  Console.exit(0)
+
+-- ---- Persistent --cls-serve mode with O(1) slot-0 GDP-only rollback ----
+-- srv layout (16 * 8 = 128 bytes):
+--  0: eng, 1: snapS, 2: snapC, 3: savedTotal, 4: snapHLast (MTP bridge or 0),
+--  5: materialized (0/1), 6: hippoPos, 7: eos, 8: mtpStats, 9: toksBuf, 10: numBox
+
+partial def clsSbKv(sb: u64, key: u64, val: u64) : u64 uses [Store] :=
+  let a := sbStr(sb, key);
+  sbU64(sb, val)
+
+partial def clsSendSb(sb: u64) : u64 uses [Console.Write, Store] :=
+  let nl := sbNl(sb);
+  let w := sbFlush(sb, 1);
+  let fl := Console.flush();
+  sbFree(sb)
+
+partial def clsSendErr(reason: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(128);
+  let a := sbStr(sb, Store.lit("CLS_ERROR "));
+  let b := sbStr(sb, reason);
+  clsSendSb(sb)
+
+partial def clsIsWs(c: u64) : bool :=
+  c = 32 || c = 9 || c = 13 || c = 10
+
+partial def clsSkipWs(h: u64, slen: u64, i: u64) : u64 uses [Store] :=
+  if i >= slen || !clsIsWs(ld8(h, i)) then i else clsSkipWs(h, slen, chkAdd(i, 1))
+
+partial def clsSkipNonWs(h: u64, slen: u64, i: u64) : u64 uses [Store] :=
+  if i >= slen || clsIsWs(ld8(h, i)) then i else clsSkipNonWs(h, slen, chkAdd(i, 1))
+
+partial def clsSplitTokens(h: u64, slen: u64, i: u64, toks: u64, n: u64) : u64 uses [Store] :=
+  let s := clsSkipWs(h, slen, i);
+  if s >= slen then n else
+  let e := clsSkipNonWs(h, slen, s);
+  if n >= 8 then chkAdd(n, 1) else
+  let base := chkMul(n, 2);
+  let w0 := st(toks, base, s);
+  let w1 := st(toks, chkAdd(base, 1), chkSub(e, s));
+  clsSplitTokens(h, slen, e, toks, chkAdd(n, 1))
+
+partial def parseU64SliceTryAcc(h: u64, endOff: u64, i: u64, acc: u64, outBox: u64) : u64 uses [Store] :=
+  if i >= endOff then (let w := st(outBox, 0, acc); 1) else
+  let c := ld8(h, i);
+  if c < 48 || c > 57 then 0 else
+  let d := chkSub(c, 48);
+  if acc > 1844674407370955161 || (acc = 1844674407370955161 && d > 5) then 0 else
+  parseU64SliceTryAcc(h, endOff, chkAdd(i, 1), chkAdd(chkMul(acc, 10), d), outBox)
+
+partial def parseU64SliceTry(h: u64, off: u64, slen: u64, outBox: u64) : u64 uses [Store] :=
+  if slen = 0 then 0 else parseU64SliceTryAcc(h, chkAdd(off, slen), off, 0, outBox)
+
+partial def validateTokenIds(arr: u64, n: u64, vocab: u64, i: u64) : bool uses [Store] :=
+  if i >= n then true else
+  if (ld32(arr, i) % 4294967296) >= vocab then false else
+  validateTokenIds(arr, n, vocab, chkAdd(i, 1))
+
+partial def writeAllFileTry(pathH: u64, pathOff: u64, pathLen: u64, bufH: u64, bytes: u64) : bool uses [Disk.Write, Store] :=
+  let fh := Disk.openWrite(pathH, pathOff, pathLen);
+  if fh = 0 then false else
+  let w := if bytes > 0 then Disk.writeStore(fh, bufH, 0, bytes) else 0;
+  let cl := Disk.closeWrite(fh);
+  w = bytes
+
+partial def prefillPromptAt(eng: u64, tokH: u64, Q: u64, snapHLast: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let run := prefillSuffixFromCurrent(eng, tokH, Q, snapHLast);
+  sampleRow(eng, 0)
+
+partial def clsServeTelemetry(srv: u64, line: u64, toks: u64, nToks: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  if nToks != 5 then clsSendErr(Store.lit("BadTelemetryArgs")) else
+  let eng := ld(srv, 0);
+  let ctx := ld(eng, 0);
+  let numBox := ld(srv, 10);
+  let okC := parseU64SliceTry(line, ld(toks, 6), ld(toks, 7), numBox);
+  if okC = 0 then clsSendErr(Store.lit("InvalidChunk")) else
+  let reqChunk := ld(numBox, 0);
+  let okM := parseU64SliceTry(line, ld(toks, 8), ld(toks, 9), numBox);
+  if okM = 0 then clsSendErr(Store.lit("InvalidMaxSeq")) else
+  let reqMaxSeq := ld(numBox, 0);
+  let tokH := Files.readStore(line, ld(toks, 2), ld(toks, 3));
+  if tokH = 0 then clsSendErr(Store.lit("ReadFailed")) else
+  let fBytes := Store.len(tokH);
+  if chkMod(fBytes, 4) != 0 then (let f := Store.free(tokH); clsSendErr(Store.lit("UnalignedTokenFile"))) else
+  let L := fBytes / 4;
+  let vocab := ld(ld(eng, 1), 7);
+  if !validateTokenIds(tokH, L, vocab, 0) then (let f := Store.free(tokH); clsSendErr(Store.lit("TokenOutOfRange"))) else
+  let engKvMax := ld(eng, 14);
+  let engMb := ld(eng, 15);
+  let winMax := if reqMaxSeq > 0 then u64Min(reqMaxSeq, engKvMax) else engKvMax;
+  let evalCap := u64Min(u64Min(u64Max2(1, reqChunk), engMb), winMax);
+  let outBytes := chkMul(L, 24);
+  let outStatsH := zalloc(outBytes);
+  let inv0 := st(srv, 5, 0);
+  let inv1 := st(srv, 6, 0);
+  let mBefore := Metal.info(ctx, 5);
+  let tp0 := Clock.ns();
+  let mPass := if L > 1 then runClsTelemetryPassWin(eng, tokH, L, outStatsH, evalCap, winMax) else mBefore;
+  let tPrefillNs := if L > 1 then chkSub(Clock.ns(), tp0) else 0;
+  let peakMetal := u64Max2(u64Max2(mBefore, mPass), Metal.info(ctx, 5));
+  let wrote := writeAllFileTry(line, ld(toks, 4), ld(toks, 5), outStatsH, outBytes);
+  let f0 := Store.free(outStatsH);
+  let f1 := Store.free(tokH);
+  if !wrote then clsSendErr(Store.lit("WriteFailed")) else
+  let sb := sbNew(192);
+  let a0 := clsSbKv(sb, Store.lit("CLS_TELEMETRY_OK tokens="), L);
+  let a1 := sbStr(sb, Store.lit(" prefill_ms="));
+  let a2 := sbFixed2(sb, chkDiv(tPrefillNs, 10000));
+  let a3 := clsSbKv(sb, Store.lit(" peak_metal_bytes="), peakMetal);
+  clsSendSb(sb)
+
+partial def clsServeMaterialize(srv: u64, line: u64, toks: u64, nToks: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
+  if nToks != 2 then clsSendErr(Store.lit("BadMaterializeArgs")) else
+  let eng := ld(srv, 0);
+  let ctx := ld(eng, 0);
+  let tokH := Files.readStore(line, ld(toks, 2), ld(toks, 3));
+  if tokH = 0 then clsSendErr(Store.lit("ReadFailed")) else
+  let fBytes := Store.len(tokH);
+  if chkMod(fBytes, 4) != 0 then (let f := Store.free(tokH); clsSendErr(Store.lit("UnalignedTokenFile"))) else
+  let P := fBytes / 4;
+  if P > ld(eng, 14) then (let f := Store.free(tokH); clsSendErr(Store.lit("ContextExhausted"))) else
+  let vocab := ld(ld(eng, 1), 7);
+  if !validateTokenIds(tokH, P, vocab, 0) then (let f := Store.free(tokH); clsSendErr(Store.lit("TokenOutOfRange"))) else
+  let t0 := Clock.ns();
+  let s144 := st(eng, 144, 0);
+  let rst := resetEngineSlot(eng, 0);
+  let sy0 := mSync(ctx);
+  let pf := if P > 0 then prefillPrefixChunks(eng, tokH, P, 0) else 0;
+  let sy1 := mSync(ctx);
+  let useMtp := ld(eng, 19);
+  let dim := ld(ld(eng, 1), 0);
+  let svH := if useMtp != 0 && P > 0 && ld(srv, 4) != 0 then
+    mCopyBuf(ctx, ld(srv, 4), 0, ld(eng, 86), 0, chkMul(dim, 2))
+  else 0;
+  let svG := saveGdpSnapsLoop(eng, ld(srv, 1), ld(srv, 2), gdpSlot0SBytes(eng), gdpSlot0CBytes(eng), 0, ld(ld(eng, 1), 29));
+  let sy2 := mSync(ctx);
+  let s16 := st(eng, 16, 0);
+  let s17 := st(eng, 17, P);
+  let s18 := st(eng, 18, if useMtp != 0 && P > 0 then chkSub(P, 1) else 0);
+  let f0 := Store.free(tokH);
+  let m0 := st(srv, 5, 1);
+  let m1 := st(srv, 6, P);
+  let matNs := chkSub(Clock.ns(), t0);
+  let memNow := Metal.info(ctx, 5);
+  let warmBytes := ncWarmLiveBytes(eng, ld(srv, 3));
+  let sb := sbNew(256);
+  let a0 := clsSbKv(sb, Store.lit("CLS_MATERIALIZE_OK hippo_pos="), P);
+  let a1 := sbStr(sb, Store.lit(" materialize_ms="));
+  let a2 := sbFixed2(sb, chkDiv(matNs, 10000));
+  let a3 := clsSbKv(sb, Store.lit(" saved_bytes="), ld(srv, 3));
+  let a4 := clsSbKv(sb, Store.lit(" warm_live_bytes="), warmBytes);
+  let a5 := clsSbKv(sb, Store.lit(" metal_current_bytes="), memNow);
+  clsSendSb(sb)
+
+partial def clsServeRollback(srv: u64, nToks: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if nToks != 1 then clsSendErr(Store.lit("BadRollbackArgs")) else
+  if ld(srv, 5) = 0 then clsSendErr(Store.lit("NotMaterialized")) else
+  let eng := ld(srv, 0);
+  let ctx := ld(eng, 0);
+  let hippoPos := ld(srv, 6);
+  let t0 := Clock.ns();
+  let rb := restoreGdpSnapsLoop(eng, ld(srv, 1), ld(srv, 2), gdpSlot0SBytes(eng), gdpSlot0CBytes(eng), 0, ld(ld(eng, 1), 29));
+  let sy := mSync(ctx);
+  let s144 := st(eng, 144, 0);
+  let s16 := st(eng, 16, 0);
+  let s17 := st(eng, 17, hippoPos);
+  let s18 := st(eng, 18, if ld(eng, 19) != 0 && hippoPos > 0 then chkSub(hippoPos, 1) else 0);
+  let rbUs100 := chkDiv(chkSub(Clock.ns(), t0), 10);
+  let sb := sbNew(160);
+  let a0 := sbStr(sb, Store.lit("CLS_ROLLBACK_OK rollback_us="));
+  let a1 := sbFixed2(sb, rbUs100);
+  let a2 := clsSbKv(sb, Store.lit(" hippo_pos="), hippoPos);
+  clsSendSb(sb)
+
+partial def clsServeQuery(srv: u64, line: u64, toks: u64, nToks: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  if nToks != 4 then clsSendErr(Store.lit("BadQueryArgs")) else
+  let eng := ld(srv, 0);
+  let ctx := ld(eng, 0);
+  let numBox := ld(srv, 10);
+  let okMt := parseU64SliceTry(line, ld(toks, 4), ld(toks, 5), numBox);
+  if okMt = 0 then clsSendErr(Store.lit("InvalidMaxTokens")) else
+  let maxTok := ld(numBox, 0);
+  let tokH := Files.readStore(line, ld(toks, 2), ld(toks, 3));
+  if tokH = 0 then clsSendErr(Store.lit("ReadFailed")) else
+  let fBytes := Store.len(tokH);
+  if chkMod(fBytes, 4) != 0 then (let f := Store.free(tokH); clsSendErr(Store.lit("UnalignedTokenFile"))) else
+  let Q := fBytes / 4;
+  if Q = 0 then (let f := Store.free(tokH); clsSendErr(Store.lit("EmptyQuery"))) else
+  let vocab := ld(ld(eng, 1), 7);
+  if !validateTokenIds(tokH, Q, vocab, 0) then (let f := Store.free(tokH); clsSendErr(Store.lit("TokenOutOfRange"))) else
+  let mat := ld(srv, 5);
+  let hippoPos := if mat != 0 then ld(srv, 6) else 0;
+  let kvMax := ld(eng, 14);
+  let ctxBad := Q > kvMax || maxTok > kvMax || hippoPos > kvMax || chkAdd(chkAdd(hippoPos, Q), chkAdd(maxTok, 16)) > kvMax;
+  if ctxBad then (let f := Store.free(tokH); clsSendErr(Store.lit("ContextExhausted"))) else
+  let expMtpPos := if ld(eng, 19) != 0 && hippoPos > 0 then chkSub(hippoPos, 1) else 0;
+  let dirty := mat != 0 && (ld(eng, 17) != hippoPos || ld(eng, 16) != 0 || ld(eng, 18) != expMtpPos);
+  if dirty then (let f := Store.free(tokH); clsSendErr(Store.lit("StateNotRolledBack"))) else
+  let prepCold := if mat = 0 then (
+    let s144 := st(eng, 144, 0);
+    let r0 := resetEngineSlot(eng, 0);
+    mSync(ctx)
+  ) else 0;
+  let snapHLast := if mat != 0 then ld(srv, 4) else 0;
+  let tp0 := Clock.ns();
+  let firstTok := prefillPromptAt(eng, tokH, Q, snapHLast);
+  let tPrefillNs := chkSub(Clock.ns(), tp0);
+  let fTok := Store.free(tokH);
+
+  let eos := ld(srv, 7);
+  let outArr := zalloc(chkMul(u64Max2(maxTok, 1), 4));
+  let genStart := if maxTok > 0 && firstTok != eos then (
+    let e0 := emitToken(eng, firstTok, outArr, 0, false);
+    1
+  ) else 0;
+  let mSt := ld(srv, 8);
+  let z0 := st(mSt, 0, 0);
+  let z1 := st(mSt, 1, 0);
+  let z2 := st(mSt, 2, 0);
+  let s92 := st(eng, 92, 0);
+  let s93 := st(eng, 93, 0);
+  let s94 := st(eng, 94, mSt);
+  let td0 := Clock.ns();
+  let genCnt := if genStart = 0 || maxTok <= 1 then genStart else
+    if ld(eng, 19) != 0 then mtpDecodeLoop(eng, firstTok, eos, outArr, 1, maxTok)
+    else arDecodeLoop(eng, firstTok, eos, outArr, 1, maxTok, 0, false);
+  let sy := mSync(ctx);
+  let tDecodeNs := chkSub(Clock.ns(), td0);
+
+  let rsb := sbNew(512);
+  let dec := sbDecodeU32Text(ld(eng, 3), outArr, 0, genCnt, rsb);
+  let wrote := writeAllFileTry(line, ld(toks, 6), ld(toks, 7), ld(rsb, 0), ld(rsb, 1));
+  let f1 := sbFree(rsb);
+  let f2 := Store.free(outArr);
+  if !wrote then clsSendErr(Store.lit("WriteFailed")) else
+  let decToks := if genCnt > 1 then chkSub(genCnt, 1) else 0;
+  let dTps100 := if decToks = 0 || tDecodeNs = 0 then 0 else chkDiv(chkMul(decToks, 100000000000), tDecodeNs);
+  let memNow := Metal.info(ctx, 5);
+  let warmBytes := ncWarmLiveBytes(eng, ld(srv, 3));
+  let sb := sbNew(256);
+  let a0 := sbStr(sb, Store.lit("CLS_GEN_OK prefill_ms="));
+  let a1 := sbFixed2(sb, chkDiv(tPrefillNs, 10000));
+  let a2 := sbStr(sb, Store.lit(" decode_ms="));
+  let a3 := sbFixed2(sb, chkDiv(tDecodeNs, 10000));
+  let a4 := clsSbKv(sb, Store.lit(" gen_tokens="), genCnt);
+  let a5 := sbStr(sb, Store.lit(" decode_tok_s="));
+  let a6 := sbFixed2(sb, dTps100);
+  let a7 := clsSbKv(sb, Store.lit(" warm_live_bytes="), warmBytes);
+  let a8 := clsSbKv(sb, Store.lit(" metal_current_bytes="), memNow);
+  clsSendSb(sb)
+
+partial def clsServeCleanup(srv: u64) : u64 uses [Metal, Store] :=
+  let eng := ld(srv, 0);
+  let ctx := ld(eng, 0);
+  let nAct := ld(ld(eng, 1), 29);
+  let fSnaps := freeGdpSnapsLoop(ctx, ld(srv, 1), ld(srv, 2), 0, nAct);
+  let fH := if ld(srv, 4) != 0 then Metal.freeBuf(ctx, ld(srv, 4)) else 0;
+  let f0 := Store.free(ld(srv, 1));
+  let f1 := Store.free(ld(srv, 2));
+  let f2 := Store.free(ld(srv, 8));
+  let f3 := Store.free(ld(srv, 9));
+  let f4 := Store.free(ld(srv, 10));
+  let f5 := Store.free(srv);
+  Metal.close(ctx)
+
+partial def clsServeDispatch(srv: u64, line: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let toks := ld(srv, 9);
+  let nToks := clsSplitTokens(line, Store.len(line), 0, toks, 0);
+  if nToks = 0 then 1 else
+  let cOff := ld(toks, 0);
+  let cLen := ld(toks, 1);
+  if strEqSlice(line, cOff, cLen, Store.lit("QUIT")) then (
+    if nToks != 1 then (let e := clsSendErr(Store.lit("BadQuitArgs")); 1) else 0
+  ) else if strEqSlice(line, cOff, cLen, Store.lit("TELEMETRY")) then (
+    let r := clsServeTelemetry(srv, line, toks, nToks); 1
+  ) else if strEqSlice(line, cOff, cLen, Store.lit("MATERIALIZE")) then (
+    let r := clsServeMaterialize(srv, line, toks, nToks); 1
+  ) else if strEqSlice(line, cOff, cLen, Store.lit("ROLLBACK")) then (
+    let r := clsServeRollback(srv, nToks); 1
+  ) else if strEqSlice(line, cOff, cLen, Store.lit("QUERY")) then (
+    let r := clsServeQuery(srv, line, toks, nToks); 1
+  ) else (
+    let e := clsSendErr(Store.lit("UnknownCommand")); 1
+  )
+
+partial def clsServeLoop(srv: u64) : u64 uses [Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let line := Console.readLineStore(65536);
+  if line = 0 then (
+    let cl := clsServeCleanup(srv);
+    Console.exit(0)
+  ) else
+  let keepGoing := clsServeDispatch(srv, line);
+  let fl := Store.free(line);
+  if keepGoing = 0 then (
+    let cl := clsServeCleanup(srv);
+    let sb := sbNew(32);
+    let a := sbStr(sb, Store.lit("CLS_BYE"));
+    let s := clsSendSb(sb);
+    Console.exit(0)
+  ) else
+  clsServeLoop(srv)
+
+partial def runClsServe(opts: u64, flags: u64) : u64 uses [Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let maxSeqRaw := if ld(opts, 26) != 0 then ld(opts, 26) else ld(opts, 4);
+  if maxSeqRaw = 0 then die(Store.lit("--max-seq must be >= 1")) else
+  let kvMax := u64Min(1048576, maxSeqRaw);
+  let reqChunk := if ld(opts, 25) != 0 then u64Max2(1, ld(opts, 25)) else 512;
+  let maxChunk := u64Min(reqChunk, kvMax);
+  let mb := u64Max2(8, maxChunk);
+  let modelDir := ld(opts, 0);
+  let tek := loadTekken(modelDir);
+  let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, 1);
+  let cfgD := ld(ld(eng, 1), 19);
+  let ovD := if ld(opts, 17) != 0 then st(eng, 120, u64Min(3, u64Min(cfgD, u64Max2(1, ld(opts, 17))))) else 0;
+
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let nAct := ld(cfg, 29);
+  let snapS := zalloc(chkMul(u64Max2(1, nAct), 8));
+  let snapC := zalloc(chkMul(u64Max2(1, nAct), 8));
+  let gdpSnapBytes := allocGdpSnapsLoop(eng, snapS, snapC, gdpSlot0SBytes(eng), gdpSlot0CBytes(eng), 0, nAct, 0);
+  let snapHBytes := if ld(eng, 19) != 0 then chkMul(ld(cfg, 0), 2) else 0;
+  let snapHLast := if snapHBytes != 0 then mAllocPriv(ctx, snapHBytes) else 0;
+  let savedTotal := chkAdd(gdpSnapBytes, snapHBytes);
+  let sy := mSync(ctx);
+
+  let srv := zalloc(16 * 8);
+  let w0 := st(srv, 0, eng);
+  let w1 := st(srv, 1, snapS);
+  let w2 := st(srv, 2, snapC);
+  let w3 := st(srv, 3, savedTotal);
+  let w4 := st(srv, 4, snapHLast);
+  let w5 := st(srv, 5, 0);
+  let w6 := st(srv, 6, 0);
+  let w7 := st(srv, 7, if ld(opts, 13) != 0 then u64Max() else 2);
+  let w8 := st(srv, 8, zalloc(24));
+  let w9 := st(srv, 9, zalloc(16 * 8));
+  let w10 := st(srv, 10, zalloc(16));
+
+  let memNow := Metal.info(ctx, 5);
+  let warmBytes := ncWarmLiveBytes(eng, savedTotal);
+  let sb := sbNew(256);
+  let a0 := clsSbKv(sb, Store.lit("CLS_SERVE_READY metal_idle_bytes="), memNow);
+  let a1 := clsSbKv(sb, Store.lit(" warm_live_bytes="), warmBytes);
+  let a2 := clsSbKv(sb, Store.lit(" metal_current_bytes="), memNow);
+  let pr := clsSendSb(sb);
+  clsServeLoop(srv)
+
+partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let opts := zalloc(32 * 8);
   let d3 := st(opts, 3, 64);
   let d4 := st(opts, 4, 4096);
   let d5 := st(opts, 5, Store.lit("low"));
@@ -506,14 +936,20 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
     0
   ) else 0;
 
+  if ld(opts, 29) != 0 then runClsServe(opts, flags) else
+  if ld(opts, 23) != 0 then runClsTelemetryCli(opts, flags) else
+
   let t0 := Clock.ns();
-  let needTek := ld(opts, 2) = 0;
+  let rawOutPath := ld(opts, 28);
+  let promptTokFile := ld(opts, 27);
+  let needTek := ld(opts, 2) = 0 || rawOutPath != 0;
   let tek := if needTek then loadTekken(modelDir) else 0;
   if batchB > 1 then runBatchedSession(opts, batchB, tek, flags, t0) else
 
   let filePrompt := if ld(opts, 16) != 0 then Files.readStore(ld(opts, 16), 0, Store.len(ld(opts, 16))) else 0;
   let chkFile := if ld(opts, 16) != 0 && filePrompt = 0 then die(Store.lit("failed to read --prompt-file")) else 0;
-  let promptPair := if ld(opts, 2) != 0 then parsePromptCsv(ld(opts, 2)) else (
+  let promptPair := if promptTokFile != 0 then readTokensU32File(promptTokFile, false)
+    else if ld(opts, 2) != 0 then parsePromptCsv(ld(opts, 2)) else (
     let prompt := if filePrompt != 0 then filePrompt else if ld(opts, 1) != 0 then ld(opts, 1) else Store.lit("Write a fast quicksort function in Python.");
     let maxIds := u64Min(1048576, chkAdd(Store.len(prompt), 128));
     let ids := zalloc(chkMul(maxIds, 4));
@@ -529,8 +965,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let maxTok := ld(opts, 3);
   let needCtx := chkAdd(chkAdd(promptLen, maxTok), 16);
   if needCtx > 1048576 then die(Store.lit("prompt + max-tokens exceeds 1048576 native context limit")) else
-  let kvMax := u64Min(1048576, u64Max2(ld(opts, 4), needCtx));
-  let maxChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+  let ctxOpt := if ld(opts, 26) != 0 then ld(opts, 26) else ld(opts, 4);
+  let kvMax := u64Min(1048576, u64Max2(ctxOpt, needCtx));
+  let defChunk := if kvMax <= 32768 then 2048 else if kvMax <= 131072 then 512 else 128;
+  let maxChunk := if ld(opts, 25) != 0 then u64Max2(1, ld(opts, 25)) else defChunk;
   let mb := u64Max2(8, u64Min(promptLen, maxChunk));
   let eng := createEngine(modelDir, ld(opts, 14), tek, kvMax, ld(opts, 6) != 0, flags, mb, 1);
   let cfgD := ld(ld(eng, 1), 19);
@@ -542,7 +980,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let dumpFile := if dumpPath != 0 then Disk.openWrite(dumpPath, 0, Store.len(dumpPath)) else 0;
   let cDump := if dumpPath != 0 && dumpFile = 0 then die(Store.lit("cannot open --dump-logits file")) else 0;
   let outArr := zalloc(chkMul(u64Max2(maxTok, 1), 4));
-  let streamOut := needTek && ld(opts, 9) = 0;
+  let streamOut := needTek && ld(opts, 9) = 0 && rawOutPath = 0;
 
   let wm := if ld(opts, 18) != 0 then (
     let rw := runWarmupPass(eng, u64Min(promptLen, 64));
@@ -574,11 +1012,34 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let tDecodeNs := chkSub(Clock.ns(), td0);
 
   let clD := if dumpFile != 0 then Disk.closeWrite(dumpFile) else 0;
+  let wrRaw := if rawOutPath != 0 then (
+    let rsb := sbNew(512);
+    let dec := sbDecodeU32Text(tek, outArr, 0, genCnt, rsb);
+    let wr := writeAllFile(rawOutPath, ld(rsb, 0), ld(rsb, 1));
+    sbFree(rsb)
+  ) else 0;
   let nlOut := if streamOut then errLn(Store.lit("")) else 0;
-  let po := if ld(opts, 2) != 0 || ld(opts, 9) != 0 then (
+  let po := if (ld(opts, 2) != 0 || ld(opts, 9) != 0) && rawOutPath = 0 then (
     let sb := sbNew(512);
     let a := sbStr(sb, Store.lit("GEN_TOKENS "));
     let c := sbCsvU32(sb, outArr, genCnt, 0);
+    let nl := sbNl(sb);
+    let fl := sbFlush(sb, 1);
+    sbFree(sb)
+  ) else 0;
+  let clsGen := if promptTokFile != 0 || rawOutPath != 0 then (
+    let decToks := if genCnt > 1 then chkSub(genCnt, 1) else 0;
+    let dTps100 := if decToks = 0 || tDecodeNs = 0 then 0 else chkDiv(chkMul(decToks, 100000000000), tDecodeNs);
+    let sb := sbNew(256);
+    let p0 := if streamOut then sbNl(sb) else 0;
+    let a0 := sbStr(sb, Store.lit("CLS_GEN_OK prefill_ms="));
+    let a1 := sbFixed2(sb, chkDiv(tPrefillNs, 10000));
+    let a2 := sbStr(sb, Store.lit(" decode_ms="));
+    let a3 := sbFixed2(sb, chkDiv(tDecodeNs, 10000));
+    let a4 := sbStr(sb, Store.lit(" gen_tokens="));
+    let a5 := sbU64(sb, genCnt);
+    let a6 := sbStr(sb, Store.lit(" decode_tok_s="));
+    let a7 := sbFixed2(sb, dTps100);
     let nl := sbNl(sb);
     let fl := sbFlush(sb, 1);
     sbFree(sb)
