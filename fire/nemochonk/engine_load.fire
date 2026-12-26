@@ -553,7 +553,11 @@ partial def loadShadersM5b(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Con
   let s242 := st(eng, 242, loadPso(ctx, l3, Store.lit("nc_gdp_recur_ar1_batched_f16")));
   let s243 := st(eng, 243, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_ragged_f16")));
   let s244 := st(eng, 244, loadPso(ctx, l3, Store.lit("nc_gdp_recur_fast_f16")));
-  st(eng, 245, loadPso(ctx, l3, Store.lit("nc_gdp_recur_wy8_f16")))
+  let s245 := st(eng, 245, loadPso(ctx, l3, Store.lit("nc_gdp_recur_wy8_f16")));
+  let s250 := st(eng, 250, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_prep")));
+  let s251 := st(eng, 251, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_scan")));
+  let s252 := st(eng, 252, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_scan_f16")));
+  st(eng, 253, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_out")))
 
 partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -692,6 +696,13 @@ partial def allocScratchAux(eng: u64) : u64 uses [Console.Write, Metal, Store] :
   let b218 := st(eng, 218, mAlloc(ctx, chkMul(mb, chkMul(u64Max2(moeTopk, 1), 4))));
   let b219 := st(eng, 219, mAlloc(ctx, 64));
   let b220 := st(eng, 220, mAllocPriv(ctx, if needFp4 then chkMul(chkMul(mb, u64Max2(moeTopk, 1)), chkMul(u64Max2(moeLat, 64), 2)) else 16));
+  let gdpH := ld(cfg, 22);
+  let gdpDk := ld(cfg, 23);
+  let gdpDv := ld(cfg, 24);
+  let gdpHh := ld(cfg, 25);
+  let needEuler := ld(eng, 145) = 1 && ld(cfg, 31) > 0 && gdpDk = 128 && gdpHh = 3 && gdpDv > 0 && chkMod(gdpDv, 32) = 0 && gdpDv <= 128 && ld(eng, 80) = 0 && ld(eng, 249) = 0 && mb >= 16;
+  let eulerBytes := if needEuler then chkMul(chkMul(gdpH, ceilDiv(mb, 16)), chkAdd(30272, chkMul(chkDiv(gdpDv, 32), 5120))) else 16;
+  let b254 := st(eng, 254, mAllocPriv(ctx, eulerBytes));
   st(eng, 88, mAlloc(ctx, mb4))
 
 partial def allocScratchBatch(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -796,7 +807,9 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let perMbB := chkAdd(chkMul(ld(cfg, 4), chkMul(ld(cfg, 2), 4)), chkAdd(chkMul(ld(cfg, 9), chkMul(ld(cfg, 10), 4)), chkMul(ld(cfg, 8), 4)));
   let mbScr := chkMul(mb, chkAdd(perMbA, chkAdd(perMbB, if isHf then 28672 else 0)));
   let scoreBytes := chkMul(chkMul(mb, kvMax), 4);
-  let estScratchBytes := chkAdd(134217728, chkAdd(mbScr, chkAdd(scoreBytes, chkAdd(logitBytes, tkLarge))));
+  let needEulerEst := maxB = 1 && ld(cfg, 31) > 0 && dk = 128 && hh = 3 && dv > 0 && chkMod(dv, 32) = 0 && dv <= 128 && ld(eng, 80) = 0 && ld(eng, 249) = 0 && mb >= 16;
+  let eulerEstBytes := if needEulerEst then chkMul(chkMul(H, ceilDiv(mb, 16)), chkAdd(30272, chkMul(chkDiv(dv, 32), 5120))) else 0;
+  let estScratchBytes := chkAdd(134217728, chkAdd(mbScr, chkAdd(scoreBytes, chkAdd(logitBytes, chkAdd(tkLarge, eulerEstBytes)))));
   let estTotalBytes := chkAdd(weightsBytes, chkAdd(agentsBytes, estScratchBytes));
   let availAgents := if budgetBytes > chkAdd(weightsBytes, estScratchBytes) then chkSub(budgetBytes, chkAdd(weightsBytes, estScratchBytes)) else 0;
   let gdpAllB := chkMul(maxB, gdpPerAgent);
@@ -819,11 +832,11 @@ partial def checkProvisioning(eng: u64, wantMtp: bool, flags: u64) : u64 uses [C
   let p10 := st(prov, 10, chkMul(maxB, dsaKvPerLayer));
   let p11 := st(prov, 11, chkMul(maxB, gdpSPerLayer));
   let provisionOnly := (flags / 8) % 2;
-  let needPrint := maxB > 1 || provisionOnly != 0 || ld(prov, 10) > maxBufBytes || ld(prov, 11) > maxBufBytes || logitBytes > maxBufBytes || scoreBytes > maxBufBytes || estTotalBytes > budgetBytes;
+  let needPrint := maxB > 1 || provisionOnly != 0 || ld(prov, 10) > maxBufBytes || ld(prov, 11) > maxBufBytes || logitBytes > maxBufBytes || scoreBytes > maxBufBytes || eulerEstBytes > maxBufBytes || estTotalBytes > budgetBytes;
   let pr := if needPrint then printProvisionLine(prov) else 0;
   let c1 := if ld(prov, 10) > maxBufBytes then die(Store.lit("per-layer KV cache exceeds Metal maxBufferLength; lower --batch or --max-ctx")) else 0;
   let c2 := if ld(prov, 11) > maxBufBytes then die(Store.lit("per-layer GDP state exceeds Metal maxBufferLength; lower --batch")) else 0;
-  let c2b := if logitBytes > maxBufBytes || scoreBytes > maxBufBytes then die(Store.lit("scratch buffer exceeds Metal maxBufferLength; lower --batch or --max-ctx")) else 0;
+  let c2b := if logitBytes > maxBufBytes || scoreBytes > maxBufBytes || eulerEstBytes > maxBufBytes then die(Store.lit("scratch buffer exceeds Metal maxBufferLength; lower --batch or --max-ctx")) else 0;
   let c3 := if estTotalBytes > budgetBytes then die(Store.lit("estimated VRAM exceeds Metal working-set budget; lower --batch/--max-ctx or raise --vram-budget-gib")) else 0;
   let fr := Store.free(prov);
   if provisionOnly != 0 then (let cl := Metal.close(ctx); Console.exit(0)) else 0
@@ -859,6 +872,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let s90 := st(eng, 90, zalloc(hostRowCap));
   let s91 := st(eng, 91, (flags / 4) % 2);
   let s240 := st(eng, 240, (flags / 16) % 2);
+  let s249 := st(eng, 249, (flags / 32) % 2);
   let s100 := st(eng, 100, zalloc(hostRowCap));
   let hStride := u64Max2(32, chkMul(u64Max2(1, maxB), 4));
   let s231 := st(eng, 231, hStride);

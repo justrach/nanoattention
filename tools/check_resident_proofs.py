@@ -10,8 +10,66 @@ from __future__ import annotations
 import argparse
 import difflib
 from pathlib import Path
+import re
 import subprocess
 import sys
+
+ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+TREE_WY_THEOREMS = (
+    "TreeWy.WyRing.euler_neumann_telescope",
+    "TreeWy.WyRing.euler_neumann_exact",
+    "TreeWy.WyRing.schur_merge_nilpotent2_exact",
+    "TreeWy.WyRing.leaf4_wy_exact",
+    "TreeWy.WyRing.tree_wy_depth7_exact",
+    "TreeWy.WyRing.chunk_wy_m32_exact",
+    "TreeWy.WyRing.chunk_wy_m64_exact",
+    "TreeWy.WyRing.block2x2_schur_euler_exact",
+    "TreeWy.WyRing.block3x3_schur_euler_exact",
+    "TreeWy.strict_lower_pow_band",
+    "TreeWy.strict_lower_tri_nilpotent",
+    "TreeWy.strict_lower_euler_exact",
+    "TreeWy.tree_ancestor_pow_depth",
+    "TreeWy.tree_ancestor_nilpotent",
+    "TreeWy.tree_ancestor_euler_exact",
+    "TreeWy.nemochonk_euler_wy_bounds",
+)
+
+
+def audit_module_axioms(proofs: Path, module_name: str, theorems: tuple[str, ...]) -> None:
+    script = f"import {module_name}\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
+    proc = subprocess.run(
+        ["lake", "env", "lean", "--stdin"],
+        cwd=proofs,
+        input=script.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    output = (proc.stdout or b"").decode("utf-8", errors="replace")
+    seen: set[str] = set()
+    for line in output.splitlines():
+        m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line.strip())
+        if m_none:
+            seen.add(m_none.group(1))
+            continue
+        m_dep = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line.strip())
+        if m_dep:
+            thm = m_dep.group(1)
+            seen.add(thm)
+            axioms = {a.strip() for a in m_dep.group(2).split(",") if a.strip()}
+            disallowed = axioms - ALLOWED_AXIOMS
+            if disallowed:
+                raise RuntimeError(
+                    f"Disallowed axioms in {thm}: {sorted(disallowed)}"
+                )
+    if proc.stdout is not None:
+        missing = [t for t in theorems if t not in seen]
+        if missing:
+            raise RuntimeError(f"Missing axiom audit output for: {missing}")
+
+
+def audit_tree_wy_axioms(proofs: Path) -> None:
+    audit_module_axioms(proofs, "TreeWyProofs", TREE_WY_THEOREMS)
 
 
 def main() -> int:
@@ -26,6 +84,7 @@ def main() -> int:
         subprocess.run(["lake", "env", "lean", "Prefetch.lean"], cwd=proofs, check=True)
         subprocess.run(["lake", "env", "lean", "Transpose.lean"], cwd=proofs, check=True)
         subprocess.run(["lake", "env", "lean", "Prepared.lean"], cwd=proofs, check=True)
+        audit_tree_wy_axioms(proofs)
         emitter = proofs / ".lake" / "build" / "bin" / "resident_emit"
         # Obtain all results before touching any destination.
         generated = [

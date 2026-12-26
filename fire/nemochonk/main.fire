@@ -34,13 +34,13 @@ partial def parsePromptCsv(csv: u64) : u64 uses [Console.Write, Store] :=
   let s1 := st(pair, 1, got);
   pair
 
--- opts layout (25 * 8 = 200 bytes):
+-- opts layout (27 * 8 = 216 bytes):
 --  0: modelDir, 1: prompt, 2: promptCsv, 3: maxTok(64), 4: maxCtx(4096), 5: reasoning("low"),
 --  6: useMtp(1), 7: rawMode(0), 8: dumpLogitsPath(0), 9: bench(0), 10: profile(0),
 -- 11: forceM3(0), 12: cpuGreedy(0), 13: ignoreEos(0), 14: shadersDir("src/nemochonk"),
 -- 15: tokCheckText(0), 16: promptFile(0), 17: mtpDepth(0=cfg), 18: warmup(0),
 -- 19: batchB(1), 20: promptsFile(0), 21: vramBudgetGib(0), 22: provisionOnly(0),
--- 23: mtpDraftVocab(0), 24: hasMtpDraftVocab(0)
+-- 23: mtpDraftVocab(0), 24: hasMtpDraftVocab(0), 25: gdpFp16(0), 26: noEulerWy(0)
 partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.Write, Store] :=
   if i >= argc then 0 else
   let arg := Cli.argStore(i);
@@ -117,6 +117,9 @@ partial def parseCliArgs(argc: u64, i: u64, opts: u64) : u64 uses [Cli, Console.
     parseCliArgs(argc, i2, opts)
   else if strEq(arg, Store.lit("--gdp-fp16")) then
     let w := st(opts, 25, 1);
+    parseCliArgs(argc, i1, opts)
+  else if strEq(arg, Store.lit("--no-euler-wy")) then
+    let w := st(opts, 26, 1);
     parseCliArgs(argc, i1, opts)
   else if strEq(arg, Store.lit("--prompts-file")) && i1 < argc then
     let w := st(opts, 20, Cli.argStore(i1));
@@ -491,7 +494,7 @@ partial def runBatchedSession(opts: u64, batchB: u64, tek: u64, flags: u64, t0: 
   Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(26 * 8);
+  let opts := zalloc(27 * 8);
   let d3 := st(opts, 3, 64);
   let d4 := st(opts, 4, 4096);
   let d5 := st(opts, 5, Store.lit("low"));
@@ -505,7 +508,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   if ld(opts, 15) != 0 then (let tokOnly := runTokenizeOnly(modelDir, ld(opts, 15), ld(opts, 7), ld(opts, 5)); Console.exit(0)) else
 
   let batchB := ld(opts, 19);
-  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkAdd(chkMul(ld(opts, 12), 4), chkAdd(chkMul(ld(opts, 22), 8), chkAdd(chkMul(ld(opts, 25), 16), chkMul(ld(opts, 21), 256))))));
+  let flags := chkAdd(ld(opts, 11), chkAdd(chkMul(ld(opts, 10), 2), chkAdd(chkMul(ld(opts, 12), 4), chkAdd(chkMul(ld(opts, 22), 8), chkAdd(chkMul(ld(opts, 25), 16), chkAdd(chkMul(ld(opts, 26), 32), chkMul(ld(opts, 21), 256)))))));
 
   let provOnly := if ld(opts, 22) != 0 then (
     let maxTok := ld(opts, 3);

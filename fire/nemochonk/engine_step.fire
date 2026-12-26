@@ -296,17 +296,43 @@ partial def runGdpConvRecur(eng: u64, lay: u64, T: u64, isVerify: u64) : u64 use
     let bar1 := mBarrier(ctx);
     let tp0 := mSetP6(ctx, T, qD, kD, vD, readSlot, 0);
     let dt := mDisp1(ctx, ld(eng, 222), ceilDiv(gC, 256), 256);
-    let r0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
-    let r1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
-    let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
-    let r3 := mSetTR(ctx, 3, ld(lay, 21));
-    let r4 := mSetTR(ctx, 4, ld(lay, 22));
-    let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
-    let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
-    let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
-    let rp1 := mSetP(ctx, 6, 0);
-    let rp2 := mSetP(ctx, 7, ld(cfg, 35));
-    mDisp2(ctx, if ld(eng, 240) != 0 then ld(eng, 245) else ld(eng, 223), H, chkDiv(dv, 32), 256, 1)
+    if ld(eng, 145) = 1 && ld(eng, 80) = 0 && ld(eng, 249) = 0 && dv > 0 && dv <= 128 && T <= ld(eng, 15) then (
+      let nChunks := ceilDiv(T, 16);
+      let wsBuf := ld(eng, 254);
+      let p0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
+      let p1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
+      let p2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
+      let p3 := mSetTR(ctx, 3, ld(lay, 21));
+      let p4 := mSetTR(ctx, 4, ld(lay, 22));
+      let p5 := mSetBuf(ctx, 5, wsBuf, 0);
+      let pp0 := mSetP6(ctx, T, H, dk, dv, hh, nChunks);
+      let pp1 := mSetP(ctx, 6, 0);
+      let pp2 := mSetP(ctx, 7, ld(cfg, 35));
+      let d1 := mDisp2(ctx, ld(eng, 250), H, nChunks, 128, 1);
+      let b1 := mBarrier(ctx);
+      let s0 := mSetBuf(ctx, 0, wsBuf, 0);
+      let s1 := mSetBuf(ctx, 1, ld(lay, 24), stOff);
+      let sp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
+      let sp1 := mSetP(ctx, 6, nChunks);
+      let d2 := mDisp2(ctx, if ld(eng, 240) != 0 then ld(eng, 252) else ld(eng, 251), H, chkDiv(dv, 32), 128, 1);
+      let b2 := mBarrier(ctx);
+      let o0 := mSetBuf(ctx, 0, wsBuf, 0);
+      let o1 := mSetBuf(ctx, 1, ld(eng, 59), 0);
+      let op0 := mSetP6(ctx, T, H, dk, dv, hh, nChunks);
+      mDisp(ctx, ld(eng, 253), H, nChunks, chkDiv(dv, 32), 32, 1, 1)
+    ) else (
+      let r0 := mSetBuf(ctx, 0, ld(eng, 58), 0);
+      let r1 := mSetBuf(ctx, 1, ld(eng, 55), 0);
+      let r2 := mSetBuf(ctx, 2, ld(eng, 56), 0);
+      let r3 := mSetTR(ctx, 3, ld(lay, 21));
+      let r4 := mSetTR(ctx, 4, ld(lay, 22));
+      let r5 := mSetBuf(ctx, 5, ld(lay, 24), stOff);
+      let r6 := mSetBuf(ctx, 6, ld(eng, 59), 0);
+      let rp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
+      let rp1 := mSetP(ctx, 6, 0);
+      let rp2 := mSetP(ctx, 7, ld(cfg, 35));
+      mDisp2(ctx, if ld(eng, 240) != 0 then ld(eng, 245) else ld(eng, 223), H, chkDiv(dv, 32), 256, 1)
+    )
   ) else (
     let conv := if dk <= 128 then (
       let cp0 := mSetP6(ctx, T, H, dk, dv, hh, readSlot);
