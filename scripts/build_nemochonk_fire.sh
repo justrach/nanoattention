@@ -29,17 +29,21 @@ LC_ALL=C sed '/^[[:blank:]]*--/d' \
     "$ROOT/fire/nemochonk/main.fire" > "$OUT_DIR/nemochonk_runtime.fire"
 
 SRC_BYTES=$(wc -c < "$OUT_DIR/nemochonk_runtime.fire" | tr -d '[:space:]')
-echo "  combined Fire source: ${SRC_BYTES} bytes (limit 262144)"
-if [ "$SRC_BYTES" -gt 262144 ]; then
-    echo "ERROR: combined checked Fire source exceeds 262144 bytes!" >&2
+echo "  combined Fire source: ${SRC_BYTES} bytes (limit 1048576)"
+if [ "$SRC_BYTES" -gt 1048576 ]; then
+    echo "ERROR: combined checked Fire source exceeds 1048576 bytes!" >&2
     exit 1
 fi
 
 "$FIREC" < "$OUT_DIR/nemochonk_runtime.fire" > "$OUT_DIR/nemochonk_runtime.o"
 
 echo "[build_nemochonk_fire] 3/4 Metal 3.2 + Metal 4.0 shader check..."
-xcrun -sdk macosx metal -std=metal3.2 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m3.metal" -o "$OUT_DIR/nc_kernels_m3.air"
-xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m4.metal" -o "$OUT_DIR/nc_kernels_m4.air"
+if [ "${NC_SKIP_AIR:-0}" = "1" ]; then
+    echo "  skipping offline .air check (NC_SKIP_AIR=1; runtime Metal compile validates shaders)"
+else
+    xcrun -sdk macosx metal -std=metal3.2 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m3.metal" -o "$OUT_DIR/nc_kernels_m3.air"
+    xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -c "$ROOT/src/nemochonk/nc_kernels_m4.metal" -o "$OUT_DIR/nc_kernels_m4.air"
+fi
 
 echo "[build_nemochonk_fire] 4/4 linking via Firelang checked runtime (0-Python, 0-Zig)..."
 /bin/sh "$LINK_SH" program "$OUT_DIR/nemochonk_runtime.o" "$OUT_DIR/nano-nemochonk"

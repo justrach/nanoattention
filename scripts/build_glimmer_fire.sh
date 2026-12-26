@@ -39,10 +39,14 @@ fi
 "$FIREC" < "$OUT_DIR/glimmer_runtime.fire" > "$OUT_DIR/glimmer_runtime.o"
 
 echo "[build_glimmer_fire] 3/4 Metal 3.2 + Metal 4.0 shader compilation (-O2 -Wall -Werror)..."
-xcrun -sdk macosx metal -std=metal3.2 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m3.metal" -o "$OUT_DIR/mg_kernels_m3.air"
-xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m3.air" -o "$OUT_DIR/mg_kernels_m3.metallib"
-xcrun -sdk macosx metal -std=metal4.0 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m4.metal" -o "$OUT_DIR/mg_kernels_m4.air"
-xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m4.air" -o "$OUT_DIR/mg_kernels_m4.metallib"
+if [ "${GLIMMER_SKIP_AIR:-0}" = "1" ]; then
+    echo "  skipping offline .metallib compilation (GLIMMER_SKIP_AIR=1; Metal runtime compiles .metal JIT)"
+else
+    xcrun -sdk macosx metal -std=metal3.2 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m3.metal" -o "$OUT_DIR/mg_kernels_m3.air"
+    xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m3.air" -o "$OUT_DIR/mg_kernels_m3.metallib"
+    xcrun -sdk macosx metal -std=metal4.0 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m4.metal" -o "$OUT_DIR/mg_kernels_m4.air"
+    xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m4.air" -o "$OUT_DIR/mg_kernels_m4.metallib"
+fi
 
 echo "[build_glimmer_fire] 4/4 linking via Firelang checked runtime (0-Python, 0-Zig, 0-PyTorch)..."
 /bin/sh "$LINK_SH" program "$OUT_DIR/glimmer_runtime.o" "$OUT_DIR/nano-glimmer"
@@ -54,5 +58,5 @@ if otool -L "$OUT_DIR/nano-glimmer" | grep -qiE 'python|torch|zig'; then
 fi
 
 echo "OK: $OUT_DIR/nano-glimmer (${SRC_BYTES} bytes checked Fire source)"
-ls -lh "$OUT_DIR/nano-glimmer" "$OUT_DIR/mg_kernels_m3.metallib" "$OUT_DIR/mg_kernels_m4.metallib"
+ls -lh "$OUT_DIR/nano-glimmer"
 otool -L "$OUT_DIR/nano-glimmer"
