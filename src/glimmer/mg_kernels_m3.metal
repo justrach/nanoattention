@@ -5284,8 +5284,9 @@ kernel void mg_ane_post_res_prenorm_f32(
         device float        *hr = h + r0;
         device const float  *xr = x_in + r0;
         device bfloat       *ob = out_bf16 + r0;
+        const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
         device bfloat       *tr = trace_buf +
-            (uint64_t(trace_row_off + gid) * 5u + uint64_t(trace_slot)) * 6656u;
+            (uint64_t(trace_row_off + gid) * 5u + tr_slot_safe) * 6656u;
 
         float reg[7];
         float sum_sq1 = 0.0f;
@@ -5337,6 +5338,14 @@ kernel void mg_ane_post_res_prenorm_f32(
             const float hn = hr[idx] + reg[i] * inv1 * w1;
             hr[idx] = hn;
             if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                    }
+                }
+            }
             reg[i] = hn;
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
@@ -5347,6 +5356,14 @@ kernel void mg_ane_post_res_prenorm_f32(
             const float hn = hr[idx] + reg[6] * inv1 * w1;
             hr[idx] = hn;
             if (trace_slot < 5u) tr[idx] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[(uint64_t(trace_row_off + gid) * 5u + uint64_t(ts)) * 6656u + idx] = bfloat(hn);
+                    }
+                }
+            }
             reg[6] = hn;
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
@@ -5421,7 +5438,8 @@ kernel void mg_ane_post_res_prenorm_f32(
         }
     } else {
         const uint64_t row_off = uint64_t(gid) * uint64_t(H);
-        const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(trace_slot) * uint64_t(H);
+        const uint64_t tr_slot_safe = (trace_slot < 5u) ? uint64_t(trace_slot) : 0ull;
+        const uint64_t t_base = uint64_t(trace_row_off + gid) * uint64_t(5u * H) + tr_slot_safe * uint64_t(H);
         float sum_sq1 = 0.0f;
         for (uint d = tid; d < H; d += 1024u) {
             float v = x_in[row_off + d];
@@ -5452,6 +5470,14 @@ kernel void mg_ane_post_res_prenorm_f32(
             const float hn = h[row_off + d] + v * inv1 * wt1;
             h[row_off + d] = hn;
             if (trace_slot < 5u) trace_buf[t_base + d] = bfloat(hn);
+            else if (trace_slot >= 128u) {
+                const uint tmask = trace_slot & 31u;
+                for (uint ts = 0u; ts < 5u; ++ts) {
+                    if ((tmask & (1u << ts)) != 0u) {
+                        trace_buf[uint64_t(trace_row_off + gid) * uint64_t(5u * H) + uint64_t(ts) * uint64_t(H) + d] = bfloat(hn);
+                    }
+                }
+            }
             sum_sq2 = fma(hn, hn, sum_sq2);
         }
         if (do_next != 0u) {

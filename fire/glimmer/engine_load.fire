@@ -380,7 +380,8 @@ partial def storeSchedIntoEng(eng: u64, schedCfg: u64) : u64 uses [Store] :=
   let s241 := st(eng, 241, ld(schedCfg, 9));
   let s242 := st(eng, 242, ld(schedCfg, 10));
   let s243 := st(eng, 243, ld(schedCfg, 11));
-  st(eng, 270, ld(schedCfg, 12))
+  let s270 := st(eng, 270, ld(schedCfg, 12));
+  st(eng, 275, ld(schedCfg, 14))
 
 partial def adpCheckBytes(sizeHt: u64, nameH: u64, expectBytes: u64) : u64 uses [Console.Write, Store] :=
   if sizeHt = 0 then die(Store.lit("Missing size table for --loop-adapter"))

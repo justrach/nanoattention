@@ -1285,14 +1285,131 @@ Exact prompt token IDs and `max_tokens` matching Climb 13 (`tools/bench_glimmer_
 
 ---
 
+## Climb 17: `videlalvaro/ane-book` Empirical Evaluation, Public `MLComputePlan` Residency Gate (`justrach/firelang#190`) & Schedule-Aware `--skip-layers` Hybrid ANE Prefill
+
+Evaluated `videlalvaro/ane-book` techniques empirically against real `Muse-Glimmer-1.5-30B-INT4` weights (`fractional_q4`, `group_size=256`, `low_nibble_even_col`, verified `candC_bf_u2_n64` vs FP32 ref `cos=1.0000000, max_abs=0.00010`) on Apple M3 Ultra (Apple9 / H15 ANE, macOS `27.0`) using **100% public Apple APIs** (`CoreML`, `CoreVideo`, `IOSurface`, `Metal`, `Foundation`, `CoreFoundation`, `0` private `_ANEClient` SPIs, `391,628 B` checked Firelang `<= 524,288 B`, `recoveryCount: 4 -> 4`).
+
+### 17.1 Isolated Pure-C/ObjC/Metal `ane-book` Probes — Hardware Findings & GO/NO-GO
+
+1. **CRITICAL HARDWARE DISCOVERY — Apple9 (M3 Ultra) ANE rejects ALL K-axis (`C_in`) blockwise dequantization**:
+   `MLComputePlan` (`ios18.conv`, `ios16.constexpr_affine_dequantize`, `ios18/19.constexpr_lut_to_dense`, skipping `const`/`*constexpr*` ops with `usage == nil`) caught silent 100% CPU fallbacks across both `CoreML8` and `CoreML9` (`ane-book` Journal 112's `per_grouped_channel(group_size=32)` groups **axis 0 `C_out/32`**, not axis 1 `C_in/32`):
+
+| Dequant Op & Weight Spec | `lut` / `scale` Shape | `MLComputePlan` (`conv` / `linear`) | ANE Supported? |
+|---|---|---|---|
+| `constexpr_lut_to_dense` (`u4`) | `[1, 1, 1, 1, 16, 1]` (per-tensor) | `pref=ANE, sup=CPU+ANE` | **YES** |
+| `constexpr_lut_to_dense` (`u4`) | `[C_out, 1, 1, 1, 16, 1]` (per-out-ch) | `pref=ANE, sup=CPU+ANE` | **YES** (1/8th rate `1.01 TFLOPS`) |
+| `constexpr_lut_to_dense` (`u4`) | `[C_out/32, 1, 1, 1, 16, 1]` (grp-out-32) | `pref=ANE, sup=CPU+ANE` | **YES** |
+| `constexpr_lut_to_dense` (`u4`, `CoreML8`/`9`) | **`[C_out, C_in/256, 1, 1, 16, 1]` (2D `G=256`)** | **`pref=CPU, sup=CPU`** | **NO (silent 100% CPU fallback)** |
+| `constexpr_lut_to_dense` (`u4`, `CoreML8`/`9`) | **`[C_out, C_in/32, 1, 1, 16, 1]` (2D `G=32`)** | **`pref=CPU, sup=CPU`** | **NO (silent 100% CPU fallback)** |
+| `constexpr_lut_to_dense` (`u4`, `1D` on `C_in`) | `[1, C_in/256|32, 1, 1, 16, 1]` | `pref=CPU, sup=CPU` | **NO** |
+| `constexpr_lut_to_dense` (`u4`, 2D `linear`) | `[C_out, C_in/256|32, 16, 1]` | `pref=CPU, sup=CPU` | **NO** |
+| `constexpr_blockwise_shift_scale` (`i8`/`i4`/`u4`) | `[C_out, 1, 1, 1]` (per-out-ch) | `pref=ANE, sup=CPU+ANE` | **YES** |
+| `constexpr_blockwise_shift_scale` (`i8`/`i4`/`u4`) | `[C_out, C_in/256|32, 1, 1]` | `pref=CPU, sup=CPU` | **NO** |
+| `constexpr_affine_dequantize` (`i8`) | `[C_out]` (per-out-ch W8) | `pref=ANE, sup=CPU+ANE` | **YES (`8.0–8.9 TFLOPS`)** |
+
+   *(K-chunked 26-slice `INT4pal` compiles `26/26` ANE at `C_out=3584` in `28.5 s`, but blows up `ANECompilerService` quadratically at `C_out=32768`: `~18 min` compile, `2.9 GB` RAM.)*
+
+2. **Probe 1 — Layout `[1, C, 1, S]` vs `[1, C, S, 1]` & Opset `CoreML8` vs `CoreML9`** (Layer-0 SwiGLU `H=6656, F=7168`, 2-block Compact-SiLU v2 `W8`, 50 warm iters):
+
+| `S` | Opset & Layout | `MLComputePlan` | `.mlmodelc` (MB) | Cold Compile (ms) | Golden `cos` / `max_abs` | Mean / Med (ms) | TFLOPS | `CVPixelBuffer` & `bpr` |
+|---:|---|---|---:|---:|---|---:|---:|---|
+| 512 | `CoreML8 [1,H,1,S]` | `6/6 ANE, non=0` | `136.6` | `23` | `0.999850 / 0.0063` | **`17.753 / 17.537`** | **`8.26`** | zero-copy, `bpr=1024` (0 pad) |
+| 512 | `CoreML9 [1,H,1,S]` | `6/6 ANE, non=0` | `136.6` | `25` | `0.999850 / 0.0063` | **`17.770 / 17.530`** | **`8.25`** | zero-copy, `bpr=1024` (0 pad) |
+| 512 | `CoreML9 [1,H,S,1]` | `6/6 ANE, non=0` | `136.6` | `24` | `0.999850 / 0.0063` | `134.105 / 133.721` | `1.09` | `bpr=64` (32× blowup, `218 MB`) |
+| 1024 | `CoreML8 [1,H,1,S]` | `6/6 ANE, non=0` | `136.6` | `24` | `0.999860 / 0.0048` | **`33.758 / 33.710`** | **`8.68`** | zero-copy, `bpr=2048` (0 pad) |
+| 1024 | `CoreML9 [1,H,1,S]` | `6/6 ANE, non=0` | `136.6` | `24` | `0.999860 / 0.0048` | **`33.671 / 33.674`** | **`8.71`** | zero-copy, `bpr=2048` (0 pad) |
+| 1024 | `CoreML9 [1,H,S,1]` | `6/6 ANE, non=0` | `136.6` | `22` | `0.999860 / 0.0048` | `261.478 / 261.411` | `1.12` | `bpr=64` (32× blowup, `436 MB`) |
+
+   **Verdict**: Keep `[1, C, 1, S]` (**`7.6×` faster** than `[1, C, S, 1]`, avoids 32× row-padding blowup); `CoreML8` and `CoreML9` perform identically (`8.68` vs `8.71 TFLOPS`).
+
+3. **Probe 2 — `INT4pal` (`constexpr_lut_to_dense`) vs `INT8` (`constexpr_affine_dequantize`) — HARD NO-GO for `INT4pal` on M3 Ultra**:
+
+| `F` | `S` | Config | `MLComputePlan` | `.mlmodelc` (MB) | Golden `cos` / `max_abs` | Mean / Med (ms) | TFLOPS | Notes |
+|---:|---:|---|---|---:|---|---:|---:|---|
+| 7168 | 512 | **`INT8 2-blk`** | **`6/6 ANE, non=0`** | `136.6` | **`0.999859 / 0.0052`** | **`17.330 / 17.342`** | **`8.46`** | **Winner (100% ANE)** |
+| 7168 | 512 | `INT8 1-blk` | `3/3 ANE, non=0` | `136.5` | `0.999859 / 0.0051` | `20.450 / 20.462` | `7.17` | `+18.0%` latency (SRAM cliff) |
+| 7168 | 512 | `INT4pal 2D G=256 2-blk` | **`0/6 ANE, non=6`** | `85.3` | `0.999826 / 0.0048` | `17.899 / 18.030` | `8.19` | **100% CPU AMX fallback** |
+| 7168 | 512 | `INT4pal 2D G=32 2-blk` | **`0/6 ANE, non=6`** | `204.8` | `0.999826 / 0.0048` | `20.116 / 19.237` | `7.29` | **100% CPU AMX fallback** |
+| 7168 | 512 | `INT4pal PerCh 2-blk` | `6/6 ANE, non=0` | `69.1` | `0.971544 / 0.0619` | `145.559 / 145.535` | `1.01` | 1/8th-rate LUT4 HW |
+| 7168 | 1024 | **`INT8 2-blk`** | **`6/6 ANE, non=0`** | `136.6` | **`0.999862 / 0.0058`** | **`32.848 / 32.845`** | **`8.92`** | **Winner (100% ANE)** |
+| 7168 | 1024 | `INT8 1-blk` | `3/3 ANE, non=0` | `136.5` | `0.999862 / 0.0056` | `39.155 / 39.143` | `7.49` | `+19.2%` latency (SRAM cliff) |
+| 7168 | 1024 | `INT4pal 2D G=256 2-blk` | **`0/6 ANE, non=6`** | `85.3` | `0.999833 / 0.0071` | `79.575 / 77.400` | `3.68` | CPU fallback collapses `2.2×` |
+| 7168 | 1024 | `INT4pal 2D G=32 2-blk` | **`0/6 ANE, non=6`** | `204.8` | `0.999833 / 0.0071` | `72.034 / 71.138` | `4.07` | CPU fallback collapses `1.8×` |
+| 7168 | 1024 | `INT4pal PerCh 2-blk` | `6/6 ANE, non=0` | `69.1` | `0.972069 / 0.0657` | `291.490 / 291.424` | `1.01` | **`8.9×` slower than INT8** |
+| 8192 | 1024 | `INT8 2-blk` / `INT4pal PerCh` | `6/6 ANE` both | `156.1` / `78.9` | `0.999861` / `0.972275` | **`38.844`** / `332.503` | **`8.62`** / `1.01` | INT8 `8.6×` faster |
+| 8960 | 1024 | `INT8 2-blk` / `INT4pal PerCh` | `6/6 ANE` both | `170.7` / `86.3` | `0.999866` / `0.973344` | **`42.324`** / `364.158` | **`8.66`** / `1.01` | INT8 `8.6×` faster |
+| 9984 | 1024 | `INT8 2-blk` / `INT4pal PerCh` | `6/6 ANE` both | `190.2` / `96.1` | `0.999858` / `0.971266` | **`48.900`** / `405.667` | **`8.35`** / `1.01` | INT8 `8.3×` faster |
+
+4. **Probe 3 — Concurrent Metal 4 GPU `candC_bf_u2_n64` + ANE `M=8` Decode `lm_head` (`V=202048, H=6656`) — NO-GO**:
+   Solo GPU wall-clock (`N=202048`): `1.689 ms` mean / `1.564 ms` med (pipelined in-engine GPU kernel: `1.193 ms`, **`581 GB/s`**); `bpr = 64/64` for both `S_pad=32` and `S_pad=8`:
+
+| ANE Slice Config | `MLComputePlan` | `.mlmodelc` (MB) | Solo ANE mean (med) | GPU Rem mean | Concurrent mean (med) | vs Solo GPU Full (`1.689 ms`) |
+|---|---|---:|---:|---:|---:|---:|
+| `INT4p-2D V=32768 S=32` | `0/1 ANE, non=1` (CPU) | `130.0` | `2.913 (2.806)` | `1.475` | `3.433 (3.418)` | `+1.744 ms` (`0.49×`) |
+| `INT4p-PC V=32768 S=32` | `1/1 ANE, non=0` | `105.0` | `8.384 (8.387)` | `1.475` | `8.567 (8.543)` | `+6.878 ms` (`0.20×`) |
+| `INT8 V=32768 S=32` | `1/1 ANE, non=0` | `208.1` | `2.423 (2.334)` | `1.475` | `2.357 (2.347)` | `+0.668 ms` (`0.72×`) |
+| `INT8 V=32768 S=8` | `1/1 ANE, non=0` | `208.1` | `2.422 (2.361)` | `1.475` | `2.521 (2.550)` | `+0.832 ms` (`0.67×`) |
+| `INT4p-PC V=65536 S=32` | `1/1 ANE, non=0` | `210.0` | `16.075 (16.076)` | `1.326` | `16.096 (16.094)` | `+14.407 ms` (`0.10×`) |
+| `INT8 V=65536 S=32` | `1/1 ANE, non=0` | `416.1` | `3.934 (3.934)` | `1.326` | `4.068 (4.066)` | `+2.379 ms` (`0.42×`) |
+| `INT8 V=8192 S=32` *(bonus)* | `1/1 ANE, non=0` | `52.0` | `0.856 (0.823)` | `1.534` | `1.532 (1.415)` | `-0.342 ms` med *(vs full med `1.756`)* |
+| `INT8 V=12288 S=32` *(bonus)* | `1/1 ANE, non=0` | `78.0` | `1.138 (1.082)` | `1.547` | `1.488 (1.408)` | `-0.349 ms` med *(vs full med `1.756`)* |
+| `INT8 V=16384 S=32` *(bonus)* | `1/1 ANE, non=0` | `104.0` | `1.328 (1.303)` | `1.556` | `1.579 (1.508)` | `-0.248 ms` med *(vs full med `1.756`)* |
+
+   **Verdict**: ANE `INT8` DRAM bandwidth (`~90–111 GB/s`) is `5–6×` slower than GPU 4-bit `candC_bf_u2_n64` (`581 GB/s`). Even the optimal `V_ane=12288` (`6.1%` vocab) saves at most `~0.073 ms` (`<0.23%` of an `M=8` step) before staging/softcap/split-argmax overhead — **NO-GO**.
+
+### 17.2 Shipped Wins: `FIRE_FANE_FLAG_VERIFY_ANE` ([`justrach/firelang#190`](https://github.com/justrach/firelang/pull/190)) & Schedule-Aware `--skip-layers` Hybrid ANE Prefill
+
+- **Public `MLComputePlan` residency gate (`FIRE_FANE_FLAG_VERIFY_ANE = 1u << 6`, `justrach/firelang#190`, `3` files, `+1,008 / -51`, `0` edits to `bootstrap/*.fire`, `0` `_ANEClient`, `0` warnings under `-O2 -Wall -Wextra -Werror`)**:
+  - Verifies `conv_total > 0 && conv_ane == conv_total && non_ane == 0 && nil_usage == 0` across **all 3** `load_fane_spec` paths (preload claim, warm cache hit, cold compile) and `preload_fane_batch` Phase 2A (before Phase 2B `MLModel` loads). Does not alter `.mlmodelc` cache keys.
+  - **macOS 27.0 `E5BundleCache` zombie `nil_usage` root cause & fix**: Loading `52 × 143 MB = 7.4 GB` of bundles exceeds `E5BundleCache`'s per-process quota (`~512–600 MB`), evicting `analytics.mil` (`14,815 B`) from earlier `H15D.bundle` dirs while leaving the outer `.bundle` shell intact (`exists=1`), causing `MLE5Engine` segmentation analytics to fail with `usage == nil` on all ops. Because `coremldata.bin` and `model.mil` are byte-for-byte identical across all 52 `S=512` layers and across all 52 `S=1024` layers, `sys_metal_ane.m` adds:
+    1. A **64-entry SHA-256 content-addressed MIL digest ring buffer** (freshly hashed from disk, checking `@model_path/weights/`, caching passing plans only) — cutting `52L` `--ane-verify` startup from **`55,883.81 ms` -> `273–1,246 ms`**.
+    2. A **zero-copy `mkdtemp()` `.mlmodelc` clone fallback** (symlinked `weights/` + 64-byte trailing ASCII whitespace nonce in `model.mil`, deferred cleanup on timeout via `FireAnePlanBox.{cleanupDir,extraCleanupDir}`) entered strictly on `non_ane == 0 && nil_usage > 0` (0 retries on genuine CPU/GPU fallbacks).
+    3. Hardening from **5 Astra 6.3 ACP review rounds** (`0 P0, 0 P1`, final 3-line defensive P2 closed in `#190`): single resolved `NSString *dir` propagation + `FireAneArtifactStamp` (`dir`/`cd`/`mil`/`weights`/`digest`) TOCTOU revalidation across digest/clone/load, `FORCE_RECOMPILE` preload invalidation, unverified-preload discard on `VERIFY_ANE` claim, failed-verification sentinel propagation (`no-retry`), single 30 s `CLOCK_REALTIME` deadline pre-check + skip Phase 2B on stall.
+- **`nano-glimmer` `--ane-verify` & Schedule-Aware Non-Looping `--skip-layers` ANE Prefill (`5` files, `391,628 B` checked Firelang)**:
+  - `--ane-verify` (`opts[45]`, `eng[274]`) ORs `64` into FANE load/preload/compile flags (excluded from `aneLayerCacheKey`); `aneLoadCacheOnlyLoop` checks `<cache_dir>/fane_<hex16>.mlmodelc/coremldata.bin` via `Files.exists` (non-empty `cDir` guard) to fail fast on cached verification rejection instead of repacking.
+  - `ane_sched_ok` (`schedCfg[14]`, `eng[275]`: all `schedPass[s] == 0`, `sLen >= 2`, `dumpLayerStats == 0`, `loopAdapter == 0`, `bSz == 1`; `usePc` stays gated on `isId == 1`). Filters preload/cache-load/compile by `activeTargetMask` (`eng[238]`) and logs exact `active=<N>`.
+  - `Hybrid1`/`Hybrid2` (`engine_step.fire`) step-indexed via `schedPhys[stepIdx]`, `aneH[phys]`, `schedKvArr` (`eng[236]` at `stepIdx * 4`), `schedTrace[stepIdx]`, `stepInNormTR(eng, 0)`, `stepPffNormTR`/`stepInNormTR` — supports skipped layer 0, skipped layer 51, adjacent skips, and odd `sLen`. Added `tr_slot_safe` + `trace_slot >= 128u` bitmask trace writes to `mg_ane_post_res_prenorm_f32` (`src/glimmer/mg_kernels_m3.metal`).
+
+### 17.3 Verification & Parity Suite (Final `nano-glimmer` Binary, `recoveryCount: 4 -> 4`, Cache `104 -> 104`, `.fane_plan_*` Leaks `0`)
+
+- **Firelang PR `#190` checks**: `tests/metal_ane.fire` (`check` + `run` -> `42`), negative/edge harness (`K-axis LUT` rejection, no-conv rejection, sentinel propagation, `FORCE_RECOMPILE` invalidation, stale-preload discard, `FireAneArtifactStamp` mutation checks, `mkdtemp()` clone + stamp mismatch, symlinked bundle, expired-deadline guard, forced `2 ms` timeout deferred cleanup, `0` leaks) — **all PASS**; dual-tree `nano-glimmer` builds pass (`391,628 B <= 524,288 B`, `0` warnings).
+- **Canonical chat-templated ANE vs `--disable-ane` Parity (`bh.build_workloads`, `F_ane=7168`)**:
+
+| Config | `ANE_INIT` (`S`, `active`, `warm`, `cold`, `verify`, `init_ms`) | `cos` | `kl_gpu_ane` | `max_diff` | `top1` | `top5_pos / set` | DFlash2 (`16t` back-to-back vs GPU) |
+|---|---|---:|---:|---:|---|---|---|
+| `52L_1024t` | `S=512 active=52 warm=52 cold=0 verify=1 init_ms=2059.84` | **`0.999974`** | `0.000344` | `0.1934` | `True (3721)` | **`5/5 / 5/5`** | `16/16` exact (`94.01` vs `92.15 tok/s`, `init_ms=844.01`) |
+| `52L_2048t` | `S=1024 active=52 warm=52 cold=0 verify=1 init_ms=1231.76` | **`0.999957`** | `0.000499` | `0.3682` | `True (3721)` | **`5/5 / 5/5`** | `16/16` exact (`73.57` vs `71.49 tok/s`, `init_ms=273.66`) |
+| `52L_4096t` | `S=1024 active=52 warm=52 cold=0 verify=1 init_ms=1246.15` | **`0.999945`** | `0.000491` | `0.3890` | `True (3721)` | **`5/5 / 5/5`** | `16/16` exact (`92.57` vs `86.96 tok/s`, `init_ms=346.68`) |
+| `skip28_33_50L_2048t` | `S=1024 active=50 warm=50 cold=0 verify=1 init_ms=331.82` | **`0.999962`** | `0.000595` | `0.2700` | `True (3721)` | **`5/5 / 5/5`** | `16/16` exact (`95.26` vs `83.67 tok/s`, `init_ms=358.24`) |
+| `skip0_1_28_33_48L_2048t` *(stress)* | `S=1024 active=48 warm=48 cold=0 verify=1 init_ms=321.98` | `0.999423` | `0.005884` | `0.6308` | `True (35)` | **`5/5 / 5/5`** | *(layers 0–1 intentionally removed)* |
+| `skip28_51L_odd_2048t` *(odd `sLen`)* | `S=1024 active=51 warm=51 cold=0 verify=1 init_ms=380.27` | **`0.999957`** | `0.000662` | `0.2871` | `True (3721)` | **`5/5 / 5/5`** | — |
+
+  *(Warm cache sharing at `2048t`: verify repeat `init_ms=315.41 ms` vs unverified `323.01 ms`. Note: `verify_bn_parity.py` **`30/30` PASS**; `verify_adapter_parity.py` **`cos=0.999931 / 0.999928 / 0.999935` PASS**.)*
+
+### 17.4 Prefill Benchmarks (`1K / 4K / 8K / 16K`, `--warmup --repeats 2`) — `52L` vs `50L --skip-layers 28,33`
+
+*Host telemetry note*: runs occurred under heavy shared-host background load (`load avg 91.11 -> 171.50`, `Device Utilization 46% -> 58%`), so absolute `tok/s` are lower than idle Climb 12 numbers; compare within-window relative ratios (`recoveryCount: 4 -> 4`, cache `104 -> 104`).
+
+| Context | `52L` ANE (`tok/s`, `ms`, `init_ms`) | `52L` ANE `--ane-verify` (`tok/s`, `ms`, `init_ms`) | `52L` Pure GPU (`tok/s`, `ms`) | `50L --skip-layers 28,33` ANE (`tok/s`, `ms`, `init_ms`) | `50L` ANE `--ane-verify` (`tok/s`, `ms`, `init_ms`) | `50L` Pure GPU (`tok/s`, `ms`) | ANE vs GPU (`52L` / `50L`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`1,024`** | **`393.03`** (`2,605 ms`, `1,156 ms`) | `385.90` (`2,654 ms`, `2,479 ms`) | `288.69` (`3,547 ms`) | **`410.67`** (`2,493 ms`, `461 ms`) | `402.77` (`2,542 ms`, `1,214 ms`) | `299.16` (`3,423 ms`) | **`+36.1%` / `+37.3%`** |
+| **`4,096`** | `387.86` (`10,560 ms`, `6,136 ms`) | `396.49` (`10,331 ms`, `1,381 ms`) | `300.05` (`13,651 ms`) | `415.65` (`9,854 ms`, `427 ms`) | **`433.13`** (`9,457 ms`, `1,176 ms`) | `319.37` (`12,825 ms`) | **`+29.3%` / `+30.1%`** |
+| **`8,192`** | `402.11` (`20,372 ms`, `333 ms`) | `409.52` (`20,004 ms`, `790 ms`) | `310.44` (`26,388 ms`) | **`446.78`** (`18,335 ms`, `1,073 ms`) | — | `304.64` (`26,890 ms`) | **`+29.5%` / `+46.7%`** |
+| **`16,384`** | **`389.35`** (`42,080 ms`, `371 ms`) | `364.60` (`44,936 ms`, `1,229 ms`) | `271.72` (`60,297 ms`) | `370.15` (`44,262 ms`, `2,917 ms`) | — | `278.30` (`58,872 ms`) | **`+43.3%` / `+33.0%`** |
+
+*(Under the same load window, `50L --skip-layers 28,33` ANE outperformed `52L` ANE by **`+4.5%` at 1K**, **`+7.2%` at 4K** (`+9.2%` verified), and **`+11.1%` at 8K**; at 16K host load surged to `171.50`.)*
+
+---
+
 ## Provenance, Reproducibility & Upstream PRs
 
 - **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`; Climb 9 long-context `16K/24K/32K` + regression vs Official Splash `1.9.0 --max-context 36864` under `climb9_longctx_vs_splash190`; Climb 10 mutually-exclusive interleaved `1K–32K` ANE & pure-GPU prefill + short/long decode + warm `24K` cache vs Official Splash `1.9.0 --max-context 36864` under `climb10_prefill_vs_splash190`; Climb 11 Fire `0.0.3.12` + AGX DAG hardening + full head-to-head vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb11_vs_splash_1_9_1`; Climb 12 fused decode SwiGLU + hoisted `gs64`/`Table16` + shared-stage Metal 4 prefill GEMM + FP16-aligned 2-pass MLP + KV-head-outer PP-FA + tiled ANE bridge vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb12_vs_splash_1_9_1`; Climb 13 batched `B=1,2,4,8` + `CandC_m16` + inline `x_t16` + runtime GPU `E`-sorted `candidate_selector` compaction vs Official Splash `1.9.1` `4250b86 --max-context 36864` and `mlx_vlm 0.8.5` `BatchGenerator` under `climb13_batch_bn_and_latent_pruning`; Climb 14 runtime layer activations/pruning/looping in [`muse-glimmer-1.5-30b-layer-pruning-looping.json`](muse-glimmer-1.5-30b-layer-pruning-looping.json); Climb 15 native `--loop-adapter` + `--trace-steps` engine & Contiguous-Pass-1 trainer + Climb 16 pure-runtime speed hill-climb recorded cleanly on `388,685 B` checked Firelang with `recoveryCount: 4 -> 4`, all local paths sanitized).
 - **Upstream Firelang Runtime (`v0.0.3.12`) & PRs**:
   - [`justrach/firelang#98`](https://github.com/justrach/firelang/pull/98) — **merged to `main` at `eba781f`** (`v0.0.3.8` checked Metal/LLM runtime primitives, `mmapBuf` residency registration, `bufGpuAddr`, and Metal 4.0 support).
   - `firelang v0.0.3.12` (`48b8861`) — upstream `origin/main` baseline (building on `v0.0.3.10` opcodes `303..306`: `allocPrivate`, `copyBuf`, `dispatchIndirect`, `setParams`, `MTL4CounterHeap` timestamps, and compact `bootstrap/services.fire`).
-  - [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) — **`feat/metal4-graph-icb` at `8d91a1d` (`MERGEABLE`, `CLEAN`, `9/9` CI)**, cleanly rebased onto Fire `0.0.3.12` (`48b8861`), adding opcodes `307` (`Metal.allocFast`) and `308` (multi-op `Metal.execBatch` command tapes).
-  - [`justrach/firelang#111`](https://github.com/justrach/firelang/pull/111) — **`feat/metal-ane-offload` at `8836a14` (`MERGEABLE`, `CLEAN`, `9/9` CI, stacked on `#107` `8d91a1d`)**, adding checked `Metal.aneLoad` (including `FIRE_FANE_FLAG_PRELOAD_BATCH` parallel 8-worker warm `.mlmodelc` loading and `FIRE_FANE_FLAG_COMPACT_SILU` gate-first 2-block `F`-split MIL), `Metal.aneAllocBuf`, `Metal.aneSubmit`, `Metal.aneWait`, and `Metal.aneFree` (opcodes `309..313`), `FIRE_ANE_MAX_JOBS = 4096` with wrap-eviction error guarding, macOS `27.0` AGX DAG-hardened **`FIRE_METAL_RING_SLOTS = 16`** + **`FIRE_METAL_PARAM_BYTES = 512 KiB`** (`8 MiB` host ring), `fire_metal_wait_sig` spin cap `8192`, and 2-slot `FireAneBindCache` using exclusively public `CoreML` + `CoreVideo` + `IOSurface` + `Metal` frameworks.
+  - [`justrach/firelang#107`](https://github.com/justrach/firelang/pull/107) — **merged to `main` (`b517b24a`)**, adding opcodes `307` (`Metal.allocFast`) and `308` (multi-op `Metal.execBatch` command tapes).
+  - [`justrach/firelang#111`](https://github.com/justrach/firelang/pull/111) — **merged to `main` (`a0af9caa`, tag `release-v0.3.91-firelang`)**, adding checked `Metal.aneLoad` (including `FIRE_FANE_FLAG_PRELOAD_BATCH` parallel 8-worker warm `.mlmodelc` loading and `FIRE_FANE_FLAG_COMPACT_SILU` gate-first 2-block `F`-split MIL), `Metal.aneAllocBuf`, `Metal.aneSubmit`, `Metal.aneWait`, and `Metal.aneFree` (opcodes `309..313`), `FIRE_ANE_MAX_JOBS = 4096` with wrap-eviction error guarding, macOS `27.0` AGX DAG-hardened **`FIRE_METAL_RING_SLOTS = 16`** + **`FIRE_METAL_PARAM_BYTES = 512 KiB`** (`8 MiB` host ring), `fire_metal_wait_sig` spin cap `8192`, and 2-slot `FireAneBindCache` using exclusively public `CoreML` + `CoreVideo` + `IOSurface` + `Metal` frameworks.
+  - [`justrach/firelang#190`](https://github.com/justrach/firelang/pull/190) — **OPEN (`feat/ane-verify-compute-plan` @ `9e53d744`, `3` files, `+1,008 / -51`)**, adding `FIRE_FANE_FLAG_VERIFY_ANE = 1u << 6` (`64`) public `<CoreML/MLComputePlan.h>` ANE residency verification with 64-entry SHA-256 MIL digest cache, zero-copy `mkdtemp()` clone fallback for macOS 27.0 `E5BundleCache` zombie `nil_usage`, `FireAneArtifactStamp` TOCTOU revalidation, failed-preload sentinel propagation, and deferred timeout cleanup.
 
 ### Source JSON Timestamps & Schema Notes
 
@@ -1337,7 +1454,10 @@ python3 tools/verify_glimmer_fire.py --all --ref-backend numpy --check-draft-tre
 
 # Explicit ANE controls (defaults: --ane-f 7168 --ane-s 0 [auto 512/1024] --ane-cache /tmp/nano-glimmer-ane)
 ./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
-  --ane-f 7168 --ane-s 1024 --ane-cache /tmp/nano-glimmer-ane-f7168 --prompt-file long.txt --max-tokens 64
+  --ane-f 7168 --ane-s 1024 --ane-cache /tmp/nano-glimmer-ane-f7168 --ane-verify --prompt-file long.txt --max-tokens 64
+# Schedule-aware non-looping --skip-layers with hybrid ANE prefill + public MLComputePlan verification:
+./build/glimmer/nano-glimmer --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --skip-layers 28,33 --ane-cache /tmp/nano-glimmer-ane-f7168 --ane-verify --prompt-file long.txt --max-tokens 64
 # Or disable ANE explicitly (pure-GPU default chunk=2048): --disable-ane
 
 # Explicit tree calibration controls (auto default: gs=256 -> 92/20, BF16->gs=64 -> 100/0)
