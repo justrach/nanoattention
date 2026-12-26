@@ -3,6 +3,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const gpu = @import("gpu.zig");
+const strassen = @import("strassen.zig");
 const weights = @import("weights.zig");
 
 pub const metal = weights.metal;
@@ -418,9 +419,11 @@ pub const ForwardWorkspace = struct {
     tc_seq_len: u32 = 0,
     tc_accum: f32 = 0.0,
     tc_skipped_steps: u32 = 0,
+    strassen_ws: ?strassen.Workspace = null,
 
     pub fn deinit(self: *ForwardWorkspace) void {
         gpu.finish(self.ctx) catch {};
+        if (self.strassen_ws) |*sw| sw.deinit();
         if (self.tc_result) |b| b.deinit();
         if (self.tc_partials) |b| b.deinit();
         if (self.tc_residual) |b| b.deinit();
@@ -542,6 +545,7 @@ pub fn buildInvFreqBuf(
 
 pub const LoadOptions = struct {
     unpack_fp8: ?bool = null,
+    strassen_mode: ?strassen.Mode = null,
 };
 
 pub const Ideogram4_6Transformer = struct {
@@ -551,6 +555,8 @@ pub const Ideogram4_6Transformer = struct {
     act_bf16: bool,
     emb_bf16: bool,
     unpacked_fp8: bool = false,
+    strassen_mode: strassen.Mode = .off,
+    strassen_f32_m: bool = false,
     t_hidden_dim: u32,
     t_cond_dim: u32,
     input_proj: weights.LinearWeight,
@@ -563,6 +569,7 @@ pub const Ideogram4_6Transformer = struct {
     embed_image_indicator: weights.TensorRef,
     reference_latent_indicator: weights.TensorRef,
     layers: []LayerWeights,
+    strassen_layers: ?[]strassen.LayerPreparedWeights = null,
     final_linear: weights.LinearWeight,
     final_adaln_modulation: weights.LinearWeight,
     inv_freq_buf: metal.Buffer,
@@ -630,8 +637,29 @@ pub const Ideogram4_6Transformer = struct {
         // Reserve upfront so `OwnedTensor.ref().shape` slices into `shape_buf` never invalidate on append.
         // Up to 1 fused QKV + 5 unpacked FP8->BF16 weights per layer.
         try owned_tensors.ensureTotalCapacity(gpa, cfg.num_layers * 6);
+
+        const req_strassen = if (opts.strassen_mode) |m| m else try strassen.detectMode();
+        if (req_strassen != .off and !gpu.useM4(ctx)) return error.StrassenRequiresMetal4;
+        if (req_strassen != .off and !act_bf16) return error.StrassenRequiresBf16;
+        const strassen_mode: strassen.Mode = req_strassen;
+        const strassen_f32_m: bool = if (strassen_mode != .off) strassen.detectF32M() else false;
+
         const unpack_fp8 = (opts.unpack_fp8 orelse shouldUnpackFp8(ctx)) and gpu.useM4(ctx) and act_bf16;
+        const unpack_layer_fp8 = unpack_fp8 and !strassen_mode.replacesUnpackedBf16();
         var unpacked_fp8 = false;
+
+        var strassen_layers: ?[]strassen.LayerPreparedWeights = null;
+        var strassen_built: usize = 0;
+        errdefer if (strassen_layers) |sl| {
+            gpu.finish(ctx) catch {};
+            for (sl[0..strassen_built]) |*lp| lp.deinit();
+            gpa.free(sl);
+        };
+        if (strassen_mode != .off) {
+            const sl = try gpa.alloc(strassen.LayerPreparedWeights, cfg.num_layers);
+            @memset(sl, .{});
+            strassen_layers = sl;
+        }
 
         var key_buf: [256]u8 = undefined;
         var kq_buf: [256]u8 = undefined;
@@ -695,13 +723,13 @@ pub const Ideogram4_6Transformer = struct {
 
             const before_unpack = owned_tensors.items.len;
             layers[i] = .{
-                .qkv = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, qkv, &owned_tensors) else qkv,
+                .qkv = if (unpack_layer_fp8) try maybeUnpackFp8Linear(ctx, qkv, &owned_tensors) else qkv,
                 .norm_q = norm_q,
                 .norm_k = norm_k,
-                .o = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, o, &owned_tensors) else o,
-                .w1 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w1, &owned_tensors) else w1,
-                .w2 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w2, &owned_tensors) else w2,
-                .w3 = if (unpack_fp8) try maybeUnpackFp8Linear(ctx, w3, &owned_tensors) else w3,
+                .o = if (unpack_layer_fp8) try maybeUnpackFp8Linear(ctx, o, &owned_tensors) else o,
+                .w1 = if (unpack_layer_fp8) try maybeUnpackFp8Linear(ctx, w1, &owned_tensors) else w1,
+                .w2 = if (unpack_layer_fp8) try maybeUnpackFp8Linear(ctx, w2, &owned_tensors) else w2,
+                .w3 = if (unpack_layer_fp8) try maybeUnpackFp8Linear(ctx, w3, &owned_tensors) else w3,
                 .attention_norm1 = attention_norm1,
                 .ffn_norm1 = ffn_norm1,
                 .attention_norm2 = attention_norm2,
@@ -709,8 +737,32 @@ pub const Ideogram4_6Transformer = struct {
                 .adaln_modulation = adaln_modulation,
             };
             if (owned_tensors.items.len > before_unpack) unpacked_fp8 = true;
+
+            if (strassen_layers) |sl| {
+                var lp: strassen.LayerPreparedWeights = .{};
+                errdefer {
+                    gpu.finish(ctx) catch {};
+                    lp.deinit();
+                }
+                lp.qkv = try strassen.prepareWeight(ctx, strassen_mode, layers[i].qkv, 3 * h, h, dummy);
+                lp.o = try strassen.prepareWeight(ctx, strassen_mode, layers[i].o, h, h, dummy);
+                lp.w1 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w1, cfg.intermediate_size, h, dummy);
+                lp.w2 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w2, h, cfg.intermediate_size, dummy);
+                lp.w3 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w3, cfg.intermediate_size, h, dummy);
+                if (strassen_mode == .diff4diff and layers[i].qkv.isFp8()) unpacked_fp8 = true;
+                sl[i] = lp;
+                strassen_built = i + 1;
+            }
         }
-        if (unpack_fp8 and owned_tensors.items.len > 0) try gpu.finish(ctx);
+        if ((unpack_layer_fp8 and owned_tensors.items.len > 0) or strassen_layers != null) {
+            try gpu.finish(ctx);
+        }
+        if (strassen_mode != .off) {
+            std.debug.print(
+                "ideogram strassen: mode={s} m_dtype={s} layers={d}\n",
+                .{ strassen_mode.name(), if (strassen_f32_m) "f32" else "bf16", cfg.num_layers },
+            );
+        }
 
         const final_linear = try requireLinear(store, "final_layer.linear", cfg.in_channels, h, true);
         const final_adaln_modulation = try requireLinear(store, "final_layer.adaln_modulation", h, cfg.adanln_dim, true);
@@ -722,6 +774,8 @@ pub const Ideogram4_6Transformer = struct {
             .act_bf16 = act_bf16,
             .emb_bf16 = emb_bf16,
             .unpacked_fp8 = unpacked_fp8,
+            .strassen_mode = strassen_mode,
+            .strassen_f32_m = strassen_f32_m,
             .t_hidden_dim = t_mlp_in.outFeatures(),
             .t_cond_dim = t_mlp_out.outFeatures(),
             .input_proj = input_proj,
@@ -734,6 +788,7 @@ pub const Ideogram4_6Transformer = struct {
             .embed_image_indicator = embed_image_indicator,
             .reference_latent_indicator = reference_latent_indicator,
             .layers = layers,
+            .strassen_layers = strassen_layers,
             .final_linear = final_linear,
             .final_adaln_modulation = final_adaln_modulation,
             .inv_freq_buf = inv_freq_buf,
@@ -866,12 +921,49 @@ pub const Ideogram4_6Transformer = struct {
             };
         }
 
+        const strassen_mode = try strassen.detectMode();
+        if (strassen_mode != .off and !gpu.useM4(ctx)) return error.StrassenRequiresMetal4;
+        const strassen_f32_m: bool = if (strassen_mode != .off) strassen.detectF32M() else false;
+        var strassen_layers: ?[]strassen.LayerPreparedWeights = null;
+        var strassen_built: usize = 0;
+        errdefer if (strassen_layers) |sl| {
+            gpu.finish(ctx) catch {};
+            for (sl[0..strassen_built]) |*lp| lp.deinit();
+            gpa.free(sl);
+        };
+        if (strassen_mode != .off) {
+            const sl = try gpa.alloc(strassen.LayerPreparedWeights, cfg.num_layers);
+            @memset(sl, .{});
+            strassen_layers = sl;
+            for (0..cfg.num_layers) |i| {
+                var lp: strassen.LayerPreparedWeights = .{};
+                errdefer {
+                    gpu.finish(ctx) catch {};
+                    lp.deinit();
+                }
+                lp.qkv = try strassen.prepareWeight(ctx, strassen_mode, layers[i].qkv, 3 * h, h, dummy);
+                lp.o = try strassen.prepareWeight(ctx, strassen_mode, layers[i].o, h, h, dummy);
+                lp.w1 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w1, inter, h, dummy);
+                lp.w2 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w2, h, inter, dummy);
+                lp.w3 = try strassen.prepareWeight(ctx, strassen_mode, layers[i].w3, inter, h, dummy);
+                sl[i] = lp;
+                strassen_built = i + 1;
+            }
+            try gpu.finish(ctx);
+            std.debug.print(
+                "ideogram strassen (synthetic): mode={s} m_dtype={s} layers={d}\n",
+                .{ strassen_mode.name(), if (strassen_f32_m) "f32" else "bf16", cfg.num_layers },
+            );
+        }
+
         return .{
             .allocator = gpa,
             .ctx = ctx,
             .cfg = cfg,
             .act_bf16 = true,
             .emb_bf16 = true,
+            .strassen_mode = strassen_mode,
+            .strassen_f32_m = strassen_f32_m,
             .t_hidden_dim = h,
             .t_cond_dim = h,
             .input_proj = input_proj,
@@ -884,6 +976,7 @@ pub const Ideogram4_6Transformer = struct {
             .embed_image_indicator = embed_image_indicator,
             .reference_latent_indicator = reference_latent_indicator,
             .layers = layers,
+            .strassen_layers = strassen_layers,
             .final_linear = final_linear,
             .final_adaln_modulation = final_adaln_modulation,
             .inv_freq_buf = inv_freq_buf,
@@ -894,6 +987,10 @@ pub const Ideogram4_6Transformer = struct {
 
     pub fn deinit(self: *Ideogram4_6Transformer) void {
         gpu.finish(self.ctx) catch {};
+        if (self.strassen_layers) |sl| {
+            for (sl) |*lp| lp.deinit();
+            self.allocator.free(sl);
+        }
         self.allocator.free(self.layers);
         for (self.owned_tensors.items) |*t| t.deinit();
         self.owned_tensors.deinit(self.allocator);
@@ -952,6 +1049,11 @@ pub const Ideogram4_6Transformer = struct {
         errdefer mod_buf_next.deinit();
         const final_scale = try allocRes(ctx, try checkedMulBytes(&.{ h_dim, eb }));
         errdefer final_scale.deinit();
+        var strassen_ws: ?strassen.Workspace = if (self.strassen_mode != .off)
+            try strassen.Workspace.init(ctx, self.strassen_mode, max_seq_len, self.cfg.emb_dim, self.cfg.intermediate_size, self.strassen_f32_m)
+        else
+            null;
+        errdefer if (strassen_ws) |*sw| sw.deinit();
 
         return .{
             .ctx = ctx,
@@ -980,6 +1082,7 @@ pub const Ideogram4_6Transformer = struct {
             .mod_buf = mod_buf,
             .mod_buf_next = mod_buf_next,
             .final_scale = final_scale,
+            .strassen_ws = strassen_ws,
         };
     }
 
@@ -1319,8 +1422,10 @@ pub const Ideogram4_6Transformer = struct {
         }
 
         if (!tc_skip) {
+            const sws_ptr: ?*strassen.Workspace = if (ws.strassen_ws != null) &ws.strassen_ws.? else null;
             for (self.layers, 0..) |layer, li| {
-            try dispatchLinear(ctx, .{
+            const sl_opt: ?strassen.LayerPreparedWeights = if (self.strassen_layers) |sl| sl[li] else null;
+            _ = try strassen.dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
                 .x_bf16 = act_bf16,
                 .w = layer.qkv,
@@ -1330,7 +1435,7 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_buf = ws.qkv,
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
-            });
+            }, if (sl_opt) |sl| sl.qkv else null, sws_ptr, false);
 
             const qk_norm_bf16 = try checkDtype(layer.norm_q.dtype);
             const mrope_p: gpu.IdParams = .{
@@ -1399,7 +1504,7 @@ pub const Ideogram4_6Transformer = struct {
                 stage_t0 = t1;
             }
 
-            try dispatchLinear(ctx, .{
+            _ = try strassen.dispatchLinear(ctx, .{
                 .x_buf = ws.attn_out,
                 .x_bf16 = act_bf16,
                 .w = layer.o,
@@ -1409,7 +1514,7 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_buf = ws.proj_out,
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
-            });
+            }, if (sl_opt) |sl| sl.o else null, sws_ptr, false);
 
             const an2_bf16 = try checkDtype(layer.attention_norm2.dtype);
             const fn1_bf16 = try checkDtype(layer.ffn_norm1.dtype);
@@ -1440,7 +1545,7 @@ pub const Ideogram4_6Transformer = struct {
                 256,
             );
 
-            try dispatchLinear(ctx, .{
+            const w1_used_ks = try strassen.dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
                 .x_bf16 = act_bf16,
                 .w = layer.w1,
@@ -1450,8 +1555,8 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_buf = ws.mlp_g,
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
-            });
-            try dispatchLinear(ctx, .{
+            }, if (sl_opt) |sl| sl.w1 else null, sws_ptr, false);
+            _ = try strassen.dispatchLinear(ctx, .{
                 .x_buf = ws.x_norm,
                 .x_bf16 = act_bf16,
                 .w = layer.w3,
@@ -1462,9 +1567,9 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_bf16 = act_bf16,
                 .swiglu_dst = true,
                 .dummy_buf = self.dummy,
-            });
+            }, if (sl_opt) |sl| sl.w3 else null, sws_ptr, w1_used_ks);
 
-            try dispatchLinear(ctx, .{
+            _ = try strassen.dispatchLinear(ctx, .{
                 .x_buf = ws.mlp_g,
                 .x_bf16 = act_bf16,
                 .w = layer.w2,
@@ -1474,7 +1579,7 @@ pub const Ideogram4_6Transformer = struct {
                 .dst_buf = ws.proj_out,
                 .dst_bf16 = act_bf16,
                 .dummy_buf = self.dummy,
-            });
+            }, if (sl_opt) |sl| sl.w2 else null, sws_ptr, false);
 
             const fn2_bf16 = try checkDtype(layer.ffn_norm2.dtype);
             if (li + 1 < self.layers.len) {

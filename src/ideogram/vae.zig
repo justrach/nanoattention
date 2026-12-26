@@ -1,9 +1,12 @@
 //! Flux2 KL AutoEncoder (VAE) encoder/decoder for Ideogram 4.6 over Metal 3/4 hybrid kernels.
-//! Uses NHWC-native activations with strip-tiled `im2col_3x3_nhwc` (128 MB scratch) and parallel Welford GroupNorm.
+//! Uses NHWC-native activations with NOVA Rational Winograd (`F(4,3)` / `F(6,3)`) + single-dispatch
+//! batched Metal 4 NAX BF16 GEMM (reusing the 128 MB scratch buffer), strip-tiled `im2col_3x3_nhwc`
+//! fallback, and parallel Welford GroupNorm.
 const std = @import("std");
 const config = @import("config.zig");
 const dit = @import("dit.zig");
 const gpu = @import("gpu.zig");
+const nova = @import("nova_winograd.zig");
 const weights = @import("weights.zig");
 
 pub const metal = weights.metal;
@@ -24,6 +27,7 @@ fn convColK(in_c: u32, k: u32) u32 {
 pub const ConvWeight = struct {
     w: weights.TensorRef,
     bias: ?weights.TensorRef = null,
+    winograd_w: ?weights.TensorRef = null,
     out_c: u32,
     in_c: u32,
     k: u32,
@@ -114,6 +118,7 @@ const KeyMap = struct {
 const Scratch = struct {
     ctx: metal.Context,
     act_bf16: bool,
+    winograd_mode: nova.Mode,
     dummy: metal.Buffer,
     col_buf: metal.Buffer,
     tmp1: metal.Buffer,
@@ -122,7 +127,7 @@ const Scratch = struct {
     gn_mean_inv: metal.Buffer,
     col_cap_bytes: usize,
 
-    fn init(ctx: metal.Context, act_bf16: bool, dummy: metal.Buffer, max_act_bytes: usize) !Scratch {
+    fn init(ctx: metal.Context, act_bf16: bool, winograd_mode: nova.Mode, dummy: metal.Buffer, max_act_bytes: usize) !Scratch {
         const col_buf = try allocRes(ctx, max_col_bytes);
         errdefer col_buf.deinit();
         const tmp1 = try allocRes(ctx, @max(max_act_bytes, 16));
@@ -136,6 +141,7 @@ const Scratch = struct {
         return .{
             .ctx = ctx,
             .act_bf16 = act_bf16,
+            .winograd_mode = winograd_mode,
             .dummy = dummy,
             .col_buf = col_buf,
             .tmp1 = tmp1,
@@ -170,6 +176,7 @@ pub const Flux2VAE = struct {
     ctx: metal.Context,
     cfg: config.AutoEncoderParams,
     act_bf16: bool,
+    winograd_mode: nova.Mode = .off,
     encoder: EncoderWeights,
     decoder: DecoderWeights,
     shift_buf: metal.Buffer,
@@ -188,6 +195,7 @@ pub const Flux2VAE = struct {
             return error.InvalidConfig;
         }
         if (cfg.ch % num_groups != 0) return error.InvalidChannelCount;
+        const env_wino_mode = try nova.resolveModeFromEnv();
 
         var rewritten_map: ?std.StringHashMapUnmanaged(weights.TensorRef) = null;
         var owned_keys: std.ArrayList([]u8) = .empty;
@@ -255,11 +263,17 @@ pub const Flux2VAE = struct {
             try gpu.finish(ctx);
         }
 
+        const winograd_mode: nova.Mode = if (act_bf16 and gpu.useM4(ctx)) env_wino_mode else .off;
+        if (winograd_mode != .off) {
+            try buildNovaWeights(gpa, ctx, winograd_mode, &encoder, &decoder, &owned_bufs);
+        }
+
         return .{
             .allocator = gpa,
             .ctx = ctx,
             .cfg = cfg,
             .act_bf16 = act_bf16,
+            .winograd_mode = winograd_mode,
             .encoder = encoder,
             .decoder = decoder,
             .shift_buf = shift_buf,
@@ -281,6 +295,7 @@ pub const Flux2VAE = struct {
             return error.InvalidConfig;
         }
         if (cfg.ch % num_groups != 0) return error.InvalidChannelCount;
+        const env_wino_mode = try nova.resolveModeFromEnv();
 
         var owned_bufs: std.ArrayList(metal.Buffer) = .empty;
         errdefer {
@@ -309,16 +324,22 @@ pub const Flux2VAE = struct {
         try buf.zero(ctx);
 
         var cur: usize = 0;
-        const encoder = try buildSynthEncoder(gpa, cfg, buf, &cur, dtype, w_f32, g_f32);
+        var encoder = try buildSynthEncoder(gpa, cfg, buf, &cur, dtype, w_f32, g_f32);
         errdefer freeEncoder(gpa, &encoder);
-        const decoder = try buildSynthDecoder(gpa, cfg, buf, &cur, dtype, w_f32, g_f32);
+        var decoder = try buildSynthDecoder(gpa, cfg, buf, &cur, dtype, w_f32, g_f32);
         errdefer freeDecoder(gpa, &decoder);
+
+        const winograd_mode: nova.Mode = if (bf16 and gpu.useM4(ctx)) env_wino_mode else .off;
+        if (winograd_mode != .off) {
+            try buildNovaWeights(gpa, ctx, winograd_mode, &encoder, &decoder, &owned_bufs);
+        }
 
         return .{
             .allocator = gpa,
             .ctx = ctx,
             .cfg = cfg,
             .act_bf16 = bf16,
+            .winograd_mode = winograd_mode,
             .encoder = encoder,
             .decoder = decoder,
             .shift_buf = shift_buf,
@@ -364,7 +385,7 @@ pub const Flux2VAE = struct {
         const eb = dit.elemBytes(self.act_bf16);
         const max_nchw_bytes = try maxDecodeNchwBytes(self.cfg, lh, lw, eb);
 
-        var sc = try Scratch.init(ctx, self.act_bf16, self.dummy, max_nchw_bytes);
+        var sc = try Scratch.init(ctx, self.act_bf16, self.winograd_mode, self.dummy, max_nchw_bytes);
         defer sc.deinit();
 
         const x_buf = try allocRes(ctx, max_nchw_bytes);
@@ -496,7 +517,7 @@ pub const Flux2VAE = struct {
         const eb = dit.elemBytes(self.act_bf16);
         const max_nchw_bytes = try maxEncodeNchwBytes(self.cfg, height, width, eb);
 
-        var sc = try Scratch.init(ctx, self.act_bf16, self.dummy, max_nchw_bytes);
+        var sc = try Scratch.init(ctx, self.act_bf16, self.winograd_mode, self.dummy, max_nchw_bytes);
         defer sc.deinit();
 
         const x_buf = try allocRes(ctx, max_nchw_bytes);
@@ -689,7 +710,158 @@ fn conv1x1(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffe
     });
 }
 
+const NovaGemmSpec = struct {
+    kernel: [:0]const u8,
+    bm: usize,
+    bn: usize,
+    tg: usize,
+};
+
+fn selectNovaGemm(m: u32, n: u32) NovaGemmSpec {
+    if (m >= 256 and n >= 256) {
+        return .{ .kernel = "id_m4_nova_gemm_bf16_128x128", .bm = 128, .bn = 128, .tg = 256 };
+    }
+    if (m >= 64 and n >= 128) {
+        return .{ .kernel = "id_m4_nova_gemm_bf16_64x128", .bm = 64, .bn = 128, .tg = 128 };
+    }
+    if (m >= 64) {
+        return .{ .kernel = "id_m4_nova_gemm_bf16_64x64", .bm = 64, .bn = 64, .tg = 128 };
+    }
+    return .{ .kernel = "id_m4_nova_gemm_bf16_32x64", .bm = 32, .bn = 64, .tg = 128 };
+}
+
+/// Strip-tiled NOVA Rational Winograd 3x3 convolution (stride=1, sym pad=1) reusing `sc.col_buf`
+/// with zero extra scratch allocation: V[P, T_strip, in_c] + M[P, T_strip, out_c] BF16.
+fn conv3x3Winograd(
+    sc: *const Scratch,
+    x: metal.Buffer,
+    cw: ConvWeight,
+    uw: weights.TensorRef,
+    out: metal.Buffer,
+    h: u32,
+    w: u32,
+    add_dst: bool,
+) !void {
+    const mode = sc.winograd_mode;
+    const m_tile = nova.tileOut(mode);
+    const p_count = nova.planes(mode);
+    const ch_per_sg = nova.channelsPerSimdgroup(mode);
+
+    const tiles_y: u32 = (h + m_tile - 1) / m_tile;
+    const tiles_x: u32 = (w + m_tile - 1) / m_tile;
+    const total_tiles: u32 = std.math.mul(u32, tiles_y, tiles_x) catch return error.ShapeOverflow;
+
+    const per_tile_bytes = try dit.checkedMulBytes(&.{
+        @as(usize, p_count),
+        @as(usize, cw.in_c) + @as(usize, cw.out_c),
+        2,
+    });
+    if (sc.col_cap_bytes <= 256) return error.ScratchBufferTooSmall;
+    const hard_cap_bytes = sc.col_cap_bytes - 256;
+    const hard_cap_tiles: usize = hard_cap_bytes / per_tile_bytes;
+    if (hard_cap_tiles == 0) return error.ScratchBufferTooSmall;
+
+    // Keep combined V + M <= 48 MB per strip so transformed planes stay SLC-resident on M5 Ultra,
+    // widening up to full 128 MB sc.col_buf if channels are very wide.
+    const slc_target_bytes: usize = 48 * 1024 * 1024;
+    var strip_cap_usize: usize = @min(hard_cap_bytes, slc_target_bytes) / per_tile_bytes;
+    if (strip_cap_usize < 64) strip_cap_usize = hard_cap_tiles;
+    if (strip_cap_usize >= 64) strip_cap_usize &= ~@as(usize, 63);
+    const strip_cap: u32 = @intCast(@min(@as(usize, total_tiles), strip_cap_usize));
+
+    const t_strip: u32 = if (total_tiles <= strip_cap) total_tiles else blk: {
+        const num_strips = (total_tiles + strip_cap - 1) / strip_cap;
+        const balanced = (total_tiles + num_strips - 1) / num_strips;
+        const aligned = (balanced + 63) & ~@as(u32, 63);
+        break :blk @min(strip_cap, aligned);
+    };
+
+    const bias_buf = if (cw.bias) |b| b.buffer else sc.dummy;
+    const bias_off: u64 = if (cw.bias) |b| @intCast(b.offset) else 0;
+    const bias_bf16 = if (cw.bias) |b| try dit.checkDtype(b.dtype) else false;
+    const out_flags: u32 = (if (cw.bias != null) @as(u32, 1) else 0) |
+        (if (bias_bf16) @as(u32, 2) else 0) |
+        (if (add_dst) @as(u32, 4) else 0);
+
+    const in_c_blocks: usize = (@as(usize, cw.in_c) + @as(usize, ch_per_sg) - 1) / @as(usize, ch_per_sg);
+    const out_c_blocks: usize = (@as(usize, cw.out_c) + @as(usize, ch_per_sg) - 1) / @as(usize, ch_per_sg);
+
+    var tile_start: u32 = 0;
+    while (tile_start < total_tiles) {
+        const rem = total_tiles - tile_start;
+        const t_count: u32 = if (rem <= t_strip)
+            rem
+        else if (rem - t_strip < 16 and rem >= 32)
+            rem / 2
+        else
+            t_strip;
+
+        const v_bytes = try dit.checkedMulBytes(&.{ p_count, t_count, cw.in_c, 2 });
+        const m_off = alignUp(v_bytes, 256);
+        const m_bytes = try dit.checkedMulBytes(&.{ p_count, t_count, cw.out_c, 2 });
+        try dit.checkedEndOffset(m_off, m_bytes, sc.col_cap_bytes);
+
+        // 1. Input transform: NHWC [H, W, in_c] -> V [P, t_count, in_c] BF16
+        const in_p: gpu.IdParams = .{
+            .a_off = 0,
+            .b_off = 0,
+            .m = h,
+            .n = w,
+            .k = cw.in_c,
+            .extra0 = tiles_x,
+            .extra1 = tile_start,
+            .extra2 = t_count,
+        };
+        const in_sg = std.math.mul(usize, @as(usize, t_count), in_c_blocks) catch return error.InvalidDispatch;
+        const in_groups = (in_sg + 3) / 4;
+        try gpu.dispatchGroups(sc.ctx, nova.inputKernel(mode), &.{ x, sc.col_buf }, &in_p, in_groups, 128);
+
+        // 2. Single-dispatch batched Metal 4 NAX BF16 GEMM: M[p] = V[p] @ U[p]^T
+        const gemm_p: gpu.IdParams = .{
+            .a_off = 0,
+            .b_off = @intCast(uw.offset),
+            .d_off = @intCast(m_off),
+            .m = t_count,
+            .n = cw.out_c,
+            .k = cw.in_c,
+            .extra0 = p_count,
+        };
+        const gemm_bufs = [_]metal.Buffer{ sc.col_buf, uw.buffer, sc.col_buf };
+        const gemm_spec = selectNovaGemm(t_count, cw.out_c);
+        const m_tiles: usize = (@as(usize, t_count) + gemm_spec.bm - 1) / gemm_spec.bm;
+        const n_tiles: usize = (@as(usize, cw.out_c) + gemm_spec.bn - 1) / gemm_spec.bn;
+        const plane_tiles = std.math.mul(usize, m_tiles, n_tiles) catch return error.InvalidDispatch;
+        const gemm_groups = std.math.mul(usize, @as(usize, p_count), plane_tiles) catch return error.InvalidDispatch;
+        try gpu.dispatchGroups(sc.ctx, gemm_spec.kernel, &gemm_bufs, &gemm_p, gemm_groups, gemm_spec.tg);
+
+        // 3. Output inverse transform + bias + optional fused residual add -> NHWC [H, W, out_c] BF16
+        const out_p: gpu.IdParams = .{
+            .a_off = @intCast(m_off),
+            .b_off = bias_off,
+            .d_off = 0,
+            .m = h,
+            .n = w,
+            .k = cw.out_c,
+            .extra0 = tiles_x,
+            .extra1 = tile_start,
+            .extra2 = t_count,
+            .flags = out_flags,
+        };
+        const out_sg = std.math.mul(usize, @as(usize, t_count), out_c_blocks) catch return error.InvalidDispatch;
+        const out_groups = (out_sg + 3) / 4;
+        try gpu.dispatchGroups(sc.ctx, nova.outputKernel(mode), &.{ sc.col_buf, bias_buf, out }, &out_p, out_groups, 128);
+
+        tile_start += t_count;
+    }
+}
+
 fn conv3x3(sc: *const Scratch, x: metal.Buffer, cw: ConvWeight, out: metal.Buffer, h: u32, w: u32, stride: u32, pad_mode: u32, add_dst: bool) !void {
+    if (sc.winograd_mode != .off and sc.act_bf16 and stride == 1 and pad_mode == 0 and h >= 16 and w >= 16) {
+        if (cw.winograd_w) |uw| {
+            return conv3x3Winograd(sc, x, cw, uw, out, h, w, add_dst);
+        }
+    }
+
     const out_h: u32 = if (stride == 1) h else if (stride == 2 and pad_mode == 1) blk: {
         if (h < 2) return error.InvalidSpatialSize;
         break :blk h / 2;
@@ -1067,6 +1239,110 @@ fn repackDecoder(ctx: metal.Context, dec: *DecoderWeights, dst_buf: metal.Buffer
         if (ul.upsample) |*up| try repackConv3x3(ctx, up, dst_buf, cur);
     }
     try repackConv3x3(ctx, &dec.conv_out, dst_buf, cur);
+}
+
+fn isNovaEligible(cw: ConvWeight) bool {
+    return cw.k == 3 and
+        cw.in_c >= 64 and
+        cw.out_c >= 64 and
+        (cw.in_c & 31) == 0 and
+        (cw.out_c & 31) == 0;
+}
+
+fn addNovaConvBytes(cur: *usize, cw: ConvWeight, p_count: u32) !void {
+    if (!isNovaEligible(cw)) return;
+    cur.* = alignUp(cur.*, 256);
+    cur.* = std.math.add(usize, cur.*, try dit.checkedMulBytes(&.{ p_count, cw.out_c, cw.in_c, 2 })) catch return error.ShapeOverflow;
+}
+
+fn addNovaResnetBytes(cur: *usize, blk: ResnetBlock, p_count: u32) !void {
+    try addNovaConvBytes(cur, blk.conv1, p_count);
+    try addNovaConvBytes(cur, blk.conv2, p_count);
+}
+
+fn calcNovaBytes(enc: *const EncoderWeights, dec: *const DecoderWeights, p_count: u32) !usize {
+    var cur: usize = 0;
+    // Skip encoder.conv_in, encoder.conv_out, and stride-2 downsamples.
+    for (enc.down) |dl| {
+        for (dl.blocks) |blk| try addNovaResnetBytes(&cur, blk, p_count);
+    }
+    try addNovaResnetBytes(&cur, enc.mid_block_1, p_count);
+    try addNovaResnetBytes(&cur, enc.mid_block_2, p_count);
+
+    // Skip decoder.conv_in and decoder.conv_out.
+    try addNovaResnetBytes(&cur, dec.mid_block_1, p_count);
+    try addNovaResnetBytes(&cur, dec.mid_block_2, p_count);
+    for (dec.up) |ul| {
+        for (ul.blocks) |blk| try addNovaResnetBytes(&cur, blk, p_count);
+        if (ul.upsample) |up| try addNovaConvBytes(&cur, up, p_count);
+    }
+    return cur;
+}
+
+fn transformNovaConv3x3(ctx: metal.Context, mode: nova.Mode, cw: *ConvWeight, dst_buf: metal.Buffer, cur: *usize) !void {
+    if (!isNovaEligible(cw.*)) return;
+    const p_count = nova.planes(mode);
+    const src_bf16 = try dit.checkDtype(cw.w.dtype);
+    const off = alignUp(cur.*, 256);
+    const len = try dit.checkedMulBytes(&.{ p_count, cw.out_c, cw.in_c, 2 });
+    cur.* = off + len;
+
+    const total = try dit.checkedMulBytes(&.{ cw.out_c, cw.in_c });
+    const p: gpu.IdParams = .{
+        .a_off = @intCast(cw.w.offset),
+        .b_off = @intCast(off),
+        .m = cw.out_c,
+        .n = cw.in_c,
+        .k = cw.col_k,
+        .flags = if (src_bf16) 1 else 0,
+    };
+    try gpu.dispatch(ctx, nova.weightKernel(mode), &.{ cw.w.buffer, dst_buf }, &p, try dit.grid1d(total, 256), 256);
+
+    cw.winograd_w = .{
+        .buffer = dst_buf,
+        .host_bytes = dst_buf.structs(u8),
+        .offset = off,
+        .len = len,
+        .dtype = .bf16,
+        .shape = cw.w.shape,
+    };
+}
+
+fn transformNovaResnet(ctx: metal.Context, mode: nova.Mode, blk: *ResnetBlock, dst_buf: metal.Buffer, cur: *usize) !void {
+    try transformNovaConv3x3(ctx, mode, &blk.conv1, dst_buf, cur);
+    try transformNovaConv3x3(ctx, mode, &blk.conv2, dst_buf, cur);
+}
+
+fn buildNovaWeights(
+    gpa: std.mem.Allocator,
+    ctx: metal.Context,
+    mode: nova.Mode,
+    enc: *EncoderWeights,
+    dec: *DecoderWeights,
+    owned_bufs: *std.ArrayList(metal.Buffer),
+) !void {
+    const p_count = nova.planes(mode);
+    const total_bytes = try calcNovaBytes(enc, dec, p_count);
+    if (total_bytes == 0) return;
+
+    try owned_bufs.ensureUnusedCapacity(gpa, 1);
+    const wbuf = try allocRes(ctx, total_bytes);
+    owned_bufs.appendAssumeCapacity(wbuf);
+
+    var cur: usize = 0;
+    for (&enc.down) |*dl| {
+        for (dl.blocks) |*blk| try transformNovaResnet(ctx, mode, blk, wbuf, &cur);
+    }
+    try transformNovaResnet(ctx, mode, &enc.mid_block_1, wbuf, &cur);
+    try transformNovaResnet(ctx, mode, &enc.mid_block_2, wbuf, &cur);
+
+    try transformNovaResnet(ctx, mode, &dec.mid_block_1, wbuf, &cur);
+    try transformNovaResnet(ctx, mode, &dec.mid_block_2, wbuf, &cur);
+    for (&dec.up) |*ul| {
+        for (ul.blocks) |*blk| try transformNovaResnet(ctx, mode, blk, wbuf, &cur);
+        if (ul.upsample) |*up| try transformNovaConv3x3(ctx, mode, up, wbuf, &cur);
+    }
+    try gpu.finish(ctx);
 }
 
 fn loadResnet(km: *const KeyMap, prefix: []const u8, in_c: u32, out_c: u32) !ResnetBlock {

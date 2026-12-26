@@ -3,7 +3,7 @@ const std = @import("std");
 const metal = @import("weights").metal;
 
 const m3_source = @embedFile("kernels_m3.metal");
-const m4_source = @embedFile("kernels_m4.metal");
+const m4_source = @embedFile("kernels_m4.metal") ++ "\n" ++ @embedFile("kernels_nova_m4.metal") ++ "\n" ++ @embedFile("kernels_strassen_m4.metal");
 
 extern fn fm_open_fast([*:0]const u8) ?*anyopaque;
 extern fn fm_open_fast_hybrid([*:0]const u8, [*:0]const u8) ?*anyopaque;
