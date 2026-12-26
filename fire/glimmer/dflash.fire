@@ -403,6 +403,29 @@ partial def dispDraftConv(eng: u64, inpBuf: u64, baseKTR: u64, streamBuf: u64, b
   let p4 := eSetParam(eng, 4, skipOb);
   eDisp(eng, ld(eng, 42), chkDiv(hDim, 256), blockR, 1, 256)
 
+-- Climb 16 Step 3: Fused conv_stage1 (from eng[214]) + residual (eng[50]) + next RMSNorm (gs=64 or gs=256 final)
+partial def dispDraftConv1ResNorm(eng: u64, baseKTR: u64, wNormTR: u64, totalRows: u64, blockR: u64, rowShift: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let gs64Mode := if rowShift = 0 then 1 else 0;
+  let writeF32 := if rowShift = 0 then 1 else 0;
+  let skipOb := if rowShift = 0 && ld(eng, 16) = 0 && totalRows >= 2 && totalRows <= 16 then 1 else 0;
+  let s0 := eSetBuf(eng, 0, ld(eng, 214), 0);
+  let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
+  let s2 := eSetTR(eng, 2, baseKTR);
+  let s3 := eSetBuf(eng, 3, ld(eng, 50), 0);
+  let s4 := eSetTR(eng, 4, wNormTR);
+  let s5 := eSetBuf(eng, 5, ld(eng, 52), 0);
+  let s6 := eSetBuf(eng, 6, ld(eng, 51), 0);
+  let s7 := eSetBuf(eng, 7, ld(eng, 74), 0);
+  let s8 := eSetBuf(eng, 8, ld(eng, 58), 0);
+  let p0 := eSetParam(eng, 0, totalRows);
+  let p1 := eSetParam(eng, 1, blockR);
+  let p2 := eSetParam(eng, 2, ld(ld(eng, 1), 12));
+  let p3 := eSetParam(eng, 3, gs64Mode);
+  let p4 := eSetParam(eng, 4, writeF32);
+  let p5 := eSetParam(eng, 5, skipOb);
+  let p6 := eSetParam(eng, 6, rowShift);
+  eDisp(eng, ld(eng, 273), totalRows, 1, 1, 256)
+
 partial def dispDraftAttnCore(eng: u64, kr: u64, vr: u64, blockR: u64, anchorPos: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ld(eng, 16) = 0 && blockR <= 8 then
     let ctxLen := ld(eng, 19);
@@ -440,17 +463,20 @@ partial def dispDraftAttnCore(eng: u64, kr: u64, vr: u64, blockR: u64, anchorPos
     let ap3 := eSetParam(eng, 3, ld(eng, 103));
     eDisp(eng, ld(eng, 45), 8, blockR, 1, 128)
 
-partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64, skipInNorm: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let dArr := ld(eng, 81);
   let dDescBuf := ld(eng, 102);
   let hDim := ld(cfg, 0);
   let base := chkMul(l, 44);
   let dBase := chkMul(l, 8);
+  let fuse := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
 
-  -- 1. input_layernorm -> xn_bf16 + xn_buf (f32 for conv0) + x_sum64 + X_t16_A (for Q4 gs=64 kernel_projection!)
-  let u1 := dispRmsNormBf16(eng, 0, ld(dArr, base), blockR, ld(cfg, 12), 0, 1, 1);
-  let b1 := eBarrier(eng);
+  -- 1. input_layernorm -> xn_bf16 + xn_buf (f32 for conv0) + x_sum64 + X_t16_A (skipped when fused in prev MLP!)
+  let u1 := if skipInNorm = 0 || fuse = 0 then
+    let un := dispRmsNormBf16(eng, 0, ld(dArr, base), blockR, ld(cfg, 12), 0, 1, 1);
+    eBarrier(eng)
+  else 0;
 
   -- 2. attention_conv.kernel_projection (Q4 gs=64 CandC!) -> d_dyn [R, 1664]
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(41, chkMul(l, 2)), 0, ld(eng, 95), blockR, 1664, hDim);
@@ -491,13 +517,17 @@ partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64) : u64 
   let b6 := eBarrier(eng);
   let uPk1 := if ld(eng, 16) = 0 && blockR > 8 && blockR <= 16 then dispPackT16(eng, ld(eng, 59), blockR, 4096, ld(eng, 103)) else 0;
 
-  -- 7. o_proj -> xn_buf -> conv stage 1 + residual onto h_buf
-  let uo := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 3), 1, ld(eng, 51), blockR, hDim, 4096);
+  -- 7. o_proj -> conv stage 1 + residual onto h_buf (+ fused post_attention_layernorm!)
+  let yBuf := if fuse = 1 then ld(eng, 214) else ld(eng, 51);
+  let uo := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 3), 1, yBuf, blockR, hDim, 4096);
   let b8 := eBarrier(eng);
-  let uC1 := dispDraftConv(eng, ld(eng, 51), ld(dArr, chkAdd(base, 4)), ld(eng, 50), blockR, 1);
+  let uC1 := if fuse = 1 then
+    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 4)), ld(dArr, chkAdd(base, 1)), blockR, blockR, 0)
+  else
+    dispDraftConv(eng, ld(eng, 51), ld(dArr, chkAdd(base, 4)), ld(eng, 50), blockR, 1);
   eBarrier(eng)
 
-partial def draftLayerMlp(eng: u64, l: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftLayerMlp(eng: u64, l: u64, blockR: u64, nextNormTR: u64, rowShift: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let dArr := ld(eng, 81);
   let dDescBuf := ld(eng, 102);
@@ -505,10 +535,13 @@ partial def draftLayerMlp(eng: u64, l: u64, blockR: u64) : u64 uses [Console.Wri
   let ffnDim := ld(cfg, 1);
   let base := chkMul(l, 44);
   let dBase := chkMul(l, 8);
+  let fuse := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
 
-  -- 1. post_attention_layernorm -> xn_bf16 + xn_buf + x_sum64 + X_t16_A (for Q4 gs=64 kernel_projection!)
-  let u1 := dispRmsNormBf16(eng, 0, ld(dArr, chkAdd(base, 1)), blockR, ld(cfg, 12), 0, 1, 1);
-  let b1 := eBarrier(eng);
+  -- 1. post_attention_layernorm -> skipped when fused at end of draftLayerAttn!
+  let u1 := if fuse = 0 then
+    let un := dispRmsNormBf16(eng, 0, ld(dArr, chkAdd(base, 1)), blockR, ld(cfg, 12), 0, 1, 1);
+    eBarrier(eng)
+  else 0;
 
   -- 2. mlp_conv.kernel_projection (Q4 gs=64 CandC!) -> d_dyn
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(42, chkMul(l, 2)), 0, ld(eng, 95), blockR, 1664, hDim);
@@ -518,23 +551,31 @@ partial def draftLayerMlp(eng: u64, l: u64, blockR: u64) : u64 uses [Console.Wri
   let uC0 := dispDraftConv(eng, ld(eng, 51), ld(dArr, chkAdd(base, 6)), ld(eng, 50), blockR, 0);
   let b3 := eBarrier(eng);
 
-  -- 4. Fused gate + up + SwiGLU -> ffn_act_bf16 (+ inline x_sum / x_sum64 + X_t16_B) -> down_proj -> conv stage 1 + residual
+  -- 4. Fused gate + up + SwiGLU -> ffn_act_bf16 (+ inline x_sum / x_sum64 + X_t16_B) -> down_proj -> conv stage 1 + residual (+ next norm!)
   let ugu := dispGateUpSwiglu(eng, dDescBuf, chkAdd(dBase, 4), 3, ld(eng, 62), blockR, ffnDim, hDim);
   let b4 := eBarrier(eng);
 
-  let ud := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 6), 2, ld(eng, 51), blockR, hDim, ffnDim);
+  let yBuf := if fuse = 1 then ld(eng, 214) else ld(eng, 51);
+  let ud := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 6), 2, yBuf, blockR, hDim, ffnDim);
   let b6 := eBarrier(eng);
-  let uC1 := dispDraftConv(eng, ld(eng, 51), ld(dArr, chkAdd(base, 6)), ld(eng, 50), blockR, 1);
+  let uC1 := if fuse = 1 then
+    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 6)), nextNormTR, blockR, blockR, rowShift)
+  else
+    dispDraftConv(eng, ld(eng, 51), ld(dArr, chkAdd(base, 6)), ld(eng, 50), blockR, 1);
   eBarrier(eng)
 
 partial def draftLayersLoop(eng: u64, s: u64, blockR: u64, anchorPos: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if s >= ld(eng, 239) then 0
+  let dLen := ld(eng, 239);
+  if s >= dLen then 0
   else
     let phys := ld(ld(eng, 241), s);
+    let skipIn := if s > 0 then 1 else 0;
+    let isLast := if chkAdd(s, 1) >= dLen then 1 else 0;
+    let nextNormTR := if isLast = 1 then ld(eng, 87) else ld(ld(eng, 81), chkMul(ld(ld(eng, 241), chkAdd(s, 1)), 44));
     let uSn0 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 246), blockR) else 0;
-    let ua := draftLayerAttn(eng, phys, blockR, anchorPos);
+    let ua := draftLayerAttn(eng, phys, blockR, anchorPos, skipIn);
     let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), blockR) else 0;
-    let um := draftLayerMlp(eng, phys, blockR);
+    let um := draftLayerMlp(eng, phys, blockR, nextNormTR, isLast);
     let uSt := if ld(eng, 243) = 1 then dispLayerActStats(eng, blockR, chkAdd(chkMul(ld(eng, 231), 2), s)) else 0;
     draftLayersLoop(eng, chkAdd(s, 1), blockR, anchorPos)
 
@@ -564,10 +605,13 @@ partial def draftForwardTop16(eng: u64, anchorTok: u64, anchorPos: u64, blockR: 
   let ul := draftLayersLoop(eng, 0, blockR, anchorPos);
   let pe12 := profEnd(eng, 12, tp12);
 
-  -- Final norm on rows 1..blockR-1 -> feeds target lm_head (gs=256!) so gs64Mode=0!
+  -- Final norm on rows 1..blockR-1 -> already fused into last draft MLP when eng[243]=0 & dLen>0!
   let tp13 := profBegin(eng);
-  let ufn := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, 0);
-  let b1 := eBarrier(eng);
+  let fusedFinal := if ld(eng, 243) = 0 && hDim = 6656 && ld(eng, 239) > 0 then 1 else 0;
+  let ufn := if fusedFinal = 0 then
+    let un := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, 0);
+    eBarrier(eng)
+  else 0;
 
   -- Target lm_head (SAL SK=2, NO softcap) + hidden_projection (SK=1, concurrent!)
   let ulm := dispLmHead(eng, propP, 0);
@@ -880,7 +924,7 @@ partial def draftAttnBatchLoop(eng: u64, l: u64, bs: u64, k: u64, nAct: u64, blo
       eDisp(eng, ld(eng, 45), 8, blockR, 1, 128);
     draftAttnBatchLoop(eng, l, bs, chkAdd(k, 1), nAct, blockR)
 
-partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64, skipInNorm: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let dArr := ld(eng, 81);
   let dDescBuf := ld(eng, 102);
@@ -890,9 +934,12 @@ partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 us
   let nAct := ld(bs, 40);
   let mD := chkMul(nAct, blockR);
   let isGs64 := ld(eng, 103);
+  let fuse := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
 
-  let u1 := dispRmsNormBf16(eng, 0, ld(dArr, base), mD, ld(cfg, 12), 0, 1, 1);
-  let b1 := eBarrier(eng);
+  let u1 := if skipInNorm = 0 || fuse = 0 then
+    let un := dispRmsNormBf16(eng, 0, ld(dArr, base), mD, ld(cfg, 12), 0, 1, 1);
+    eBarrier(eng)
+  else 0;
 
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(41, chkMul(l, 2)), 0, ld(eng, 95), mD, 1664, hDim);
   let b2 := eBarrier(eng);
@@ -911,12 +958,16 @@ partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 us
   let b6 := eBarrier(eng);
   let uPk1 := if ld(eng, 16) = 0 && mD >= 2 && mD <= 16 then dispPackT16(eng, ld(eng, 59), mD, 4096, isGs64) else 0;
 
-  let uo := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 3), 1, ld(eng, 51), mD, hDim, 4096);
+  let yBuf := if fuse = 1 then ld(eng, 214) else ld(eng, 51);
+  let uo := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 3), 1, yBuf, mD, hDim, 4096);
   let b8 := eBarrier(eng);
-  let uC1 := dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 4)), 0, nAct, blockR, 1);
+  let uC1 := if fuse = 1 then
+    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 4)), ld(dArr, chkAdd(base, 1)), mD, blockR, 0)
+  else
+    dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 4)), 0, nAct, blockR, 1);
   eBarrier(eng)
 
-partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormTR: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let dArr := ld(eng, 81);
   let dDescBuf := ld(eng, 102);
@@ -927,9 +978,13 @@ partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 use
   let nAct := ld(bs, 40);
   let mD := chkMul(nAct, blockR);
   let isGs64 := ld(eng, 103);
+  let fuseIn := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
+  let fuseOut := if fuseIn = 1 && nextNormTR != 0 then 1 else 0;
 
-  let u1 := dispRmsNormBf16(eng, 0, ld(dArr, chkAdd(base, 1)), mD, ld(cfg, 12), 0, 1, 1);
-  let b1 := eBarrier(eng);
+  let u1 := if fuseIn = 0 then
+    let un := dispRmsNormBf16(eng, 0, ld(dArr, chkAdd(base, 1)), mD, ld(cfg, 12), 0, 1, 1);
+    eBarrier(eng)
+  else 0;
 
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(42, chkMul(l, 2)), 0, ld(eng, 95), mD, 1664, hDim);
   let b2 := eBarrier(eng);
@@ -941,20 +996,27 @@ partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64) : u64 use
   let ugu := dispGateUpSwiglu(eng, dDescBuf, chkAdd(dBase, 4), 3, ld(eng, 62), mD, ffnDim, hDim);
   let b4 := eBarrier(eng);
 
-  let ud := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 6), 2, ld(eng, 51), mD, hDim, ffnDim);
+  let yBuf := if fuseOut = 1 then ld(eng, 214) else ld(eng, 51);
+  let ud := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 6), 2, yBuf, mD, hDim, ffnDim);
   let b6 := eBarrier(eng);
-  let uC1 := dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 6)), 0, nAct, blockR, 1);
+  let uC1 := if fuseOut = 1 then
+    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 6)), nextNormTR, mD, blockR, 0)
+  else
+    dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 6)), 0, nAct, blockR, 1);
   eBarrier(eng)
 
 partial def draftLayersLoopBatch(eng: u64, s: u64, bs: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if s >= ld(eng, 239) then 0
+  let dLen := ld(eng, 239);
+  if s >= dLen then 0
   else
     let phys := ld(ld(eng, 241), s);
     let mD := chkMul(ld(bs, 40), blockR);
+    let skipIn := if s > 0 then 1 else 0;
+    let nextNormTR := if chkAdd(s, 1) < dLen then ld(ld(eng, 81), chkMul(ld(ld(eng, 241), chkAdd(s, 1)), 44)) else 0;
     let uSn0 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 246), mD) else 0;
-    let ua := draftLayerAttnBatch(eng, phys, bs, blockR);
+    let ua := draftLayerAttnBatch(eng, phys, bs, blockR, skipIn);
     let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), mD) else 0;
-    let um := draftLayerMlpBatch(eng, phys, bs, blockR);
+    let um := draftLayerMlpBatch(eng, phys, bs, blockR, nextNormTR);
     let uSt := if ld(eng, 243) = 1 then dispLayerActStats(eng, mD, chkAdd(chkMul(ld(eng, 231), 2), s)) else 0;
     draftLayersLoopBatch(eng, chkAdd(s, 1), bs, blockR)
 

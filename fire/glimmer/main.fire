@@ -11,7 +11,7 @@
 --  32=batchSize(1), 33=batchPromptsFile(0), 34=batchPromptTokensFile(0),
 --  35=selRank(0=256), 36=selInt8(0), 37=dumpSelRanks(0),
 --  38=dumpLayerStatsPath(0), 39=skipLayersStr(0), 40=layerScheduleStr(0),
---  41=loopScalePct(100), 42=skipDraftLayersStr(0)
+--  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0)
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -42,6 +42,16 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
     if hasNext = 0 then die(Store.lit("Missing CSV for --skip-draft-layers"))
     else
       let w := st(opts, 42, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--loop-adapter")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing path for --loop-adapter"))
+    else
+      let w := st(opts, 43, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--trace-steps")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing CSV for --trace-steps"))
+    else
+      let w := st(opts, 44, Cli.argStore(chkAdd(i, 1)));
       chkAdd(i, 2)
   else
     chkAdd(i, 1)
@@ -130,9 +140,15 @@ partial def parseCliArgsA(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--draft")) = 1 && hasNext = 1 then
     let w := st(opts, 1, Cli.argStore(chkAdd(i, 1)));
     chkAdd(i, 2)
-  else if strEq(a, Store.lit("--draft-block")) = 1 && hasNext = 1 then
-    let w := st(opts, 2, parseU64(Cli.argStore(chkAdd(i, 1))));
-    chkAdd(i, 2)
+  else if strEq(a, Store.lit("--draft-block")) = 1 then
+    if hasNext = 0 then die(Store.lit("Invalid --draft-block (must be 2..16)"))
+    else
+      let argB := Cli.argStore(chkAdd(i, 1));
+      let v := parseU64Strict(argB, 0, Store.len(argB));
+      if v = u64Max() || v < 2 || v > 16 then die(Store.lit("Invalid --draft-block (must be 2..16)"))
+      else
+        let w := st(opts, 2, v);
+        chkAdd(i, 2)
   else if strEq(a, Store.lit("--draft-tree")) = 1 then
     let w := st(opts, 21, 1);
     chkAdd(i, 1)
@@ -548,8 +564,6 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
         let tb := tapeBegin(eng);
         let up := draftProposeTree(eng, anchorTok, curPos, blockR, treeBudget, hPack, ignoreEos, calPack);
-        let cm1 := eCommit(eng, 1);
-        let fl1 := tapeFlush(eng);
         let uv := targetForward(eng, treeBudget, curPos, 1, 0, 1, 1, 0);
         let te := tapeEnd(eng);
         let sy := mSync(ctx);
@@ -583,7 +597,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let dumpPath := ld(opts, 13);
   let dumpPosRaw := ld(opts, 14);
   let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
-  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 && ld(eng, 232) = 1 && ld(eng, 240) = 1 then 1 else 0;
+  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 && ld(eng, 232) = 1 && ld(eng, 240) = 1 && ld(eng, 259) = 0 && ld(eng, 270) = 0 then 1 else 0;
   let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
   let pcRes4 := zalloc(32);
 
@@ -708,11 +722,19 @@ partial def buildPassAndMaskLoop(schedPhys: u64, schedPass: u64, counts: u64, s:
     let w1 := st(counts, p, chkAdd(c, 1));
     buildPassAndMaskLoop(schedPhys, schedPass, counts, chkAdd(s, 1), sLen, maskSetBit(mask, p))
 
-partial def initU64ArrLoop(arr: u64, i: u64, n: u64, val: u64) : u64 uses [Store] :=
-  if i >= n then 0
+partial def parseTraceStepsLoop(buf: u64, n: u64, pos: u64, sLen: u64, outArr: u64, cnt: u64) : u64 uses [Console.Write, Store] :=
+  if pos >= n then cnt
+  else if cnt >= 5 then die(Store.lit("--trace-steps expects exactly 5 comma-separated step indices"))
   else
-    let w := st(arr, i, val);
-    initU64ArrLoop(arr, chkAdd(i, 1), n, val)
+    let comma := findCharInRange(buf, pos, n, 44, 44);
+    let tLen := chkSub(comma, pos);
+    let v := parseU64Strict(buf, pos, tLen);
+    if v = u64Max() || v >= sLen then die(Store.lit("Invalid step index in --trace-steps (must be 0..schedLen-1)"))
+    else
+      let w := st(outArr, cnt, v);
+      if comma >= n then chkAdd(cnt, 1)
+      else if chkAdd(comma, 1) >= n then die(Store.lit("Trailing comma in --trace-steps"))
+      else parseTraceStepsLoop(buf, n, chkAdd(comma, 1), sLen, outArr, chkAdd(cnt, 1))
 
 partial def findLastPhysStep(schedPhys: u64, s: u64, wantPhys: u64) : u64 uses [Store] :=
   if ld(schedPhys, s) = wantPhys then s
@@ -791,7 +813,23 @@ partial def buildSchedCfg(opts: u64) : u64 uses [Console.Write, Store] :=
       let actMask := if rawMask = 4503599627370495 then u64Max() else rawMask;
       let schedTrace := zalloc(chkMul(sLen, 8));
       let uInitT := initU64ArrLoop(schedTrace, 0, sLen, 99);
-      let uMapT := buildTraceMapLoop(schedPhys, schedTrace, sLen, 0);
+      let traceStr := ld(opts, 44);
+      let uMapT := if traceStr != 0 then
+        let nTs := Store.len(traceStr);
+        if nTs = 0 then die(Store.lit("Empty --trace-steps"))
+        else
+          let tsArr := zalloc(40);
+          let cnt := parseTraceStepsLoop(traceStr, nTs, 0, sLen, tsArr, 0);
+          if cnt != 5 then die(Store.lit("--trace-steps requires exactly 5 comma-separated step indices"))
+          else
+            let a0 := setExplicitTraceSlot(schedTrace, ld(tsArr, 0), 0);
+            let a1 := setExplicitTraceSlot(schedTrace, ld(tsArr, 1), 1);
+            let a2 := setExplicitTraceSlot(schedTrace, ld(tsArr, 2), 2);
+            let a3 := setExplicitTraceSlot(schedTrace, ld(tsArr, 3), 3);
+            let a4 := setExplicitTraceSlot(schedTrace, ld(tsArr, 4), 4);
+            Store.free(tsArr)
+      else
+        buildTraceMapLoop(schedPhys, schedTrace, sLen, 0);
 
       let skipD := ld(opts, 42);
       let dPhys := zalloc(chkMul(5, 8));
@@ -826,6 +864,8 @@ partial def buildSchedCfg(opts: u64) : u64 uses [Console.Write, Store] :=
         let w9 := st(sc, 9, dPhys);
         let w10 := st(sc, 10, actDMask);
         let w11 := st(sc, 11, if ld(opts, 38) != 0 then 1 else 0);
+        let w12 := st(sc, 12, if ld(opts, 44) != 0 then 1 else 0);
+        let w13 := st(sc, 13, ld(opts, 43));
         sc
 
 partial def resetActStats(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -994,7 +1034,8 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let draftTree := ld(opts, 21);
   let optBlock := ld(opts, 2);
   let treeBudget := u64Min(u64Max2(ld(opts, 22), 2), 16);
-  let blockR := if optBlock > 0 then optBlock else if draftTree = 1 then u64Min(8, treeBudget) else 8;
+  let blockR0 := if optBlock > 0 then optBlock else if draftTree = 1 then u64Min(8, treeBudget) else 8;
+  let blockR := if blockR0 < 2 || blockR0 > 16 then die(Store.lit("Invalid --draft-block (must be 2..16)")) else blockR0;
   let useHist := ld(opts, 24);
 
   let pr0 := profReset(eng);
@@ -1728,8 +1769,6 @@ partial def decodeSpecTreeBatchLoop(eng: u64, btState: u64) : u64 uses [Clock, C
     let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
     let tb := tapeBegin(eng);
     let up := draftProposeTreeBatch(eng, bs, blockR, treeBudget, ignoreEos, calPack);
-    let cm1 := eCommit(eng, 1);
-    let fl1 := tapeFlush(eng);
     let uv := targetForwardBatch(eng, bd, 1, 1, 1);
     let te := tapeEnd(eng);
     let sy := mSync(ctx);
@@ -1895,7 +1934,8 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
   let draftTree := ld(opts, 21);
   let optBlock := ld(opts, 2);
   let treeBudget := u64Min(u64Max2(ld(opts, 22), 2), 16);
-  let blockR := if optBlock > 0 then optBlock else if draftTree = 1 then u64Min(8, treeBudget) else 8;
+  let blockR0 := if optBlock > 0 then optBlock else if draftTree = 1 then u64Min(8, treeBudget) else 8;
+  let blockR := if blockR0 < 2 || blockR0 > 16 then die(Store.lit("Invalid --draft-block (must be 2..16)")) else blockR0;
   let useHist := ld(opts, 24);
 
   let pr0 := profReset(eng);
@@ -2166,9 +2206,11 @@ partial def run() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read,
   let up := parseCliArgs(Cli.argc(), 1, opts);
   let bSize := ld(opts, 32);
   let uChkB := if validBatchSize(bSize) = 0 then die(Store.lit("Unsupported --batch value (must be 1, 2, 4, or 8)")) else 0;
+  let optBlockChk := ld(opts, 2);
+  let uChkBlk := if optBlockChk != 0 && (optBlockChk < 2 || optBlockChk > 16) then die(Store.lit("Invalid --draft-block (must be 2..16)")) else 0;
   let schedCfg := buildSchedCfg(opts);
-  -- Auto-disable ANE when non-identity schedule or runtime layer telemetry is active (identity default untouched!)
-  let uNoAne := if ld(schedCfg, 1) = 0 || ld(schedCfg, 11) = 1 then st(opts, 28, 1) else 0;
+  -- Auto-disable ANE when non-identity schedule, layer telemetry, loop adapter, or custom trace steps are active
+  let uNoAne := if ld(schedCfg, 1) = 0 || ld(schedCfg, 11) = 1 || ld(opts, 43) != 0 || ld(opts, 44) != 0 then st(opts, 28, 1) else 0;
   let effTree := if ld(opts, 22) > 0 then ld(opts, 22) else if bSize = 1 then 8 else if bSize = 2 then 4 else 2;
   let wTree := st(opts, 22, effTree);
   let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;

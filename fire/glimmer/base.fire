@@ -391,14 +391,12 @@ partial def tapeFlush(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
     tapeZeroCmd(tape, 0)
 
 partial def tapeBegin(eng: u64) : u64 uses [Store] :=
-  if ld(eng, 17) = 1 then st(eng, 107, 0)
-  else
-    let d := ld(eng, 107);
-    let w1 := st(eng, 107, chkAdd(d, 1));
-    if d = 0 then
-      let w0 := st(eng, 106, 0);
-      tapeZeroCmd(ld(eng, 105), 0)
-    else 0
+  let d := ld(eng, 107);
+  let w1 := st(eng, 107, chkAdd(d, 1));
+  if d = 0 then
+    let w0 := st(eng, 106, 0);
+    tapeZeroCmd(ld(eng, 105), 0)
+  else 0
 
 partial def tapeEnd(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
   let d := ld(eng, 107);
@@ -536,12 +534,14 @@ partial def eBarrier(eng: u64) : u64 uses [Metal, Store] :=
 partial def profBegin(eng: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 17) = 0 then 0
   else
+    let fl := if ld(eng, 107) > 0 then tapeFlush(eng) else 0;
     let sy := mSync(ld(eng, 0));
     Clock.ns()
 
 partial def profEnd(eng: u64, slot: u64, t0: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 17) = 0 then 0
   else
+    let fl := if ld(eng, 107) > 0 then tapeFlush(eng) else 0;
     let sy := mSync(ld(eng, 0));
     let dt := chkSub(Clock.ns(), t0);
     let pb := ld(eng, 104);
@@ -644,3 +644,16 @@ partial def sbPushI64Fixed6(sb: u64, bits: u64) : u64 uses [Store] :=
   let u6 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 100), 10)));
   let u7 := sbPushByte(sb, chkAdd(48, chkMod(chkDiv(frac, 10), 10)));
   sbPushByte(sb, chkAdd(48, chkMod(frac, 10)))
+
+partial def initU64ArrLoop(arr: u64, i: u64, n: u64, val: u64) : u64 uses [Store] :=
+  if i >= n then 0
+  else
+    let w := st(arr, i, val);
+    initU64ArrLoop(arr, chkAdd(i, 1), n, val)
+
+partial def setExplicitTraceSlot(schedTrace: u64, stepIdx: u64, t: u64) : u64 uses [Store] :=
+  let cur := ld(schedTrace, stepIdx);
+  if cur = 99 then st(schedTrace, stepIdx, t)
+  else
+    let curMask := if cur < 5 then pow2(cur) else chkSub(cur, 128);
+    st(schedTrace, stepIdx, chkAdd(128, bitOr(curMask, pow2(t))))

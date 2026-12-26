@@ -2574,7 +2574,7 @@ kernel void candC_gu_fused_n32_impl(
 }
 
 template [[host_name("candC_bf_gu_fused_n32")]]
-kernel void candC_gu_fused_n32_impl<0u, 2u>(
+kernel void candC_gu_fused_n32_impl<0u, 4u>(
     device const vec<bfloat, 8> *, device const MGLinearDesc *,
     device float *, device const float *, device bfloat2 *,
     constant MGParams &, uint3, uint, uint, uint);

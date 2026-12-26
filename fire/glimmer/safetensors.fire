@@ -3,7 +3,8 @@
 -- Steady-state Metal RAM stays ~13.85 GiB AR / ~15.56 GiB DFlash2 (both INT4 gs=256 and BF16->gs=64).
 -- ht struct (40 bytes): [0]=keyStores, [1]=keyOffs, [2]=keyLens, [3]=vals, [4]=mask
 -- stStore struct (256 bytes): [0]=resHt, [1]=shardCnt, [2..9]=hdrBufs, [10]=isGs64,
---   [11]=crossCnt, [12..19]=crossBufs, [20]=psoRepack, [21]=psoQuant64, [22]=totalShardBytes
+--   [11]=crossCnt, [12..19]=crossBufs, [20]=psoRepack, [21]=psoQuant64, [22]=totalShardBytes,
+--   [23]=activeMask, [24]=sawQ4, [25]=sizeHt (optional, stLoadSingleFile only; stores bLen+1)
 
 partial def djb2Slice(buf: u64, off: u64, slen: u64, i: u64, h: u64) : u64 uses [Store] :=
   if i >= slen then h
@@ -249,8 +250,10 @@ partial def copyMiscLoop(p1Ctx: u64, i: u64, nEnt: u64, curOff: u64) : u64 uses 
     let bLen := ld(entries, chkAdd(eb, 3));
     let cls := classifyEntry(hdr, kOff, kLen, hasQ4, shardHt);
     if cls = 1 then
-      let cp := mCopyBuf(ctx, miscBuf, curOff, mb, dOff, bLen);
+      let cp := if bLen > 0 then mCopyBuf(ctx, miscBuf, curOff, mb, dOff, bLen) else 0;
       let ins := htPut(ld(storeObj, 0), hdr, kOff, kLen, trMake(miscBuf, curOff));
+      let sizeHt := ld(storeObj, 25);
+      let insSz := if sizeHt != 0 then htPut(sizeHt, hdr, kOff, kLen, chkAdd(bLen, 1)) else 0;
       copyMiscLoop(p1Ctx, chkAdd(i, 1), nEnt, chkAdd(curOff, align64(bLen)))
     else if cls = 2 then
       let tmpBh := mAllocPrivate(ctx, bLen);
@@ -558,6 +561,20 @@ partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, ps
     let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
     let f5 := Store.free(singleP);
     storeObj
+
+partial def stLoadSingleFile(ctx: u64, filePath: u64, psoRepack: u64, psoQuant64: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let storeObj := zalloc(256);
+  let ht := htNew(8192);
+  let sizeHt := htNew(8192);
+  let s0 := st(storeObj, 0, ht);
+  let s20 := st(storeObj, 20, psoRepack);
+  let s21 := st(storeObj, 21, psoQuant64);
+  let s23 := st(storeObj, 23, u64Max());
+  let s25 := st(storeObj, 25, sizeHt);
+  let u := stProcessOneShard(ctx, storeObj, filePath, 0);
+  let wGsAll := st(storeObj, 10, if ld(storeObj, 24) = 0 then 1 else 0);
+  let uFr := freeCrossBufsLoop(ctx, storeObj, 0, ld(storeObj, 11));
+  storeObj
 
 partial def stRequire(storeObj: u64, nameH: u64) : u64 uses [Console.Write, Store] :=
   let tr := htGet(ld(storeObj, 0), nameH);

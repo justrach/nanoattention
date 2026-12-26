@@ -197,6 +197,9 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s221 := st(eng, 221, mPipe(ctx, l3, Store.lit("mg_selector_energy_rank")));
   let s222 := st(eng, 222, mPipe(ctx, l3, Store.lit("mg_compact_selector_latents")));
   let s244 := st(eng, 244, mPipe(ctx, l3, Store.lit("mg_layer_act_stats")));
+  let s256 := st(eng, 256, mPipe(ctx, l3, Store.lit("mg_loop_skip_blend_f32")));
+  let s257 := st(eng, 257, mPipe(ctx, l3, Store.lit("mg_lora_down_f32")));
+  let s258 := st(eng, 258, mPipe(ctx, l3, Store.lit("mg_lora_up_add_f32")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -266,6 +269,8 @@ partial def loadPsosDecodeC12(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [
   let s228 := st(eng, 228, mPipe(ctx, l4, Store.lit("candC_bf_gs64_m16_multi_u2_n64")));
   let s229 := st(eng, 229, mPipe(ctx, l4, Store.lit("candC_bf_m16_gu_fused_n32")));
   let s230 := st(eng, 230, mPipe(ctx, l4, Store.lit("candC_bf_gs64_m16_gu_fused_n32")));
+  let s271 := st(eng, 271, mPipe(ctx, l3, Store.lit("cand_attn_m8_16q_4sg_sal")));
+  let s273 := st(eng, 273, mPipe(ctx, l3, Store.lit("mg_draft_conv1_res_rmsnorm")));
   1
 
 partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -374,7 +379,152 @@ partial def storeSchedIntoEng(eng: u64, schedCfg: u64) : u64 uses [Store] :=
   let s240 := st(eng, 240, ld(schedCfg, 8));
   let s241 := st(eng, 241, ld(schedCfg, 9));
   let s242 := st(eng, 242, ld(schedCfg, 10));
-  st(eng, 243, ld(schedCfg, 11))
+  let s243 := st(eng, 243, ld(schedCfg, 11));
+  st(eng, 270, ld(schedCfg, 12))
+
+partial def adpCheckBytes(sizeHt: u64, nameH: u64, expectBytes: u64) : u64 uses [Console.Write, Store] :=
+  if sizeHt = 0 then die(Store.lit("Missing size table for --loop-adapter"))
+  else
+    let got := htGet(sizeHt, nameH);
+    if got != chkAdd(expectBytes, 1) then
+      die2(Store.lit("Invalid byte size for --loop-adapter tensor: "), nameH)
+    else 1
+
+partial def adpLookupStepKey(adpHt: u64, s: u64, sufH: u64) : u64 uses [Store] :=
+  let k := buildLayerKey(Store.lit("step."), s, sufH);
+  let tr := htGet(adpHt, k);
+  let f := Store.free(k);
+  tr
+
+partial def adpCheckStepBytes(sizeHt: u64, s: u64, sufH: u64, tr: u64, expectBytes: u64) : u64 uses [Console.Write, Store] :=
+  if tr = 0 then 0
+  else
+    let k := buildLayerKey(Store.lit("step."), s, sufH);
+    let u := adpCheckBytes(sizeHt, k, expectBytes);
+    let f := Store.free(k);
+    u
+
+partial def loadAdapterStepsLoop(adpStore: u64, adpTable: u64, s: u64, schedLen: u64, hDim: u64, rQkvg: u64, rO: u64, rMlp: u64) : u64 uses [Console.Write, Store] :=
+  if s >= schedLen then 0
+  else
+    let adpHt := ld(adpStore, 0);
+    let sizeHt := ld(adpStore, 25);
+    let inTR := adpLookupStepKey(adpHt, s, Store.lit(".in_norm"));
+    let paTR := adpLookupStepKey(adpHt, s, Store.lit(".pa_norm"));
+    let pfTR := adpLookupStepKey(adpHt, s, Store.lit(".pf_norm"));
+    let pffTR := adpLookupStepKey(adpHt, s, Store.lit(".pff_norm"));
+    let aQTR := adpLookupStepKey(adpHt, s, Store.lit(".a_qkvg"));
+    let bQTR := adpLookupStepKey(adpHt, s, Store.lit(".b_qkvg"));
+    let aOTR := adpLookupStepKey(adpHt, s, Store.lit(".a_o"));
+    let bOTR := adpLookupStepKey(adpHt, s, Store.lit(".b_o"));
+    let aGTR := adpLookupStepKey(adpHt, s, Store.lit(".a_gu"));
+    let bMTR := adpLookupStepKey(adpHt, s, Store.lit(".b_mlp"));
+    let badQ := if (aQTR != 0 && bQTR = 0) || (aQTR = 0 && bQTR != 0) then 1 else 0;
+    let badO := if (aOTR != 0 && bOTR = 0) || (aOTR = 0 && bOTR != 0) then 1 else 0;
+    let badM := if (aGTR != 0 && bMTR = 0) || (aGTR = 0 && bMTR != 0) then 1 else 0;
+    let badZeroR := if (aQTR != 0 && rQkvg = 0) || (aOTR != 0 && rO = 0) || (aGTR != 0 && rMlp = 0) then 1 else 0;
+    if badQ = 1 || badO = 1 || badM = 1 then die(Store.lit("Incomplete LoRA A/B tensor pair in --loop-adapter"))
+    else if badZeroR = 1 then die(Store.lit("Rank=0 LoRA tensor pair in --loop-adapter"))
+    else
+      let normB := chkMul(hDim, 2);
+      let c0 := adpCheckStepBytes(sizeHt, s, Store.lit(".in_norm"), inTR, normB);
+      let c1 := adpCheckStepBytes(sizeHt, s, Store.lit(".pa_norm"), paTR, normB);
+      let c2 := adpCheckStepBytes(sizeHt, s, Store.lit(".pf_norm"), pfTR, normB);
+      let c3 := adpCheckStepBytes(sizeHt, s, Store.lit(".pff_norm"), pffTR, normB);
+      let c4 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_qkvg"), aQTR, chkMul(chkMul(rQkvg, hDim), 2));
+      let c5 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_qkvg"), bQTR, chkMul(chkMul(8704, rQkvg), 2));
+      let c6 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_o"), aOTR, chkMul(chkMul(rO, 4096), 2));
+      let c7 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_o"), bOTR, chkMul(chkMul(hDim, rO), 2));
+      let c8 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_gu"), aGTR, chkMul(chkMul(chkMul(2, rMlp), hDim), 2));
+      let c9 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_mlp"), bMTR, chkMul(chkMul(hDim, rMlp), 2));
+      let hasAdp := if inTR != 0 || paTR != 0 || pfTR != 0 || pffTR != 0 || aQTR != 0 || aOTR != 0 || aGTR != 0 then 1 else 0;
+      let b := chkMul(s, 12);
+      let w0 := st(adpTable, b, hasAdp);
+      let w1 := st(adpTable, chkAdd(b, 1), inTR);
+      let w2 := st(adpTable, chkAdd(b, 2), paTR);
+      let w3 := st(adpTable, chkAdd(b, 3), pfTR);
+      let w4 := st(adpTable, chkAdd(b, 4), pffTR);
+      let w5 := st(adpTable, chkAdd(b, 5), aQTR);
+      let w6 := st(adpTable, chkAdd(b, 6), bQTR);
+      let w7 := st(adpTable, chkAdd(b, 7), aOTR);
+      let w8 := st(adpTable, chkAdd(b, 8), bOTR);
+      let w9 := st(adpTable, chkAdd(b, 9), aGTR);
+      let w10 := st(adpTable, chkAdd(b, 10), bMTR);
+      loadAdapterStepsLoop(adpStore, adpTable, chkAdd(s, 1), schedLen, hDim, rQkvg, rO, rMlp)
+
+partial def applyAdapterTraceSteps(eng: u64, stageBuf: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 270) = 1 then 0
+  else
+    let ctx := ld(eng, 0);
+    let t0 := Metal.readU32(ctx, stageBuf, 28);
+    let t1 := Metal.readU32(ctx, stageBuf, 32);
+    let t2 := Metal.readU32(ctx, stageBuf, 36);
+    let t3 := Metal.readU32(ctx, stageBuf, 40);
+    let t4 := Metal.readU32(ctx, stageBuf, 44);
+    if t0 = 999 && t1 = 999 && t2 = 999 && t3 = 999 && t4 = 999 then 0
+    else if t0 >= schedLen || t1 >= schedLen || t2 >= schedLen || t3 >= schedLen || t4 >= schedLen then
+      die(Store.lit("Invalid trace_steps in --loop-adapter meta.cfg"))
+    else
+      let stArr := ld(eng, 235);
+      let uClr := initU64ArrLoop(stArr, 0, schedLen, 99);
+      let a0 := setExplicitTraceSlot(stArr, t0, 0);
+      let a1 := setExplicitTraceSlot(stArr, t1, 1);
+      let a2 := setExplicitTraceSlot(stArr, t2, 2);
+      let a3 := setExplicitTraceSlot(stArr, t3, 3);
+      setExplicitTraceSlot(stArr, t4, 4)
+
+partial def loadLoopAdapter(eng: u64, adpPath: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if adpPath = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let schedLen := ld(eng, 231);
+    let hDim := ld(ld(eng, 1), 0);
+    let adpStore := stLoadSingleFile(ctx, adpPath, ld(eng, 47), ld(eng, 128));
+    let wSt := st(eng, 260, adpStore);
+    let trMeta := stRequire(adpStore, Store.lit("meta.cfg"));
+    let sizeHt := ld(adpStore, 25);
+    let cMeta := adpCheckBytes(sizeHt, Store.lit("meta.cfg"), 64);
+    let stageBuf := mAlloc(ctx, 64);
+    let cpM := mCopyBuf(ctx, stageBuf, 0, trBuf(trMeta), trOff(trMeta), 64);
+    let syM := mSync(ctx);
+    let magic := Metal.readU32(ctx, stageBuf, 0);
+    let sLenA := Metal.readU32(ctx, stageBuf, 4);
+    let rQkvg := Metal.readU32(ctx, stageBuf, 8);
+    let rO := Metal.readU32(ctx, stageBuf, 12);
+    let rMlp := Metal.readU32(ctx, stageBuf, 16);
+    let ancSt := Metal.readU32(ctx, stageBuf, 20);
+    let bldSt := Metal.readU32(ctx, stageBuf, 24);
+    let skipOk := if (ancSt = 999 && bldSt = 999) || (ancSt != 999 && bldSt != 999 && ancSt < schedLen && bldSt < schedLen && ancSt < bldSt) then 1 else 0;
+    if magic != 1280266064 then die(Store.lit("Invalid --loop-adapter meta.cfg magic (expected LOOP)"))
+    else if sLenA != schedLen then die(Store.lit("--loop-adapter meta.cfg sched_len mismatch with active schedule"))
+    else if rQkvg > 256 || rO > 256 || rMlp > 256 then die(Store.lit("--loop-adapter rank exceeds max 256"))
+    else if skipOk = 0 then
+      die(Store.lit("Invalid anchor_step/blend_step in --loop-adapter meta.cfg"))
+    else
+      let uTr := applyAdapterTraceSteps(eng, stageBuf, schedLen);
+      let frStg := mFreeBuf(ctx, stageBuf);
+      let useSkip := if ancSt != 999 then 1 else 0;
+      let alphaTR := if useSkip = 1 then
+        let trA := stRequire(adpStore, Store.lit("blend.alpha"));
+        let cA := adpCheckBytes(sizeHt, Store.lit("blend.alpha"), chkMul(hDim, 2));
+        trA
+      else 0;
+      let adpTable := zalloc(chkMul(chkMul(schedLen, 12), 8));
+      let uSteps := loadAdapterStepsLoop(adpStore, adpTable, 0, schedLen, hDim, rQkvg, rO, rMlp);
+      let maxChunk := ld(eng, 14);
+      let maxR := u64Max2(256, u64Max2(rQkvg, u64Max2(rO, rMlp)));
+      let hAncBuf := if useSkip = 1 then mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)) else 0;
+      let loraZBuf := mAllocPrivate(ctx, chkMul(chkMul(maxChunk, maxR), 4));
+      let w259 := st(eng, 259, 1);
+      let w261 := st(eng, 261, adpTable);
+      let w262 := st(eng, 262, rQkvg);
+      let w263 := st(eng, 263, rO);
+      let w264 := st(eng, 264, rMlp);
+      let w265 := st(eng, 265, ancSt);
+      let w266 := st(eng, 266, bldSt);
+      let w267 := st(eng, 267, alphaTR);
+      let w268 := st(eng, 268, hAncBuf);
+      st(eng, 269, loraZBuf)
 
 partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, flagsPack: u64, batchSize: u64, schedCfg: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let forceM3 := chkMod(flagsPack, 2);
@@ -387,7 +537,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
   else
-    let eng := zalloc(2048);
+    let eng := zalloc(2560);
     let w0 := st(eng, 0, ctx);
     let cfg := cfgLoadTarget(modelDir);
     let w1 := st(eng, 1, cfg);
@@ -434,4 +584,5 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let uLay := loadTargetLayersLoop(eng, 0, nLayers);
     let uKv := allocSchedKvLoop(eng, 0, schedLen);
     let uScr := allocTargetScratch(eng, ctx, cfg, maxChunk, wantDraft);
+    let uAdp := loadLoopAdapter(eng, ld(schedCfg, 13));
     eng
