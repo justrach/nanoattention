@@ -166,13 +166,32 @@ On Metal 4.0 GPUs, `nano-ideogram` promotes per-row scaled FP8 (`e4m3fn`) transf
 ./zig-out/bin/nano-ideogram tokenize --tokenizer /path/to/tokenizer.json --prompt "hello" --chat --add-gen-prompt
 ```
 
+## NOVA Rational Winograd VAE (`NANO_IDEOGRAM_VAE_WINOGRAD`)
+
+On Metal 4.0 GPUs with BF16 weights, Flux2 VAE stride-1 `3×3` convolutions (`in_c, out_c >= 64`) default to Zig `comptime`-verified **NOVA Rational Winograd** (`F(4,3)` over `{0, ±2/3, ±3/2, ∞}`, inspired by [arXiv:2512.18453](https://arxiv.org/abs/2512.18453)) with per-plane L2 diagonal balancing and single-dispatch batched Metal 4 NAX GEMMs (`0 B` threadgroup memory, reusing the existing `128 MiB` strip buffer).
+
+- `NANO_IDEOGRAM_VAE_WINOGRAD=f43` (default on M4 BF16): **`1.67–1.71×`** faster decode (`278.5ms → 167.0ms` at `1024×1024`, `1285ms → 815ms` at `2048×2048`) at **`58.33 dB` PSNR (`0.10/255` MAE)** vs `im2col`.
+- `NANO_IDEOGRAM_VAE_WINOGRAD=f63`: NOVA `F(6,3)` over `{0, ±1/2, ±1, ±2, ∞}` (`54.09 dB` PSNR on real `1024×1024` decode).
+- `NANO_IDEOGRAM_VAE_WINOGRAD=0`: disables Winograd and runs baseline `im2col_3x3_nhwc`.
+
+## Opt-in Sub-Cubic DiT (`NANO_IDEOGRAM_STRASSEN`)
+
+Ideogram 4.6's bidirectional DiT dimensions (`4608`, `12288`, `13824`) divide `<2,2,2;7>` and `<4,4,4;49>` with zero padding and run deep in M5 Ultra's compute-bound regime. Opt-in modes combine **Karstadt–Schwartz alternative-basis Strassen** (Karstadt & Schwartz, JACM 2020; [arXiv:2612.40290](https://arxiv.org/abs/2612.40290)), **DropKS row peeling** ([arXiv:2612.03052](https://arxiv.org/abs/2612.03052)), and **`Diff4Diff` native Metal 4 `int8_t` NAX** ([arXiv:2611.36272](https://arxiv.org/abs/2611.36272), [arXiv:2612.18788](https://arxiv.org/abs/2612.18788)):
+
+- `NANO_IDEOGRAM_STRASSEN=0` (default): standard dense Metal 4 NAX BF16 GEMM.
+- `ks1`: 1-level Karstadt–Schwartz `<2,2,2;7>` at exact **`1.00×` BF16 weight RAM** (shares `w1`/`w3` input transform, fuses SwiGLU in post-C).
+- `ks1_cached` / `ks2_cached`: offline-cached 7-block (`1.75×` RAM) and 2-level `<4,4,4;49>` (`49/64` FLOPs) Karstadt–Schwartz.
+- `diff4diff` / `diff4diff_ks1`: exact 2×2 `(X_+, X_-)` row split running `Y_+` on BF16 (or KS-1) NAX and `Y_-` on zero-TG native `int8_t` NAX (`int32_t` accumulators).
+- `NANO_IDEOGRAM_STRASSEN_F32_M=1`: optional FP32 intermediate `M_s` buffers (default `0` = BF16).
+
 ## M5 Ultra benchmarks
 
-Measured end-to-end on Apple M5 Ultra (Metal 4.0 NAX, `ReleaseFast`):
+Measured end-to-end on Apple M5 Ultra (Metal 4.0 NAX, `ReleaseFast`, real `Ideogram-4.6-dev-fp8`):
 
-| Workload | Time |
-| --- | ---: |
-| T2I (1024×1024, 12 steps) | `12.3s` |
-| Edit (1024×1024, 12 steps) | `16.0s` |
-| Flux2 VAE decode (1024×1024) | `271ms` |
-| High-res T2I (1536×1536, 12 steps) | `34.5s` |
+| Workload | Baseline | Optimized | Notes |
+| --- | ---: | ---: | --- |
+| Flux2 VAE decode (`1024×1024`) | `278.5ms` | **`167.0ms`** (`1.67×`) | NOVA `F(4,3)`, `58.33 dB` PSNR (`0.10/255` MAE) |
+| Flux2 VAE decode (`2048×2048`, synth) | `1285.0ms` | **`815.5ms`** (`1.58×`) | NOVA `F(4,3)`, `-470ms` |
+| T2I `1024×1024` x1 (12 steps) | `12.40s` | **`11.09s`** (`-1.31s`) | `diff4diff_ks1` + NOVA `F(4,3)` (`ks1_cached`: `11.83s`) |
+| T2I `1024×1024` x2 (`seq=8248`, 12 steps) | `26.24s` DiT | **`23.30s`** DiT (`-2.93s`) | `qkv+mlp`: `ks1` (`1.00×` RAM) `-6.2%`, `ks2_cached` `-10.8%`, `diff4diff_ks1` `-15.4%` |
+| High-res T2I (`1536×1536`, 12 steps) | `34.5s` | — | baseline dense NAX |
