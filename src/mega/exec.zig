@@ -423,6 +423,10 @@ pub const Engine = struct {
     slots: u32 = 1,
     kv_dtype: u32 = 0,
     gdn_dtype: u32 = 0,
+    /// True whenever the live persistent cache holds MongrelKV-hydrated state.
+    /// Prevents prefix-cache reuse by standard callers and blocks `.nkv` cartridge export.
+    mongrel_kv_isolated: bool = false,
+    mongrel_kv_salt: ?[74]u8 = null,
     slot_caps: []u32 = &.{},
     state_kv_heads: []u32 = &.{},
     state_head_dim: []u32 = &.{},
@@ -2076,6 +2080,8 @@ pub const Engine = struct {
         self.d2_ungated_s = 0;
         self.position = 0;
         self.failed = false;
+        self.mongrel_kv_isolated = false;
+        self.mongrel_kv_salt = null;
         self.out_first = 0;
         self.out_end = 0;
         self.mrope_enabled = false;

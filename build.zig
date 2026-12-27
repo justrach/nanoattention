@@ -1,5 +1,69 @@
 const std = @import("std");
 
+const MongrelKvDeps = struct {
+    c_mod: *std.Build.Module,
+    mod: *std.Build.Module,
+    c_obj: *std.Build.Step.Compile,
+
+    fn attach(self: @This(), target_mod: *std.Build.Module) void {
+        target_mod.addImport("mongrelkv", self.mod);
+        target_mod.addImport("mongrelkv_c", self.c_mod);
+    }
+};
+
+fn resolveMongrelKvCDir(b: *std.Build) []const u8 {
+    if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h C11 header")) |dir| {
+        return dir;
+    }
+    if (b.graph.environ_map.get("MONGRELKV_C_DIR")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    return "../mongrelkv/c";
+}
+
+fn addMongrelKvDeps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    mk_c_dir: []const u8,
+) MongrelKvDeps {
+    const header_path = b.pathJoin(&.{ mk_c_dir, "mongrelkv.h" });
+    const translate = b.addTranslateC(.{
+        .root_source_file = .{ .cwd_relative = header_path },
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_mod = translate.createModule();
+
+    const impl_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    impl_mod.addIncludePath(.{ .cwd_relative = mk_c_dir });
+    impl_mod.addCSourceFile(.{
+        .file = b.path("lib/mongrelkv_impl.c"),
+        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+    });
+    const c_obj = b.addObject(.{
+        .name = "mongrelkv_c_impl",
+        .root_module = impl_mod,
+    });
+
+    const mk_mod = b.createModule(.{
+        .root_source_file = b.path("src/mongrelkv/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mongrelkv_c", .module = c_mod },
+        },
+    });
+    mk_mod.addObject(c_obj);
+
+    return .{ .c_mod = c_mod, .mod = mk_mod, .c_obj = c_obj };
+}
+
 fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void {
     const flags: []const []const u8 = if (sdk) |dir|
         b.allocator.dupe([]const u8, &.{ "-std=c11", "-fno-objc-arc", "-isysroot", dir }) catch @panic("OOM")
@@ -126,6 +190,24 @@ fn addSmokeExe(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const mk_c_dir = resolveMongrelKvCDir(b);
+    const mongrelkv_deps = addMongrelKvDeps(b, target, optimize, mk_c_dir);
+
+    // Cross-platform CPU MongrelKV conformance, security, RoPE, and sparse/hybrid tests (works on Linux & macOS).
+    const mk_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/mongrelkv/conformance_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mongrelkv_c", .module = mongrelkv_deps.c_mod },
+        },
+    });
+    mk_test_mod.addObject(mongrelkv_deps.c_obj);
+    const mk_tests = b.addTest(.{ .root_module = mk_test_mod });
+    const run_mk_tests = b.addRunArtifact(mk_tests);
+    b.step("test-mongrelkv", "Run MongrelKV C11 conformance, security, RoPE, and sparse/hybrid CPU tests").dependOn(&run_mk_tests.step);
+
     const cuda_opt = b.option(bool, "cuda", "Enable NVIDIA CUDA backend (Linux only; automatically disabled on non-CUDA targets)");
     const cuda_arch = b.option([]const u8, "cuda-arch", "NVIDIA CUDA architecture (default sm_120a)") orelse "sm_120a";
     const cuda_path = b.option([]const u8, "cuda-path", "CUDA toolkit root path") orelse "/usr/local/cuda";
@@ -236,6 +318,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fire_sampling", .module = fire_sampling_mod },
             },
         });
+        mongrelkv_deps.attach(nano_lib_module);
         addCuda(b, nano_lib_module, &cu_objs, cuda_path, target.result.cpu.arch);
         const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
         b.installArtifact(nano_lib);
@@ -251,11 +334,61 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fire_sampling", .module = fire_sampling_mod },
             },
         });
+        mongrelkv_deps.attach(nano_module);
         addCuda(b, nano_module, &cu_objs, cuda_path, target.result.cpu.arch);
         const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
         const install_nano = b.addInstallArtifact(nano, .{});
         b.getInstallStep().dependOn(&install_nano.step);
         b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
+
+        // Live NVIDIA CUDA GPU hydration + session/CLI tests (`zig build test-mongrelkv-gpu`).
+        const gpu_mk_mod = b.createModule(.{
+            .root_source_file = b.path("src/mega/mongrelkv_hydrate.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "weights", .module = shared },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
+        });
+        mongrelkv_deps.attach(gpu_mk_mod);
+        addCuda(b, gpu_mk_mod, &cu_objs, cuda_path, target.result.cpu.arch);
+        const gpu_mk_tests = b.addTest(.{ .root_module = gpu_mk_mod, .filters = &.{"gpu:"} });
+        const run_gpu_mk_tests = b.addRunArtifact(gpu_mk_tests);
+
+        const session_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/mega/session.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "weights", .module = shared },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
+        });
+        mongrelkv_deps.attach(session_test_mod);
+        addCuda(b, session_test_mod, &cu_objs, cuda_path, target.result.cpu.arch);
+        const run_session_tests = b.addRunArtifact(b.addTest(.{ .root_module = session_test_mod, .filters = &.{"session "} }));
+
+        const cli_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/mega/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "weights", .module = shared },
+                .{ .name = "fire_sampling", .module = fire_sampling_mod },
+            },
+        });
+        mongrelkv_deps.attach(cli_test_mod);
+        addCuda(b, cli_test_mod, &cu_objs, cuda_path, target.result.cpu.arch);
+        const run_cli_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_test_mod, .filters = &.{ "options:", "the embedded presets" } }));
+
+        const gpu_step = b.step("test-mongrelkv-gpu", "Run live CUDA GPU MongrelKV hydration, session, and CLI tests");
+        gpu_step.dependOn(&run_gpu_mk_tests.step);
+        gpu_step.dependOn(&run_session_tests.step);
+        gpu_step.dependOn(&run_cli_tests.step);
         return;
     }
 
@@ -332,6 +465,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
+    mongrelkv_deps.attach(nano_lib_module);
     const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
     nano_lib.step.dependOn(&proofs.step);
     b.installArtifact(nano_lib);
@@ -381,6 +515,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
+    mongrelkv_deps.attach(nano_module);
 
     if (target.result.os.tag == .ios) {
         if (target.result.abi == .simulator) {
@@ -548,6 +683,21 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fire_sampling", .module = fire_sampling_mod },
         },
     });
+    mongrelkv_deps.attach(nano_api);
+    // Live Metal GPU MongrelKV hydration tests on macOS.
+    const metal_gpu_mk_mod = b.createModule(.{
+        .root_source_file = b.path("src/mega/mongrelkv_hydrate.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "weights", .module = shared },
+            .{ .name = "fire_sampling", .module = fire_sampling_mod },
+        },
+    });
+    mongrelkv_deps.attach(metal_gpu_mk_mod);
+    const run_metal_gpu_mk = b.addRunArtifact(b.addTest(.{ .root_module = metal_gpu_mk_mod }));
+    b.step("test-mongrelkv-gpu", "Run live Metal GPU MongrelKV hydration tests").dependOn(&run_metal_gpu_mk.step);
     // Its own tests only: the engine's, in the files it imports, are test-mega's.
     const api_tests = b.addTest(.{ .root_module = nano_api, .filters = &.{"api.test."} });
     b.step("test-api", "Run the app-facing language API's tests (NANO_TEST_MODEL=CHECKPOINT for a real one)").dependOn(&b.addRunArtifact(api_tests).step);

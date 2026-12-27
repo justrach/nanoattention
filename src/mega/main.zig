@@ -15,6 +15,8 @@ const kv_cartridge = @import("kv_cartridge.zig");
 const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const weights = @import("weights");
+const mongrelkv = @import("mongrelkv");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
@@ -38,7 +40,11 @@ const usage =
     \\        --sliding-visible N, --embed-round none|bf16,
     \\        --loop-passes 1..N, --loopcd off|hidden|logits|logits-adaptive,
     \\        --loopcd-omega W (default 1.0), --loopcd-weak-pass N (default 1),
-    \\        --nope off|global|all.
+    \\        --nope off|global|all,
+    \\        --enable-mongrel-kv-dir PATH (repeatable; disabled by default),
+    \\        --mongrel-kv-hmac-key-file PATH, --mongrel-kv-system-prompt-sha256 HEX,
+    \\        --mongrel-kv-base-fingerprint HEX, --enable-mongrel-kv-inline,
+    \\        --mongrel-kv-page PATH, --mongrel-kv-pos-offset N, --mongrel-kv-tenant-id ID.
     \\Token files are a JSON array or {"tokens":[...]}. eval feeds T tokens per
     \\forward (default 1) and writes raw little-endian float32: logits
     \\[positions, vocab] and residual streams [traces, tokens, width].
@@ -158,7 +164,19 @@ fn runMain(init: std.process.Init) !void {
     var knobs_arg: ?[]const u8 = null;
     // --knob flags apply after --knobs FILE whatever their order on the line.
     var knob_flags: std.ArrayList([]const u8) = .empty;
+    var mk_dirs: std.ArrayList([]const u8) = .empty;
+    var mk_hmac_key_file: ?[]const u8 = null;
+    var mk_sys_sha: ?[]const u8 = null;
+    var mk_base_fp: ?[]const u8 = null;
+    var mk_allow_inline: bool = false;
+    var mk_page: ?[]const u8 = null;
+    var mk_pos_offset: u32 = 0;
+    var mk_tenant_id: []const u8 = "";
     while (args.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--enable-mongrel-kv-inline")) {
+            mk_allow_inline = true;
+            continue;
+        }
         const value = args.next() orelse return error.MissingArgumentValue;
         if (std.mem.eql(u8, flag, "--context")) {
             common.context = try std.fmt.parseInt(u32, value, 10);
@@ -232,6 +250,21 @@ fn runMain(init: std.process.Init) !void {
             kv_dtype = kv_cartridge.parseDType(value) orelse return error.InvalidKvDType;
         } else if (std.mem.eql(u8, flag, "--draft")) {
             draft_dir = value;
+        } else if (std.mem.eql(u8, flag, "--enable-mongrel-kv-dir")) {
+            if (mk_dirs.items.len >= 16) return error.TooManyMongrelKvDirs;
+            try mk_dirs.append(a, value);
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-hmac-key-file")) {
+            mk_hmac_key_file = value;
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-system-prompt-sha256")) {
+            mk_sys_sha = value;
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-base-fingerprint")) {
+            mk_base_fp = value;
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-page")) {
+            mk_page = value;
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-pos-offset")) {
+            mk_pos_offset = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, flag, "--mongrel-kv-tenant-id")) {
+            mk_tenant_id = value;
         } else {
             std.debug.print("Unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -258,6 +291,20 @@ fn runMain(init: std.process.Init) !void {
     try common.knobs.validate();
     bench_input.preset = preset_label;
 
+    var mk_launch = try mongrelkv.host.buildLaunchConfig(gpa, .{
+        .dirs = mk_dirs.items,
+        .hmac_key_file = mk_hmac_key_file,
+        .system_prompt_sha256 = mk_sys_sha,
+        .base_fingerprint = mk_base_fp,
+        .allow_inline = mk_allow_inline,
+    });
+    defer if (mk_launch) |*lc| lc.deinit();
+    const mk_policy_ptr: ?*const mongrelkv.LaunchConfig = if (mk_launch) |*lc| lc else null;
+
+    if (mk_page != null and (kv_in != null or kv_out != null or draft_dir != null)) {
+        return error.MongrelKvFlagConflict;
+    }
+
     if (std.mem.eql(u8, command, "inspect")) return inspect(gpa, a, directory, common);
     const loaded = try loader.load(gpa, a, directory, common.knobs, common.context, common.options);
     defer {
@@ -282,11 +329,33 @@ fn runMain(init: std.process.Init) !void {
             }
         } else |_| {}
         defer if (vision) |*v| v.deinit();
-        return session.runWithVision(&loaded.engine, gpa, draft, if (vision) |*v| v else null);
+        return session.runWithConfig(&loaded.engine, gpa, draft, if (vision) |*v| v else null, mk_policy_ptr, directory);
     }
     if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
-    const prompt = tokens orelse return error.MissingTokens;
+    var prompt: []const u32 = tokens orelse return error.MissingTokens;
     if (prompt.len == 0) return error.EmptyPrompt;
+    if (mk_page) |page_path| {
+        if (std.mem.eql(u8, command, "encode")) return error.MongrelKvExportForbidden;
+        var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
+        const derived = mongrelkv_hydrate.deriveGeometry(&loaded.engine, &lbuf);
+        var prep: ?*mongrelkv.PreparedRequest = null;
+        if (mongrelkv.request.prepareDirect(gpa, .{
+            .page_path = page_path,
+            .pos_offset = mk_pos_offset,
+            .tenant_id = mk_tenant_id,
+            .effective_system_prompt = null,
+            .enable_thinking = false,
+            .has_media = false,
+        }, mk_policy_ptr, &derived.geo, directory, &prep)) |rej| {
+            std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
+            return error.MongrelKvRejected;
+        }
+        const p = prep orelse return error.MongrelKvRejected;
+        defer p.deinit();
+        if (p.staged.pos_offset >= prompt.len) return error.PrefixTooShort;
+        _ = try mongrelkv_hydrate.hydrateEngine(&loaded.engine, gpa, p, prompt[0..p.staged.pos_offset], false, draft);
+        prompt = prompt[p.staged.pos_offset..];
+    }
     if (std.mem.eql(u8, command, "encode")) return encodeCartridge(&loaded.engine, a, prompt, feed, kv_in, kv_out orelse return error.MissingKvOut, kv_dtype, hidden_out);
     if (std.mem.eql(u8, command, "generate")) return generate(&loaded.engine, a, prompt, max_tokens, kv_in, kv_out, kv_dtype, draft);
     if (std.mem.eql(u8, command, "eval")) {

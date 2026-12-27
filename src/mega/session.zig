@@ -8,6 +8,8 @@ const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
 const sample_mod = @import("sample.zig");
+const mongrelkv = @import("mongrelkv");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -55,6 +57,30 @@ pub const Request = struct {
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
     think_end_token: u32 = 0,
+    enable_thinking: ?bool = null,
+    system_prompt: ?[]const u8 = null,
+    cache_salt: ?[]const u8 = null,
+    mongrel_kv_page: ?[]const u8 = null,
+    mongrel_kv_page_b64: ?[]const u8 = null,
+    mongrel_kv_pos_offset: ?u32 = null,
+    mongrel_kv_system_prompt_sha256: ?[]const u8 = null,
+    mongrel_kv_base_fingerprint: ?[]const u8 = null,
+    mongrel_kv_expected_crc32: ?u32 = null,
+    mongrel_kv_expected_sha256: ?[]const u8 = null,
+    mongrel_kv_tenant_id: ?[]const u8 = null,
+    mongrel_kv_manifest_json: ?[]const u8 = null,
+
+    pub fn hasMongrelKvFields(self: Request) bool {
+        return self.mongrel_kv_page != null or
+            self.mongrel_kv_page_b64 != null or
+            self.mongrel_kv_pos_offset != null or
+            self.mongrel_kv_system_prompt_sha256 != null or
+            self.mongrel_kv_base_fingerprint != null or
+            self.mongrel_kv_expected_crc32 != null or
+            self.mongrel_kv_expected_sha256 != null or
+            self.mongrel_kv_tenant_id != null or
+            self.mongrel_kv_manifest_json != null;
+    }
 };
 
 pub const Response = struct {
@@ -154,7 +180,42 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
+        inline for (.{
+            "id",
+            "tokens",
+            "images",
+            "max_image_tokens",
+            "max_tokens",
+            "reset",
+            "return_logits",
+            "stream",
+            "kv_in",
+            "kv_out",
+            "kv_dtype",
+            "kv_async",
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "repetition_penalty",
+            "seed",
+            "max_thinking_tokens",
+            "think_end_token",
+            "enable_thinking",
+            "system_prompt",
+            "cache_salt",
+            "mongrel_kv_page",
+            "mongrel_kv_page_b64",
+            "mongrel_kv_pos_offset",
+            "mongrel_kv_system_prompt_sha256",
+            "mongrel_kv_base_fingerprint",
+            "mongrel_kv_expected_crc32",
+            "mongrel_kv_expected_sha256",
+            "mongrel_kv_tenant_id",
+            "mongrel_kv_manifest_json",
+        }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -199,7 +260,32 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
         .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
+        .enable_thinking = if (object.get("enable_thinking")) |v| try jsonBool(v) else null,
+        .system_prompt = if (object.get("system_prompt")) |v| try jsonString(v) else null,
+        .cache_salt = if (object.get("cache_salt")) |v| try jsonString(v) else null,
+        .mongrel_kv_page = if (object.get("mongrel_kv_page")) |v| try jsonString(v) else null,
+        .mongrel_kv_page_b64 = if (object.get("mongrel_kv_page_b64")) |v| try jsonString(v) else null,
+        .mongrel_kv_pos_offset = if (object.get("mongrel_kv_pos_offset")) |v| try jsonU32(v) else null,
+        .mongrel_kv_system_prompt_sha256 = if (object.get("mongrel_kv_system_prompt_sha256")) |v| try jsonString(v) else null,
+        .mongrel_kv_base_fingerprint = if (object.get("mongrel_kv_base_fingerprint")) |v| try jsonString(v) else null,
+        .mongrel_kv_expected_crc32 = if (object.get("mongrel_kv_expected_crc32")) |v| try jsonU32(v) else null,
+        .mongrel_kv_expected_sha256 = if (object.get("mongrel_kv_expected_sha256")) |v| try jsonString(v) else null,
+        .mongrel_kv_tenant_id = if (object.get("mongrel_kv_tenant_id")) |v| try jsonString(v) else null,
+        .mongrel_kv_manifest_json = if (object.get("mongrel_kv_manifest_json")) |v| try jsonString(v) else null,
     };
+}
+
+/// Compute the effective prefix-cache isolation salt for a session request per `spec/SECURITY.md` §5:
+/// MongrelKV requests use their normative `"mongrelkv:" || sha256` salt; standard requests escape
+/// any `"mongrelkv:"`-prefixed client salt to `"standard:mongrelkv:..."`.
+pub fn effectiveCacheSalt(a: Allocator, req: Request, prepared: ?*const mongrelkv.PreparedRequest) !?[]u8 {
+    if (prepared) |p| {
+        return try a.dupe(u8, &p.staged.isolation_salt);
+    }
+    if (req.cache_salt) |raw| {
+        return try mongrelkv.request.escapeStandardCacheSalt(a, raw);
+    }
+    return null;
 }
 
 pub const Preflight = struct { cache_before: u32, required: u64 };
@@ -281,12 +367,37 @@ fn saveCartridgeOut(
     }
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
+fn handle(
+    engine: *exec.Engine,
+    gpa: Allocator,
+    line: []const u8,
+    draft: ?*dflash2.Draft,
+    vision: ?*const vision_mod.VisionEncoder,
+    kv_writer: *kv_cartridge.AsyncWriter,
+    launch_cfg: ?*const mongrelkv.LaunchConfig,
+    model_dir: ?[]const u8,
+) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const request = try parse(a, line);
+    const has_mk = request.hasMongrelKvFields();
+
+    // Never allow `.nkv` cartridge export from MongrelKV-isolated state (`spec/SECURITY.md` §5).
+    if (request.kv_out != null and (has_mk or engine.mongrel_kv_isolated)) {
+        return error.MongrelKvExportForbidden;
+    }
+    if (has_mk and request.kv_in != null) {
+        return error.MongrelKvCartridgeConflict;
+    }
+    if (has_mk and request.images.len > 0) {
+        return error.MongrelKvMultimodalUnsupported;
+    }
+    if (has_mk and (request.enable_thinking == true or request.max_thinking_tokens > 0)) {
+        return error.MongrelKvThinkingEnabled;
+    }
+
     // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2 cartridge support.
     if (request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
         if (engine.failed) return error.ModelNeedsReset;
@@ -349,19 +460,52 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
             }
         }
     }
+    var mk_prepared: ?*mongrelkv.PreparedRequest = null;
+    defer if (mk_prepared) |p| p.deinit();
+    var mk_prefix_tokens: []const u32 = &.{};
+    if (has_mk) {
+        var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
+        const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
+        const direct: mongrelkv.DirectRequest = .{
+            .page_path = request.mongrel_kv_page,
+            .page_b64 = request.mongrel_kv_page_b64,
+            .manifest_json = request.mongrel_kv_manifest_json,
+            .pos_offset = request.mongrel_kv_pos_offset orelse 0,
+            .tenant_id = request.mongrel_kv_tenant_id orelse "",
+            .expected_system_prompt_sha256 = request.mongrel_kv_system_prompt_sha256,
+            .expected_base_fingerprint = request.mongrel_kv_base_fingerprint,
+            .expected_crc32 = request.mongrel_kv_expected_crc32,
+            .expected_sha256 = request.mongrel_kv_expected_sha256,
+            .effective_system_prompt = request.system_prompt,
+            .enable_thinking = request.enable_thinking orelse false,
+            .has_media = request.images.len > 0,
+        };
+        if (mongrelkv.request.prepareDirect(gpa, direct, launch_cfg, &derived.geo, model_dir, &mk_prepared)) |rej| {
+            std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
+            return error.MongrelKvRejected;
+        }
+        const p = mk_prepared orelse return error.MongrelKvRejected;
+        if (p.staged.pos_offset >= prompt_tokens.len) return error.PrefixTooShort;
+        mk_prefix_tokens = prompt_tokens[0..p.staged.pos_offset];
+        prompt_tokens = prompt_tokens[p.staged.pos_offset..];
+        const hydrated_end = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, mk_prefix_tokens, false, draft);
+        _ = hydrated_end;
+    }
+
     var check_req = request;
     check_req.tokens = prompt_tokens;
-    if (request.kv_in != null) check_req.reset = false;
+    if (request.kv_in != null or has_mk) check_req.reset = false;
     const preflight = try validate(check_req, engine.position, engine.context, engine.program.meta.vocab);
-    if (engine.failed and !check_req.reset and request.kv_in == null) return error.ModelNeedsReset;
+    if (engine.failed and !check_req.reset and request.kv_in == null and !has_mk) return error.ModelNeedsReset;
     const vocab = engine.program.meta.vocab;
     const generated = try a.alloc(u32, request.max_tokens);
     const prefill_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
     const final_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
-    if (request.kv_in == null and request.reset) {
+    if (request.kv_in == null and !has_mk and request.reset) {
         engine.reset();
         if (draft) |d| d.reset();
     }
+    const active_draft = if (has_mk or engine.mongrel_kv_isolated) null else draft;
     if (encoded_batch) |eb| {
         if (eb.uses_mrope) try engine.enableMrope();
     }
@@ -376,7 +520,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
     var forwards: usize = 0;
     const prefill_start = try io.now();
     var row: u32 = 0;
-    if (draft) |d| {
+    if (active_draft) |d| {
         const pf = try d.prefillWithVision(engine, prompt_tokens, if (vis_stream) |*vs| vs else null);
         dispatches += pf.dispatches;
         forwards += pf.forwards;
@@ -469,7 +613,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         const stop_tok: ?u32 = if (is_think_phase) request.think_end_token else null;
 
         if (count < phase_end) {
-            if (draft) |d| {
+            if (active_draft) |d| {
                 const first_tok = if (sampler_val) |*s|
                     try s.sample(gpa, try engine.logits(row))
                 else
@@ -525,7 +669,7 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                 const end_tok = request.think_end_token;
                 if (sampler_val) |*s| s.observeGenerated(&.{end_tok});
                 if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), end_tok, false);
-                if (draft) |d| {
+                if (active_draft) |d| {
                     var cap = d.makeCapture(0, 1, 0);
                     engine.capture = &cap;
                     defer engine.capture = null;
@@ -589,13 +733,31 @@ pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runImpl(engine, gpa, draft, vision) catch |err| {
+    return runWithConfig(engine, gpa, draft, vision, null, null);
+}
+
+pub fn runWithConfig(
+    engine: *exec.Engine,
+    gpa: Allocator,
+    draft: ?*dflash2.Draft,
+    vision: ?*const vision_mod.VisionEncoder,
+    launch_cfg: ?*const mongrelkv.LaunchConfig,
+    model_dir: ?[]const u8,
+) !void {
+    return runImpl(engine, gpa, draft, vision, launch_cfg, model_dir) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+fn runImpl(
+    engine: *exec.Engine,
+    gpa: Allocator,
+    draft: ?*dflash2.Draft,
+    vision: ?*const vision_mod.VisionEncoder,
+    launch_cfg: ?*const mongrelkv.LaunchConfig,
+    model_dir: ?[]const u8,
+) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
@@ -611,7 +773,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -622,7 +784,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -679,4 +841,27 @@ test "session request parses images and expands image placeholders" {
     const passthrough = try expandImagePlaceholders(a, expanded, &.{ 3, 2 }, 5, 200054);
     try std.testing.expectEqualSlices(u32, expanded, passthrough);
     try std.testing.expectError(error.VisionTokenCountMismatch, expandImagePlaceholders(a, &.{ 1, 200054, 2 }, &.{ 3, 2 }, 5, 200054));
+}
+
+test "session request parses mongrel_kv fields and escapes mongrelkv: cache_salt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const r = try parse(a, "{\"tokens\":[1,2],\"mongrel_kv_page\":\"a.mkkv\",\"mongrel_kv_pos_offset\":4,\"mongrel_kv_tenant_id\":\"t1\",\"system_prompt\":\"sys\",\"enable_thinking\":false}");
+    try std.testing.expect(r.hasMongrelKvFields());
+    try std.testing.expectEqualStrings("a.mkkv", r.mongrel_kv_page.?);
+    try std.testing.expectEqual(@as(u32, 4), r.mongrel_kv_pos_offset.?);
+    try std.testing.expectEqualStrings("t1", r.mongrel_kv_tenant_id.?);
+    try std.testing.expectEqualStrings("sys", r.system_prompt.?);
+    try std.testing.expectEqual(false, r.enable_thinking.?);
+
+    const std_req = try parse(a, "{\"tokens\":[1],\"cache_salt\":\"mongrelkv:spoofed\"}");
+    try std.testing.expect(!std_req.hasMongrelKvFields());
+    const escaped = (try effectiveCacheSalt(a, std_req, null)).?;
+    try std.testing.expectEqualStrings("standard:mongrelkv:spoofed", escaped);
+
+    const normal_req = try parse(a, "{\"tokens\":[1],\"cache_salt\":\"tenant-a\"}");
+    const unescaped = (try effectiveCacheSalt(a, normal_req, null)).?;
+    try std.testing.expectEqualStrings("tenant-a", unescaped);
 }
