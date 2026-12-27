@@ -649,6 +649,10 @@ pub export fn nano_generate_tokens_with_images(
         setError("session is null");
         return -1;
     };
+    if (s.loaded.engine.mongrel_kv_isolated) {
+        setError("multimodal image generation is unsupported on MongrelKV-hydrated state (call nano_reset first)");
+        return -1;
+    }
     const tok_ptr = prompt_tokens orelse {
         setError("prompt_tokens is null");
         return -1;
@@ -798,6 +802,10 @@ pub export fn nano_generate_multimodal(
         setError("session is null");
         return -1;
     };
+    if (s.loaded.engine.mongrel_kv_isolated) {
+        setError("multimodal image generation is unsupported on MongrelKV-hydrated state (call nano_reset first)");
+        return -1;
+    }
     const tok = if (s.tok) |*t| t else {
         setError("session initialized with use_tokenizer=0");
         return -1;

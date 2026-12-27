@@ -213,16 +213,20 @@ pub const Model = struct {
 
         const clean = try a.alloc(Message, messages.len);
         var sys_buf: std.ArrayList(u8) = .empty;
+        var saw_system = false;
         for (clean, messages) |*c, msg| {
             const s = try sanitized(a, msg.content);
             c.* = .{ .role = msg.role, .content = s };
             if (msg.role == .system) {
+                saw_system = true;
                 if (sys_buf.items.len > 0) try sys_buf.append(a, '\n');
                 try sys_buf.appendSlice(a, s);
             }
         }
         var req = req_in;
-        if (req.effective_system_prompt == null) req.effective_system_prompt = sys_buf.items;
+        if (req.effective_system_prompt == null) {
+            req.effective_system_prompt = if (saw_system) sys_buf.items else (m.template.default_system orelse "");
+        }
 
         var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
         const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);

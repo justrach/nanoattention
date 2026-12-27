@@ -171,7 +171,9 @@ fn runMain(init: std.process.Init) !void {
     var mk_allow_inline: bool = false;
     var mk_page: ?[]const u8 = null;
     var mk_pos_offset: u32 = 0;
+    var mk_pos_offset_set: bool = false;
     var mk_tenant_id: []const u8 = "";
+    var mk_tenant_id_set: bool = false;
     while (args.next()) |flag| {
         if (std.mem.eql(u8, flag, "--enable-mongrel-kv-inline")) {
             mk_allow_inline = true;
@@ -263,8 +265,10 @@ fn runMain(init: std.process.Init) !void {
             mk_page = value;
         } else if (std.mem.eql(u8, flag, "--mongrel-kv-pos-offset")) {
             mk_pos_offset = try std.fmt.parseInt(u32, value, 10);
+            mk_pos_offset_set = true;
         } else if (std.mem.eql(u8, flag, "--mongrel-kv-tenant-id")) {
             mk_tenant_id = value;
+            mk_tenant_id_set = true;
         } else {
             std.debug.print("Unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -301,8 +305,14 @@ fn runMain(init: std.process.Init) !void {
     defer if (mk_launch) |*lc| lc.deinit();
     const mk_policy_ptr: ?*const mongrelkv.LaunchConfig = if (mk_launch) |*lc| lc else null;
 
-    if (mk_page != null and (kv_in != null or kv_out != null or draft_dir != null)) {
+    if (mk_page == null and (mk_pos_offset_set or mk_tenant_id_set)) {
         return error.MongrelKvFlagConflict;
+    }
+    if (mk_page != null) {
+        if (kv_in != null or kv_out != null or draft_dir != null) return error.MongrelKvFlagConflict;
+        if (std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "inspect") or std.mem.eql(u8, command, "session") or std.mem.eql(u8, command, "encode")) {
+            return error.MongrelKvFlagConflict;
+        }
     }
 
     if (std.mem.eql(u8, command, "inspect")) return inspect(gpa, a, directory, common);
@@ -353,8 +363,15 @@ fn runMain(init: std.process.Init) !void {
         const p = prep orelse return error.MongrelKvRejected;
         defer p.deinit();
         if (p.staged.pos_offset >= prompt.len) return error.PrefixTooShort;
+        // Preflight vocab bounds and context budget BEFORE mutating live GPU state.
+        const vocab_limit = loaded.program.meta.vocab;
+        for (prompt) |tok_id| if (tok_id >= vocab_limit) return error.InvalidToken;
+        const planned_end: u64 = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
+        const suffix_prompt = prompt[p.staged.pos_offset..];
+        const gen_reserve: u64 = if (std.mem.eql(u8, command, "generate")) max_tokens else 0;
+        if (planned_end + suffix_prompt.len + gen_reserve > loaded.engine.context) return error.ContextExhausted;
         _ = try mongrelkv_hydrate.hydrateEngine(&loaded.engine, gpa, p, prompt[0..p.staged.pos_offset], false, draft);
-        prompt = prompt[p.staged.pos_offset..];
+        prompt = suffix_prompt;
     }
     if (std.mem.eql(u8, command, "encode")) return encodeCartridge(&loaded.engine, a, prompt, feed, kv_in, kv_out orelse return error.MissingKvOut, kv_dtype, hidden_out);
     if (std.mem.eql(u8, command, "generate")) return generate(&loaded.engine, a, prompt, max_tokens, kv_in, kv_out, kv_dtype, draft);

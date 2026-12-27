@@ -72,7 +72,7 @@ fn boltE4bGeometry() mongrelkv.ModelGeometry {
     return .{
         .arch = .standard_or_gemma,
         .model_type = "gemma4",
-        .num_hidden_layers = 42,
+        .num_hidden_layers = 24,
         .hidden_size = 2560,
         .max_context = 131072,
         .n_kv_heads = 2,
@@ -633,7 +633,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
     });
     defer staged0.deinit();
 
-    var cache = try mongrelkv.CpuReferenceCache.init(a, 42);
+    var cache = try mongrelkv.CpuReferenceCache.init(a, 24);
     defer cache.deinit();
 
     try expectError(error.ToctouMismatch, cache.hydrateAtomic(&staged0, &sha, crc ^ 1));
@@ -643,7 +643,7 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
     try cache.hydrateAtomic(&staged0, &sha, crc);
     try testing.expectEqual(@as(u32, 4), cache.step);
     const globals = [_]usize{ 5, 11, 17, 23 };
-    for (0..42) |li| {
+    for (0..24) |li| {
         const is_g = for (globals) |g| {
             if (g == li) break true;
         } else false;
@@ -657,16 +657,59 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
         }
     }
 
-    const raw_local = try readLocalFile(a, dir, "positive/mkkv_v1_fa_plus_22_int4.mkkv");
-    defer a.free(raw_local);
-    var vp_local: security.VerifiedPage = .{
-        .bytes = raw_local,
-        .crc32 = security.computeCrc32(raw_local),
-        .sha256_hex = security.computeSha256Hex(raw_local),
+    // Incomplete global coverage (4-global-layer page on 42-layer / 7-global geometry) MUST fail closed.
+    var geo_42 = geo;
+    geo_42.num_hidden_layers = 42;
+    try expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp, &geo_42, .{}));
+
+    // Partial SWA coverage (4 globals + 1 SWA layer) MUST fail closed.
+    const raw_partial_swa = try readLocalFile(a, dir, "positive/mkkv_v1_fa_plus_22_int4.mkkv");
+    defer a.free(raw_partial_swa);
+    var vp_partial_swa: security.VerifiedPage = .{
+        .bytes = raw_partial_swa,
+        .crc32 = security.computeCrc32(raw_partial_swa),
+        .sha256_hex = security.computeSha256Hex(raw_partial_swa),
     };
-    try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp_local, &geo, .{ .pos_offset = 16 }));
-    vp_local.captured_token_origin = 64;
-    try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp_local, &geo, .{ .pos_offset = 0 }));
+    try expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp_partial_swa, &geo, .{}));
+
+    // Full 24-layer page (all 4 globals + all 20 SWA) stages cleanly at pos_offset=0, P_orig=0,
+    // and fails closed with UnsupportedRopeRebase on non-zero delta_pos.
+    {
+        const k0 = [_]f32{ 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8 };
+        const v0 = [_]f32{ 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1 };
+        var layers_in: [24]mk.mk_mkkv_layer_input_t = undefined;
+        for (0..24) |li| {
+            const is_g: u8 = if ((li % 6) == 5) 1 else 0;
+            layers_in[li] = .{
+                .layer_id = @intCast(li),
+                .is_global = is_g,
+                .head_dim = 4,
+                .quant = mk.MK_MKKV_QUANT_BF16,
+                .k_f32 = &k0,
+                .v_f32 = &v0,
+            };
+        }
+        var raw_ptr: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_encode_v1(mk.MK_SCOPE_FULL_0_23, mk.MK_MKKV_QUANT_BF16, 1, 2, &layers_in, layers_in.len, 0, &raw_ptr, &raw_len));
+        defer mk.mk_free(raw_ptr);
+        const raw_full = raw_ptr.?[0..raw_len];
+        var geo_24_tiny = geo;
+        geo_24_tiny.head_dim = 4;
+        geo_24_tiny.global_head_dim = 4;
+        var vp_full: security.VerifiedPage = .{
+            .bytes = raw_full,
+            .crc32 = security.computeCrc32(raw_full),
+            .sha256_hex = security.computeSha256Hex(raw_full),
+        };
+        var staged_full = try page_mod.stageVerifiedPage(a, &vp_full, &geo_24_tiny, .{});
+        defer staged_full.deinit();
+        try testing.expect(!staged_full.sparse_swa_compacted);
+        try testing.expectEqual(@as(usize, 24), staged_full.kv_layers.len);
+        try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp_full, &geo_24_tiny, .{ .pos_offset = 16 }));
+        vp_full.captured_token_origin = 64;
+        try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp_full, &geo_24_tiny, .{ .pos_offset = 0 }));
+    }
 
     // P_orig = 64: pos_offset = 64 => delta_pos = 0 (bit-exact unrotated); pos_offset = 0 => delta_pos = -64 (rotated).
     var vp_orig64 = vp;
@@ -781,7 +824,7 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         defer p.deinit();
         try testing.expect(!req_mod.hasAnyField(p.value.object));
         var prep: ?*mongrelkv.PreparedRequest = null;
-        try testing.expect(req_mod.prepareForRequest(a, p.value.object, null, &geo, null, false, &prep) == null);
+        try testing.expect(req_mod.prepareForRequest(a, p.value.object, null, &geo, null, false, false, &prep) == null);
         try testing.expect(prep == null);
     }
 
@@ -791,7 +834,7 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         defer p.deinit();
         try testing.expect(req_mod.hasAnyField(p.value.object));
         var prep: ?*mongrelkv.PreparedRequest = null;
-        const rej = req_mod.prepareForRequest(a, p.value.object, null, &geo, null, false, &prep) orelse return error.TestUnexpectedResult;
+        const rej = req_mod.prepareForRequest(a, p.value.object, null, &geo, null, false, false, &prep) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u32, 400), rej.code);
         try testing.expect(prep == null);
     }
@@ -817,11 +860,11 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page_b64\":\"TUtLVg==\"}", .{});
         defer p.deinit();
         var prep: ?*mongrelkv.PreparedRequest = null;
-        const rej = req_mod.prepareForRequest(a, p.value.object, &lcfg, &geo, null, false, &prep) orelse return error.TestUnexpectedResult;
+        const rej = req_mod.prepareForRequest(a, p.value.object, &lcfg, &geo, null, false, false, &prep) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u32, 400), rej.code);
     }
 
-    // 4. Path traversal, multimodal + offset, corrupt page, mismatched arch, mismatched system prompt, enable_thinking -> HTTP 400.
+    // 4. Path traversal, corrupt page, mismatched arch, and ALL active/malformed thinking/reasoning/effort/budget controls -> HTTP 400.
     const no_hmac_cfg: mongrelkv.LaunchConfig = .{ .arena = .init(a), .allowed_dirs = &allowed };
     const bad_bodies = [_][]const u8{
         "{\"mongrel_kv_page\":\"../negative/bad_magic.bin\"}",
@@ -831,29 +874,52 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"enable_thinking\":true}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"enable_thinking\":\"false\"}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"enable_thinking\":true}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"preserve_thinking\":true}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"thinking\":{\"type\":\"enabled\"}}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"effort\":\"high\"}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":{\"thinking_budget\":128}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"chat_template_kwargs\":\"bad\"}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":\"enabled\"}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{\"type\":\"enabled\"}}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{\"type\":\"adaptive\"}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":2048}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking\":{\"type\":\"disabled\",\"enabled\":true}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"output_config\":{\"effort\":\"high\"}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"output_config\":\"bad\"}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning_effort\":\"high\"}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"effort\":\"high\"}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"enabled\":true}}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"effort\":\"medium\"}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"budget_tokens\":256}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":{\"max_tokens\":256}}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning\":\"bad\"}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning_budget_tokens\":128}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"reasoning_budget\":128}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_budget\":128}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"thinking_budget_tokens\":128}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"max_thinking_tokens\":128}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"budget_tokens\":128}",
         "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_manifest_json\":\"{}\"}",
     };
     for (bad_bodies) |body| {
         const p = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer p.deinit();
         var prep: ?*mongrelkv.PreparedRequest = null;
-        const rej = req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, false, &prep) orelse return error.TestUnexpectedResult;
+        const rej = req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, false, false, &prep) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u32, 400), rej.code);
         try testing.expect(prep == null);
     }
 
-    // Multimodal + non-zero offset -> HTTP 400.
-    {
-        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_pos_offset\":16}", .{});
+    // Multimodal is rejected unconditionally (both pos_offset == 0 and pos_offset > 0) -> HTTP 400.
+    for ([_][]const u8{
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_pos_offset\":0}",
+        "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_pos_offset\":16}",
+    }) |mbody| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, mbody, .{});
         defer p.deinit();
         var prep: ?*mongrelkv.PreparedRequest = null;
-        const rej = req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, true, &prep) orelse return error.TestUnexpectedResult;
+        const rej = req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, true, false, &prep) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u32, 400), rej.code);
     }
 
@@ -862,8 +928,62 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"bound_page.mkkv\",\"messages\":[{\"role\":\"system\",\"content\":\"wrong\"},{\"role\":\"user\",\"content\":\"q\"}]}", .{});
         defer p.deinit();
         var prep: ?*mongrelkv.PreparedRequest = null;
-        const rej = req_mod.prepareForRequest(a, p.value.object, &lcfg, &geo, sec_dir, false, &prep) orelse return error.TestUnexpectedResult;
+        const rej = req_mod.prepareForRequest(a, p.value.object, &lcfg, &geo, sec_dir, false, false, &prep) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u32, 400), rej.code);
+    }
+
+    // Raw completions (`is_completions = true` OR no `messages`/`system`/`instructions`) MUST fail closed
+    // whenever `system_prompt_sha256` is bound (even when equal to `sha256("")`).
+    {
+        var pid_buf: [64]u8 = undefined;
+        const comp_dir = try std.fmt.bufPrint(&pid_buf, "/tmp/nano_mk_comp_{d}", .{std.c.getpid()});
+        const comp_dir_z = try a.dupeSentinel(u8, comp_dir, 0);
+        defer a.free(comp_dir_z);
+        _ = std.c.mkdir(comp_dir_z.ptr, 0o700);
+        const page_dst = try std.fmt.allocPrintSentinel(a, "{s}/empty_sys.mkkv", .{comp_dir}, 0);
+        defer a.free(page_dst);
+        const mf_dst = try std.fmt.allocPrintSentinel(a, "{s}/empty_sys.manifest.json", .{comp_dir}, 0);
+        defer a.free(mf_dst);
+        defer {
+            _ = std.c.unlink(page_dst.ptr);
+            _ = std.c.unlink(mf_dst.ptr);
+            _ = std.c.rmdir(comp_dir_z.ptr);
+        }
+
+        const page_bytes = try readLocalFile(a, dir, "positive/mkkv_v2_mixed_l23q8_restq4.mkkv");
+        defer a.free(page_bytes);
+        {
+            const fd = std.c.open(page_dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            try testing.expectEqual(@as(isize, @intCast(page_bytes.len)), std.c.write(fd, page_bytes.ptr, page_bytes.len));
+        }
+        const empty_sha = security.computeSha256Hex("");
+        const mf_json = try std.fmt.allocPrint(a, "{{\"system_prompt_sha256\":\"{s}\"}}", .{empty_sha});
+        defer a.free(mf_json);
+        {
+            const fd = std.c.open(mf_dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            try testing.expectEqual(@as(isize, @intCast(mf_json.len)), std.c.write(fd, mf_json.ptr, mf_json.len));
+        }
+
+        const comp_dirs = [_][]const u8{comp_dir};
+        const comp_cfg: mongrelkv.LaunchConfig = .{ .arena = .init(a), .allowed_dirs = &comp_dirs };
+        const p_chat = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"empty_sys.mkkv\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .{});
+        defer p_chat.deinit();
+        var prep_chat: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(req_mod.prepareForRequest(a, p_chat.value.object, &comp_cfg, &geo, null, false, false, &prep_chat) == null);
+        try testing.expect(prep_chat != null);
+        prep_chat.?.deinit();
+
+        const p_comp = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"empty_sys.mkkv\",\"prompt\":\"arbitrary prefix\"}", .{});
+        defer p_comp.deinit();
+        var prep_comp: ?*mongrelkv.PreparedRequest = null;
+        const rej1 = req_mod.prepareForRequest(a, p_comp.value.object, &comp_cfg, &geo, null, false, false, &prep_comp) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 400), rej1.code);
+        const rej2 = req_mod.prepareForRequest(a, p_comp.value.object, &comp_cfg, &geo, null, false, true, &prep_comp) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 400), rej2.code);
     }
 
     // Unsigned inline manifest rejected when server has no HMAC key; oversized inline manifest rejected.
@@ -939,7 +1059,7 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         const p = try std.json.parseFromSlice(std.json.Value, a, "{\"mongrel_kv_page\":\"mkkv_v2_mixed_l23q8_restq4.mkkv\",\"mongrel_kv_pos_offset\":64,\"mongrel_kv_tenant_id\":\"tenant-a\"}", .{});
         defer p.deinit();
         var prep: ?*mongrelkv.PreparedRequest = null;
-        try testing.expect(req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, false, &prep) == null);
+        try testing.expect(req_mod.prepareForRequest(a, p.value.object, &no_hmac_cfg, &geo, null, false, false, &prep) == null);
         try testing.expect(prep != null);
         defer prep.?.deinit();
         try testing.expectEqual(@as(u32, 64), prep.?.staged.pos_offset);

@@ -264,7 +264,9 @@ const Options = struct {
     mongrel_kv_allow_inline: bool = false,
     mongrel_kv_page: ?[]const u8 = null,
     mongrel_kv_pos_offset: u32 = 0,
+    mongrel_kv_pos_offset_set: bool = false,
     mongrel_kv_tenant_id: []const u8 = "",
+    mongrel_kv_tenant_id_set: bool = false,
     knobs_file: ?[]const u8 = null,
     knob_flags: std.ArrayList([]const u8) = .empty,
     sampling_model: bool = false,
@@ -417,8 +419,10 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.mongrel_kv_page = value;
         } else if (eql(name, "--mongrel-kv-pos-offset")) {
             o.mongrel_kv_pos_offset = try parseNumber(u32, name, value);
+            o.mongrel_kv_pos_offset_set = true;
         } else if (eql(name, "--mongrel-kv-tenant-id")) {
             o.mongrel_kv_tenant_id = value;
+            o.mongrel_kv_tenant_id_set = true;
         } else if (eql(name, "--knobs")) {
             o.knobs_file = value;
         } else if (eql(name, "--knob")) {
@@ -447,6 +451,9 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
         } else if (eql(name, "--batch")) {
             o.batch = value;
         } else unreachable;
+    }
+    if (o.mongrel_kv_page == null and (o.mongrel_kv_pos_offset_set or o.mongrel_kv_tenant_id_set)) {
+        return usageError("--mongrel-kv-pos-offset and --mongrel-kv-tenant-id require --mongrel-kv-page", .{});
     }
     return o;
 }
@@ -1150,23 +1157,25 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     try tok.encode(ctx.a, text, &ids);
     if (ids.items.len == 0) return usageError("the prompt is empty", .{});
 
+    // Always validate launch-time MongrelKV policy flags even when `--mongrel-kv-page` is omitted.
+    var mk_launch = mongrelkv.host.buildLaunchConfig(ctx.gpa, .{
+        .dirs = o.mongrel_kv_dirs.items,
+        .hmac_key_file = o.mongrel_kv_hmac_key_file,
+        .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
+        .base_fingerprint = o.mongrel_kv_base_fingerprint,
+        .allow_inline = o.mongrel_kv_allow_inline,
+    }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
+    defer if (mk_launch) |*lc| lc.deinit();
+
     var feed_ids: []const u32 = ids.items;
     if (o.mongrel_kv_page) |page_path| {
         if (o.thinking) return usageError("--mongrel-kv-page requires thinking disabled (omit --think)", .{});
         if (o.draft != null) return usageError("--mongrel-kv-page is incompatible with --draft", .{});
         if (o.images.items.len > 0) return usageError("--mongrel-kv-page is incompatible with --image", .{});
-        var mk_launch = mongrelkv.host.buildLaunchConfig(ctx.gpa, .{
-            .dirs = o.mongrel_kv_dirs.items,
-            .hmac_key_file = o.mongrel_kv_hmac_key_file,
-            .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
-            .base_fingerprint = o.mongrel_kv_base_fingerprint,
-            .allow_inline = o.mongrel_kv_allow_inline,
-        }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
-        defer if (mk_launch) |*lc| lc.deinit();
         const policy_ptr: ?*const mongrelkv.LaunchConfig = if (mk_launch) |*lc| lc else null;
         var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
         const derived = mongrelkv_hydrate.deriveGeometry(&loaded.engine, &lbuf);
-        const eff_sys: ?[]const u8 = if (o.raw) null else (o.system orelse "");
+        const eff_sys: ?[]const u8 = if (o.raw) null else (o.system orelse (template.?.default_system orelse ""));
         var prep: ?*mongrelkv.PreparedRequest = null;
         if (mongrelkv.request.prepareDirect(ctx.gpa, .{
             .page_path = page_path,
@@ -1181,10 +1190,15 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
         const p = prep orelse return fail("mongrelkv rejected", .{});
         defer p.deinit();
         if (p.staged.pos_offset >= ids.items.len) return fail("prompt too short for --mongrel-kv-pos-offset {d}", .{p.staged.pos_offset});
-        const hydrated_end = mongrelkv_hydrate.hydrateEngine(&loaded.engine, ctx.gpa, p, ids.items[0..p.staged.pos_offset], false, draft) catch |err|
+        // Preflight vocab bounds and total context BEFORE mutating live GPU state.
+        const vocab_limit = loaded.program.meta.vocab;
+        for (ids.items) |tok_id| if (tok_id >= vocab_limit) return fail("prompt token {d} exceeds vocab size {d}", .{ tok_id, vocab_limit });
+        const planned_end: u64 = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
+        const suffix_ids = ids.items[p.staged.pos_offset..];
+        if (planned_end + suffix_ids.len > o.context) return fail("hydrated page + prompt ({d} tokens) exceeds context ({d})", .{ planned_end + suffix_ids.len, o.context });
+        _ = mongrelkv_hydrate.hydrateEngine(&loaded.engine, ctx.gpa, p, ids.items[0..p.staged.pos_offset], false, draft) catch |err|
             return fail("mongrelkv hydration failed: {s}", .{@errorName(err)});
-        feed_ids = ids.items[p.staged.pos_offset..];
-        if (@as(u64, hydrated_end) + feed_ids.len > o.context) return fail("hydrated page + prompt ({d} tokens) exceeds context ({d})", .{ hydrated_end + feed_ids.len, o.context });
+        feed_ids = suffix_ids;
     } else if (ids.items.len > o.context) {
         return fail("the prompt is {d} tokens; the context holds {d} (--context N)", .{ ids.items.len, o.context });
     }
@@ -1273,19 +1287,21 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     const load_seconds = try io.now() - ctx.start;
     const engine = &loaded.engine;
 
+    // Always validate launch-time MongrelKV policy flags even when `--mongrel-kv-page` is omitted.
+    var mk_launch = mongrelkv.host.buildLaunchConfig(ctx.gpa, .{
+        .dirs = o.mongrel_kv_dirs.items,
+        .hmac_key_file = o.mongrel_kv_hmac_key_file,
+        .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
+        .base_fingerprint = o.mongrel_kv_base_fingerprint,
+        .allow_inline = o.mongrel_kv_allow_inline,
+    }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
+    defer if (mk_launch) |*lc| lc.deinit();
+
     if (o.mongrel_kv_page) |page_path| {
         if (o.thinking) return usageError("--mongrel-kv-page requires thinking disabled (omit --think)", .{});
         if (o.draft != null) return usageError("--mongrel-kv-page is incompatible with --draft", .{});
         if (o.images.items.len > 0) return usageError("--mongrel-kv-page is incompatible with --image", .{});
         if (o.mongrel_kv_pos_offset != 0) return usageError("nano chat --mongrel-kv-page requires --mongrel-kv-pos-offset 0", .{});
-        var mk_launch = mongrelkv.host.buildLaunchConfig(ctx.gpa, .{
-            .dirs = o.mongrel_kv_dirs.items,
-            .hmac_key_file = o.mongrel_kv_hmac_key_file,
-            .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
-            .base_fingerprint = o.mongrel_kv_base_fingerprint,
-            .allow_inline = o.mongrel_kv_allow_inline,
-        }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
-        defer if (mk_launch) |*lc| lc.deinit();
         const policy_ptr: ?*const mongrelkv.LaunchConfig = if (mk_launch) |*lc| lc else null;
         var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
         const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
@@ -1294,7 +1310,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
             .page_path = page_path,
             .pos_offset = 0,
             .tenant_id = o.mongrel_kv_tenant_id,
-            .effective_system_prompt = o.system orelse "",
+            .effective_system_prompt = o.system orelse (template.default_system orelse ""),
             .enable_thinking = false,
             .has_media = false,
         }, policy_ptr, &derived.geo, dir, &prep)) |rej| {
@@ -1302,6 +1318,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         }
         const p = prep orelse return fail("mongrelkv rejected", .{});
         defer p.deinit();
+        if (p.staged.n_tokens >= engine.context) return fail("hydrated page ({d} tokens) exceeds context ({d})", .{ p.staged.n_tokens, engine.context });
         _ = mongrelkv_hydrate.hydrateEngine(engine, ctx.gpa, p, &.{}, false, draft) catch |err|
             return fail("mongrelkv hydration failed: {s}", .{@errorName(err)});
     }
@@ -1369,6 +1386,10 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
                     full = false;
                     printErr("(system message {s}; conversation reset)\n", .{if (system != null) "set" else "cleared"});
                 } else if (eql(cmd, "/image")) {
+                    if (engine.mongrel_kv_isolated) {
+                        printErr("nano: /image is unsupported on MongrelKV-hydrated state (/reset first)\n", .{});
+                        continue;
+                    }
                     if (vision == null) {
                         printErr("nano: this model has no vision encoder\n", .{});
                         continue;
@@ -1515,6 +1536,15 @@ test "options: model-free parsing, values, unknown options" {
     try std.testing.expectEqualStrings("t1", mk_o.mongrel_kv_tenant_id);
     try std.testing.expect(mk_o.mongrel_kv_allow_inline);
     try std.testing.expectError(error.Usage, parseOptions(a, .tokenize, &.{ "--mongrel-kv-page", "p.mkkv" }));
+    // Orphan page-scoped flags without --mongrel-kv-page MUST be rejected.
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--mongrel-kv-pos-offset", "4" }));
+    try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--mongrel-kv-tenant-id", "t1" }));
+    try std.testing.expectError(error.Usage, parseOptions(a, .chat, &.{ "--mongrel-kv-tenant-id", "t1" }));
+    // Nanbeige template advertises its rendered default system prompt for exact system_prompt_sha256 binding.
+    const nb_tpl = frontend.chatTemplate("nanbeige").?;
+    try std.testing.expect(nb_tpl.default_system != null);
+    const nb_rendered = try nb_tpl.render(a, &.{.{ .role = .user, .content = "hi" }}, .{ .thinking = false, .generate = true });
+    try std.testing.expect(std.mem.indexOf(u8, nb_rendered, nb_tpl.default_system.?) != null);
 }
 
 test "the embedded presets are valid knob sets" {

@@ -288,6 +288,78 @@ pub fn effectiveCacheSalt(a: Allocator, req: Request, prepared: ?*const mongrelk
     return null;
 }
 
+/// Persistent cross-turn prefix-cache & MongrelKV isolation tracker (`spec/SECURITY.md` §5).
+/// Prevents standard turns from executing on top of MongrelKV-hydrated KV state without `reset: true`,
+/// prevents cross-tenant continuation across mismatched `cache_salt` values, and blocks `.nkv` export,
+/// multimodal vision, and thinking on MongrelKV-isolated state.
+pub const SessionIsolation = struct {
+    active_salt: ?[]u8 = null,
+    mongrel_kv: bool = false,
+
+    pub fn deinit(self: *SessionIsolation, gpa: Allocator) void {
+        if (self.active_salt) |s| gpa.free(s);
+        self.* = .{};
+    }
+
+    pub fn reset(self: *SessionIsolation, gpa: Allocator) void {
+        self.deinit(gpa);
+    }
+
+    pub fn setSalt(self: *SessionIsolation, gpa: Allocator, salt: ?[]const u8, is_mk: bool) !void {
+        const copy: ?[]u8 = if (salt) |s| try gpa.dupe(u8, s) else null;
+        if (self.active_salt) |old| gpa.free(old);
+        self.active_salt = copy;
+        self.mongrel_kv = is_mk;
+    }
+
+    pub fn checkTurn(
+        self: *const SessionIsolation,
+        engine_pos: u32,
+        engine_mk_isolated: bool,
+        request: Request,
+        req_has_mk: bool,
+        req_effective_salt: ?[]const u8,
+    ) error{
+        MongrelKvExportForbidden,
+        MongrelKvCartridgeConflict,
+        MongrelKvMultimodalUnsupported,
+        MongrelKvThinkingEnabled,
+        MongrelKvIsolationViolation,
+        CacheSaltMismatch,
+    }!void {
+        const live_mk = engine_mk_isolated or self.mongrel_kv;
+        if (request.kv_out != null and (req_has_mk or (live_mk and !request.reset))) {
+            return error.MongrelKvExportForbidden;
+        }
+        if (req_has_mk and request.kv_in != null) {
+            return error.MongrelKvCartridgeConflict;
+        }
+        if (req_has_mk) {
+            if (request.images.len > 0) return error.MongrelKvMultimodalUnsupported;
+            if (request.enable_thinking == true or request.max_thinking_tokens > 0) return error.MongrelKvThinkingEnabled;
+            return;
+        }
+        if (request.reset) {
+            return;
+        }
+        if (live_mk) {
+            if (request.kv_in != null) return error.MongrelKvCartridgeConflict;
+            if (request.images.len > 0) return error.MongrelKvMultimodalUnsupported;
+            if (request.enable_thinking == true or request.max_thinking_tokens > 0) return error.MongrelKvThinkingEnabled;
+            return error.MongrelKvIsolationViolation;
+        }
+        if (engine_pos > 0 or self.active_salt != null) {
+            const same = if (self.active_salt == null and req_effective_salt == null)
+                true
+            else if (self.active_salt != null and req_effective_salt != null)
+                std.mem.eql(u8, self.active_salt.?, req_effective_salt.?)
+            else
+                false;
+            if (!same) return error.CacheSaltMismatch;
+        }
+    }
+};
+
 pub const Preflight = struct { cache_before: u32, required: u64 };
 
 /// Reserve a forward for every generated token, including EOS and the last.
@@ -376,6 +448,7 @@ fn handle(
     kv_writer: *kv_cartridge.AsyncWriter,
     launch_cfg: ?*const mongrelkv.LaunchConfig,
     model_dir: ?[]const u8,
+    isolation: *SessionIsolation,
 ) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -384,19 +457,8 @@ fn handle(
     const request = try parse(a, line);
     const has_mk = request.hasMongrelKvFields();
 
-    // Never allow `.nkv` cartridge export from MongrelKV-isolated state (`spec/SECURITY.md` §5).
-    if (request.kv_out != null and (has_mk or engine.mongrel_kv_isolated)) {
-        return error.MongrelKvExportForbidden;
-    }
-    if (has_mk and request.kv_in != null) {
-        return error.MongrelKvCartridgeConflict;
-    }
-    if (has_mk and request.images.len > 0) {
-        return error.MongrelKvMultimodalUnsupported;
-    }
-    if (has_mk and (request.enable_thinking == true or request.max_thinking_tokens > 0)) {
-        return error.MongrelKvThinkingEnabled;
-    }
+    const std_salt: ?[]u8 = if (!has_mk) try effectiveCacheSalt(a, request, null) else null;
+    try isolation.checkTurn(engine.position, engine.mongrel_kv_isolated, request, has_mk, std_salt);
 
     // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2 cartridge support.
     if (request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
@@ -444,25 +506,10 @@ fn handle(
         prompt_tokens = try expandImagePlaceholders(a, request.tokens, encoded_batch.?.counts, encoded_batch.?.total_tokens, enc.imageTokenId());
     }
 
-    if (request.kv_in) |kv_path| {
-        const DraftLoader = struct {
-            d: ?*dflash2.Draft,
-            pub fn load(self: @This(), raw: []const u8, expected_pos: u32) !void {
-                if (self.d) |dr| try dr.loadCartridgeFromBytes(raw, expected_pos);
-            }
-        };
-        const pending_hit = try kv_writer.loadPending(kv_path, engine, a, DraftLoader{ .d = draft });
-        if (pending_hit == null) {
-            _ = try kv_cartridge.load(engine, a, kv_path);
-            if (draft) |d| {
-                const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
-                try d.loadCartridge(a, df_path, engine.position);
-            }
-        }
-    }
     var mk_prepared: ?*mongrelkv.PreparedRequest = null;
     defer if (mk_prepared) |p| p.deinit();
     var mk_prefix_tokens: []const u32 = &.{};
+    var mk_hydrated_end: u32 = 0;
     if (has_mk) {
         var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
         const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
@@ -486,24 +533,59 @@ fn handle(
         }
         const p = mk_prepared orelse return error.MongrelKvRejected;
         if (p.staged.pos_offset >= prompt_tokens.len) return error.PrefixTooShort;
+        // Phase-1 preflight BEFORE mutating live GPU state: validate every token (prefix + suffix)
+        // and verify `hydrated_end + suffix.len + max_tokens <= engine.context`.
+        const vocab_limit = engine.program.meta.vocab;
+        for (prompt_tokens) |tok| if (tok >= vocab_limit) return error.InvalidToken;
+        const planned_end_u64 = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
+        const suffix_tokens = prompt_tokens[p.staged.pos_offset..];
+        if (planned_end_u64 + suffix_tokens.len + request.max_tokens > engine.context) return error.ContextExhausted;
         mk_prefix_tokens = prompt_tokens[0..p.staged.pos_offset];
-        prompt_tokens = prompt_tokens[p.staged.pos_offset..];
-        const hydrated_end = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, mk_prefix_tokens, false, draft);
-        _ = hydrated_end;
+        prompt_tokens = suffix_tokens;
+        mk_hydrated_end = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, mk_prefix_tokens, false, draft);
+        const mk_salt = (try effectiveCacheSalt(a, request, p)).?;
+        try isolation.setSalt(gpa, mk_salt, true);
+    }
+
+    if (request.kv_in) |kv_path| {
+        if (request.reset) {
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
+        }
+        const DraftLoader = struct {
+            d: ?*dflash2.Draft,
+            pub fn load(self: @This(), raw: []const u8, expected_pos: u32) !void {
+                if (self.d) |dr| try dr.loadCartridgeFromBytes(raw, expected_pos);
+            }
+        };
+        const pending_hit = try kv_writer.loadPending(kv_path, engine, a, DraftLoader{ .d = draft });
+        if (pending_hit == null) {
+            _ = try kv_cartridge.load(engine, a, kv_path);
+            if (draft) |d| {
+                const df_path = try std.fmt.allocPrint(a, "{s}.df2", .{kv_path});
+                try d.loadCartridge(a, df_path, engine.position);
+            }
+        }
+        try isolation.setSalt(gpa, std_salt, false);
     }
 
     var check_req = request;
     check_req.tokens = prompt_tokens;
     if (request.kv_in != null or has_mk) check_req.reset = false;
-    const preflight = try validate(check_req, engine.position, engine.context, engine.program.meta.vocab);
+    const preflight = try validate(check_req, if (has_mk) mk_hydrated_end else engine.position, engine.context, engine.program.meta.vocab);
     if (engine.failed and !check_req.reset and request.kv_in == null and !has_mk) return error.ModelNeedsReset;
     const vocab = engine.program.meta.vocab;
     const generated = try a.alloc(u32, request.max_tokens);
     const prefill_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
     const final_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
-    if (request.kv_in == null and !has_mk and request.reset) {
-        engine.reset();
-        if (draft) |d| d.reset();
+    if (request.kv_in == null and !has_mk) {
+        if (request.reset) {
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
+        }
+        try isolation.setSalt(gpa, std_salt, false);
     }
     const active_draft = if (has_mk or engine.mongrel_kv_isolated) null else draft;
     if (encoded_batch) |eb| {
@@ -761,6 +843,8 @@ fn runImpl(
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
+    var isolation: SessionIsolation = .{};
+    defer isolation.deinit(gpa);
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
@@ -773,7 +857,7 @@ fn runImpl(
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir, &isolation);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -784,7 +868,7 @@ fn runImpl(
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir, &isolation);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -864,4 +948,49 @@ test "session request parses mongrel_kv fields and escapes mongrelkv: cache_salt
     const normal_req = try parse(a, "{\"tokens\":[1],\"cache_salt\":\"tenant-a\"}");
     const unescaped = (try effectiveCacheSalt(a, normal_req, null)).?;
     try std.testing.expectEqualStrings("tenant-a", unescaped);
+}
+
+test "session isolation enforces MongrelKV-vs-standard and cross-tenant salt separation" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var iso: SessionIsolation = .{};
+    defer iso.deinit(gpa);
+
+    // 1. After MongrelKV hydration, standard turn with reset=false MUST fail closed (even with different salt, images, thinking, kv_out, kv_in).
+    try iso.setSalt(gpa, "mongrelkv:deadbeef", true);
+    const std_no_reset = try parse(a, "{\"tokens\":[1,2]}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_no_reset, false, null));
+    const std_other_salt = try parse(a, "{\"tokens\":[1,2],\"cache_salt\":\"tenant-b\"}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_other_salt, false, "tenant-b"));
+    const std_spoof_salt = try parse(a, "{\"tokens\":[1,2],\"cache_salt\":\"mongrelkv:deadbeef\"}");
+    const spoof_eff = (try effectiveCacheSalt(a, std_spoof_salt, null)).?;
+    try std.testing.expectEqualStrings("standard:mongrelkv:deadbeef", spoof_eff);
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_spoof_salt, false, spoof_eff));
+    const std_img = try parse(a, "{\"tokens\":[1,2],\"images\":[\"a.png\"]}");
+    try std.testing.expectError(error.MongrelKvMultimodalUnsupported, iso.checkTurn(8, true, std_img, false, null));
+    const std_think = try parse(a, "{\"tokens\":[1,2],\"enable_thinking\":true}");
+    try std.testing.expectError(error.MongrelKvThinkingEnabled, iso.checkTurn(8, true, std_think, false, null));
+    const std_export = try parse(a, "{\"tokens\":[1,2],\"kv_out\":\"/tmp/out.nkv\"}");
+    try std.testing.expectError(error.MongrelKvExportForbidden, iso.checkTurn(8, true, std_export, false, null));
+    const std_import = try parse(a, "{\"tokens\":[1,2],\"kv_in\":\"/tmp/in.nkv\"}");
+    try std.testing.expectError(error.MongrelKvCartridgeConflict, iso.checkTurn(8, true, std_import, false, null));
+
+    // 2. Explicit reset=true cleanly clears MongrelKV isolation and transitions to standard tenant-a.
+    const std_reset_a = try parse(a, "{\"tokens\":[1,2],\"reset\":true,\"cache_salt\":\"tenant-a\"}");
+    try iso.checkTurn(8, true, std_reset_a, false, "tenant-a");
+    iso.reset(gpa);
+    try iso.setSalt(gpa, "tenant-a", false);
+
+    // 3. Standard-to-standard continuation: same salt passes; mismatched or omitted salt fails closed without reset=true.
+    const cont_a = try parse(a, "{\"tokens\":[3],\"cache_salt\":\"tenant-a\"}");
+    try iso.checkTurn(4, false, cont_a, false, "tenant-a");
+    const cont_b = try parse(a, "{\"tokens\":[3],\"cache_salt\":\"tenant-b\"}");
+    try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_b, false, "tenant-b"));
+    const cont_none = try parse(a, "{\"tokens\":[3]}");
+    try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_none, false, null));
+    const reset_b = try parse(a, "{\"tokens\":[3],\"reset\":true,\"cache_salt\":\"tenant-b\"}");
+    try iso.checkTurn(4, false, reset_b, false, "tenant-b");
 }

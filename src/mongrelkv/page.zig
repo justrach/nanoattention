@@ -405,16 +405,40 @@ fn stageMkkv(
 
     const delta_pos: i64 = @as(i64, opts.pos_offset) - @as(i64, verified.captured_token_origin);
     const n_layers: usize = page.n_layers;
+    var expected_global: usize = 0;
+    var expected_swa: usize = 0;
+    for (0..geo.num_hidden_layers) |li| {
+        switch (geo.layerSpec(@intCast(li)).kind) {
+            .full => expected_global += 1,
+            .sliding => expected_swa += 1,
+            .gdn, .mamba2, .other => return error.UnsupportedArchitecture,
+        }
+    }
+    const seen_layer_ids = allocator.alloc(bool, geo.num_hidden_layers) catch return error.OutOfMemory;
+    defer allocator.free(seen_layer_ids);
+    @memset(seen_layer_ids, false);
+    var seen_global: usize = 0;
+    var seen_swa: usize = 0;
     var has_local = false;
     for (0..n_layers) |i| {
         const lv = page.layers[i];
         if (lv.layer_id >= geo.num_hidden_layers) return error.GeometryMismatch;
+        if (seen_layer_ids[lv.layer_id]) return error.GeometryMismatch;
+        seen_layer_ids[lv.layer_id] = true;
         const lspec = geo.layerSpec(lv.layer_id);
         if (lspec.kind == .gdn or lspec.kind == .mamba2 or lspec.kind == .other) return error.UnsupportedArchitecture;
-        if (lv.is_global == 0) has_local = true;
+        if (lv.is_global == 0) {
+            has_local = true;
+            seen_swa += 1;
+        } else {
+            seen_global += 1;
+        }
         if ((lv.is_global != 0) != (lspec.kind == .full)) return error.GeometryMismatch;
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
     }
+    // Every global layer in `geo` MUST be hydrated, and SWA layers MUST be either all covered or all omitted (empty-SWA).
+    if (seen_global != expected_global) return error.GeometryMismatch;
+    if (seen_swa != 0 and seen_swa != expected_swa) return error.GeometryMismatch;
     // `spec/MKKV-v2.md` §6: non-zero delta_pos MUST fail closed on pages containing local SWA layers.
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
     if (opts.pos_offset > 0 and has_local) return error.UnsupportedPosOffset;

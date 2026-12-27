@@ -334,7 +334,11 @@ fn deriveQwen4Geometry(
         .hyper_init => |hi| if (hc == 0) {
             hc = hi.streams;
         },
-        .conv => |c| if (c.src < conv_taps_by_state.len) {
+        .conv => |c| {
+            if (c.src >= conv_taps_by_state.len) {
+                out.geo.arch = .other;
+                return;
+            }
             conv_taps_by_state[c.src] = c.taps;
             conv_dil_by_state[c.src] = c.dilation;
         },
@@ -644,6 +648,15 @@ pub fn hydrateEngine(
     if (staged.format == .mkkv and derived.geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
     if (staged.format == .mhsp and derived.geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
 
+    // NanoAttention's CUDA/Metal attention kernels currently evaluate every `t in [start, position]`
+    // without an unpopulated-SWA skip-range mask. Fail closed on sparse global-only / partial-layer
+    // MKKV pages on sliding-window models rather than leaving zeroed SWA slots that dilute softmax.
+    if (staged.format == .mkkv) {
+        if (staged.sparse_swa_compacted or staged.kv_layers.len != derived.attn_count) {
+            return error.UnsupportedArchitecture;
+        }
+    }
+
     if (staged.format == .mkkv and staged.pos_offset > 0) {
         if (prefix_tokens.len < staged.pos_offset) return error.PrefixTooShort;
         for (prefix_tokens[0..staged.pos_offset]) |tok| {
@@ -866,7 +879,18 @@ extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
 extern "c" fn unlink([*:0]const u8) c_int;
 extern "c" fn rmdir([*:0]const u8) c_int;
 
+const ExtraTensor = struct {
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    bytes: []const u8,
+};
+
 fn writeSyntheticSafetensors(a: std.mem.Allocator, prog: *const ir.Program, path: []const u8) !void {
+    return writeSyntheticSafetensorsWithExtras(a, prog, &.{}, path);
+}
+
+fn writeSyntheticSafetensorsWithExtras(a: std.mem.Allocator, prog: *const ir.Program, extras: []const ExtraTensor, path: []const u8) !void {
     const io = @import("io.zig");
     var header_entries: std.ArrayList(u8) = .empty;
     defer header_entries.deinit(a);
@@ -874,7 +898,7 @@ fn writeSyntheticSafetensors(a: std.mem.Allocator, prog: *const ir.Program, path
 
     var seen = std.StringHashMap(void).init(a);
     defer seen.deinit();
-    var total_elems: usize = 0;
+    var total_bytes: usize = 0;
     var first = true;
 
     const Entry = struct { elems: usize, norm_like: bool };
@@ -886,9 +910,9 @@ fn writeSyntheticSafetensors(a: std.mem.Allocator, prog: *const ir.Program, path
         try seen.put(w.name, {});
         var elems: usize = 1;
         for (w.shape) |d| elems *= d;
-        const start_b = total_elems * @sizeOf(f32);
-        const end_b = (total_elems + elems) * @sizeOf(f32);
-        total_elems += elems;
+        const start_b = total_bytes;
+        const end_b = total_bytes + elems * @sizeOf(f32);
+        total_bytes = end_b;
         if (!first) try header_entries.appendSlice(a, ",");
         first = false;
         try header_entries.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{w.name});
@@ -900,23 +924,45 @@ fn writeSyntheticSafetensors(a: std.mem.Allocator, prog: *const ir.Program, path
         const norm_like = std.mem.indexOf(u8, w.name, "norm") != null or std.mem.indexOf(u8, w.name, "A_log") != null;
         try entries.append(a, .{ .elems = elems, .norm_like = norm_like });
     }
+    const f32_bytes_total = total_bytes;
+    for (extras) |ex| {
+        if (seen.contains(ex.name)) continue;
+        try seen.put(ex.name, {});
+        const start_b = total_bytes;
+        const end_b = total_bytes + ex.bytes.len;
+        total_bytes = end_b;
+        if (!first) try header_entries.appendSlice(a, ",");
+        first = false;
+        try header_entries.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ ex.name, ex.dtype });
+        for (ex.shape, 0..) |d, si| {
+            if (si > 0) try header_entries.appendSlice(a, ",");
+            try header_entries.print(a, "{d}", .{d});
+        }
+        try header_entries.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ start_b, end_b });
+    }
     try header_entries.appendSlice(a, "}");
 
     const pad_len = (8 - (header_entries.items.len % 8)) % 8;
     for (0..pad_len) |_| try header_entries.append(a, ' ');
 
-    const file_len = 8 + header_entries.items.len + total_elems * @sizeOf(f32);
+    const file_len = 8 + header_entries.items.len + total_bytes;
     const buf = try a.alloc(u8, file_len);
     defer a.free(buf);
     std.mem.writeInt(u64, buf[0..8], header_entries.items.len, .little);
     @memcpy(buf[8..][0..header_entries.items.len], header_entries.items);
-    const floats = std.mem.bytesAsSlice(f32, buf[8 + header_entries.items.len ..]);
+    const data_start = 8 + header_entries.items.len;
+    const floats = std.mem.bytesAsSlice(f32, buf[data_start .. data_start + f32_bytes_total]);
     var cur: usize = 0;
     for (entries.items, 0..) |e, ei| {
         for (0..e.elems) |j| {
             floats[cur + j] = if (e.norm_like) 1.0 else @as(f32, @floatFromInt(@as(i32, @intCast((j + ei) % 7)) - 3)) * 0.02;
         }
         cur += e.elems;
+    }
+    var ex_off: usize = data_start + f32_bytes_total;
+    for (extras) |ex| {
+        @memcpy(buf[ex_off .. ex_off + ex.bytes.len], ex.bytes);
+        ex_off += ex.bytes.len;
     }
     try io.writeFile(a, path, buf);
 }
@@ -1148,6 +1194,24 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
         try testing.expectEqual(@as(u32, 0), eng.position);
         try testing.expect(!eng.mongrel_kv_isolated);
 
+        // Sparse/partial-layer MKKV (missing layers or sparse_swa_compacted=true) MUST fail closed with zero GPU mutation!
+        {
+            var partial_prep = prep;
+            partial_prep.staged.kv_layers = prep.staged.kv_layers[0..1];
+            partial_prep.staged.staged_sha256 = mongrelkv.page.computeStagedDigest(&partial_prep.staged);
+            try testing.expectError(error.UnsupportedArchitecture, hydrateEngine(&eng, gpa, &partial_prep, &.{ 1, 2 }, false, null));
+            try testing.expectEqual(@as(u32, 0), eng.position);
+            try testing.expect(!eng.mongrel_kv_isolated);
+        }
+        {
+            var sparse_prep = prep;
+            sparse_prep.staged.sparse_swa_compacted = true;
+            sparse_prep.staged.staged_sha256 = mongrelkv.page.computeStagedDigest(&sparse_prep.staged);
+            try testing.expectError(error.UnsupportedArchitecture, hydrateEngine(&eng, gpa, &sparse_prep, &.{ 1, 2 }, false, null));
+            try testing.expectEqual(@as(u32, 0), eng.position);
+            try testing.expect(!eng.mongrel_kv_isolated);
+        }
+
         // Short prefix MUST fail closed with zero engine mutation!
         try testing.expectError(error.PrefixTooShort, hydrateEngine(&eng, gpa, &prep, &.{1}, false, null));
         try testing.expectEqual(@as(u32, 0), eng.position);
@@ -1242,13 +1306,14 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
     var rec1: ir.StateId = 0;
     var ple_conv1: ir.StateId = 0;
     var k0: ir.StateId = 0;
+    var tok_ring_id: ir.StateId = 0;
     var prog = blk: {
         var b = ir.Builder.init(gpa);
         errdefer b.deinit();
 
         const tokens = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
         _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
-        const tok_ring = try b.state(.{ .name = "tok_ring", .kind = .ring, .width = 1, .horizon = 1 });
+        tok_ring_id = try b.state(.{ .name = "tok_ring", .kind = .ring, .width = 1, .horizon = 1 });
         const emb = try b.state(.{ .name = "emb", .kind = .scratch, .width = h });
         const streams = try b.state(.{ .name = "streams", .kind = .scratch, .width = hc_dim });
         const q_s = try b.state(.{ .name = "q_s", .kind = .scratch, .width = 2 * 64 });
@@ -1263,6 +1328,7 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
         const gdn_out = try b.state(.{ .name = "gdn_out", .kind = .scratch, .width = 64 });
         ple_conv1 = try b.state(.{ .name = "ple_conv1", .kind = .ring, .width = hc_dim, .horizon = 4 });
         const ple_out = try b.state(.{ .name = "ple_out", .kind = .scratch, .width = hc_dim });
+        const ple_g_out = try b.state(.{ .name = "ple_g_out", .kind = .scratch, .width = 16 });
         const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = vocab });
         const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
 
@@ -1275,7 +1341,19 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
 
         try b.op(.{ .embed = .{ .table = w_emb, .tokens = b.view(tokens), .out = b.view(emb) } });
         try b.op(.{ .hc_broadcast = .{ .x = b.view(emb), .out = b.view(streams), .hc = hc } });
-        try b.op(.{ .store = .{ .src = b.view(tokens), .dst = tok_ring } });
+        try b.op(.{ .store = .{ .src = b.view(tokens), .dst = tok_ring_id } });
+        if (metal.is_cuda) {
+            try b.op(.{ .ple_gather_cuda = .{
+                .tok_ring = tok_ring_id,
+                .out = b.view(ple_g_out),
+                .prefix = "ple0",
+                .ngram_size = 2,
+                .heads_per_ngram = 1,
+                .head_dim = 16,
+                .shard_parts = 1,
+                .eos_token_id = 1,
+            } });
+        }
         try b.op(.{ .attention = .{ .q = b.view(q_s), .keys = k0, .values = v0, .out = b.view(att_out), .heads = 2, .kv_heads = 2, .dim = 64, .window = 0, .scale = 0.125 } });
         try b.op(.{ .conv = .{ .src = conv1, .weight = w_c1, .out = b.view(gdn_qkv), .taps = 4, .dilation = 1 } });
         try b.op(.{ .gated_delta_net = .{
@@ -1307,7 +1385,19 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
     defer _ = rmdir(dir);
     const wpath = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
     defer _ = unlink(wpath);
-    try writeSyntheticSafetensors(a, &prog, wpath);
+    const ple_mult = [_]i64{ 1315423911, 2654435761 };
+    const ple_vocabs = [_]i64{8};
+    const ple_offsets = [_]i64{0};
+    const ple_scale = [_]f32{0.05};
+    const ple_shard: [8 * 16]u8 = @splat(0x38);
+    const ple_extras = [_]ExtraTensor{
+        .{ .name = "ple0.layer_multipliers", .dtype = "I64", .shape = &.{2}, .bytes = std.mem.sliceAsBytes(&ple_mult) },
+        .{ .name = "ple0.ngram_heads_vocab_sizes", .dtype = "I64", .shape = &.{1}, .bytes = std.mem.sliceAsBytes(&ple_vocabs) },
+        .{ .name = "ple0.ngram_heads_offsets", .dtype = "I64", .shape = &.{1}, .bytes = std.mem.sliceAsBytes(&ple_offsets) },
+        .{ .name = "ple0.ngram_embedding.weight_scale", .dtype = "F32", .shape = &.{1}, .bytes = std.mem.sliceAsBytes(&ple_scale) },
+        .{ .name = "ple0.ngram_embedding.shard_0.weight", .dtype = "F8_E4M3", .shape = &.{ 8, 16 }, .bytes = &ple_shard },
+    };
+    try writeSyntheticSafetensorsWithExtras(a, &prog, if (metal.is_cuda) &ple_extras else &.{}, wpath);
 
     const ctx = try gpu_mod.open();
     defer ctx.deinit();
@@ -1386,7 +1476,162 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
             const ple_got = try a.alloc(u8, ple_exp.len);
             try eng.caches[ple_conv1].?.download(eng.ctx, 0, ple_got);
             try testing.expectEqualSlices(u8, ple_exp, ple_got);
+
+            if (metal.is_cuda) {
+                const th_cap = eng.stateCapacity(tok_ring_id);
+                const th_got = try a.alloc(u32, th_cap);
+                try eng.caches[tok_ring_id].?.download(eng.ctx, 0, std.mem.sliceAsBytes(th_got));
+                const th_exp = try a.alloc(u32, th_cap);
+                @memset(th_exp, 1);
+                const take: usize = @min(prep.staged.tok_hist.len, @as(usize, th_cap));
+                const start_p: usize = prep.staged.tok_hist.len - take;
+                for (0..take) |ti| {
+                    const pos = start_p + ti;
+                    th_exp[pos % th_cap] = @intCast(prep.staged.tok_hist[pos]);
+                }
+                try testing.expectEqualSlices(u32, th_exp, th_got);
+            }
+
+            // Live GPU continuation forward after MHSP hydration: position advances and logits are finite!
+            try eng.forward(&.{2}, 0);
+            try testing.expectEqual(end_pos + 1, eng.position);
+            for (try eng.logits(0)) |lv| try testing.expect(std.math.isFinite(lv));
         }
+    }
+
+    // CUDA QSA (`qsa_layers`, dim=128) FP16 `raw_k` / `pooled_k` GPU upload + bit-exact readback + live continuation!
+    if (metal.is_cuda) {
+        var qk0: ir.StateId = 0;
+        var qprog = blk: {
+            var b = ir.Builder.init(gpa);
+            errdefer b.deinit();
+            const tokens = try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 });
+            _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
+            const emb = try b.state(.{ .name = "emb", .kind = .scratch, .width = h });
+            const streams = try b.state(.{ .name = "streams", .kind = .scratch, .width = hc_dim });
+            const q_s = try b.state(.{ .name = "q_s", .kind = .scratch, .width = 2 * 64 });
+            const iq_s = try b.state(.{ .name = "iq_s", .kind = .scratch, .width = 2 * 128 });
+            const ik_s = try b.state(.{ .name = "ik_s", .kind = .scratch, .width = 128 });
+            const att_out = try b.state(.{ .name = "att_out", .kind = .scratch, .width = 2 * 64 });
+            qk0 = try b.state(.{ .name = "k0", .kind = .sequence, .width = kv_dim });
+            const qv0 = try b.state(.{ .name = "v0", .kind = .sequence, .width = kv_dim });
+            const logits = try b.state(.{ .name = "logits", .kind = .scratch, .width = vocab });
+            const next = try b.state(.{ .name = "next", .kind = .scratch, .width = 1 });
+
+            const w_emb = try b.weight("embed_tokens.weight", &.{ vocab, h });
+            const w_knorm = try b.weight("qsa_k_norm.weight", &.{128});
+            const w_lm = try b.weight("lm_head.weight", &.{ vocab, h });
+            const freq_vals = try a.alloc(f32, 32);
+            for (freq_vals, 0..) |*fv, fi| fv.* = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(fi * 2)) / 64.0);
+            const freqs_tbl = try b.table(freq_vals);
+
+            try b.op(.{ .embed = .{ .table = w_emb, .tokens = b.view(tokens), .out = b.view(emb) } });
+            try b.op(.{ .hc_broadcast = .{ .x = b.view(emb), .out = b.view(streams), .hc = hc } });
+            try b.op(.{ .attention = .{
+                .q = b.view(q_s),
+                .keys = qk0,
+                .values = qv0,
+                .out = b.view(att_out),
+                .heads = 2,
+                .kv_heads = 2,
+                .dim = 64,
+                .window = 0,
+                .scale = 0.125,
+                .qsa = .{
+                    .iq = b.view(iq_s),
+                    .ik = b.view(ik_s),
+                    .k_norm = w_knorm,
+                    .freqs = freqs_tbl,
+                    .n_heads = 2,
+                    .dim = 128,
+                    .rot = 64,
+                    .compress = 4,
+                    .budget = 16,
+                    .eps = 1e-6,
+                },
+            } });
+            const head_start = b.mark();
+            try b.op(.{ .linear = .{ .w = w_lm, .x = b.view(emb), .out = b.view(logits) } });
+            try b.op(.{ .argmax = .{ .x = b.view(logits), .out = b.view(next) } });
+            break :blk try b.finish(.{ .model_type = "qwen4_moe_text", .vocab = vocab, .eos = &.{1}, .max_context = 64 }, head_start, b.view(tokens), b.view(logits), b.view(next));
+        };
+        defer qprog.deinit();
+
+        var qtmp = "/tmp/nano-mk-qsa-XXXXXX".*;
+        const qdir = std.mem.span(mkdtemp(&qtmp) orelse return error.TempDirectoryFailed);
+        defer _ = rmdir(qdir);
+        const qwpath = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{qdir}, 0);
+        defer _ = unlink(qwpath);
+        try writeSyntheticSafetensors(a, &qprog, qwpath);
+        var qstore = try weights.Store.init(a, ctx, qdir, 0);
+        defer qstore.deinit();
+        var qeng = try exec.Engine.init(gpa, &qprog, ctx, &qstore, .{ .batch = 8, .qsa = true }, 64);
+        defer qeng.deinit();
+
+        const n_pos: u32 = 4;
+        const k_bhtd = try gpa.alloc(f32, @as(usize, 2) * n_pos * 64);
+        const v_bhtd = try gpa.alloc(f32, @as(usize, 2) * n_pos * 64);
+        for (k_bhtd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 13)) - 6)) * 0.125;
+        for (v_bhtd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 11)) - 5)) * 0.125;
+        const kv_arr = try gpa.alloc(mongrelkv.page.StagedKvLayer, 1);
+        kv_arr[0] = .{ .layer_id = 0, .is_global = true, .n_kv_heads = 2, .n_tokens = n_pos, .head_dim = 64, .k_bhtd = k_bhtd, .v_bhtd = v_bhtd };
+
+        const ring_f32 = try gpa.alloc(f32, 64 * 128);
+        @memset(ring_f32, 0);
+        for (0..n_pos) |r| {
+            for (0..128) |d| ring_f32[r * 128 + d] = @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + d) % 9)) - 4)) * 0.25;
+        }
+        const pooled_f32 = try gpa.alloc(f32, 1 * 128);
+        for (pooled_f32, 0..) |*x, d| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(d % 7)) - 3)) * 0.25;
+        const qsa_arr = try gpa.alloc(mongrelkv.page.StagedQsaIndexer, 1);
+        qsa_arr[0] = .{ .layer_id = 0, .idx_hd = 128, .pool_stride = 4, .n_pool = 1, .ring_f32 = ring_f32, .pooled_f32 = pooled_f32 };
+
+        const qsha = mongrelkv.security.computeSha256Hex("qsa-cuda-gpu-test");
+        const qcrc = mongrelkv.security.computeCrc32("qsa-cuda-gpu-test");
+        const qsha_s = [_][]const u8{&qsha};
+        var qstaged: mongrelkv.StagedHydration = .{
+            .allocator = gpa,
+            .format = .mhsp,
+            .version = 2,
+            .n_tokens = n_pos,
+            .pos_offset = 0,
+            .captured_token_origin = 0,
+            .sparse_swa_compacted = false,
+            .page_crc32 = qcrc,
+            .page_sha256 = qsha,
+            .isolation_salt = mongrelkv.security.computePrefixCacheIsolationSalt("qsa-gpu", &qsha_s, null, null, 0),
+            .cache_variant = 1,
+            .staged_sha256 = @splat('0'),
+            .kv_layers = kv_arr,
+            .qsa_indexers = qsa_arr,
+        };
+        qstaged.staged_sha256 = mongrelkv.page.computeStagedDigest(&qstaged);
+        var qprep: mongrelkv.PreparedRequest = .{
+            .allocator = gpa,
+            .staged = qstaged,
+            .pinned_sha256 = qsha,
+            .pinned_crc32 = qcrc,
+        };
+        defer qprep.staged.deinit();
+
+        const q_end = try hydrateEngine(&qeng, gpa, &qprep, &.{}, false, null);
+        try testing.expectEqual(n_pos, q_end);
+        const ql = qeng.qsa_layers.?[qk0].?;
+        const raw_got = try a.alloc(u8, @as(usize, n_pos) * 128 * @sizeOf(u16));
+        try ql.raw_k.download(qeng.ctx, 0, raw_got);
+        const raw_exp = try convertF32SliceToF16Bytes(gpa, ring_f32[0 .. @as(usize, n_pos) * 128]);
+        defer gpa.free(raw_exp);
+        try testing.expectEqualSlices(u8, raw_exp, raw_got);
+
+        const pool_got = try a.alloc(u8, 128 * @sizeOf(u16));
+        try ql.pooled_k.download(qeng.ctx, 0, pool_got);
+        const pool_exp = try convertF32SliceToF16Bytes(gpa, pooled_f32);
+        defer gpa.free(pool_exp);
+        try testing.expectEqualSlices(u8, pool_exp, pool_got);
+
+        try qeng.forward(&.{2}, 0);
+        try testing.expectEqual(n_pos + 1, qeng.position);
+        for (try qeng.logits(0)) |lv| try testing.expect(std.math.isFinite(lv));
     }
 
     // Verify unsupported hybrid architecture (e.g. `lfm3`) classifies as `.other` and fails closed on MKKV/MHSP/CHSP!
