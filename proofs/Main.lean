@@ -1,5 +1,6 @@
 import ResidentProofs
 import Inkling
+import TreeWyProofs
 
 open Resident
 
