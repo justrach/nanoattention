@@ -214,8 +214,6 @@ pub fn openHybrid() !metal.Context {
 
 pub fn openForModel(model_type: []const u8) !metal.Context {
     if (std.mem.eql(u8, model_type, "lfm2") or
-        std.mem.eql(u8, model_type, "qwen3_5") or
-        std.mem.eql(u8, model_type, "qwen3_5_text") or
         (builtin.os.tag == .ios and std.mem.eql(u8, model_type, "lfm3")))
     {
         return openSource(lfm_source);

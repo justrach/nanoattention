@@ -7032,7 +7032,23 @@ pub const Engine = struct {
                 p.scale = a.scale;
                 if (metal.is_cuda) p.dtype = self.kv_dtype;
                 p.capacity = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
-                try gpu.dispatch(self.ctx, "mk_attention", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
+                const gqa_ok = a.kv_heads != 0 and a.heads % a.kv_heads == 0 and blk: {
+                    const g = a.heads / a.kv_heads;
+                    break :blk g == 1 or g == 2 or g == 4 or g == 8;
+                };
+                // This kernel lives in qwen4.metal, outside the reduced LFM library.
+                const is_qwen35 = std.mem.eql(u8, self.program.meta.model_type, "qwen3_5") or
+                    std.mem.eql(u8, self.program.meta.model_type, "qwen3_5_text");
+                if (!metal.is_cuda and a.dim == 256 and a.window == 0 and rows >= 2 and gqa_ok and is_qwen35 and
+                    p.capacity >= 16 and p.capacity % 16 == 0 and p.pos + p.row0 + rows <= p.capacity)
+                {
+                    const gqa = a.heads / a.kv_heads;
+                    const r_per_tg = 16 / gqa;
+                    const r_tiles = (@as(usize, rows) + r_per_tg - 1) / r_per_tg;
+                    try gpu.dispatch(self.ctx, "mk_attn_d256_prefill_mma", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, a.kv_heads) * r_tiles * 256, 256);
+                } else {
+                    try gpu.dispatch(self.ctx, "mk_attention", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
+                }
             },
             .relative_attention => |a| {
                 const q = self.words(a.q);

@@ -12,14 +12,33 @@
 //! Oniguruma uses) -> byte-level -> BPE (lowest merge rank first, leftmost on
 //! ties; `ignore_merges` looks the whole word up first).
 const std = @import("std");
+const builtin = @import("builtin");
 const tables = @import("unicode_tables.zig");
 const Allocator = std.mem.Allocator;
 
-/// Supported pre-tokenizer regexes (Llama 3 / LFM3, o200k_base / Inkling 2 Mini, and Qwen4).
+const is_apple = builtin.os.tag == .macos or builtin.os.tag == .ios;
+const cf = if (is_apple) struct {
+    const CFAllocatorRef = ?*const anyopaque;
+    const CFStringRef = *const anyopaque;
+    const CFMutableStringRef = *anyopaque;
+    const CFRange = extern struct { location: isize, length: isize };
+    const kCFStringEncodingUTF8: u32 = 0x08000100;
+    const kCFStringNormalizationFormC: isize = 2;
+
+    extern "c" fn CFStringCreateWithBytes(alloc: CFAllocatorRef, bytes: [*]const u8, numBytes: isize, encoding: u32, isExternalRepresentation: u8) ?CFStringRef;
+    extern "c" fn CFStringCreateMutableCopy(alloc: CFAllocatorRef, maxLength: isize, theString: CFStringRef) ?CFMutableStringRef;
+    extern "c" fn CFStringNormalize(theString: CFMutableStringRef, theForm: isize) void;
+    extern "c" fn CFStringGetLength(theString: CFStringRef) isize;
+    extern "c" fn CFStringGetBytes(theString: CFStringRef, range: CFRange, encoding: u32, lossByte: u8, isExternalRepresentation: u8, buffer: ?[*]u8, maxBufLen: isize, usedBufLen: ?*isize) isize;
+    extern "c" fn CFRelease(cf_obj: *const anyopaque) void;
+} else struct {};
+
+/// Supported pre-tokenizer regexes (Llama 3 / LFM3, Qwen2 / Qwen3 / Qwen3.5, o200k_base / Inkling 2 Mini, and Qwen4).
 pub const split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+pub const qwen2_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const o200k_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const qwen4_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-pub const SplitPattern = enum { llama3, o200k, qwen4 };
+pub const SplitPattern = enum { llama3, qwen2, o200k, qwen4 };
 pub const Mode = enum { byte_level, metaspace };
 pub const PrependScheme = enum { first, always, never };
 
@@ -216,6 +235,14 @@ fn runOf(s: []const u8, start: usize, class: Class) usize {
 /// in order, each with the backtracking Oniguruma would do; every position has
 /// a match, so successive matches tile the input (behaviour Isolated).
 pub fn pieceEnd(s: []const u8, i: usize) usize {
+    return pieceEndCore(s, i, false);
+}
+
+pub fn pieceEndQwen2(s: []const u8, i: usize) usize {
+    return pieceEndCore(s, i, true);
+}
+
+fn pieceEndCore(s: []const u8, i: usize, comptime single_digit: bool) usize {
     const c0 = cpAt(s, i);
     const k0 = classOf(c0.cp);
     const j1 = i + c0.len;
@@ -236,8 +263,9 @@ pub fn pieceEnd(s: []const u8, i: usize) usize {
         const c1 = cpAt(s, j1);
         if (classOf(c1.cp) == .letter) return runOf(s, j1 + c1.len, .letter);
     }
-    // \p{N}{1,3}
+    // \p{N} (Qwen2/3/3.5) or \p{N}{1,3} (Llama 3)
     if (k0 == .number) {
+        if (single_digit) return j1;
         var j = j1;
         var n: usize = 1;
         while (n < 3 and j < s.len) : (n += 1) {
@@ -535,10 +563,12 @@ const Scratch = struct {
     symbols: std.ArrayList(Symbol) = .empty,
     heap: std.ArrayList(Pending) = .empty,
     fixed: std.ArrayList(u8) = .empty,
+    nfc_buf: std.ArrayList(u8) = .empty,
     fn deinit(self: *Scratch, gpa: Allocator) void {
         self.symbols.deinit(gpa);
         self.heap.deinit(gpa);
         self.fixed.deinit(gpa);
+        self.nfc_buf.deinit(gpa);
     }
 };
 
@@ -574,6 +604,7 @@ pub const Tokenizer = struct {
     fuse_unk: bool = false,
     byte_fallback: bool = false,
     strip_leading_space: bool = false,
+    nfc: bool = false,
     non_normalized: AddedSet = .{},
     normalized: AddedSet = .{},
     added: []AddedToken = &.{},
@@ -624,9 +655,17 @@ pub const Tokenizer = struct {
             return diag.fail("tokenizer.json is not valid JSON", .{});
         if (root != .object) return diag.fail("tokenizer.json is not a JSON object", .{});
         const o = root.object;
-        for ([_][]const u8{ "truncation", "padding", "normalizer" }) |key| {
+        for ([_][]const u8{ "truncation", "padding" }) |key| {
             if (o.get(key)) |v| if (v != .null) return diag.fail("\"{s}\" is not supported (only null)", .{key});
         }
+        if (o.get("normalizer")) |v| if (v != .null) {
+            const nty = typeName(v);
+            if (std.mem.eql(u8, nty, "NFC") and is_apple) {
+                self.nfc = true;
+            } else {
+                return diag.fail("normalizer \"{s}\" is not supported (only null or NFC on Apple platforms)", .{nty});
+            }
+        };
         const pre = try checkPreTokenizer(o.get("pre_tokenizer"), diag);
         self.mode = pre.mode;
         self.split = pre.split;
@@ -923,6 +962,7 @@ pub const Tokenizer = struct {
         while (i < text.len) {
             const end = switch (self.split) {
                 .llama3 => pieceEnd(text, i),
+                .qwen2 => pieceEndQwen2(text, i),
                 .o200k => pieceEndO200k(text, i),
                 .qwen4 => pieceEndQwen4(text, i),
             };
@@ -931,7 +971,29 @@ pub const Tokenizer = struct {
         }
     }
 
-    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+    fn normalizeNfc(gpa: Allocator, text: []const u8, buf: *std.ArrayList(u8)) ![]const u8 {
+        if (comptime !is_apple) return text;
+        if (countAsciiPrefix(text) == text.len) return text;
+        const cf_in = cf.CFStringCreateWithBytes(null, text.ptr, @intCast(text.len), cf.kCFStringEncodingUTF8, 0) orelse return error.OutOfMemory;
+        defer cf.CFRelease(cf_in);
+        const cf_mut = cf.CFStringCreateMutableCopy(null, 0, cf_in) orelse return error.OutOfMemory;
+        defer cf.CFRelease(cf_mut);
+        cf.CFStringNormalize(cf_mut, cf.kCFStringNormalizationFormC);
+        const cf_len = cf.CFStringGetLength(cf_mut);
+        if (cf_len == 0) return "";
+        var needed: isize = 0;
+        const range: cf.CFRange = .{ .location = 0, .length = cf_len };
+        _ = cf.CFStringGetBytes(cf_mut, range, cf.kCFStringEncodingUTF8, 0, 0, null, 0, &needed);
+        if (needed <= 0) return "";
+        buf.clearRetainingCapacity();
+        try buf.resize(gpa, @intCast(needed));
+        var written: isize = 0;
+        _ = cf.CFStringGetBytes(cf_mut, range, cf.kCFStringEncodingUTF8, 0, 0, buf.items.ptr, needed, &written);
+        return buf.items[0..@intCast(written)];
+    }
+
+    fn splitNormalized(self: *const Tokenizer, gpa: Allocator, text_in: []const u8, at_start: bool, sc: *Scratch, out: *std.ArrayList(u32)) !void {
+        const text = if (self.nfc) try normalizeNfc(gpa, text_in, &sc.nfc_buf) else text_in;
         var start: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
@@ -1222,12 +1284,14 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !PreTokSpec {
     if (regex == null or regex.? != .string) return diag.fail("Split pattern must be a Regex; {s}", .{unsupported});
     const kind: SplitPattern = if (std.mem.eql(u8, regex.?.string, split_pattern))
         .llama3
+    else if (std.mem.eql(u8, regex.?.string, qwen2_split_pattern))
+        .qwen2
     else if (std.mem.eql(u8, regex.?.string, o200k_split_pattern))
         .o200k
     else if (std.mem.eql(u8, regex.?.string, qwen4_split_pattern))
         .qwen4
     else
-        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, and Qwen4 patterns are)", .{trunc(regex.?.string)});
+        return diag.fail("Split regex {s} is not implemented (only Llama 3, Qwen2/3.5, o200k_base, and Qwen4 patterns are)", .{trunc(regex.?.string)});
     const behavior = split.object.get("behavior") orelse .null;
     if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated")) return diag.fail("Split behavior must be Isolated", .{});
     if (split.object.get("invert")) |inv| if (inv != .bool or inv.bool) return diag.fail("Split invert is not supported", .{});
@@ -1346,10 +1410,24 @@ test "o200k pre-tokenizer regex alternatives" {
 
 test "unsupported tokenizer features are named" {
     var diag: Diagnostic = .{};
-    try std.testing.expectError(error.UnsupportedTokenizer, Tokenizer.init(std.testing.allocator, "{\"normalizer\":{\"type\":\"NFC\"}}", &diag));
+    try std.testing.expectError(error.UnsupportedTokenizer, Tokenizer.init(std.testing.allocator, "{\"normalizer\":{\"type\":\"NFKD\"}}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "normalizer") != null);
     try std.testing.expectError(error.UnsupportedTokenizer, Tokenizer.init(std.testing.allocator, "{\"pre_tokenizer\":{\"type\":\"Whitespace\"}}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "Whitespace") != null);
+}
+
+test "qwen2 single-digit regex and NFC normalizer" {
+    const s = "a123b";
+    try std.testing.expectEqual(@as(usize, 1), pieceEndQwen2(s, 0));
+    try std.testing.expectEqual(@as(usize, 2), pieceEndQwen2(s, 1));
+    try std.testing.expectEqual(@as(usize, 3), pieceEndQwen2(s, 2));
+    try std.testing.expectEqual(@as(usize, 4), pieceEndQwen2(s, 3));
+    if (comptime is_apple) {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        const composed = try Tokenizer.normalizeNfc(std.testing.allocator, "cafe\xcc\x81", &buf);
+        try std.testing.expectEqualStrings("caf\xc3\xa9", composed);
+    }
 }
 
 test "metaspace byte-fallback tokenizer matches SentencePiece prepend_scheme=first and Strip" {

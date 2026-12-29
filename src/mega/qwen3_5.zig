@@ -3,8 +3,54 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const liquid = @import("lfm3.zig");
+const chat = @import("chat.zig");
 
 pub const Checkpoint = liquid.Checkpoint;
+
+pub const chat_template: chat.Template = .{
+    .render = renderChat,
+    .next_turn = nextTurn,
+    .think_open = "<think>",
+    .think_close = "</think>",
+    .starts_in_think = true,
+};
+
+fn renderChat(a: std.mem.Allocator, messages: []const chat.Message, options: chat.Options) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (messages, 0..) |m, i| {
+        switch (m.role) {
+            .system => {
+                if (i != 0) return error.InvalidMessageOrder;
+                try out.print(a, "<|im_start|>system\n{s}<|im_end|>\n", .{m.content});
+            },
+            .user => try out.print(a, "<|im_start|>user\n{s}<|im_end|>\n", .{m.content}),
+            .assistant => {
+                var content = m.content;
+                if (std.mem.lastIndexOf(u8, content, "</think>")) |p| {
+                    content = std.mem.trimStart(u8, content[p + "</think>".len ..], "\n");
+                }
+                try out.print(a, "<|im_start|>assistant\n{s}<|im_end|>\n", .{content});
+            },
+        }
+    }
+    if (options.generate) {
+        if (options.thinking) {
+            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n");
+        } else {
+            try out.appendSlice(a, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn nextTurn(a: std.mem.Allocator, closed: bool, user: []const u8, options: chat.Options) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}\n<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n{s}", .{
+        if (closed) "" else "<|im_end|>",
+        user,
+        if (options.thinking) "<think>\n" else "<think>\n\n</think>\n\n",
+    });
+}
 
 pub const LayerType = enum {
     linear_attention,
@@ -543,4 +589,23 @@ test "Qwen3.5 parses qwen3_5_text directly with tied embeddings and full_attenti
     try std.testing.expectEqualSlices(u32, &.{5}, p.meta.eos);
     for (p.ops) |op| try std.testing.expect(op != .select_halves);
     for (p.weights) |w| try std.testing.expect(std.mem.indexOf(u8, w.name, "lm_head") == null);
+}
+
+test "Qwen3.5 chat preserves answered turns without carrying over reasoning" {
+    const t = std.testing;
+    const rendered = try chat_template.render(t.allocator, &.{
+        .{ .role = .user, .content = "one" },
+        .{ .role = .assistant, .content = "<think>internal</think>\n\n1" },
+        .{ .role = .user, .content = "two" },
+    }, .{});
+    defer t.allocator.free(rendered);
+    try t.expectEqualStrings("<|im_start|>user\none<|im_end|>\n<|im_start|>assistant\n1<|im_end|>\n" ++
+        "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", rendered);
+    const next = try chat_template.next_turn(t.allocator, false, "two", .{ .thinking = true });
+    defer t.allocator.free(next);
+    try t.expectEqualStrings("<|im_end|>\n<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n<think>\n", next);
+    try t.expectError(error.InvalidMessageOrder, chat_template.render(t.allocator, &.{
+        .{ .role = .user, .content = "one" },
+        .{ .role = .system, .content = "late" },
+    }, .{}));
 }
