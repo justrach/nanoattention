@@ -87,6 +87,18 @@ pub const NanoMongrelKvRequest = extern struct {
     prefix_len: usize = 0,
 };
 
+pub const NanoMongrelKvCapabilities = extern struct {
+    enabled: i32 = 0,
+    supports_mongrel_kv: i32 = 0,
+    supports_hybrid: i32 = 0,
+    format: [16]u8 = @splat(0),
+    num_layers: u32 = 0,
+    attn_layer_count: u32 = 0,
+    recr_layer_count: u32 = 0,
+    attn_layers: [256]u16 = @splat(0),
+    recr_layers: [256]u16 = @splat(0),
+};
+
 pub const NanoSession = struct {
     gpa: std.mem.Allocator,
     load_arena: *std.heap.ArenaAllocator,
@@ -892,6 +904,36 @@ pub export fn nano_generate_multimodal(
     };
     defer vis_stream.deinit();
     return generateWithVision(s, ids.items, &vis_stream, max_tokens, cb, user_data, out_stats);
+}
+
+pub export fn nano_mongrel_kv_capabilities(
+    session: ?*const NanoSession,
+    out_caps: ?*NanoMongrelKvCapabilities,
+) callconv(.c) c_int {
+    clearError();
+    const out = out_caps orelse {
+        setError("out_caps is null");
+        return -1;
+    };
+    out.* = .{};
+    const s = session orelse {
+        setError("session is null");
+        return -1;
+    };
+    const caps = mongrelkv_hydrate.capabilities(&s.loaded.engine);
+    const enabled = s.mongrel_kv_policy != null;
+    out.enabled = if (enabled) 1 else 0;
+    out.supports_mongrel_kv = if (caps.supports_mongrel_kv) 1 else 0;
+    out.supports_hybrid = if (caps.supports_hybrid) 1 else 0;
+    const fn_len = @min(caps.format.len, out.format.len - 1);
+    @memcpy(out.format[0..fn_len], caps.format[0..fn_len]);
+    out.format[fn_len] = 0;
+    out.num_layers = caps.num_layers;
+    out.attn_layer_count = @intCast(caps.attn_count);
+    out.recr_layer_count = @intCast(caps.recr_count);
+    for (0..caps.attn_count) |i| out.attn_layers[i] = caps.attn_layers[i];
+    for (0..caps.recr_count) |i| out.recr_layers[i] = caps.recr_layers[i];
+    return 0;
 }
 
 pub export fn nano_set_mongrel_kv_policy(

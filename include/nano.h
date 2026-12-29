@@ -131,6 +131,24 @@ typedef struct NanoMongrelKvRequest {
     size_t prefix_len;
 } NanoMongrelKvRequest;
 
+typedef struct NanoMongrelKvCapabilities {
+    int32_t enabled;
+    int32_t supports_mongrel_kv;
+    int32_t supports_hybrid;
+    char format[16];
+    uint32_t num_layers;
+    uint32_t attn_layer_count;
+    uint32_t recr_layer_count;
+    uint16_t attn_layers[256];
+    uint16_t recr_layers[256];
+} NanoMongrelKvCapabilities;
+
+/* Query live, dynamically derived MongrelKV capabilities for `session`.
+ * Returns 0 on success, -1 on invalid arguments. */
+int nano_mongrel_kv_capabilities(
+    const NanoSession *session,
+    NanoMongrelKvCapabilities *out_caps);
+
 /* Configure MongrelKV policy on `session`. Passing NULL resets to disabled.
  * Returns 0 on success, -1 on error (see `nano_last_error`). */
 int nano_set_mongrel_kv_policy(NanoSession *session, const NanoMongrelKvPolicy *policy);

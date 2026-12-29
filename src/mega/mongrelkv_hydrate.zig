@@ -524,6 +524,50 @@ fn deriveQwen4Geometry(
     out.geo.layers = layers_buf[0..max_layer_plus_one];
 }
 
+pub const EngineCapabilities = struct {
+    supports_mongrel_kv: bool = false,
+    supports_hybrid: bool = false,
+    format: []const u8 = "",
+    num_layers: u32 = 0,
+    attn_count: usize = 0,
+    attn_layers: [max_layers]u16 = @splat(0),
+    recr_count: usize = 0,
+    recr_layers: [max_layers]u16 = @splat(0),
+};
+
+/// Dynamically inspect a live `exec.Engine`'s MongrelKV capabilities from its IR graph
+/// (zero hardcoded model layer indices). Unsupported architectures, multi-slot engines,
+/// and unsupported KV/GDN dtypes report `supports_mongrel_kv = false`.
+pub fn capabilities(engine: *const exec.Engine) EngineCapabilities {
+    var out: EngineCapabilities = .{};
+    if (engine.slots != 1 or engine.kv_dtype > 1 or engine.gdn_dtype > 1) return out;
+    var layers_buf: [max_layers]mongrelkv.LayerSpec = undefined;
+    const derived = deriveGeometry(engine, &layers_buf);
+    out.num_layers = derived.geo.num_hidden_layers;
+    switch (derived.geo.arch) {
+        .standard_or_gemma => {
+            out.supports_mongrel_kv = true;
+            out.supports_hybrid = false;
+            out.format = "mkkv";
+        },
+        .hybrid_mhsp => {
+            out.supports_mongrel_kv = true;
+            out.supports_hybrid = true;
+            out.format = "mhsp";
+        },
+        .nemotron_h_cascade, .other => return out,
+    }
+    for (derived.attn_layers[0..derived.attn_count], 0..) |b, i| {
+        out.attn_layers[i] = @intCast(b.layer_id);
+    }
+    out.attn_count = derived.attn_count;
+    for (derived.gdn_layers[0..derived.gdn_count], 0..) |b, i| {
+        out.recr_layers[i] = @intCast(b.layer_id);
+    }
+    out.recr_count = derived.gdn_count;
+    return out;
+}
+
 const StagedUpload = struct {
     target: enum { state_buf, cuda_qsa_raw, cuda_qsa_pooled },
     state_id: ir.StateId,
@@ -869,6 +913,400 @@ pub fn hydrateEngine(
     engine.mongrel_kv_isolated = true;
     engine.mongrel_kv_salt = staged.isolation_salt;
     return hydrated_end;
+}
+
+pub const ExtractMkkvOptions = struct {
+    scope: mk.mk_mkkv_scope_t = mk.MK_SCOPE_FULL_0_23,
+    quant: mk.mk_mkkv_quant_t = mk.MK_MKKV_QUANT_BF16,
+    version: u16 = mk.MK_MKKV_VERSION_V2,
+};
+
+pub const ExtractMhspOptions = struct {
+    kv_type: u8 = mk.MK_HYBRID_KV_F16,
+    rec_quant: mk.mk_hybrid_recurrent_quant_t = mk.MK_RECURRENT_INT8_G32,
+    model_fp: [32]u8 = @splat(0),
+    tokenizer_fp: [32]u8 = @splat(0),
+    adapter_fp: [32]u8 = @splat(0),
+};
+
+fn downloadKvToF32Thd(
+    allocator: std.mem.Allocator,
+    engine: *const exec.Engine,
+    state_id: ir.StateId,
+    n_pos: u32,
+    kv_heads: u32,
+    head_dim: u32,
+) EngineHydrateError![]f32 {
+    const buf = engine.caches[state_id] orelse return error.MissingBackingCache;
+    const elems: usize = @as(usize, n_pos) * @as(usize, kv_heads) * @as(usize, head_dim);
+    const elem_bytes: usize = if (engine.kv_dtype == 1) @sizeOf(u16) else @sizeOf(f32);
+    const n_bytes = elems * elem_bytes;
+    if (n_bytes > buf.len) return error.BufferBoundsExceeded;
+    const raw = allocator.alloc(u8, n_bytes) catch return error.OutOfMemory;
+    defer allocator.free(raw);
+    try buf.download(engine.ctx, 0, raw);
+
+    const out = allocator.alloc(f32, elems) catch return error.OutOfMemory;
+    errdefer allocator.free(out);
+    if (engine.kv_dtype == 0) {
+        for (0..elems) |i| {
+            const v: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+            if (!std.math.isFinite(v)) return error.NonFiniteValue;
+            out[i] = v;
+        }
+    } else if (engine.kv_dtype == 1) {
+        for (0..elems) |i| {
+            const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+            if ((bits & 0x7F80) == 0x7F80) return error.NonFiniteValue;
+            out[i] = mk.mk_bf16_to_f32(bits);
+        }
+    } else {
+        return error.UnsupportedKvDtype;
+    }
+    return out;
+}
+
+fn downloadConvRingToF32(
+    allocator: std.mem.Allocator,
+    engine: *const exec.Engine,
+    state_id: ir.StateId,
+    hist_rows: u32,
+    width: u32,
+    n_pos: u32,
+) EngineHydrateError![]f32 {
+    const buf = engine.caches[state_id] orelse return error.MissingBackingCache;
+    const ring_cap = engine.stateCapacity(state_id);
+    if (ring_cap == 0 or width == 0) return error.GeometryMismatch;
+    const ring_bytes = @as(usize, ring_cap) * @as(usize, width) * @sizeOf(f32);
+    if (ring_bytes > buf.len) return error.BufferBoundsExceeded;
+    const raw = allocator.alloc(u8, ring_bytes) catch return error.OutOfMemory;
+    defer allocator.free(raw);
+    try buf.download(engine.ctx, 0, raw);
+
+    const out = allocator.alloc(f32, @as(usize, hist_rows) * @as(usize, width)) catch return error.OutOfMemory;
+    errdefer allocator.free(out);
+    @memset(out, 0.0);
+    const row_bytes = @as(usize, width) * @sizeOf(f32);
+    for (0..hist_rows) |r| {
+        const q: i64 = @as(i64, n_pos) - @as(i64, hist_rows) + @as(i64, @intCast(r));
+        if (q < 0) continue;
+        const slot: usize = @intCast(@mod(q, @as(i64, ring_cap)));
+        const src_row = raw[slot * row_bytes ..][0..row_bytes];
+        const dst_row = out[r * width .. (r + 1) * width];
+        @memcpy(std.mem.sliceAsBytes(dst_row), src_row);
+        for (dst_row) |v| if (!std.math.isFinite(v)) return error.NonFiniteValue;
+    }
+    return out;
+}
+
+fn encodeHybridKvWire(
+    allocator: std.mem.Allocator,
+    vals: []const f32,
+    kv_type: u8,
+) EngineHydrateError![]u8 {
+    if (kv_type == mk.MK_HYBRID_KV_F16) {
+        const out = allocator.alloc(u8, vals.len * @sizeOf(u16)) catch return error.OutOfMemory;
+        errdefer allocator.free(out);
+        for (vals, 0..) |v, i| {
+            var bits: u16 = 0;
+            if (mk.mk_f32_to_f16_finite(v, &bits) != mk.MK_OK) return error.NonFiniteValue;
+            std.mem.writeInt(u16, out[i * 2 ..][0..2], bits, .little);
+        }
+        return out;
+    }
+    if (kv_type == mk.MK_HYBRID_KV_Q8_0) {
+        var raw_ptr: [*c]u8 = null;
+        var raw_len: usize = 0;
+        const st = mk.mk_hybrid_kv_quantize_q8_0(vals.ptr, vals.len, &raw_ptr, &raw_len);
+        if (st != mk.MK_OK) {
+            if (raw_ptr != null) mk.mk_free(raw_ptr);
+            return error.NonFiniteValue;
+        }
+        defer mk.mk_free(raw_ptr);
+        const out = allocator.alloc(u8, raw_len) catch return error.OutOfMemory;
+        if (raw_len > 0) @memcpy(out, raw_ptr[0..raw_len]);
+        return out;
+    }
+    return error.UnsupportedKvDtype;
+}
+
+/// Extract live attention KV cache from `exec.Engine` into a canonical `MKKV` v1/v2 wire page
+/// via `mk_mkkv_encode_v1` / `mk_mkkv_encode_v2` (ZERO duplicated wire codec).
+pub fn extractEngineMkkv(
+    engine: *const exec.Engine,
+    allocator: std.mem.Allocator,
+    opts: ExtractMkkvOptions,
+) EngineHydrateError![]u8 {
+    if (engine.slots != 1) return error.UnsupportedMultiSlot;
+    if (engine.kv_dtype > 1) return error.UnsupportedKvDtype;
+    const n_pos = engine.position;
+    if (n_pos == 0) return error.InvalidState;
+
+    var layers_buf: [max_layers]mongrelkv.LayerSpec = undefined;
+    const derived = deriveGeometry(engine, &layers_buf);
+    if (derived.geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
+
+    var exp_layers: [*c]const u16 = null;
+    var exp_count: usize = 0;
+    if (mk.mk_mkkv_scope_layers(opts.scope, &exp_layers, &exp_count) != mk.MK_OK or exp_count == 0) {
+        return error.GeometryMismatch;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+
+    const inputs = sa.alloc(mk.mk_mkkv_layer_input_t, exp_count) catch return error.OutOfMemory;
+    for (0..exp_count) |i| {
+        const lid = exp_layers[i];
+        const bind = derived.findAttn(lid) orelse return error.GeometryMismatch;
+        const k_f32 = try downloadKvToF32Thd(sa, engine, bind.k_state, n_pos, bind.kv_heads, bind.head_dim);
+        const v_f32 = try downloadKvToF32Thd(sa, engine, bind.v_state, n_pos, bind.kv_heads, bind.head_dim);
+        inputs[i] = .{
+            .layer_id = lid,
+            .head_dim = @intCast(bind.head_dim),
+            .is_global = @intCast(mk.mk_mkkv_is_global_layer(lid)),
+            .quant = opts.quant,
+            .k_f32 = k_f32.ptr,
+            .v_f32 = v_f32.ptr,
+        };
+    }
+
+    var out_ptr: [*c]u8 = null;
+    var out_len: usize = 0;
+    const st = if (opts.version == mk.MK_MKKV_VERSION_V1)
+        mk.mk_mkkv_encode_v1(opts.scope, opts.quant, n_pos, @intCast(derived.geo.n_kv_heads), inputs.ptr, exp_count, 0, &out_ptr, &out_len)
+    else
+        mk.mk_mkkv_encode_v2(opts.scope, n_pos, @intCast(derived.geo.n_kv_heads), inputs.ptr, exp_count, 0, &out_ptr, &out_len);
+    if (st != mk.MK_OK) {
+        if (out_ptr != null) mk.mk_free(out_ptr);
+        return error.InvalidState;
+    }
+    defer mk.mk_free(out_ptr);
+    const wire = allocator.alloc(u8, out_len) catch return error.OutOfMemory;
+    if (out_len > 0) @memcpy(wire, out_ptr[0..out_len]);
+    return wire;
+}
+
+/// Extract live Qwen4 hybrid state (QSA KV + indexer ring/pooled + GDN conv/rec + PLE conv + `tok_hist`)
+/// from `exec.Engine` into a canonical `MHSP` v1/v2 wire page via `mk_mhsp_encode`.
+pub fn extractEngineMhsp(
+    engine: *const exec.Engine,
+    allocator: std.mem.Allocator,
+    tok_hist: []const u32,
+    opts: ExtractMhspOptions,
+) EngineHydrateError![]u8 {
+    if (engine.slots != 1) return error.UnsupportedMultiSlot;
+    if (engine.kv_dtype > 1) return error.UnsupportedKvDtype;
+    if (engine.gdn_dtype > 1) return error.UnsupportedGdnDtype;
+    const n_pos = engine.position;
+    if (n_pos == 0 or tok_hist.len != n_pos) return error.InvalidState;
+    if (opts.kv_type != mk.MK_HYBRID_KV_F16 and opts.kv_type != mk.MK_HYBRID_KV_Q8_0) return error.UnsupportedKvDtype;
+
+    var layers_buf: [max_layers]mongrelkv.LayerSpec = undefined;
+    const derived = deriveGeometry(engine, &layers_buf);
+    if (derived.geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
+    if (opts.kv_type == mk.MK_HYBRID_KV_Q8_0 and (derived.geo.head_dim == 0 or (derived.geo.head_dim % 32) != 0)) {
+        return error.GeometryMismatch;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+
+    // Hash tok_hist LE u32s -> prefix_token_sha256 and convert to i32 slice.
+    const tok_i32 = sa.alloc(i32, n_pos) catch return error.OutOfMemory;
+    var sha_ctx: mk.mk_sha256_ctx_t = undefined;
+    mk.mk_sha256_init(&sha_ctx);
+    for (tok_hist, 0..) |t, i| {
+        if (t >= engine.program.meta.vocab or t > 0x7FFF_FFFF) return error.GeometryMismatch;
+        tok_i32[i] = @intCast(t);
+        var le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &le, t, .little);
+        mk.mk_sha256_update(&sha_ctx, &le, 4);
+    }
+    var prefix_sha: [32]u8 = undefined;
+    mk.mk_sha256_final(&sha_ctx, &prefix_sha);
+
+    const n_layers: usize = derived.geo.num_hidden_layers;
+    const clayers = sa.alloc(mk.mk_mhsp_layer_t, n_layers) catch return error.OutOfMemory;
+    var any_indexer = false;
+
+    for (0..n_layers) |li| {
+        const lid: u32 = @intCast(li);
+        clayers[li] = std.mem.zeroes(mk.mk_mhsp_layer_t);
+        clayers[li].row.layer_id = @intCast(lid);
+
+        if (derived.findAttn(lid)) |bind| {
+            const k_f32 = try downloadKvToF32Thd(sa, engine, bind.k_state, n_pos, bind.kv_heads, bind.head_dim);
+            const v_f32 = try downloadKvToF32Thd(sa, engine, bind.v_state, n_pos, bind.kv_heads, bind.head_dim);
+            const k_wire = try encodeHybridKvWire(sa, k_f32, opts.kv_type);
+            const v_wire = try encodeHybridKvWire(sa, v_f32, opts.kv_type);
+
+            clayers[li].row.layer_type = mk.MK_MHSP_LAYER_TYPE_QSA;
+            clayers[li].row.presence = mk.MK_MHSP_PRESENCE_KV;
+            clayers[li].row.pool_stride = 1;
+            clayers[li].row.n_pool = n_pos;
+            clayers[li].k_bytes = k_wire.ptr;
+            clayers[li].v_bytes = v_wire.ptr;
+            clayers[li].kv_bytes_len = k_wire.len;
+
+            const has_qsa = bind.has_cuda_qsa or (bind.idx_raw_k_state != null and bind.idx_blk_k_state != null);
+            if (has_qsa) {
+                any_indexer = true;
+                const stride: u32 = if (bind.idx_compress > 0) bind.idx_compress else 1;
+                const n_pool: u32 = n_pos / stride;
+                const dim: usize = bind.idx_dim;
+                const ring_f32 = sa.alloc(f32, mk.MK_MHSP_INDEXER_RING_ENTRIES * dim) catch return error.OutOfMemory;
+                @memset(ring_f32, 0.0);
+                const pooled_f32 = sa.alloc(f32, @as(usize, n_pool) * dim) catch return error.OutOfMemory;
+
+                if (bind.has_cuda_qsa) {
+                    const ql = (engine.qsa_layers orelse return error.MissingBackingCache)[bind.k_state] orelse return error.MissingBackingCache;
+                    const raw_cap: usize = ql.raw_cap;
+                    const raw_bytes = sa.alloc(u8, raw_cap * dim * @sizeOf(u16)) catch return error.OutOfMemory;
+                    try ql.raw_k.download(engine.ctx, 0, raw_bytes);
+                    const take: usize = @min(@as(usize, n_pos), @min(raw_cap, mk.MK_MHSP_INDEXER_RING_ENTRIES));
+                    const start_pos: usize = @as(usize, n_pos) - take;
+                    for (0..take) |m| {
+                        const pos = start_pos + m;
+                        const src_slot = pos % raw_cap;
+                        const dst_slot = pos & 63;
+                        for (0..dim) |d| {
+                            const bits = std.mem.readInt(u16, raw_bytes[(src_slot * dim + d) * 2 ..][0..2], .little);
+                            var fv: f32 = 0.0;
+                            if (mk.mk_f16_to_f32_finite(bits, &fv) != mk.MK_OK) return error.NonFiniteValue;
+                            ring_f32[dst_slot * dim + d] = fv;
+                        }
+                    }
+                    if (n_pool > 0) {
+                        const pool_bytes = sa.alloc(u8, @as(usize, n_pool) * dim * @sizeOf(u16)) catch return error.OutOfMemory;
+                        try ql.pooled_k.download(engine.ctx, 0, pool_bytes);
+                        for (0..pooled_f32.len) |i| {
+                            const bits = std.mem.readInt(u16, pool_bytes[i * 2 ..][0..2], .little);
+                            var fv: f32 = 0.0;
+                            if (mk.mk_f16_to_f32_finite(bits, &fv) != mk.MK_OK) return error.NonFiniteValue;
+                            pooled_f32[i] = fv;
+                        }
+                    }
+                } else {
+                    const raw_sid = bind.idx_raw_k_state.?;
+                    const blk_sid = bind.idx_blk_k_state.?;
+                    const raw_cap: usize = engine.stateCapacity(raw_sid);
+                    const raw_buf = engine.caches[raw_sid] orelse return error.MissingBackingCache;
+                    const raw_bytes = sa.alloc(u8, raw_cap * dim * @sizeOf(f32)) catch return error.OutOfMemory;
+                    try raw_buf.download(engine.ctx, 0, raw_bytes);
+                    const take: usize = @min(@as(usize, n_pos), @min(raw_cap, mk.MK_MHSP_INDEXER_RING_ENTRIES));
+                    const start_pos: usize = @as(usize, n_pos) - take;
+                    for (0..take) |m| {
+                        const pos = start_pos + m;
+                        const src_slot = pos % raw_cap;
+                        const dst_slot = pos & 63;
+                        const src_slice = raw_bytes[src_slot * dim * 4 ..][0 .. dim * 4];
+                        @memcpy(std.mem.sliceAsBytes(ring_f32[dst_slot * dim .. (dst_slot + 1) * dim]), src_slice);
+                    }
+                    if (n_pool > 0) {
+                        const blk_buf = engine.caches[blk_sid] orelse return error.MissingBackingCache;
+                        try blk_buf.download(engine.ctx, 0, std.mem.sliceAsBytes(pooled_f32));
+                    }
+                }
+                clayers[li].row.presence |= mk.MK_MHSP_PRESENCE_INDEXER;
+                clayers[li].row.pool_stride = @intCast(stride);
+                clayers[li].row.n_pool = n_pool;
+                clayers[li].indexer_ring = ring_f32.ptr;
+                clayers[li].indexer_ring_len = ring_f32.len;
+                clayers[li].indexer_pooled_keys = if (n_pool > 0) pooled_f32.ptr else null;
+                clayers[li].indexer_pooled_len = pooled_f32.len;
+            }
+        } else if (derived.findGdn(lid)) |bind| {
+            const conv_rows: u32 = bind.conv_taps -| 1;
+            const conv_f32 = try downloadConvRingToF32(sa, engine, bind.conv_state, conv_rows, bind.conv_dim, n_pos);
+            const rec_elems: usize = @as(usize, bind.v_heads) * @as(usize, bind.v_head_dim) * @as(usize, bind.k_head_dim);
+            const rec_buf = engine.caches[bind.rec_state] orelse return error.MissingBackingCache;
+            const rec_f32 = sa.alloc(f32, rec_elems) catch return error.OutOfMemory;
+            if (metal.is_cuda and engine.gdn_dtype == 1) {
+                const raw = sa.alloc(u8, rec_elems * @sizeOf(u16)) catch return error.OutOfMemory;
+                try rec_buf.download(engine.ctx, 0, raw);
+                for (0..rec_elems) |i| {
+                    const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+                    var fv: f32 = 0.0;
+                    if (mk.mk_f16_to_f32_finite(bits, &fv) != mk.MK_OK) return error.NonFiniteValue;
+                    rec_f32[i] = fv;
+                }
+            } else {
+                try rec_buf.download(engine.ctx, 0, std.mem.sliceAsBytes(rec_f32));
+                for (rec_f32) |v| if (!std.math.isFinite(v)) return error.NonFiniteValue;
+            }
+            clayers[li].row.layer_type = mk.MK_MHSP_LAYER_TYPE_GDN;
+            clayers[li].row.presence = mk.MK_MHSP_PRESENCE_CONV | mk.MK_MHSP_PRESENCE_GDN;
+            clayers[li].row.pool_stride = 1;
+            clayers[li].row.n_pool = n_pos;
+            clayers[li].gdn_conv_state = conv_f32.ptr;
+            clayers[li].gdn_conv_len = conv_f32.len;
+            clayers[li].gdn_state = rec_f32.ptr;
+            clayers[li].gdn_state_len = rec_f32.len;
+        } else {
+            return error.GeometryMismatch;
+        }
+    }
+
+    var ple_conv_f32: []f32 = &.{};
+    if (derived.ple_count == 1) {
+        const pbind = derived.ple_layers[0];
+        const ple_rows: u32 = (pbind.taps -| 1) * pbind.dilation;
+        ple_conv_f32 = try downloadConvRingToF32(sa, engine, pbind.conv_state, ple_rows, pbind.hc_dim, n_pos);
+    }
+    const nextn_elems: usize = @as(usize, derived.geo.hc) * @as(usize, derived.geo.hidden_size);
+    const nextn_f32 = sa.alloc(f32, nextn_elems) catch return error.OutOfMemory;
+    @memset(nextn_f32, 0.0);
+
+    var page: mk.mk_mhsp_page_t = std.mem.zeroes(mk.mk_mhsp_page_t);
+    page.envelope.n_pos = n_pos;
+    page.envelope.tmax = engine.context;
+    page.envelope.model_fingerprint = opts.model_fp;
+    page.envelope.tokenizer_fingerprint = opts.tokenizer_fp;
+    page.envelope.adapter_fingerprint = opts.adapter_fp;
+    page.envelope.prefix_token_sha256 = prefix_sha;
+    page.header.hidden = derived.geo.hidden_size;
+    page.header.n_layers = @intCast(n_layers);
+    page.header.n_qsa = @intCast(derived.attn_count);
+    page.header.n_gdn = @intCast(derived.gdn_count);
+    page.header.n_kv_heads = @intCast(derived.geo.n_kv_heads);
+    page.header.head_dim = @intCast(derived.geo.head_dim);
+    page.header.idx_hd = @intCast(if (any_indexer) derived.geo.idx_hd else 0);
+    page.header.idx_kpool = @intCast(if (any_indexer) derived.geo.idx_kpool else 0);
+    page.header.gdn_nk = @intCast(derived.geo.gdn_nk);
+    page.header.gdn_nv = @intCast(derived.geo.gdn_nv);
+    page.header.gdn_dk = @intCast(derived.geo.gdn_dk);
+    page.header.gdn_dv = @intCast(derived.geo.gdn_dv);
+    page.header.gdn_dconv = @intCast(derived.geo.gdn_dconv);
+    page.header.hc = @intCast(derived.geo.hc);
+    page.header.ple_index = @intCast(if (derived.ple_count == 1) derived.geo.ple_index else 0);
+    page.header.ple_conv_k = @intCast(if (derived.ple_count == 1) derived.geo.ple_conv_k else 1);
+    page.header.ple_ngram = @intCast(if (derived.ple_count == 1) derived.geo.ple_ngram else 0);
+    page.header.vocab = engine.program.meta.vocab;
+    page.header.has_mtp = 0;
+    page.header.kv_type = opts.kv_type;
+    page.layers = clayers.ptr;
+    page.n_layer_rows = n_layers;
+    page.ple_conv = if (ple_conv_f32.len > 0) ple_conv_f32.ptr else null;
+    page.ple_conv_len = ple_conv_f32.len;
+    page.tok_hist = tok_i32.ptr;
+    page.tok_hist_len = tok_i32.len;
+    page.last_h_nextn = if (nextn_f32.len > 0) nextn_f32.ptr else null;
+    page.last_h_nextn_len = nextn_f32.len;
+
+    var out_ptr: [*c]u8 = null;
+    var out_len: usize = 0;
+    const st = mk.mk_mhsp_encode(&page, opts.rec_quant, &out_ptr, &out_len);
+    if (st != mk.MK_OK) {
+        if (out_ptr != null) mk.mk_free(out_ptr);
+        return error.InvalidState;
+    }
+    defer mk.mk_free(out_ptr);
+    const wire = allocator.alloc(u8, out_len) catch return error.OutOfMemory;
+    if (out_len > 0) @memcpy(wire, out_ptr[0..out_len]);
+    return wire;
 }
 
 // ============================================================================
@@ -1496,6 +1934,82 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
             try eng.forward(&.{2}, 0);
             try testing.expectEqual(end_pos + 1, eng.position);
             for (try eng.logits(0)) |lv| try testing.expect(std.math.isFinite(lv));
+        }
+
+        // Dynamic capabilities + live GPU `extractEngineMhsp` -> `reset` -> `hydrateEngine` round-trip
+        // across FP32, Int8Group32, and BF16 recurrent wire formats!
+        const caps = capabilities(&eng);
+        try testing.expect(caps.supports_mongrel_kv);
+        try testing.expect(caps.supports_hybrid);
+        try testing.expectEqualStrings("mhsp", caps.format);
+        try testing.expectEqual(@as(usize, 1), caps.attn_count);
+        try testing.expectEqual(@as(u16, 0), caps.attn_layers[0]);
+        try testing.expectEqual(@as(usize, 1), caps.recr_count);
+        try testing.expectEqual(@as(u16, 1), caps.recr_layers[0]);
+
+        const base_raw = try readLocalFile(a, conf_dir, "positive/mhsp_v1.mhsp");
+        var base_v: mongrelkv.VerifiedPage = .{
+            .bytes = try a.dupe(u8, base_raw),
+            .crc32 = mongrelkv.security.computeCrc32(base_raw),
+            .sha256_hex = mongrelkv.security.computeSha256Hex(base_raw),
+            .has_manifest = false,
+            .captured_token_origin = 0,
+        };
+        const base_staged = try mongrelkv.page.stageVerifiedPage(gpa, &base_v, &derived.geo, .{ .tenant_id = "q4-ex" });
+        var base_prep: mongrelkv.PreparedRequest = .{
+            .allocator = gpa,
+            .staged = base_staged,
+            .pinned_sha256 = base_v.sha256_hex,
+            .pinned_crc32 = base_v.crc32,
+        };
+        defer base_prep.staged.deinit();
+        const tok_u32 = try a.alloc(u32, base_prep.staged.tok_hist.len);
+        for (base_prep.staged.tok_hist, 0..) |t, ti| tok_u32[ti] = @intCast(t);
+
+        for ([_]mk.mk_hybrid_recurrent_quant_t{ mk.MK_RECURRENT_FP32, mk.MK_RECURRENT_INT8_G32, mk.MK_RECURRENT_BF16 }) |rq| {
+            _ = try hydrateEngine(&eng, gpa, &base_prep, &.{}, false, null);
+            const extracted = try extractEngineMhsp(&eng, gpa, tok_u32, .{
+                .kv_type = mk.MK_HYBRID_KV_F16,
+                .rec_quant = rq,
+            });
+            defer gpa.free(extracted);
+            eng.reset();
+
+            var ex_v: mongrelkv.VerifiedPage = .{
+                .bytes = try a.dupe(u8, extracted),
+                .crc32 = mongrelkv.security.computeCrc32(extracted),
+                .sha256_hex = mongrelkv.security.computeSha256Hex(extracted),
+                .has_manifest = false,
+                .captured_token_origin = 0,
+            };
+            const ex_staged = try mongrelkv.page.stageVerifiedPage(gpa, &ex_v, &derived.geo, .{ .tenant_id = "q4-ex" });
+            var ex_prep: mongrelkv.PreparedRequest = .{
+                .allocator = gpa,
+                .staged = ex_staged,
+                .pinned_sha256 = ex_v.sha256_hex,
+                .pinned_crc32 = ex_v.crc32,
+            };
+            defer ex_prep.staged.deinit();
+            const rt_end = try hydrateEngine(&eng, gpa, &ex_prep, &.{}, false, null);
+            try testing.expectEqual(base_prep.staged.n_tokens, rt_end);
+
+            // Verify GDN recurrent state survived GPU extract -> reset -> hydrate within quant tolerance.
+            const rec_elems = 4 * 16 * 16;
+            const got_f32 = try a.alloc(f32, rec_elems);
+            if (metal.is_cuda and mode.gdn_dt == 1) {
+                const got_u16 = try a.alloc(u8, rec_elems * 2);
+                try eng.caches[rec1].?.download(eng.ctx, 0, got_u16);
+                for (0..rec_elems) |ri| {
+                    const bits = std.mem.readInt(u16, got_u16[ri * 2 ..][0..2], .little);
+                    _ = mk.mk_f16_to_f32_finite(bits, &got_f32[ri]);
+                }
+            } else {
+                try eng.caches[rec1].?.download(eng.ctx, 0, std.mem.sliceAsBytes(got_f32));
+            }
+            const tol: f32 = if (rq == mk.MK_RECURRENT_FP32 and !(metal.is_cuda and mode.gdn_dt == 1)) 1e-6 else 3e-2;
+            for (base_prep.staged.recurrent_layers[0].state_f32, 0..) |want, ri| {
+                try testing.expect(@abs(want - got_f32[ri]) <= tol);
+            }
         }
     }
 

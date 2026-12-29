@@ -431,18 +431,26 @@ test "mongrelkv conformance: golden HMAC, bound provenance bundle, and all 5 neg
         .expected_prefix_token_sha256 = bb.get("expected_page_sha256").?.string,
     }));
 
-    // Strict boolean checks, closed manifest schema, duplicate keys, unbound HMAC, pretty HMAC, and golden cache salt.
+    // Strict boolean checks, closed 42-key manifest schema, duplicate keys, unbound HMAC, pretty HMAC, and golden cache salt.
     try expectError(
-        error.InvalidBaseFingerprint,
+        error.InvalidManifestJson,
         security.parseManifestJson(a, "{\"base_fingerprint\":{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"is_oscar_rv_folded\":\"false\"}}"),
     );
     try expectError(
-        error.EnableThinkingForbidden,
+        error.InvalidManifestJson,
         security.parseManifestJson(a, "{\"enable_thinking\":\"false\"}"),
     );
     try expectError(
         error.EnableThinkingForbidden,
-        security.parseManifestJson(a, "{\"enable_thinking\":true}"),
+        security.parseManifestJson(a,
+            "{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1]," ++
+            "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1700000000,\"valid_to_ts\":1900000000," ++
+            "\"content_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"source_byte_ranges\":[[0,1]],\"tokenizer_fingerprint\":\"tok\"," ++
+            "\"token_ids\":[1],\"byte_token_map\":[[0,0]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\"," ++
+            "\"model_fingerprint\":\"mod\",\"adapter_fingerprint\":null,\"layer_set\":[5],\"shape\":[1,1,1]," ++
+            "\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\",\"position_contract\":\"rope_delta\"," ++
+            "\"payload_reference\":\"p.mkkv\",\"checksum\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"enable_thinking\":true}"
+        ),
     );
 
     // Pretty-printed golden manifest HMAC MUST verify cleanly via canonical signing JSON.
@@ -662,7 +670,8 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
     geo_42.num_hidden_layers = 42;
     try expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp, &geo_42, .{}));
 
-    // Partial SWA coverage (4 globals + 1 SWA layer) MUST fail closed.
+    // Partial SWA coverage (`fa_plus_22`: 4 globals + 1 SWA layer) stages cleanly at pos_offset=0
+    // with `sparse_swa_compacted=true` and fails closed on non-zero `pos_offset` (local SWA present).
     const raw_partial_swa = try readLocalFile(a, dir, "positive/mkkv_v1_fa_plus_22_int4.mkkv");
     defer a.free(raw_partial_swa);
     var vp_partial_swa: security.VerifiedPage = .{
@@ -670,7 +679,11 @@ test "mongrelkv hydration: sparse global-only MKKV v2 leaves SWA empty, supports
         .crc32 = security.computeCrc32(raw_partial_swa),
         .sha256_hex = security.computeSha256Hex(raw_partial_swa),
     };
-    try expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp_partial_swa, &geo, .{}));
+    try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp_partial_swa, &geo, .{ .pos_offset = 4 }));
+    var staged_partial_swa = try page_mod.stageVerifiedPage(a, &vp_partial_swa, &geo, .{});
+    defer staged_partial_swa.deinit();
+    try testing.expectEqual(@as(usize, 5), staged_partial_swa.kv_layers.len);
+    try testing.expect(staged_partial_swa.sparse_swa_compacted);
 
     // Full 24-layer page (all 4 globals + all 20 SWA) stages cleanly at pos_offset=0, P_orig=0,
     // and fails closed with UnsupportedRopeRebase on non-zero delta_pos.
@@ -942,10 +955,13 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         _ = std.c.mkdir(comp_dir_z.ptr, 0o700);
         const page_dst = try std.fmt.allocPrintSentinel(a, "{s}/empty_sys.mkkv", .{comp_dir}, 0);
         defer a.free(page_dst);
+        const raw_dst = try std.fmt.allocPrintSentinel(a, "{s}/empty_sys.raw", .{comp_dir}, 0);
+        defer a.free(raw_dst);
         const mf_dst = try std.fmt.allocPrintSentinel(a, "{s}/empty_sys.manifest.json", .{comp_dir}, 0);
         defer a.free(mf_dst);
         defer {
             _ = std.c.unlink(page_dst.ptr);
+            _ = std.c.unlink(raw_dst.ptr);
             _ = std.c.unlink(mf_dst.ptr);
             _ = std.c.rmdir(comp_dir_z.ptr);
         }
@@ -958,8 +974,27 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
             defer _ = std.c.close(fd);
             try testing.expectEqual(@as(isize, @intCast(page_bytes.len)), std.c.write(fd, page_bytes.ptr, page_bytes.len));
         }
+        const raw_txt = "empty-sys-raw";
+        {
+            const fd = std.c.open(raw_dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            try testing.expectEqual(@as(isize, @intCast(raw_txt.len)), std.c.write(fd, raw_txt.ptr, raw_txt.len));
+        }
         const empty_sha = security.computeSha256Hex("");
-        const mf_json = try std.fmt.allocPrint(a, "{{\"system_prompt_sha256\":\"{s}\"}}", .{empty_sha});
+        const raw_sha = security.computeSha256Hex(raw_txt);
+        const comb_hex = try security.computeCombinedChecksumHex(raw_txt, page_bytes);
+        const mf_json = try std.fmt.allocPrint(a,
+            "{{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1]," ++
+            "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1700000000,\"valid_to_ts\":1900000000," ++
+            "\"content_hash\":\"{s}\",\"source_byte_ranges\":[[0,1]],\"tokenizer_fingerprint\":\"tok\"," ++
+            "\"token_ids\":[1],\"byte_token_map\":[[0,0]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\"," ++
+            "\"model_fingerprint\":\"mod\",\"adapter_fingerprint\":null,\"layer_set\":[5,11,17,23],\"shape\":[1,1,1]," ++
+            "\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\",\"position_contract\":\"rope_delta\"," ++
+            "\"payload_reference\":\"empty_sys.mkkv\",\"checksum\":\"{s}\",\"enable_thinking\":false," ++
+            "\"system_prompt_sha256\":\"{s}\"}}",
+            .{ raw_sha, comb_hex, empty_sha },
+        );
         defer a.free(mf_json);
         {
             const fd = std.c.open(mf_dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
@@ -1067,5 +1102,164 @@ test "mongrelkv server API validation: fail-closed HTTP 400 on disabled dir, inv
         try testing.expect(prep.?.staged.sparse_swa_compacted);
         try testing.expect(prep.?.staged.cache_variant != 0);
         try testing.expect(std.mem.startsWith(u8, &prep.?.staged.isolation_salt, "mongrelkv:"));
+    }
+}
+
+test "mongrelkv non-Bolt pure full-attention full_0_23 and Bolt fa_plus_22 staging + confined bundle" {
+    const a = testing.allocator;
+    const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
+    defer a.free(dir);
+
+    // 1. Non-Bolt 24-layer pure full-attention model (`has_sliding_window = false`, all layers `.full`, D=64)
+    //    MUST accept canonical `full_0_23` MKKV v2 with ZERO hardcoded Bolt `{5,11,17,23}` breakage!
+    const n_tokens: u32 = 2;
+    const n_kv_heads: u16 = 2;
+    const head_dim: u16 = 64;
+    const elems: usize = @as(usize, n_tokens) * n_kv_heads * head_dim;
+    const k_vals = try a.alloc(f32, elems);
+    defer a.free(k_vals);
+    const v_vals = try a.alloc(f32, elems);
+    defer a.free(v_vals);
+    for (0..elems) |i| {
+        k_vals[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.125;
+        v_vals[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.125;
+    }
+    var inputs: [24]mk.mk_mkkv_layer_input_t = undefined;
+    for (0..24) |li| {
+        const lid: u16 = @intCast(li);
+        inputs[li] = .{
+            .layer_id = lid,
+            .head_dim = head_dim,
+            .is_global = @intCast(mk.mk_mkkv_is_global_layer(lid)),
+            .quant = mk.MK_MKKV_QUANT_BF16,
+            .k_f32 = k_vals.ptr,
+            .v_f32 = v_vals.ptr,
+        };
+    }
+    var enc_ptr: [*c]u8 = null;
+    var enc_len: usize = 0;
+    try testing.expectEqual(mk.MK_OK, mk.mk_mkkv_encode_v2(
+        mk.MK_SCOPE_FULL_0_23,
+        n_tokens,
+        n_kv_heads,
+        &inputs,
+        24,
+        0,
+        &enc_ptr,
+        &enc_len,
+    ));
+    defer mk.mk_free(enc_ptr);
+    const wire = enc_ptr[0..enc_len];
+
+    var pure_full_layers: [24]mongrelkv.LayerSpec = undefined;
+    for (0..24) |li| {
+        pure_full_layers[li] = .{
+            .kind = .full,
+            .head_dim = head_dim,
+            .n_kv_heads = n_kv_heads,
+            .rope_dim = head_dim,
+            .rope_base = 1_000_000.0,
+            .rope_style = .neox,
+        };
+    }
+    const pure_full_geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .model_type = "nanbeige",
+        .num_hidden_layers = 24,
+        .max_context = 4096,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .has_sliding_window = false,
+        .layers = &pure_full_layers,
+    };
+    var vp: security.VerifiedPage = .{
+        .bytes = wire,
+        .crc32 = security.computeCrc32(wire),
+        .sha256_hex = security.computeSha256Hex(wire),
+    };
+    var staged_full = try page_mod.stageVerifiedPage(a, &vp, &pure_full_geo, .{ .pos_offset = 4 });
+    defer staged_full.deinit();
+    try testing.expectEqual(@as(usize, 24), staged_full.kv_layers.len);
+    try testing.expect(!staged_full.sparse_swa_compacted);
+    for (staged_full.kv_layers) |l| try testing.expect(l.is_global);
+
+    // 2. Bolt `fa_plus_22` (4 global + 1 SWA layer 22) stages cleanly at pos_offset=0 with
+    //    `sparse_swa_compacted=true` and fails closed on non-zero `pos_offset`!
+    const fa22_raw = try readLocalFile(a, dir, "positive/mkkv_v1_fa_plus_22_int4.mkkv");
+    defer a.free(fa22_raw);
+    const bolt_geo = boltE4bGeometry();
+    var vp22: security.VerifiedPage = .{
+        .bytes = fa22_raw,
+        .crc32 = security.computeCrc32(fa22_raw),
+        .sha256_hex = security.computeSha256Hex(fa22_raw),
+    };
+    try expectError(error.UnsupportedRopeRebase, page_mod.stageVerifiedPage(a, &vp22, &bolt_geo, .{ .pos_offset = 4 }));
+    var staged22 = try page_mod.stageVerifiedPage(a, &vp22, &bolt_geo, .{ .pos_offset = 0 });
+    defer staged22.deinit();
+    try testing.expectEqual(@as(usize, 5), staged22.kv_layers.len);
+    try testing.expect(staged22.sparse_swa_compacted);
+
+    // 3. Canonical 42-key Mindfall hybrid manifest (`manifest_schema`, `ordered_revisions`, `n_pos`, `tmax`,
+    //    `separator`, `family`, `question_sha256`, `rank0_chunk_id`, `constituent_memory_ids`) +
+    //    hybrid MHSP envelope <-> manifest cross-check (`bpol.is_hybrid_page = 1`).
+    {
+        const mhsp_raw = try readLocalFile(a, dir, "positive/mhsp_v1.mhsp");
+        defer a.free(mhsp_raw);
+        const raw_txt = "hybrid-nano-raw";
+        const raw_sha = security.computeSha256Hex(raw_txt);
+        const comb_hex = try security.computeCombinedChecksumHex(raw_txt, mhsp_raw);
+        const mfp = "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+        const tfp = "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041";
+        const afp = "333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152";
+        const psha = "a63d1c7c4e13a50a775009d430fbd9b87ac07fc27f933dac9395da814ce64a5a";
+
+        const ok_mf = try std.fmt.allocPrint(a,
+            "{{\"memory_id\":1,\"revision_id\":1,\"parent_id\":null,\"lineage_id\":1,\"principal_scope\":[1,1]," ++
+            "\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1700000000,\"valid_to_ts\":1900000000," ++
+            "\"content_hash\":\"{s}\",\"source_byte_ranges\":[[0,1]],\"tokenizer_fingerprint\":\"{s}\"," ++
+            "\"token_ids\":[1],\"byte_token_map\":[[0,0]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"qwen4_hybrid_state\"," ++
+            "\"model_fingerprint\":\"{s}\",\"adapter_fingerprint\":\"{s}\",\"layer_set\":[0,1],\"shape\":[1,1,1]," ++
+            "\"dtype\":\"f16\",\"quantization\":\"fp32\",\"position_contract\":\"hybrid_prefix_v1\"," ++
+            "\"payload_reference\":\"mhsp_v1.mhsp\",\"checksum\":\"{s}\",\"manifest_schema\":2,\"ordered_revisions\":[]," ++
+            "\"prefix_token_sha256\":\"{s}\",\"n_pos\":4,\"tmax\":64,\"enable_thinking\":false,\"separator\":\"\\n\"," ++
+            "\"family\":\"qwen4\",\"question_sha256\":null,\"rank0_chunk_id\":\"c0\",\"constituent_memory_ids\":[1]," ++
+            "\"captured_token_origin\":0}}",
+            .{ raw_sha, tfp, mfp, afp, comb_hex, psha },
+        );
+        defer a.free(ok_mf);
+
+        try security.parseManifestJson(a, ok_mf);
+        const page_ok = try a.dupe(u8, mhsp_raw);
+        var vp_ok = try security.verifyPageAndManifest(a, page_ok, ok_mf, raw_txt, .{});
+        defer vp_ok.deinit(a);
+        try testing.expect(vp_ok.has_manifest);
+
+        // Mismatched n_pos MUST fail closed via hybrid envelope cross-check.
+        const bad_npos = try std.mem.replaceOwned(u8, a, ok_mf, "\"n_pos\":4", "\"n_pos\":99");
+        defer a.free(bad_npos);
+        const p_bad1 = try a.dupe(u8, mhsp_raw);
+        defer a.free(p_bad1);
+        try expectError(error.HybridFingerprintMismatch, security.verifyPageAndManifest(a, p_bad1, bad_npos, raw_txt, .{}));
+
+        // Mismatched family MUST fail closed.
+        const bad_fam = try std.mem.replaceOwned(u8, a, ok_mf, "\"family\":\"qwen4\"", "\"family\":\"cascade\"");
+        defer a.free(bad_fam);
+        const p_bad2 = try a.dupe(u8, mhsp_raw);
+        defer a.free(p_bad2);
+        try expectError(error.HybridFingerprintMismatch, security.verifyPageAndManifest(a, p_bad2, bad_fam, raw_txt, .{}));
+
+        // Mismatched model_fingerprint MUST fail closed.
+        const bad_mfp = try std.mem.replaceOwned(u8, a, ok_mf, mfp, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        defer a.free(bad_mfp);
+        const p_bad3 = try a.dupe(u8, mhsp_raw);
+        defer a.free(p_bad3);
+        try expectError(error.HybridFingerprintMismatch, security.verifyPageAndManifest(a, p_bad3, bad_mfp, raw_txt, .{}));
+
+        // Non-zero captured_token_origin MUST fail closed on hybrid page.
+        const bad_orig = try std.mem.replaceOwned(u8, a, ok_mf, "\"captured_token_origin\":0", "\"captured_token_origin\":8");
+        defer a.free(bad_orig);
+        const p_bad4 = try a.dupe(u8, mhsp_raw);
+        defer a.free(p_bad4);
+        try expectError(error.HybridFingerprintMismatch, security.verifyPageAndManifest(a, p_bad4, bad_orig, raw_txt, .{}));
     }
 }

@@ -316,114 +316,17 @@ pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8)
     };
 }
 
-/// Strictly parse manifest JSON bytes according to `spec/SECURITY.md`.
-pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) SecurityError!struct {
-    parsed: std.json.Parsed(std.json.Value),
-    info: ManifestInfo,
-} {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidManifestJson;
-    errdefer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidManifestJson;
-    const obj = parsed.value.object;
-
-    // Closed schema (`spec/SECURITY.md` §1.2): reject any unknown top-level key or unsigned alias.
-    var it = obj.iterator();
-    while (it.next()) |kv| {
-        const k = kv.key_ptr.*;
-        var ok = false;
-        inline for (.{
-            "memory_id",              "revision_id",           "parent_id",
-            "lineage_id",             "principal_scope",       "policy_generation",
-            "transaction_generation", "valid_from_ts",         "valid_to_ts",
-            "content_hash",           "source_byte_ranges",    "tokenizer_fingerprint",
-            "token_ids",              "byte_token_map",        "embedder_fingerprint",
-            "representation_kind",    "model_fingerprint",     "adapter_fingerprint",
-            "layer_set",              "shape",                 "dtype",
-            "quantization",           "position_contract",     "payload_reference",
-            "checksum",               "manifest_hmac_hex",     "enable_thinking",
-            "system_prompt_sha256",   "prefix_token_sha256",   "captured_token_origin",
-            "ordered_revision",       "chunk_layout_unknown",  "chunk_spans",
-            "base_fingerprint",
-        }) |allowed| {
-            if (std.mem.eql(u8, k, allowed)) {
-                ok = true;
-                break;
-            }
-        }
-        if (!ok) return error.InvalidManifestJson;
-    }
-
-    var info: ManifestInfo = .{};
-    if (obj.get("enable_thinking")) |v| switch (v) {
-        .null => info.enable_thinking = null,
-        .bool => |b| {
-            if (b) return error.EnableThinkingForbidden;
-            info.enable_thinking = false;
-        },
-        else => return error.EnableThinkingForbidden,
-    };
-    if (obj.get("content_hash")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.content_hash = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("checksum")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.checksum = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("payload_reference")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.payload_reference = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("manifest_hmac_hex")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.manifest_hmac_hex = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("system_prompt_sha256")) |v| switch (v) {
-        .null => {},
-        .string => |s| {
-            _ = try normalizeHex64(s);
-            info.system_prompt_sha256 = s;
-        },
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("model_fingerprint")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.model_fingerprint = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("tokenizer_fingerprint")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.tokenizer_fingerprint = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("adapter_fingerprint")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.adapter_fingerprint = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("prefix_token_sha256")) |v| switch (v) {
-        .null => {},
-        .string => |s| info.prefix_token_sha256 = s,
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("captured_token_origin")) |v| switch (v) {
-        .null => {},
-        .integer => |i| {
-            info.captured_token_origin = std.math.cast(u32, i) orelse return error.InvalidManifestJson;
-        },
-        else => return error.InvalidManifestJson,
-    };
-    if (obj.get("base_fingerprint")) |v| switch (v) {
-        .null => {},
-        .object => |bobj| info.base_fingerprint = try parseBaseFingerprintObject(bobj),
-        else => return error.InvalidBaseFingerprint,
-    };
-
-    return .{ .parsed = parsed, .info = info };
+/// Strictly parse manifest JSON bytes via canonical `mk_manifest_parse` in `<mongrelkv.h>`.
+/// Enforces the full 42-key closed `MemoryPageManifest` schema, duplicate-key rejection,
+/// strict JSON booleans (`enable_thinking`, `is_oscar_rv_folded`), and base_fingerprint schema.
+pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) SecurityError!void {
+    _ = allocator;
+    if (json_bytes.len == 0 or json_bytes.len > MAX_MANIFEST_BYTES) return error.InvalidManifestJson;
+    var mf: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
+    const st = mk.mk_manifest_parse(json_bytes.ptr, json_bytes.len, &mf);
+    if (st != mk.MK_OK) return error.InvalidManifestJson;
+    defer mk.mk_manifest_free(&mf);
+    if (mf.has_enable_thinking != 0 and mf.enable_thinking != 0) return error.EnableThinkingForbidden;
 }
 
 /// Verify canonical RFC 2104 HMAC-SHA256 signature on manifest JSON using `mk_verify_manifest_json_hmac`.
@@ -438,7 +341,21 @@ pub fn verifyManifestHmac(manifest_json: []const u8, hmac_key: []const u8) Secur
     if (st != mk.MK_OK) return error.ManifestHmacMismatch;
 }
 
-/// Verify page bytes + optional manifest JSON + optional `.raw` sidecar bytes under `policy`.
+fn dupeSentinelOpt(allocator: std.mem.Allocator, s: ?[]const u8) SecurityError!?[:0]u8 {
+    const slice = s orelse return null;
+    if (std.mem.indexOfScalar(u8, slice, 0) != null) return error.InvalidManifestJson;
+    return allocator.dupeSentinel(u8, slice, 0) catch return error.OutOfMemory;
+}
+
+fn mkStrSlice(s: mk.mk_str_t) []const u8 {
+    if (s.ptr == null or s.len == 0) return "";
+    return s.ptr[0..s.len];
+}
+
+/// Verify page bytes + optional manifest JSON + optional `.raw` sidecar bytes under `policy`,
+/// delegating manifest parsing, 42-key schema validation, HMAC, `.raw` combined checksum,
+/// provenance verification, and hybrid envelope <-> manifest cross-checking directly to
+/// canonical `mk_verify_manifest_bundle` in `<mongrelkv.h>`.
 /// Caller retains ownership of `page_bytes` on error; on success ownership transfers into `VerifiedPage`.
 pub fn verifyPageAndManifest(
     allocator: std.mem.Allocator,
@@ -457,8 +374,11 @@ pub fn verifyPageAndManifest(
     }
 
     const sha_hex = computeSha256Hex(page_bytes);
+    var exp_sha_z: [65]u8 = @splat(0);
     if (policy.expected_sha256_hex) |exp_sha| {
-        if (!try ctEqHex32(&sha_hex, exp_sha)) return error.PageSha256Mismatch;
+        const norm = try normalizeHex64(exp_sha);
+        if (!try ctEqHex32(&sha_hex, &norm)) return error.PageSha256Mismatch;
+        @memcpy(exp_sha_z[0..64], &norm);
     }
 
     const needs_hmac = policy.require_hmac or policy.hmac_key != null;
@@ -479,7 +399,9 @@ pub fn verifyPageAndManifest(
         return out;
     };
 
-    if (mjson.len > policy.max_manifest_bytes) return error.SizeLimitExceeded;
+    if (mjson.len == 0 or mjson.len > policy.max_manifest_bytes or mjson.len > MAX_MANIFEST_BYTES) {
+        return error.SizeLimitExceeded;
+    }
     out.has_manifest = true;
 
     if (policy.hmac_key) |key| {
@@ -488,74 +410,117 @@ pub fn verifyPageAndManifest(
         return error.InvalidHmacKey;
     }
 
-    const parsed_m = try parseManifestJson(allocator, mjson);
-    defer parsed_m.parsed.deinit();
-    const info = parsed_m.info;
+    // Build canonical `mk_bundle_policy_t` (including `is_hybrid_page` for MHSP/CHSP envelope cross-check).
+    const det_fmt = mk.mk_detect_format(page_bytes.ptr, page_bytes.len);
+    var bpol: mk.mk_bundle_policy_t = std.mem.zeroes(mk.mk_bundle_policy_t);
+    bpol.is_hybrid_page = if (det_fmt == mk.MK_FORMAT_MHSP or det_fmt == mk.MK_FORMAT_CHSP) 1 else 0;
+    if (policy.expected_crc32) |exp_crc| {
+        bpol.check_crc32 = 1;
+        bpol.expected_crc32 = exp_crc;
+    }
+    if (policy.expected_sha256_hex != null) bpol.expected_page_sha256 = &exp_sha_z;
+    if (policy.hmac_key) |key| {
+        bpol.hmac_key = key.ptr;
+        bpol.hmac_key_len = key.len;
+        bpol.require_manifest = 1;
+        bpol.require_checksum = 1;
+    }
+    if (needs_manifest) bpol.require_manifest = 1;
+    if (needs_sys_prov) bpol.require_system_prompt_sha256 = 1;
+    var exp_sys_z: [65]u8 = @splat(0);
+    if (policy.expected_system_prompt_sha256) |exp_sys| {
+        const norm = try normalizeHex64(exp_sys);
+        @memcpy(exp_sys_z[0..64], &norm);
+        bpol.expected_system_prompt_sha256 = &exp_sys_z;
+    }
+    if (needs_base_prov) bpol.require_base_fingerprint = 1;
+    var exp_vo_z: [65]u8 = @splat(0);
+    if (policy.expected_base_fingerprint) |exp_vo| {
+        const norm = try normalizeHex64(exp_vo);
+        @memcpy(exp_vo_z[0..64], &norm);
+        bpol.expected_vo_basis_sha256 = &exp_vo_z;
+    }
+    if (policy.expected_is_oscar_rv_folded) |exp_folded| {
+        bpol.check_is_oscar_rv_folded = 1;
+        bpol.expected_is_oscar_rv_folded = @intFromBool(exp_folded);
+    }
+    const exp_model_z = try dupeSentinelOpt(allocator, policy.expected_model_fingerprint);
+    defer if (exp_model_z) |z| allocator.free(z);
+    if (exp_model_z) |z| bpol.expected_model_fingerprint = z.ptr;
 
-    out.captured_token_origin = info.captured_token_origin orelse 0;
+    const exp_tok_z = try dupeSentinelOpt(allocator, policy.expected_tokenizer_fingerprint);
+    defer if (exp_tok_z) |z| allocator.free(z);
+    if (exp_tok_z) |z| bpol.expected_tokenizer_fingerprint = z.ptr;
 
-    // Verify `.raw` sidecar `content_hash` + combined `checksum` whenever declared or HMAC-authenticated (`spec/SECURITY.md` §1.2).
-    const has_content_hash = info.content_hash != null and info.content_hash.?.len > 0;
-    const has_checksum = info.checksum != null and info.checksum.?.len > 0;
-    if (needs_hmac and !(has_content_hash and has_checksum)) {
+    const exp_adp_z = try dupeSentinelOpt(allocator, policy.expected_adapter_fingerprint);
+    defer if (exp_adp_z) |z| allocator.free(z);
+    if (exp_adp_z) |z| bpol.expected_adapter_fingerprint = z.ptr;
+
+    var exp_pref_z: [65]u8 = @splat(0);
+    if (policy.expected_prefix_token_sha256) |exp_pref| {
+        const norm = try normalizeHex64(exp_pref);
+        @memcpy(exp_pref_z[0..64], &norm);
+        bpol.expected_prefix_token_sha256 = &exp_pref_z;
+    }
+
+    const r_ptr: ?[*]const u8 = if (raw_bytes) |r| (if (r.len == 0) null else r.ptr) else null;
+    const r_len: usize = if (raw_bytes) |r| r.len else 0;
+    const has_raw: c_int = if (raw_bytes != null) 1 else 0;
+
+    var mf: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
+    const vst = mk.mk_verify_manifest_bundle(
+        page_bytes.ptr,
+        page_bytes.len,
+        mjson.ptr,
+        mjson.len,
+        r_ptr,
+        r_len,
+        has_raw,
+        &bpol,
+        &mf,
+    );
+    if (vst != mk.MK_OK) {
+        // Map canonical status into specific SecurityError variants for callers & diagnostics.
+        if (vst == mk.MK_ERR_HMAC_MISMATCH) return error.ManifestHmacMismatch;
+        if (vst == mk.MK_ERR_CRC_MISMATCH) return error.Crc32Mismatch;
+        if (vst == mk.MK_ERR_DIGEST_MISMATCH) return error.CombinedChecksumMismatch;
+        if (vst == mk.MK_ERR_BAD_HEADER or vst == mk.MK_ERR_INVALID_ARG or vst == mk.MK_ERR_TRAILING_BYTES) return error.InvalidManifestJson;
+        // Distinguish provenance mismatch vs missing provenance on MK_ERR_SECURITY.
+        var pm: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
+        if (mk.mk_manifest_parse(mjson.ptr, mjson.len, &pm) == mk.MK_OK) {
+            defer mk.mk_manifest_free(&pm);
+            if (pm.has_enable_thinking != 0 and pm.enable_thinking != 0) return error.EnableThinkingForbidden;
+            if (needs_hmac and (pm.content_hash.len == 0 or pm.checksum.len == 0)) return error.MissingManifestProvenance;
+            if (policy.expected_system_prompt_sha256) |exp_sys| {
+                if (pm.has_system_prompt_sha256 == 0) return error.MissingManifestProvenance;
+                if (!(ctEqHex32(mkStrSlice(pm.system_prompt_sha256), exp_sys) catch false)) return error.SystemPromptSha256Mismatch;
+            }
+            if (policy.expected_base_fingerprint) |exp_vo| {
+                if (pm.has_base_fingerprint == 0 or pm.base_fingerprint.has_vo_basis_sha256 == 0) return error.MissingManifestProvenance;
+                if (!(ctEqHex32(mkStrSlice(pm.base_fingerprint.vo_basis_sha256), exp_vo) catch false)) return error.BaseFingerprintMismatch;
+            }
+            if (policy.expected_is_oscar_rv_folded) |exp_f| {
+                if (pm.has_base_fingerprint == 0 or pm.base_fingerprint.has_is_oscar_rv_folded == 0) return error.MissingManifestProvenance;
+                if ((pm.base_fingerprint.is_oscar_rv_folded != 0) != exp_f) return error.OscarFoldedMismatch;
+            }
+            if (bpol.is_hybrid_page != 0) return error.HybridFingerprintMismatch;
+        }
         return error.MissingManifestProvenance;
     }
-    if (has_content_hash or has_checksum) {
-        if (!(has_content_hash and has_checksum)) return error.CombinedChecksumMismatch;
-        const raw = raw_bytes orelse return error.MissingRawSidecar;
-        const actual_raw_sha = computeSha256Hex(raw);
-        if (!try ctEqHex32(&actual_raw_sha, info.content_hash.?)) return error.ContentHashMismatch;
-        const combined = try computeCombinedChecksumHex(raw, page_bytes);
-        if (!try ctEqHex32(&combined, info.checksum.?)) return error.CombinedChecksumMismatch;
-    }
+    defer mk.mk_manifest_free(&mf);
 
-    // `system_prompt_sha256` provenance (`spec/SECURITY.md` §2.1).
-    if (info.system_prompt_sha256) |sys_sha| {
-        out.system_prompt_sha256 = try normalizeHex64(sys_sha);
+    out.captured_token_origin = if (mf.has_captured_token_origin != 0) mf.captured_token_origin else 0;
+    if (mf.has_system_prompt_sha256 != 0 and mf.system_prompt_sha256.len > 0) {
+        out.system_prompt_sha256 = try normalizeHex64(mkStrSlice(mf.system_prompt_sha256));
     }
-    if (needs_sys_prov) {
-        const obs = out.system_prompt_sha256 orelse return error.MissingManifestProvenance;
-        if (policy.expected_system_prompt_sha256) |exp| {
-            if (!try ctEqHex32(&obs, exp)) return error.SystemPromptSha256Mismatch;
+    if (mf.has_base_fingerprint != 0) {
+        if (mf.base_fingerprint.has_vo_basis_sha256 != 0 and mf.base_fingerprint.vo_basis_sha256.len > 0) {
+            out.vo_basis_sha256 = try normalizeHex64(mkStrSlice(mf.base_fingerprint.vo_basis_sha256));
+        }
+        if (mf.base_fingerprint.has_is_oscar_rv_folded != 0) {
+            out.is_oscar_rv_folded = mf.base_fingerprint.is_oscar_rv_folded != 0;
         }
     }
-
-    // `base_fingerprint` / `vo_basis_sha256` & `is_oscar_rv_folded` (`spec/SECURITY.md` §2.2).
-    if (info.base_fingerprint) |bf| {
-        if (bf.vo_basis_sha256) |vo| out.vo_basis_sha256 = try normalizeHex64(vo);
-        out.is_oscar_rv_folded = bf.is_oscar_rv_folded;
-    }
-    if (needs_base_prov) {
-        if (policy.expected_base_fingerprint != null or policy.require_base_fingerprint) {
-            const obs_vo = out.vo_basis_sha256 orelse return error.MissingManifestProvenance;
-            if (policy.expected_base_fingerprint) |exp_vo| {
-                if (!try ctEqHex32(&obs_vo, exp_vo)) return error.BaseFingerprintMismatch;
-            }
-        }
-        if (policy.expected_is_oscar_rv_folded) |exp_folded| {
-            const obs_folded = out.is_oscar_rv_folded orelse return error.MissingManifestProvenance;
-            if (obs_folded != exp_folded) return error.OscarFoldedMismatch;
-        }
-    }
-
-    // Optional manifest-level model/tokenizer/adapter/prefix fingerprints.
-    if (policy.expected_model_fingerprint) |exp| {
-        const obs = info.model_fingerprint orelse return error.MissingManifestProvenance;
-        if (obs.len == 0 or !ctEqBytes(obs, exp)) return error.HybridFingerprintMismatch;
-    }
-    if (policy.expected_tokenizer_fingerprint) |exp| {
-        const obs = info.tokenizer_fingerprint orelse return error.MissingManifestProvenance;
-        if (obs.len == 0 or !ctEqBytes(obs, exp)) return error.HybridFingerprintMismatch;
-    }
-    if (policy.expected_adapter_fingerprint) |exp| {
-        const obs = info.adapter_fingerprint orelse return error.MissingManifestProvenance;
-        if (obs.len == 0 or !ctEqBytes(obs, exp)) return error.HybridFingerprintMismatch;
-    }
-    if (policy.expected_prefix_token_sha256) |exp| {
-        const obs = info.prefix_token_sha256 orelse return error.MissingManifestProvenance;
-        if (!try ctEqHex32(obs, exp)) return error.HybridFingerprintMismatch;
-    }
-
     return out;
 }
 
@@ -564,32 +529,60 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory, automatically discovering and verifying
-/// its confined companion `.manifest.json` and `.raw` sidecars under `policy`.
+/// Load a MongrelKV page from an allowlisted directory via canonical single-pinned-dirfd
+/// `mk_read_confined_bundle`, automatically discovering and verifying its confined companion
+/// `.manifest.json` and `.raw` sidecars without multi-open TOCTOU.
 pub fn loadConfinedPage(
     allocator: std.mem.Allocator,
     req_path: []const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
-    const read = try readFileConfined(allocator, policy.allowed_dirs, req_path, policy.max_page_bytes);
-    errdefer allocator.free(read.bytes);
+    if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
+    try validatePathSyntax(req_path);
 
-    const stem = stripKnownPageExt(req_path);
-    const manifest_rel = std.fmt.allocPrint(allocator, "{s}.manifest.json", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(manifest_rel);
-    const raw_rel = std.fmt.allocPrint(allocator, "{s}.raw", .{stem}) catch return error.OutOfMemory;
-    defer allocator.free(raw_rel);
+    const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
+    defer allocator.free(req_z);
 
-    const manifest_bytes = try tryReadConfinedSibling(allocator, read.root_dir, manifest_rel, policy.max_manifest_bytes);
-    defer if (manifest_bytes) |m| allocator.free(m);
+    var last_err: SecurityError = error.PathEscapesAllowlist;
+    for (policy.allowed_dirs) |root| {
+        if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
+        const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
+        defer allocator.free(root_z);
 
-    const raw_bytes = if (manifest_bytes != null)
-        try tryReadConfinedSibling(allocator, read.root_dir, raw_rel, policy.max_page_bytes)
-    else
-        null;
-    defer if (raw_bytes) |r| allocator.free(r);
+        var bundle: mk.mk_confined_bundle_t = std.mem.zeroes(mk.mk_confined_bundle_t);
+        const st = mk.mk_read_confined_bundle(root_z.ptr, req_z.ptr, policy.max_page_bytes, &bundle);
+        if (st == mk.MK_OK) {
+            defer mk.mk_confined_bundle_free(&bundle);
+            if (bundle.has_manifest != 0 and bundle.manifest_len > policy.max_manifest_bytes) {
+                return error.SizeLimitExceeded;
+            }
+            if (bundle.has_raw != 0 and bundle.raw_len > policy.max_page_bytes) {
+                return error.SizeLimitExceeded;
+            }
+            const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
+            errdefer allocator.free(page_copy);
+            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
 
-    return verifyPageAndManifest(allocator, read.bytes, manifest_bytes, raw_bytes, policy);
+            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0)
+                bundle.manifest_json[0..bundle.manifest_len]
+            else
+                null;
+            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
+                bundle.raw_bytes[0..bundle.raw_len]
+            else
+                null;
+            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
+        }
+        switch (st) {
+            mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
+            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
+            mk.MK_ERR_IO => {
+                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+            },
+            else => last_err = error.FileReadFailed,
+        }
+    }
+    return last_err;
 }
 
 /// Decode and verify an opt-in inline base64 MongrelKV payload (`spec/SECURITY.md` §4).
@@ -628,8 +621,13 @@ fn stripKnownPageExt(path: []const u8) []const u8 {
     return path;
 }
 
-/// Compute normative multi-tenant prefix-cache isolation salt (`spec/SECURITY.md` §5):
-/// `mongrelkv:<SHA256("mongrelkv:salt_v1:" || tenant_id || "\0" || le32(pos_offset) || "\0" || system_prompt_sha256 || "\0" || base_fingerprint || ("\0" || page_sha256)*)>`
+fn dupZ(alloc: std.mem.Allocator, s: []const u8) [*:0]const u8 {
+    const z = alloc.dupeSentinel(u8, s, 0) catch return "";
+    return z.ptr;
+}
+
+/// Compute normative multi-tenant prefix-cache isolation salt (`spec/SECURITY.md` §5)
+/// via canonical `mk_derive_cache_salt` in `<mongrelkv.h>`.
 pub fn computePrefixCacheIsolationSalt(
     tenant_id: []const u8,
     page_sha256s: []const []const u8,
@@ -637,59 +635,50 @@ pub fn computePrefixCacheIsolationSalt(
     base_fingerprint: ?[]const u8,
     pos_offset: u32,
 ) [MONGRELKV_SALT_PREFIX.len + 64]u8 {
-    var ctx: mk.mk_sha256_ctx_t = undefined;
-    mk.mk_sha256_init(&ctx);
-    const domain = "mongrelkv:salt_v1:";
-    mk.mk_sha256_update(&ctx, domain.ptr, domain.len);
-    if (tenant_id.len > 0) mk.mk_sha256_update(&ctx, tenant_id.ptr, tenant_id.len);
-    const nul = [_]u8{0};
-    mk.mk_sha256_update(&ctx, &nul, 1);
-    var le_off: [4]u8 = undefined;
-    std.mem.writeInt(u32, &le_off, pos_offset, .little);
-    mk.mk_sha256_update(&ctx, &le_off, 4);
-    mk.mk_sha256_update(&ctx, &nul, 1);
-    if (system_prompt_sha256) |s| {
-        const t = std.mem.trim(u8, s, " \t\r\n");
-        updateLowerAscii(&ctx, t);
-    }
-    mk.mk_sha256_update(&ctx, &nul, 1);
-    if (base_fingerprint) |b| {
-        const t = std.mem.trim(u8, b, " \t\r\n");
-        updateLowerAscii(&ctx, t);
-    }
-    for (page_sha256s) |p| {
-        mk.mk_sha256_update(&ctx, &nul, 1);
-        const t = std.mem.trim(u8, p, " \t\r\n");
-        updateLowerAscii(&ctx, t);
-    }
-    var digest: [32]u8 = undefined;
-    mk.mk_sha256_final(&ctx, &digest);
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
+    var stack_buf: [8192]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
 
+    const tenant_z: [*:0]const u8 = if (tenant_id.len > 0) dupZ(alloc, tenant_id) else "";
+    const sys_z: ?[*:0]const u8 = if (system_prompt_sha256) |s| dupZ(alloc, s) else null;
+    const bf_z: ?[*:0]const u8 = if (base_fingerprint) |b| dupZ(alloc, b) else null;
+
+    var ptrs_buf: [64][*c]const u8 = undefined;
+    const n_pages = @min(page_sha256s.len, ptrs_buf.len);
+    for (page_sha256s[0..n_pages], 0..) |p, idx| {
+        ptrs_buf[idx] = dupZ(alloc, p);
+    }
+
+    var out_buf: [mk.MK_CACHE_SALT_BUF_LEN]u8 = @splat(0);
+    const st = mk.mk_derive_cache_salt(
+        tenant_z,
+        pos_offset,
+        sys_z,
+        bf_z,
+        if (n_pages > 0) &ptrs_buf[0] else null,
+        n_pages,
+        &out_buf,
+    );
+    std.debug.assert(st == mk.MK_OK);
     var out: [MONGRELKV_SALT_PREFIX.len + 64]u8 = undefined;
-    @memcpy(out[0..MONGRELKV_SALT_PREFIX.len], MONGRELKV_SALT_PREFIX);
-    @memcpy(out[MONGRELKV_SALT_PREFIX.len..], hex_buf[0..64]);
+    @memcpy(&out, out_buf[0 .. MONGRELKV_SALT_PREFIX.len + 64]);
     return out;
 }
 
-fn updateLowerAscii(ctx: *mk.mk_sha256_ctx_t, s: []const u8) void {
-    var buf: [128]u8 = undefined;
-    var off: usize = 0;
-    while (off < s.len) {
-        const take = @min(buf.len, s.len - off);
-        for (0..take) |i| buf[i] = std.ascii.toLower(s[off + i]);
-        mk.mk_sha256_update(ctx, &buf, take);
-        off += take;
-    }
-}
-
-/// Escape standard-request caller `cache_salt` beginning with `"mongrelkv:"` (`spec/SECURITY.md` §5).
+/// Escape standard-request caller `cache_salt` beginning with `"mongrelkv:"` (`spec/SECURITY.md` §5)
+/// via canonical `mk_escape_standard_cache_salt` in `<mongrelkv.h>`.
 pub fn escapeStandardCacheSalt(allocator: std.mem.Allocator, salt: []const u8) ![]u8 {
-    if (std.mem.startsWith(u8, salt, MONGRELKV_SALT_PREFIX)) {
-        return std.fmt.allocPrint(allocator, "{s}{s}", .{ STANDARD_ESCAPE_PREFIX, salt });
-    }
-    return allocator.dupe(u8, salt);
+    const raw_z = try allocator.dupeSentinel(u8, salt, 0);
+    defer allocator.free(raw_z);
+    const cap = salt.len + STANDARD_ESCAPE_PREFIX.len + 1;
+    const buf = try allocator.alloc(u8, cap);
+    errdefer allocator.free(buf);
+    var out_len: usize = 0;
+    const st = mk.mk_escape_standard_cache_salt(raw_z.ptr, buf.ptr, cap, &out_len);
+    if (st != mk.MK_OK) return error.InvalidPath;
+    const res = try allocator.dupe(u8, buf[0..out_len]);
+    allocator.free(buf);
+    return res;
 }
 
 /// Allocation-free Wyhash of a standard-request `cache_salt` / `prompt_cache_key` with `"mongrelkv:"` escaping.

@@ -427,18 +427,25 @@ fn stageMkkv(
         seen_layer_ids[lv.layer_id] = true;
         const lspec = geo.layerSpec(lv.layer_id);
         if (lspec.kind == .gdn or lspec.kind == .mamba2 or lspec.kind == .other) return error.UnsupportedArchitecture;
-        if (lv.is_global == 0) {
+        // MKKV v2 derives `lv.is_global` from Bolt's `{5,11,17,23}` helper; classify layers using
+        // the target model's own geometry (`lspec.kind`) so pure full-attention and non-Bolt SWA
+        // models are never tied to Bolt layer indices. In MKKV v1 on SWA models, the wire `is_global`
+        // bit is explicit and must agree with `lspec.kind`.
+        if (page.version == mk.MK_MKKV_VERSION_V1 and geo.has_sliding_window and ((lv.is_global != 0) != (lspec.kind == .full))) {
+            return error.GeometryMismatch;
+        }
+        if (lspec.kind == .sliding) {
             has_local = true;
             seen_swa += 1;
         } else {
             seen_global += 1;
         }
-        if ((lv.is_global != 0) != (lspec.kind == .full)) return error.GeometryMismatch;
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
     }
-    // Every global layer in `geo` MUST be hydrated, and SWA layers MUST be either all covered or all omitted (empty-SWA).
+    // Every global layer in `geo` MUST be hydrated (for pure full-attention models, all layers).
+    // Partial-SWA scopes (`fa_plus_22`, `fa_plus_top17`) are permitted to stage with `has_local=true`
+    // and `sparse_swa_compacted=true`; backends without SWA skip-masking fail closed at hydration.
     if (seen_global != expected_global) return error.GeometryMismatch;
-    if (seen_swa != 0 and seen_swa != expected_swa) return error.GeometryMismatch;
     // `spec/MKKV-v2.md` §6: non-zero delta_pos MUST fail closed on pages containing local SWA layers.
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
     if (opts.pos_offset > 0 and has_local) return error.UnsupportedPosOffset;
@@ -488,7 +495,7 @@ fn stageMkkv(
 
         kv_layers[i] = .{
             .layer_id = lv.layer_id,
-            .is_global = lv.is_global != 0,
+            .is_global = lspec.kind == .full,
             .n_kv_heads = page.n_kv_heads,
             .n_tokens = page.n_tokens,
             .head_dim = lv.head_dim,
@@ -498,7 +505,7 @@ fn stageMkkv(
         built = i + 1;
     }
 
-    const sparse_swa = geo.has_sliding_window and n_layers < geo.num_hidden_layers;
+    const sparse_swa = geo.has_sliding_window and seen_swa < expected_swa;
     return .{
         .allocator = allocator,
         .format = .mkkv,
