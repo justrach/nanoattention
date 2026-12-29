@@ -4,6 +4,8 @@ This experiment learns to predict one vector from another view of the same examp
 
 The inputs are paired 8,192-dimensional feature rows. Both views use the same MLP shape. The online encoder has an 8,192 → 2,048 projection, SiLU, a 2,048 → 512 projection, then LayerNorm without learned affine coefficients. An exponential moving average of its weights encodes the target, with momentum 0.995 and no reverse pass. The learned denoiser concatenates the 512-dimensional context, noisy target and sinusoidal time features. Its two matrices map 1,536 → 1,024 → 512 with SiLU between them. The optimizer updates 19,922,944 weights. An additional 17,825,792 weights track the encoder moving average.
 
+The [discrete decoder](../discrete/README.md) uses a separate compact conditioner build. That build emits paired prompt and predicted solution vectors for generation. The architecture and checkpoint sizes on this page describe the default retrieval build.
+
 ## Objective and sampling
 
 The [Fire graph](graph.fire) drives [cosine diffusion](diffusion.metal). On each update draw a step t from 1 through 8 per example. With angle tπ/16, multiply the clean target by the cosine and independent Gaussian noise by the sine, then add them. Step 8 uses pure noise. The only loss is mean squared error against the corresponding velocity, cosine times noise minus sine times target. Only the online encoder and denoiser receive gradients.

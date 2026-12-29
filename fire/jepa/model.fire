@@ -1,3 +1,8 @@
+-- The compact conditioner reserves 8,945,664 weights for the code decoder.
+def jHidden() : u64
+  ensures result = 1024 || result = 2048
+:= if jConditionMode() then 1024 else 2048
+
 -- EMA encoders have the same shape and weight slots as the online network.
 -- They are detached, so the optimizer list contains only the four online matrices.
 partial def jTarget(e: u64, k: u64, n: u64) : u64 uses [Console.Write, Metal, Store]
@@ -53,11 +58,11 @@ partial def jInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
   let reduce := trainPso(e, 70, Store.lit("j_reduce"));
   let anchor := trainPso(e, 71, Store.lit("je_anchor"));
   let params := st(e, 2, zalloc(32));
-  let w1 := st(e, 20, param(e, 8192, 2048, 0));
-  let w2 := st(e, 21, param(e, 2048, 512, 0));
+  let w1 := st(e, 20, param(e, 8192, jHidden(), 0));
+  let w2 := st(e, 21, param(e, jHidden(), 512, 0));
   let w3 := st(e, 22, param(e, 1536, 1024, 0));
   let w4 := st(e, 23, param(e, 1024, 512, 0));
-  if ld(e, 3) != 4 || ld(e, 5) != 19922944 then die(Store.lit("JEPA parameter count")) else
-  let target1 := st(e, 24, jTarget(e, 8192, 2048));
-  let target2 := st(e, 25, jTarget(e, 2048, 512));
+  if ld(e, 3) != 4 || ld(e, 5) != (if jConditionMode() then 11010048 else 19922944) then die(Store.lit("JEPA parameter count")) else
+  let target1 := st(e, 24, jTarget(e, 8192, jHidden()));
+  let target2 := st(e, 25, jTarget(e, jHidden(), 512));
   if ld(e, 8) = 0 then jEMA(e, 0) else 0

@@ -3,7 +3,12 @@
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 : "${FIRELANG_ROOT:?Set FIRELANG_ROOT to a bootstrapped checkout}"
-out=${OUT_DIR:-"$root/build/jepa"}
+case ${JEPA_VARIANT:-retrieval} in
+  retrieval) mode=false; suffix='' ;;
+  conditioner) mode=true; suffix=-condition ;;
+  *) echo "Expected retrieval or conditioner" >&2; exit 2 ;;
+esac
+out=${OUT_DIR:-"$root/build/jepa$suffix"}
 mkdir -p "$out"
 base="$root/fire/nemochonk/base.fire"
 t="$root/fire/train"
@@ -15,6 +20,7 @@ j="$root/fire/jepa"
   sed -n '/^def matrixSize(/,/^def blockIndex(/{ /^def blockIndex(/!p; }; /^def tileCount(/,/^partial def act(/{ /^partial def act(/!p; }; /^partial def param(/,/^partial def allocBlocks(/{ /^partial def allocBlocks(/!p; }' "$t/engine.fire"
   sed -e 's/mSetP3(ctx, 1024, n, k)/mSetP3(ctx, 128, n, k)/' -e 's/then tileCount(n) else 16;/then tileCount(n) else 2;/' "$t/linear.fire"
   sed '/^-- Profile 2/,$d' "$t/log.fire"
+  echo "def jConditionMode() : bool := $mode"
   for name in model io graph main; do cat "$j/$name.fire"; echo; done
 } > "$out/jepa.fire"
 grep -q 'mSetP3(ctx, 128, n, k)' "$out/jepa.fire"

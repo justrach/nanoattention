@@ -57,8 +57,8 @@ partial def jGenerate(e: u64, i: u64, seed: u64, zero: u64) : u64
   let loop := jSample(e, 8, chkAdd(seed, i) % 4294967296, zero);
   let ready := mSync(ld(e, 0));
   let elapsed := chkSub(Clock.ns(), start);
-  let keys := jCode(e);
-  let dump := jDump(e, Cli.argStore(chkAdd(i, 7)));
+  let keys := if jConditionMode() then 0 else jCode(e);
+  let dump := if jConditionMode() then jConditionDump(e, Cli.argStore(chkAdd(i, 7))) else jDump(e, Cli.argStore(chkAdd(i, 7)));
   let sb := sbNew(128);
   let a := sbStr(sb, Store.lit("sample"));
   let b := field(sb, i);
