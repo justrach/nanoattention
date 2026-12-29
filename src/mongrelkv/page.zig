@@ -620,9 +620,24 @@ fn stageMhsp(
     const gdn_c: u32 = 2 * h.gdn_nk * h.gdn_dk + h.gdn_nv * h.gdn_dv;
     const kv_elems: usize = @as(usize, page.envelope.n_pos) * @as(usize, h.n_kv_heads) * @as(usize, h.head_dim);
 
+    const seen_layers = allocator.alloc(bool, h.n_layers) catch return error.OutOfMemory;
+    defer allocator.free(seen_layers);
+    @memset(seen_layers, false);
+    var seen_mtp = false;
+
     for (0..page.n_layer_rows) |i| {
         const layer = page.layers[i];
         const row = layer.row;
+        if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_MTP) {
+            if (h.has_mtp == 0 or row.layer_id != h.n_layers or seen_mtp) return error.GeometryMismatch;
+            seen_mtp = true;
+            continue;
+        }
+        if (row.layer_type != mk.MK_MHSP_LAYER_TYPE_QSA and row.layer_type != mk.MK_MHSP_LAYER_TYPE_GDN) {
+            return error.DecodeFailed;
+        }
+        if (row.layer_id >= h.n_layers or seen_layers[row.layer_id]) return error.GeometryMismatch;
+        seen_layers[row.layer_id] = true;
         if (geo.num_hidden_layers > 0 and row.layer_id >= geo.num_hidden_layers) return error.GeometryMismatch;
         if (row.layer_id < geo.layers.len) {
             const expected_kind = geo.layers[row.layer_id].kind;
@@ -771,6 +786,7 @@ fn stageChsp(
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
 
     const h = page.header;
+    if (h.rope_dim != 0) return error.GeometryMismatch;
     if (geo.hidden_size > 0 and h.hidden != geo.hidden_size) return error.GeometryMismatch;
     if (geo.n_kv_heads > 0 and h.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
     if (geo.head_dim > 0 and h.head_dim != geo.head_dim) return error.GeometryMismatch;

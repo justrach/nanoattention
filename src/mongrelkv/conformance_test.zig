@@ -1262,4 +1262,29 @@ test "mongrelkv non-Bolt pure full-attention full_0_23 and Bolt fa_plus_22 stagi
         defer a.free(p_bad4);
         try expectError(error.HybridFingerprintMismatch, security.verifyPageAndManifest(a, p_bad4, bad_orig, raw_txt, .{}));
     }
+
+    // 4. Pass 2 regressions: top-level preserve_thinking, empty reasoning {},
+    //    nested chat_template_kwargs.{reasoning,output_config}, and negative budgets fail closed.
+    {
+        const bolt_geo_p2 = boltE4bGeometry();
+        const cases = [_][]const u8{
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"preserve_thinking\":true}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"reasoning\":{}}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"thinking_budget\":-1}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"budget_tokens\":-1}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"chat_template_kwargs\":{\"reasoning\":{}}}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"chat_template_kwargs\":{\"reasoning\":{\"enabled\":true}}}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"chat_template_kwargs\":{\"reasoning\":{\"effort\":\"high\"}}}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"chat_template_kwargs\":{\"output_config\":{\"effort\":\"medium\"}}}",
+            "{\"mongrel_kv_page\":\"a.mkkv\",\"chat_template_kwargs\":{\"output_config\":\"high\"}}",
+        };
+        for (cases) |json_body| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, json_body, .{});
+            defer parsed.deinit();
+            var prep: ?*mongrelkv.request.PreparedRequest = null;
+            const rej = mongrelkv.request.prepareForRequest(a, parsed.value.object, null, &bolt_geo_p2, null, false, false, &prep);
+            try testing.expect(rej != null);
+            try testing.expect(prep == null);
+        }
+    }
 }
