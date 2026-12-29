@@ -1,0 +1,71 @@
+-- Checked dataflow for both cached inference and gradient training.
+-- Each instruction appends one register. Sources must precede the destination.
+-- Pack one byte per field, low to high: operation, left, right, third.
+def node(dst: u64, op: u64, a: u64, b: u64, c: u64) : u64
+  requires dst <= 255 && op > 0 && op <= 16
+  requires a < dst && b < dst && c < dst
+  ensures result > 0 && result < 4294967296
+  ensures result = op + a * 256 + b * 65536 + c * 16777216
+:= op + a * 256 + b * 65536 + c * 16777216
+
+-- Input 0 is the residual. 1..9 are attention norm, Q,K,V,O, FFN norm, gate,up,down.
+-- Ops: 1 apply, 2 split heads + RoPE, 3 split heads, 4 causal GQA,
+-- 5 add, 6 SiLU, 7 multiply, 8 subtract, 9 mean square, 10 concatenate,
+-- 11 cross entropy, 12 mean, 13 sum, 14 divide, 15 tied projection.
+def block(d: u64) : u64
+  ensures result < 4294967296
+  ensures (d < 10 || d > 26) -> result = 0
+  ensures (d >= 10 && d <= 26) -> result > 0
+:= if d = 10 then node(10, 1, 1, 0, 0) else
+   if d = 11 then node(11, 1, 2, 10, 0) else
+   if d = 12 then node(12, 1, 3, 10, 0) else
+   if d = 13 then node(13, 1, 4, 10, 0) else
+   if d = 14 then node(14, 2, 11, 0, 0) else
+   if d = 15 then node(15, 2, 12, 0, 0) else
+   if d = 16 then node(16, 3, 13, 0, 0) else
+   if d = 17 then node(17, 4, 14, 15, 16) else
+   if d = 18 then node(18, 1, 5, 17, 0) else
+   if d = 19 then node(19, 5, 0, 18, 0) else
+   if d = 20 then node(20, 1, 6, 19, 0) else
+   if d = 21 then node(21, 1, 7, 20, 0) else
+   if d = 22 then node(22, 6, 21, 0, 0) else
+   if d = 23 then node(23, 1, 8, 20, 0) else
+   if d = 24 then node(24, 7, 22, 23, 0) else
+   if d = 25 then node(25, 1, 9, 24, 0) else
+   if d = 26 then node(26, 5, 19, 25, 0) else 0
+
+-- Code-only target z, prompt h, Gaussian e, time t, one, projection A, projection B.
+-- Regress z-e from [h, (1-t)e+tz, t]. The target is detached by the runtime.
+def flow(d: u64) : u64
+  ensures result < 4294967296
+  ensures (d < 7 || d > 16) -> result = 0
+  ensures (d >= 7 && d <= 16) -> result > 0
+:= if d = 7 then node(7, 8, 4, 3, 0) else
+   if d = 8 then node(8, 7, 7, 2, 0) else
+   if d = 9 then node(9, 7, 3, 0, 0) else
+   if d = 10 then node(10, 5, 8, 9, 0) else
+   if d = 11 then node(11, 10, 1, 10, 3) else
+   if d = 12 then node(12, 1, 5, 11, 0) else
+   if d = 13 then node(13, 6, 12, 0, 0) else
+   if d = 14 then node(14, 1, 6, 13, 0) else
+   if d = 15 then node(15, 8, 0, 2, 0) else
+   if d = 16 then node(16, 9, 14, 15, 0) else 0
+
+-- Logits, next tokens, nonempty answer mask, auxiliary loss, auxiliary weight.
+def objective(d: u64) : u64
+  ensures result < 4294967296
+  ensures (d < 5 || d > 11) -> result = 0
+  ensures (d >= 5 && d <= 11) -> result > 0
+:= if d = 5 then node(5, 11, 0, 1, 0) else
+   if d = 6 then node(6, 7, 5, 2, 0) else
+   if d = 7 then node(7, 13, 6, 0, 0) else
+   if d = 8 then node(8, 13, 2, 0, 0) else
+   if d = 9 then node(9, 14, 7, 8, 0) else
+   if d = 10 then node(10, 7, 3, 4, 0) else
+   if d = 11 then node(11, 5, 9, 10, 0) else 0
+
+def main(section: u64, d: u64) : u64
+  ensures result < 4294967296
+  ensures section > 2 -> result = 0
+:= if section = 0 then block(d) else if section = 1 then objective(d) else
+   if section = 2 then flow(d) else 0

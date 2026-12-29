@@ -1,0 +1,66 @@
+-- Bias-corrected AdamW. Inputs r0..5 = parameter, gradient, first moment,
+-- second moment, learning rate and one-based step number. Each instruction
+-- writes r(6+pc). Fire checks encoding bounds, absence of forward references,
+-- and the unique exit. Tensor floating-point operations are backend axioms.
+
+def scalar(units: u64) : u64
+  requires units <= 100000000
+  ensures result = 4294967296 + units
+:= 4294967296 + units
+
+-- Words contain opcode * 2^32 + payload. The two operands fit in one byte each.
+def operation(pc: u64, op: u64, a: u64, b: u64) : u64
+  requires pc < 28
+  requires 2 <= op && op <= 8
+  requires a < pc + 6 && b < pc + 6
+  ensures result = op * 4294967296 + a * 256 + b
+  ensures result >= 8589934592 && result < 38654705664
+:= op * 4294967296 + a * 256 + b
+
+def finish(p: u64, m: u64, v: u64) : u64
+  requires p < 34 && m < 34 && v < 34
+  ensures result = 38654705664 + p * 65536 + m * 256 + v
+:= 38654705664 + p * 65536 + m * 256 + v
+
+def main(pc: u64) : u64
+  ensures pc < 28 -> result >= 4294967296 && result < 38654705664
+  ensures pc = 28 -> result = 38654705664 + 33 * 65536 + 14 * 256 + 18
+  ensures pc > 28 -> result = 0
+:=
+  -- Exact decimal literals in units of 10^-8.
+  if pc = 0 then scalar(100000000) else   -- r6  one
+  if pc = 1 then scalar(90000000) else    -- r7  beta1
+  if pc = 2 then scalar(10000000) else    -- r8  1-beta1 and weight decay
+  if pc = 3 then scalar(95000000) else    -- r9  beta2
+  if pc = 4 then scalar(5000000) else     -- r10 1-beta2
+  if pc = 5 then scalar(1) else           -- r11 epsilon
+  -- Opcodes 2 add, 3 subtract, 4 multiply, 5 divide, 6 square root,
+  -- 7 power, 8 reciprocal square root.
+  -- m' = beta1 m + (1 - beta1) g
+  if pc = 6 then operation(pc, 4, 7, 2) else
+  if pc = 7 then operation(pc, 4, 8, 1) else
+  if pc = 8 then operation(pc, 2, 12, 13) else
+  -- v' = beta2 v + (1 - beta2) g^2
+  if pc = 9 then operation(pc, 4, 9, 3) else
+  if pc = 10 then operation(pc, 4, 1, 1) else
+  if pc = 11 then operation(pc, 4, 10, 16) else
+  if pc = 12 then operation(pc, 2, 15, 17) else
+  -- Decoupled weight decay: p (1 - lr wd)
+  if pc = 13 then operation(pc, 4, 4, 8) else
+  if pc = 14 then operation(pc, 3, 6, 19) else
+  if pc = 15 then operation(pc, 4, 0, 20) else
+  -- c1 = lr / (1 - beta1^t), c2 = rsqrt(1 - beta2^t)
+  if pc = 16 then operation(pc, 7, 7, 5) else
+  if pc = 17 then operation(pc, 3, 6, 22) else
+  if pc = 18 then operation(pc, 5, 4, 23) else
+  if pc = 19 then operation(pc, 7, 9, 5) else
+  if pc = 20 then operation(pc, 3, 6, 25) else
+  if pc = 21 then operation(pc, 8, 26, 0) else
+  -- p' = decayed p - c1 m' / (sqrt(v') c2 + eps)
+  if pc = 22 then operation(pc, 6, 18, 0) else
+  if pc = 23 then operation(pc, 4, 28, 27) else
+  if pc = 24 then operation(pc, 2, 29, 11) else
+  if pc = 25 then operation(pc, 4, 24, 14) else
+  if pc = 26 then operation(pc, 5, 31, 30) else
+  if pc = 27 then operation(pc, 3, 21, 32) else
+  if pc = 28 then finish(33, 14, 18) else 0

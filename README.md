@@ -11,6 +11,8 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 
 For experimental training from random weights on Apple Silicon, see [the 3B Firelang trainer](fire/train/README.md). It builds separate training and decoding executables from source.
 
+The [experimental training path](training/README.md) runs a randomly initialized decoder on Apple Silicon with checked Firelang programs and MLX. It is separate from the released CLI.
+
 ## Transcribe a WAV file
 
 For English with punctuated, cased output, download the self-hosted [Parakeet Q8_0 GGUF](https://codegraff.com/parakeet) (mirrored from [`handy-computer/parakeet-unified-en-0.6b-gguf`](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) under the NVIDIA Open Model License) into the directory containing `nano`. Convert the weights once, then transcribe a clip.
