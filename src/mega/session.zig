@@ -1601,6 +1601,10 @@ test "session isolation enforces MongrelKV-vs-standard and cross-tenant salt sep
     try std.testing.expectError(error.MongrelKvExportForbidden, iso.checkTurn(8, true, std_export, false, null));
     const std_import = try parse(a, "{\"tokens\":[1,2],\"kv_in\":\"/tmp/in.nkv\"}");
     try std.testing.expectError(error.MongrelKvCartridgeConflict, iso.checkTurn(8, true, std_import, false, null));
+    const cls_no_reset = try parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1,2]}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, cls_no_reset, false, null));
+    const cls_with_mk = try parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1,2],\"mongrel_kv_page\":\"a.mkkv\"}");
+    try std.testing.expect(cls_with_mk.hasMongrelKvFields() and cls_with_mk.cls_cmd != null);
 
     // 2. Explicit reset=true cleanly clears MongrelKV isolation and transitions to standard tenant-a.
     const std_reset_a = try parse(a, "{\"tokens\":[1,2],\"reset\":true,\"cache_salt\":\"tenant-a\"}");

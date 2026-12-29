@@ -159,8 +159,12 @@ pub fn deriveGeometry(engine: *const exec.Engine, layers_buf: *[max_layers]mongr
         .inkling_dynamic_conv,
         .gated_delta_net,
         .relative_attention,
+        .depth_attention,
         .qsa_attention,
         .ple_hash,
+        .ple_gather,
+        .ple_gate_conv,
+        .ple_gate_broadcast,
         .ple_gather_cuda,
         => {
             has_unsupported_op = true;
