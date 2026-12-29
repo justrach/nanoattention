@@ -82,10 +82,6 @@ static inline device const int* id_cptr_i32(device const uchar* base, ulong byte
     return (device const int*)(base + byte_off);
 }
 
-static inline device int* id_ptr_i32(device uchar* base, ulong byte_off) {
-    return (device int*)(base + byte_off);
-}
-
 static inline device const uint* id_cptr_u32(device const uchar* base, ulong byte_off) {
     return (device const uint*)(base + byte_off);
 }

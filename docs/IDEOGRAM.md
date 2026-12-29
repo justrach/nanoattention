@@ -25,6 +25,18 @@ zig build test-ideogram
 
 The executable is written to `zig-out/bin/nano-ideogram`.
 
+### Checked FireLang worker
+
+The FireLang build produces a separate worker in `build/ideogram` and writes its runtime shaders to `build/`. Set `FIRELANG_ROOT` if your FireLang checkout is outside `~/firelang`.
+
+```sh
+./scripts/build_ideogram_fire.sh
+python3 tools/ideogram_adapter.py --self-test
+python3 tools/ideogram_adapter.py --binary build/ideogram/nano-ideogram --model /path/to/ideogram-4.6
+```
+
+The adapter defaults to the Zig worker. The FireLang options `--int8` (Apple10 W8A8) and `--shaders DIR` select the FireLang worker automatically unless you supply `--binary`. Keep the two generated `ideogram_m*_fire.metal` files together when using a custom shader directory.
+
 ## Text-to-image (T2I)
 
 Point `--model` at a checkpoint directory containing `transformer/`, `vae/`, `text_encoder/`, and `tokenizer/tokenizer.json`.

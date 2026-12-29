@@ -1,0 +1,407 @@
+-- Standalone nano-ideogram FireLang CLI: generate, serve (NDJSON), bench-dit, bench-vae.
+partial def sbMs3(sb:u64,ns:u64):u64 uses [Store]:=
+  let ms:=ns/1000000;let frac:=(ns/1000)%1000;
+  let a:=sbU64(sb,ms);let b:=sbByte(sb,46);
+  let c:=if frac<100 then sbByte(sb,48) else 0;
+  let d:=if frac<10 then sbByte(sb,48) else 0;sbU64(sb,frac)
+
+def hexDig(n:u64):u64 requires n<16:=if n<10 then 48+n else 87+n
+partial def sbJsonEscLoop(sb:u64,s:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let c:=ld8(s,i);
+  let w:=if c=34||c=92 then (let a:=sbByte(sb,92);sbByte(sb,c))
+         else if c=8 then (let a:=sbByte(sb,92);sbByte(sb,98))
+         else if c=12 then (let a:=sbByte(sb,92);sbByte(sb,102))
+         else if c=10 then (let a:=sbByte(sb,92);sbByte(sb,110))
+         else if c=13 then (let a:=sbByte(sb,92);sbByte(sb,114))
+         else if c=9 then (let a:=sbByte(sb,92);sbByte(sb,116))
+         else if c<32 then (
+           let a0:=sbByte(sb,92);let a1:=sbByte(sb,117);let a2:=sbByte(sb,48);let a3:=sbByte(sb,48);
+           let b:=sbByte(sb,hexDig(c/16));sbByte(sb,hexDig(c%16))
+         ) else sbByte(sb,c);
+  sbJsonEscLoop(sb,s,cA(i,1),n)
+partial def sbJsonStr(sb:u64,s:u64):u64 uses [Store]:=
+  let a:=sbByte(sb,34);let b:=if s!=0 then sbJsonEscLoop(sb,s,0,Store.len(s)) else 0;sbByte(sb,34)
+
+partial def b64HasWs(src:u64,sl:u64,i:u64):bool uses [Store]:=
+  if i>=sl then false else let c:=ld8(src,i);
+  if c=32||c=9||c=10||c=13 then true else b64HasWs(src,sl,cA(i,1))
+partial def b64CountNonWs(src:u64,sl:u64,i:u64,acc:u64):u64 uses [Store]:=
+  if i>=sl then acc else let c:=ld8(src,i);
+  let nx:=if c=32||c=9||c=10||c=13 then acc else cA(acc,1);
+  b64CountNonWs(src,sl,cA(i,1),nx)
+partial def b64CopyNonWs(src:u64,sl:u64,i:u64,dst:u64,dp:u64):u64 uses [Store]:=
+  if i>=sl then dp else let c:=ld8(src,i);
+  if c=32||c=9||c=10||c=13 then b64CopyNonWs(src,sl,cA(i,1),dst,dp)
+  else let w:=st8(dst,dp,c);b64CopyNonWs(src,sl,cA(i,1),dst,cA(dp,1))
+partial def b64LoadImage(b64:u64):u64 uses [Store]:=
+  if b64=0 then 0 else
+  let sl:=Store.len(b64);if sl=0 then 0 else
+  let clean:=if !b64HasWs(b64,sl,0) then b64 else (
+    let nl:=b64CountNonWs(b64,sl,0,0);
+    if nl=0 then 0 else let d:=Store.alloc(nl);let c:=b64CopyNonWs(b64,sl,0,d,0);d
+  );
+  if clean=0 then 0 else
+  let raw:=Store.base64Decode(clean,0,Store.len(clean));
+  let fc:=if clean!=b64 then Store.free(clean) else 0;
+  if raw=0 then 0 else
+  let img:=decodeRgbImageStore(raw);let fr:=Store.free(raw);img
+
+partial def rgbToMaskLoop(out:u64,px:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let p:=cM(i,3);
+  let y:=cA(cA(cM(ld8(px,p),77),cM(ld8(px,cA(p,1)),150)),cA(cM(ld8(px,cA(p,2)),29),128))/256;
+  let w:=st8(out,i,y%256);rgbToMaskLoop(out,px,cA(i,1),n)
+partial def rgbToMask(img:u64):u64 uses [Store]:=
+  let w:=ld(img,0);let h:=ld(img,1);let px:=ld(img,2);let n:=cM(w,h);
+  let out:=Store.alloc(n);let f:=rgbToMaskLoop(out,px,0,n);imgNew(w,h,out)
+
+partial def basenameTrim(p:u64,e:u64):u64 uses [Store]:=
+  if e>0&&ld8(p,cS(e,1))=47 then basenameTrim(p,cS(e,1)) else e
+partial def basenameSlash(p:u64,i:u64):u64 uses [Store]:=
+  if i=0 then 0 else if ld8(p,cS(i,1))=47 then i else basenameSlash(p,cS(i,1))
+partial def basenameOf(p:u64):u64 uses [Store]:=
+  let n:=Store.len(p);let e:=basenameTrim(p,n);let s:=basenameSlash(p,e);
+  if e<=s then sliceDup(p,0,n) else sliceDup(p,s,cS(e,s))
+
+partial def findLastDot(p:u64,lo:u64,hi:u64):u64 uses [Store]:=
+  if hi<=lo then 0 else if ld8(p,cS(hi,1))=46 then cS(hi,1) else findLastDot(p,lo,cS(hi,1))
+partial def stemExtPath(base:u64,idx:u64):u64 uses [Store]:=
+  let n:=Store.len(base);let s:=basenameSlash(base,n);let dot:=findLastDot(base,s,n);
+  let sb:=sbNew(cA(n,16));
+  let a:=if dot>s then sbSlice(sb,base,0,dot) else sbStr(sb,base);
+  let b:=sbByte(sb,95);let c:=sbU64(sb,idx);
+  let d:=if dot>s then sbSlice(sb,base,dot,cS(n,dot)) else 0;sbTake(sb)
+
+partial def cliStr(argc:u64,i:u64):u64 uses [Cli,Console.Write,Store]:=
+  if i>=argc then die(Store.lit("missing flag value")) else Cli.argStore(i)
+
+-- CLI parse state (12 words): [0]=model [1]=outPath [2]=shaders [3]=unpack(1) [4]=forceM3 [5]=minSide(256)
+--   [6]=initPath [7]=maskPath [8]=refsCap [9]=opts [10]=layers(34) [11]=fp8
+partial def parseGenArg(argc:u64,i:u64,stC:u64):u64 uses [Cli,Console.Write,Store]:=
+  if i>=argc then 0 else
+  let a:=Cli.argStore(i);let opts:=ld(stC,9);let i1:=cA(i,1);let i2:=cA(i,2);
+  let nx:=if strEq(a,Store.lit("--model")) then (let w:=st(stC,0,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--prompt")) then (let w:=st(opts,0,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--output")) then (let w:=st(stC,1,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--shaders")) then (let w:=st(stC,2,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--width")) then (let w:=st(opts,1,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--height")) then (let w:=st(opts,2,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--steps")) then (let w:=st(opts,3,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--seed")) then (let w:=st(opts,7,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--num-images")) then (let w:=st(opts,11,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--teacache")) then (let w:=st(opts,9,f32Bits(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--strength")) then (let w:=st(opts,10,f32Bits(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--min-image-side")) then (let w:=st(stC,5,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--reference-image")) then (
+    let n:=ld(opts,13);if n>=16 then die(Store.lit("max 16 refs")) else
+    let w0:=st(ld(stC,8),n,cliStr(argc,i1));let w1:=st(opts,13,cA(n,1));i2
+  )
+  else if strEq(a,Store.lit("--init-image")) then (let w:=st(stC,6,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--mask")) then (let w:=st(stC,7,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--z0-file")) then (let w:=st(opts,16,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--dump-dir")) then (let w:=st(opts,17,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--tokens-file")) then (let w:=st(opts,18,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--llm-file")) then (let w:=st(opts,19,cliStr(argc,i1));i2)
+  else if strEq(a,Store.lit("--snapback")) then (let w:=st(opts,8,1);i1)
+  else if strEq(a,Store.lit("--no-snapback")) then (let w:=st(opts,8,0);i1)
+  else if strEq(a,Store.lit("--unpack-fp8")) then (let w:=st(stC,3,1);i1)
+  else if strEq(a,Store.lit("--no-unpack-fp8")) then (let w:=st(stC,3,0);i1)
+  else if strEq(a,Store.lit("--int8")) then (let w:=st(stC,3,2);i1)
+  else if strEq(a,Store.lit("--force-m3")) then (let w:=st(stC,4,1);i1)
+  else if strEq(a,Store.lit("--profile")) then (let w:=st(opts,20,1);i1)
+  else (let e:=errStr(Store.lit("unknown flag: "));die(a));
+  parseGenArg(argc,nx,stC)
+
+partial def loadRefPaths(paths:u64,imgs:u64,i:u64,n:u64):u64 uses [Console.Write,Files.Read,Store]:=
+  if i>=n then 0 else let w:=st(imgs,i,loadRgbImage(ld(paths,i)));loadRefPaths(paths,imgs,cA(i,1),n)
+
+partial def saveBatchPngs(outPath:u64,imgs:u64,i:u64,n:u64):u64 uses [Console.Write,Disk.Write,Store]:=
+  if i>=n then 0 else
+  let im:=ld(imgs,i);let p:=if n=1 then outPath else stemExtPath(outPath,i);
+  let wp:=writePngRgb(p,ld(im,2),ld(im,0),ld(im,1));
+  let sb:=sbNew(128);let a:=sbStr(sb,Store.lit("saved "));let b:=sbStr(sb,p);
+  let c:=sbStr(sb,Store.lit(" ("));let d:=sbU64(sb,ld(im,0));let e:=sbByte(sb,120);
+  let f:=sbU64(sb,ld(im,1));let g:=sbStr(sb,Store.lit(")"));let h:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let f0:=sbFree(sb);let f1:=if n!=1 then Store.free(p) else 0;
+  saveBatchPngs(outPath,imgs,cA(i,1),n)
+
+partial def printDitProfile(prof:u64):u64 uses [Console.Write,Store]:=
+  let sb:=sbNew(256);let s0:=sbStr(sb,Store.lit("profile(ms): cond="));let s1:=sbMs3(sb,ld(prof,0));
+  let s2:=sbStr(sb,Store.lit(" time="));let s3:=sbMs3(sb,ld(prof,1));
+  let s4:=sbStr(sb,Store.lit(" qkv="));let s5:=sbMs3(sb,ld(prof,2));
+  let s6:=sbStr(sb,Store.lit(" attn="));let s7:=sbMs3(sb,ld(prof,3));
+  let s8:=sbStr(sb,Store.lit(" mlp="));let s9:=sbMs3(sb,ld(prof,4));
+  let sa:=sbStr(sb,Store.lit(" final="));let sb0:=sbMs3(sb,ld(prof,5));
+  let sc:=sbStr(sb,Store.lit(" total="));let sd:=sbMs3(sb,ld(prof,6));let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,2);sbFree(sb)
+
+partial def cmdGenerate(argc:u64):u64 uses [Cli,Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let stC:=zalloc(96);let opts:=pipeDefaultOpts();
+  let w1:=st(stC,1,Store.lit("out.png"));let w2:=st(stC,2,Store.lit("build"));
+  let w3:=st(stC,3,1);let w5:=st(stC,5,256);let w8:=st(stC,8,zalloc(128));let w9:=st(stC,9,opts);
+  let pg:=parseGenArg(argc,2,stC);
+  if ld(stC,0)=0 then die(Store.lit("generate: --model required")) else
+  if ld(opts,0)=0&&ld(opts,18)=0 then die(Store.lit("generate: --prompt or --tokens-file required")) else
+  let prof:=if ld(opts,20)=1 then zalloc(64) else 0;let wp:=st(opts,21,prof);
+  let nR:=ld(opts,13);let rImgs:=zalloc(u64Max2(cM(nR,8),8));
+  let lr:=loadRefPaths(ld(stC,8),rImgs,0,nR);let wr:=st(opts,12,rImgs);
+  let wi:=if ld(stC,6)!=0 then st(opts,14,loadRgbImage(ld(stC,6))) else 0;
+  let wm:=if ld(stC,7)!=0 then st(opts,15,rgbToMask(loadRgbImage(ld(stC,7)))) else 0;
+  let psos:=idEngOpen(ld(stC,2),ld(stC,4));
+  let pipe:=pipeLoadEx(psos,ld(stC,0),ld(stC,3),ld(stC,5));
+  let res:=pipeGenerate(pipe,opts);
+  let sv:=saveBatchPngs(ld(stC,1),ld(res,0),0,ld(res,1));
+  let cf:=consoleFlush();
+  let sb:=sbNew(256);let a:=sbStr(sb,Store.lit("ideogram-fire: text="));let b:=sbMs3(sb,ld(res,2));
+  let c:=sbStr(sb,Store.lit("ms ref_vae="));let d:=sbMs3(sb,ld(res,3));
+  let e:=sbStr(sb,Store.lit("ms dit="));let f:=sbMs3(sb,ld(res,4));
+  let g:=sbStr(sb,Store.lit("ms vae_dec="));let h:=sbMs3(sb,ld(res,5));
+  let i:=sbStr(sb,Store.lit("ms total="));let j:=sbMs3(sb,ld(res,7));
+  let k:=sbStr(sb,Store.lit("ms tc_skip="));let l:=sbU64(sb,ld(res,8));let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,2);let f0:=sbFree(sb);
+  let pp:=if prof!=0 then (let pr:=printDitProfile(prof);Store.free(prof)) else 0;0
+
+-- Serve mode (exact NDJSON protocol matching nano-ideogram serve / tools/ideogram_adapter.py).
+partial def sbKey(sb:u64,k:u64,sep:u64):u64 uses [Store]:=
+  let s:=if sep=1 then sbByte(sb,44) else 0;let q0:=sbByte(sb,34);let a:=sbStr(sb,k);let q1:=sbByte(sb,34);sbByte(sb,58)
+partial def sbQVal(sb:u64,v:u64):u64 uses [Store]:=
+  let q0:=sbByte(sb,34);let a:=sbStr(sb,v);sbByte(sb,34)
+
+partial def emitServeErr(idS:u64,msg:u64):u64 uses [Console.Write,Store]:=
+  let sb:=sbNew(192);let o:=sbByte(sb,123);
+  let k0:=sbKey(sb,Store.lit("id"),0);let v0:=sbJsonStr(sb,idS);
+  let k1:=sbKey(sb,Store.lit("ok"),1);let v1:=sbStr(sb,Store.lit("false"));
+  let k2:=sbKey(sb,Store.lit("error"),1);let v2:=sbJsonStr(sb,msg);
+  let k3:=sbKey(sb,Store.lit("fatal"),1);let v3:=sbStr(sb,Store.lit("false"));
+  let c:=sbByte(sb,125);let f:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let cf:=consoleFlush();sbFree(sb)
+
+partial def parseServeRefs(b:u64,e:u64,p:u64,out:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  let s:=jsonSkipWs(b,e,p);if s>=e||ld8(b,s)=93 then cnt else
+  if cnt>=16 then u64Max() else
+  let b64:=jsonDecodeStr(b,e,s);let img:=b64LoadImage(b64);let f0:=Store.free(b64);
+  if img=0 then u64Max() else
+  let w:=st(out,cnt,img);let nx:=jsonSkipWs(b,e,jsonSkipStr(b,e,s));
+  if nx<e&&ld8(b,nx)=44 then parseServeRefs(b,e,cA(nx,1),out,cA(cnt,1)) else cA(cnt,1)
+partial def freeImgArr(arr:u64,i:u64,n:u64):u64 uses [Store]:=
+  if arr=0||i>=n then 0 else let im:=ld(arr,i);let f:=if im!=0 then imgFree(im) else 0;freeImgArr(arr,cA(i,1),n)
+partial def serveFreeInputs(reqId:u64,pr:u64,opts:u64,rArr:u64,nR:u64):u64 uses [Store]:=
+  let f0:=if nR!=u64Max() then freeImgArr(rArr,0,nR) else freeImgArr(rArr,0,16);
+  let f1:=if ld(opts,14)!=0 then imgFree(ld(opts,14)) else 0;
+  let f2:=if ld(opts,15)!=0 then imgFree(ld(opts,15)) else 0;
+  let f3:=if reqId!=0 then Store.free(reqId) else 0;
+  let f4:=if pr!=0 then Store.free(pr) else 0;
+  let f5:=Store.free(rArr);Store.free(opts)
+
+partial def emitServeImgsLoop(sb:u64,imgs:u64,i:u64,n:u64):u64 uses [Console.Write,Store]:=
+  if i>=n then 0 else let sep:=if i>0 then sbByte(sb,44) else 0;
+  let im:=ld(imgs,i);let png:=encodePngRgbStore(ld(im,2),ld(im,0),ld(im,1));
+  let b64:=Store.base64(png,0,Store.len(png));let f0:=Store.free(png);
+  let q0:=sbByte(sb,34);let stB:=sbStr(sb,b64);let q1:=sbByte(sb,34);let f1:=Store.free(b64);
+  emitServeImgsLoop(sb,imgs,cA(i,1),n)
+partial def emitServeOk(reqId:u64,res:u64):u64 uses [Console.Write,Store]:=
+  let imgs:=ld(res,0);let n:=ld(res,1);let im0:=ld(imgs,0);
+  let sb:=sbNew(65536);let o:=sbByte(sb,123);
+  let k0:=sbKey(sb,Store.lit("id"),0);let v0:=sbJsonStr(sb,reqId);
+  let k1:=sbKey(sb,Store.lit("ok"),1);let v1:=sbStr(sb,Store.lit("true"));
+  let k2:=sbKey(sb,Store.lit("width"),1);let v2:=sbU64(sb,ld(im0,0));
+  let k3:=sbKey(sb,Store.lit("height"),1);let v3:=sbU64(sb,ld(im0,1));
+  let k4:=sbKey(sb,Store.lit("images_b64"),1);let a0:=sbByte(sb,91);
+  let lp:=emitServeImgsLoop(sb,imgs,0,n);let a1:=sbByte(sb,93);
+  let k5:=sbKey(sb,Store.lit("timings"),1);let o2:=sbByte(sb,123);
+  let t0:=sbKey(sb,Store.lit("text_ms"),0);let u0:=sbMs3(sb,ld(res,2));
+  let t1:=sbKey(sb,Store.lit("ref_vae_ms"),1);let u1:=sbMs3(sb,ld(res,3));
+  let t2:=sbKey(sb,Store.lit("dit_ms"),1);let u2:=sbMs3(sb,ld(res,4));
+  let t3:=sbKey(sb,Store.lit("vae_dec_ms"),1);let u3:=sbMs3(sb,ld(res,5));
+  let t4:=sbKey(sb,Store.lit("snapback_ms"),1);let u4:=sbMs3(sb,ld(res,6));
+  let t5:=sbKey(sb,Store.lit("total_ms"),1);let u5:=sbMs3(sb,ld(res,7));
+  let t6:=sbKey(sb,Store.lit("teacache_skipped"),1);let u6:=sbU64(sb,ld(res,8));
+  let c1:=sbByte(sb,125);let c2:=sbByte(sb,125);let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let cf:=consoleFlush();sbFree(sb)
+
+partial def emitBye():u64 uses [Console.Write,Store]:=
+  let sb:=sbNew(64);let o:=sbByte(sb,123);let k:=sbKey(sb,Store.lit("event"),0);
+  let v:=sbQVal(sb,Store.lit("bye"));let c:=sbByte(sb,125);let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let cf:=consoleFlush();sbFree(sb)
+
+partial def serveValidateOpts(pipe:u64,opts:u64,reqId:u64,line:u64,rl:u64,obj:u64):u64 uses [Console.Write,Store]:=
+  let pCfg:=ld(pipe,2);let hw:=jsonU64(line,rl,obj,Store.lit("hires_width"),0);
+  let hh:=jsonU64(line,rl,obj,Store.lit("hires_height"),0);
+  if hw!=0||hh!=0 then (let e:=emitServeErr(reqId,Store.lit("UnsupportedHires"));0) else
+  let nSt:=ld(opts,3);let bCnt:=ld(opts,11);
+  if nSt=0||nSt>10000||bCnt<1||bCnt>4 then (let e:=emitServeErr(reqId,Store.lit("InvalidParams"));0) else
+  let stB:=ld(opts,10);let tcB:=ld(opts,9);
+  if Bit.and(stB,2139095040)>=2139095040||F32.le(stB,0)!=0||F32.lt(1065353216,stB)!=0 then (let e:=emitServeErr(reqId,Store.lit("InvalidStrength"));0) else
+  if Bit.and(tcB,2139095040)>=2139095040||F32.lt(tcB,0)!=0 then (let e:=emitServeErr(reqId,Store.lit("InvalidTeaCache"));0) else
+  if F32.lt(stB,1065353216)!=0&&ld(opts,14)=0 then (let e:=emitServeErr(reqId,Store.lit("StrengthNeedsInitImage"));0) else
+  let rw:=ld(opts,1);let rh:=ld(opts,2);let minS:=ld(pCfg,3);let maxS:=ld(pCfg,4);
+  if rw=0&&rh=0 then (if ld(opts,13)>0 then 1 else (let e:=emitServeErr(reqId,Store.lit("MissingSize"));0))
+  else if rw<minS||rh<minS||rw>maxS||rh>maxS||rw%16!=0||rh%16!=0 then (let e:=emitServeErr(reqId,Store.lit("InvalidImageSize"));0)
+  else 1
+
+partial def serveHandleLine(pipe:u64,line:u64):u64 uses [Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let rl:=Store.len(line);if rl=0 then 1 else
+  let obj:=jsonSkipWs(line,rl,0);if obj>=rl||ld8(line,obj)!=123 then (let e:=emitServeErr(0,Store.lit("InvalidRequestObject"));1) else
+  if jsonStrEq(line,rl,obj,Store.lit("cmd"),Store.lit("quit")) then (let b:=emitBye();0) else
+  let reqId:=jsonStrVal(line,rl,obj,Store.lit("id"));
+  if reqId=0||Store.len(reqId)=0 then (let f:=if reqId!=0 then Store.free(reqId) else 0;let e:=emitServeErr(0,Store.lit("MissingRequestId"));1) else
+  let pr:=jsonStrVal(line,rl,obj,Store.lit("prompt"));
+  if pr=0||Store.len(pr)=0 then (let f0:=if pr!=0 then Store.free(pr) else 0;let e:=emitServeErr(reqId,Store.lit("MissingPrompt"));let f:=Store.free(reqId);1) else
+  let opts:=pipeDefaultOpts();let w0:=st(opts,0,pr);let w7:=st(opts,7,42);let w8:=st(opts,8,0);
+  let w1:=st(opts,1,jsonU64(line,rl,obj,Store.lit("width"),0));
+  let w2:=st(opts,2,jsonU64(line,rl,obj,Store.lit("height"),0));
+  let w3:=st(opts,3,jsonU64(line,rl,obj,Store.lit("steps"),12));
+  let wS:=st(opts,7,jsonU64(line,rl,obj,Store.lit("seed"),42));
+  let wN:=st(opts,11,jsonU64(line,rl,obj,Store.lit("num_images"),1));
+  let wT:=st(opts,9,jsonF32Bits(line,rl,obj,Store.lit("teacache"),0));
+  let wSt:=st(opts,10,jsonF32Bits(line,rl,obj,Store.lit("strength"),1065353216));
+  let wSb:=st(opts,8,jsonBool(line,rl,obj,Store.lit("snapback"),0));
+  let ip:=jsonFindKey(line,rl,obj,Store.lit("init_image_b64"));
+  let badI:=if ip<rl&&ld8(line,ip)=34 then (let b:=jsonDecodeStr(line,rl,ip);let im:=b64LoadImage(b);let f:=Store.free(b);let wi:=st(opts,14,im);if im=0 then 1 else 0) else 0;
+  let mp:=jsonFindKey(line,rl,obj,Store.lit("mask_b64"));
+  let badM:=if badI=0&&mp<rl&&ld8(line,mp)=34 then (
+    let b:=jsonDecodeStr(line,rl,mp);let im:=b64LoadImage(b);let f:=Store.free(b);
+    if im=0 then 1 else (let mk:=rgbToMask(im);let fi:=imgFree(im);let wm:=st(opts,15,mk);0)
+  ) else 0;
+  let rArr:=zalloc(128);let rp:=jsonFindKey(line,rl,obj,Store.lit("ref_images_b64"));
+  let nR:=if badI=0&&badM=0&&rp<rl&&ld8(line,rp)=91 then parseServeRefs(line,rl,cA(rp,1),rArr,0) else 0;
+  let wr:=st(opts,12,rArr);let wn:=st(opts,13,if nR=u64Max() then 0 else nR);
+  if badI!=0||badM!=0||nR=u64Max() then (let e:=emitServeErr(reqId,Store.lit("InvalidBase64"));let fr:=serveFreeInputs(reqId,pr,opts,rArr,nR);1) else
+  if serveValidateOpts(pipe,opts,reqId,line,rl,obj)=0 then (let fr:=serveFreeInputs(reqId,pr,opts,rArr,nR);1) else
+  let res:=pipeGenerate(pipe,opts);
+  let eo:=emitServeOk(reqId,res);
+  let fi:=freeImgArr(ld(res,0),0,ld(res,1));let fA:=Store.free(ld(res,0));let fR:=Store.free(res);
+  let fr:=serveFreeInputs(reqId,pr,opts,rArr,nR);1
+
+partial def serveLoop(pipe:u64):u64 uses [Clock,Console.Read,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let line:=Console.readLineStore(268435456);
+  if line=0 then 0 else
+  let keep:=serveHandleLine(pipe,line);let fl:=Store.free(line);
+  if keep=0 then 0 else serveLoop(pipe)
+
+partial def cmdServe(argc:u64):u64 uses [Cli,Clock,Console.Read,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let stC:=zalloc(96);let opts:=pipeDefaultOpts();
+  let w2:=st(stC,2,Store.lit("build"));let w3:=st(stC,3,1);let w5:=st(stC,5,256);
+  let w8:=st(stC,8,zalloc(128));let w9:=st(stC,9,opts);
+  let pg:=parseGenArg(argc,2,stC);
+  if ld(stC,0)=0 then die(Store.lit("serve: --model required")) else
+  let psos:=idEngOpen(ld(stC,2),ld(stC,4));
+  let pipe:=pipeLoadEx(psos,ld(stC,0),ld(stC,3),ld(stC,5));
+  let mb:=basenameOf(ld(stC,0));let sb:=sbNew(256);let o:=sbByte(sb,123);
+  let k0:=sbKey(sb,Store.lit("event"),0);let v0:=sbQVal(sb,Store.lit("ready"));
+  let k1:=sbKey(sb,Store.lit("model"),1);let v1:=sbJsonStr(sb,mb);
+  let k2:=sbKey(sb,Store.lit("backend"),1);
+  let v2:=sbJsonStr(sb,if ld(psos,1)=1 then Store.lit("M4 NAX") else Store.lit("M3.2"));
+  let k3:=sbKey(sb,Store.lit("unpacked_fp8"),1);
+  let v3:=sbStr(sb,if ld(ld(pipe,6),5)=1 then Store.lit("true") else Store.lit("false"));
+  let k4:=sbKey(sb,Store.lit("int8"),1);
+  let v4:=sbStr(sb,if ld(ld(pipe,6),23)=1 then Store.lit("true") else Store.lit("false"));
+  let c:=sbByte(sb,125);let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let cf:=consoleFlush();let f0:=sbFree(sb);let f1:=Store.free(mb);
+  serveLoop(pipe)
+
+-- bench-dit and bench-vae (with Metal.stat GPU timestamps!).
+partial def parseBenchDitArg(argc:u64,i:u64,bCfg:u64):u64 uses [Cli,Console.Write,Store]:=
+  if i>=argc then 0 else let a:=Cli.argStore(i);let i1:=cA(i,1);let i2:=cA(i,2);
+  let nx:=if strEq(a,Store.lit("--layers")) then (let w:=st(bCfg,0,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--width")) then (let w:=st(bCfg,1,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--height")) then (let w:=st(bCfg,2,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--steps")) then (let w:=st(bCfg,3,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--text-tokens")) then (let w:=st(bCfg,4,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--ref-tokens")) then (let w:=st(bCfg,5,parseU64Strict(cliStr(argc,i1)));i2)
+  else if strEq(a,Store.lit("--fp8")) then (let w:=st(bCfg,6,1);i1)
+  else if strEq(a,Store.lit("--f32")) then (let w:=st(bCfg,6,2);i1)
+  else if strEq(a,Store.lit("--int8")) then (let w:=st(bCfg,6,3);i1)
+  else if strEq(a,Store.lit("--profile")) then (let w:=st(bCfg,7,1);i1)
+  else if strEq(a,Store.lit("--force-m3")) then (let w:=st(bCfg,8,1);i1)
+  else if strEq(a,Store.lit("--shaders")) then (let w:=st(bCfg,9,cliStr(argc,i1));i2)
+  else die(Store.lit("unknown bench flag"));
+  parseBenchDitArg(argc,nx,bCfg)
+
+partial def benchDitSteps(dit:u64,ws:u64,fi:u64,i:u64,n:u64,bCtx:u64):u64 uses [Clock,Console.Write,Metal,Store]:=
+  if i>=n then 0 else
+  let ctx:=ld(dit,0);let psos:=ld(dit,1);let p:=ld(psos,56);
+  let tV:=f64ToF32Bits(Float.sub(4607182418800017408,Float.div(Float.fromU64(i),Float.fromU64(n))));
+  let w0:=st(fi,15,tV);let w1:=st(fi,16,cA(ld(fi,16)%2,if i>0 then 8 else 0));
+  let fw:=ditForward(dit,ws,fi);
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let q0:=idPSetOff(p,0,ld(bCtx,2));let q1:=idPSetOff(p,1,ld(bCtx,2));
+  let dm:=idPSetDims(p,ld(bCtx,3),0,0,0);let sc:=idPSetF32(p,26,3175926989);
+  let b0:=mSetBuf(ctx,0,ld(bCtx,0),0);let b1:=mSetBuf(ctx,1,ld(bCtx,1),0);
+  let dp:=mDisp1D(ctx,idPso(psos,psoEuler()),p,ld(bCtx,3),256);
+  benchDitSteps(dit,ws,fi,cA(i,1),n,bCtx)
+
+partial def benchDitPrint(psos:u64,ctx:u64,gpuNs:u64,wallNs:u64):u64 uses [Console.Write,Metal,Store]:=
+  let sb:=sbNew(256);let s0:=sbStr(sb,Store.lit("bench-dit: backend="));
+  let s1:=sbStr(sb,if ld(psos,1)=1 then Store.lit("M4 NAX") else Store.lit("M3.2"));
+  let s2:=sbStr(sb,Store.lit(" gpu_ms="));let s3:=sbMs3(sb,gpuNs);
+  let s4:=sbStr(sb,Store.lit(" wall_ms="));let s5:=sbMs3(sb,wallNs);
+  let s6:=sbStr(sb,Store.lit(" m3="));let s7:=sbU64(sb,Metal.stat(ctx,0));
+  let s8:=sbStr(sb,Store.lit(" m4="));let s9:=sbU64(sb,Metal.stat(ctx,1));let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,1);sbFree(sb)
+
+partial def fillBenchRefPos(pos:u64,ind:u64,i:u64,end:u64,tTok:u64):u64 uses [Store]:=
+  if i>=end then 0 else let p:=cM(i,3);
+  let w0:=st32(pos,p,tTok);let w1:=st32(pos,cA(p,1),i);let w2:=st32(pos,cA(p,2),i);
+  let w3:=st32(ind,i,inImgLatInd());fillBenchRefPos(pos,ind,cA(i,1),end,tTok)
+
+partial def cmdBenchDit(argc:u64):u64 uses [Cli,Clock,Console.Write,Files.Read,Metal,Store]:=
+  let bc:=zalloc(80);let d0:=st(bc,0,34);let d1:=st(bc,1,1024);let d2:=st(bc,2,1024);
+  let d3:=st(bc,3,12);let d4:=st(bc,4,64);let d9:=st(bc,9,Store.lit("build"));
+  let pa:=parseBenchDitArg(argc,2,bc);
+  let w:=ld(bc,1);let h:=ld(bc,2);let tTok:=ld(bc,4);let rTok:=ld(bc,5);
+  let numImg:=cM(w/16,h/16);let condL:=cA(tTok,rTok);let seqL:=cA(condL,numImg);
+  let psos:=idEngOpen(ld(bc,9),ld(bc,8));let ctx:=ld(psos,0);
+  let cfgRaw:=Store.lit("{}");let cfg:=parseTransformerConfig(cfgRaw,Store.len(cfgRaw));
+  let wl:=st(cfg,1,ld(bc,0));let sMode:=if ld(bc,6)=3 then 2 else if ld(bc,6)=1 then 1 else 0;
+  let dit:=ditInitSynthetic(ctx,psos,cfg,sMode);
+  let ws:=ditCreateWorkspaceFor(ctx,dit,seqL);
+  let llmB:=mAlloc(ctx,cM(cM(seqL,ld(cfg,7)),4));let xB:=mAlloc(ctx,cM(cM(seqL,ld(cfg,5)),4));
+  let refB:=mAlloc(ctx,cM(cM(seqL,ld(cfg,6)),4));let outB:=mAlloc(ctx,cM(cM(seqL,ld(cfg,5)),4));
+  let posS:=Store.alloc(cM(seqL,12));let indS:=Store.alloc(cM(seqL,4));
+  let ft:=pipeFillTextPos(posS,indS,0,1,tTok,0);
+  let fr:=fillBenchRefPos(posS,indS,tTok,condL,tTok);
+  let fi0:=pipeFillImgPos(posS,indS,condL,h/16,w/16,0,1);
+  let posB:=mAlloc(ctx,cM(seqL,12));let up:=mUpload(ctx,posB,0,posS,0,cM(seqL,12));
+  let indB:=mAlloc(ctx,cM(seqL,4));let ui:=mUpload(ctx,indB,0,indS,0,cM(seqL,4));
+  let fi:=zalloc(168);let a0:=st(fi,0,xB);let a2:=st(fi,2,llmB);let a4:=st(fi,4,if rTok>0 then refB else 0);
+  let a6:=st(fi,6,indB);let a8:=st(fi,8,posB);let a12:=st(fi,12,outB);let a14:=st(fi,14,seqL);
+  let a15:=st(fi,15,1056964608);let a16:=st(fi,16,if rTok>0 then 1 else 0);let a17:=st(fi,17,tTok);
+  let bCtx:=zalloc(32);let k0:=st(bCtx,0,xB);let k1:=st(bCtx,1,outB);
+  let k2:=st(bCtx,2,cM(cM(condL,ld(cfg,5)),4));let k3:=st(bCtx,3,cM(numImg,ld(cfg,5)));
+  let wu:=ditForward(dit,ws,fi);let sy0:=mSync(ctx);
+  let prof:=if ld(bc,7)=1 then zalloc(64) else 0;let wp:=st(fi,20,prof);
+  let ts0:=mStamp(ctx,0);let t0:=Clock.ns();
+  let run:=benchDitSteps(dit,ws,fi,0,ld(bc,3),bCtx);
+  let ts1:=mStamp(ctx,1);let sy1:=mSync(ctx);
+  let bp:=benchDitPrint(psos,ctx,cS(mStampNs(ctx,1),mStampNs(ctx,0)),cS(Clock.ns(),t0));
+  if prof!=0 then (let pr:=printDitProfile(prof);Store.free(prof)) else 0
+
+partial def cmdBenchVae(argc:u64):u64 uses [Cli,Clock,Console.Write,Files.Read,Metal,Store]:=
+  let bc:=zalloc(80);let d1:=st(bc,1,1024);let d2:=st(bc,2,1024);let d9:=st(bc,9,Store.lit("build"));
+  let pa:=parseBenchDitArg(argc,2,bc);
+  let w:=ld(bc,1);let h:=ld(bc,2);let bf16:=if ld(bc,6)=2 then 0 else 1;
+  let psos:=idEngOpen(ld(bc,9),ld(bc,8));let ctx:=ld(psos,0);
+  let cfgRaw:=Store.lit("{}");let cfg:=parseAutoEncoderConfig(cfgRaw,Store.len(cfgRaw));
+  let vae:=vaeInitSynthetic(ctx,psos,cfg,bf16);
+  let gh:=h/16;let gw:=w/16;let zB:=mAlloc(ctx,cM(cM(gh,gw),512));
+  let rgb:=Store.alloc(cM(cM(w,h),3));
+  let wu:=vaeDecode(vae,zB,0,gh,gw,rgb);let sy0:=mSync(ctx);
+  let ts0:=mStamp(ctx,0);let t0:=Clock.ns();
+  let run:=vaeDecode(vae,zB,0,gh,gw,rgb);
+  let ts1:=mStamp(ctx,1);let sy1:=mSync(ctx);
+  let gpuNs:=cS(mStampNs(ctx,1),mStampNs(ctx,0));let wallNs:=cS(Clock.ns(),t0);
+  let sb:=sbNew(256);let s0:=sbStr(sb,Store.lit("bench-vae: backend="));
+  let s1:=sbStr(sb,if ld(psos,1)=1 then Store.lit("M4 NAX") else Store.lit("M3.2"));
+  let s2:=sbStr(sb,Store.lit(" gpu_ms="));let s3:=sbMs3(sb,gpuNs);
+  let s4:=sbStr(sb,Store.lit(" wall_ms="));let s5:=sbMs3(sb,wallNs);let nl:=sbNl(sb);
+  let fl:=sbFlush(sb,1);let f0:=sbFree(sb);0
+
+partial def main():u64 uses [Cli,Clock,Console.Read,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+  let argc:=Cli.argc();
+  if argc<=1 then die(Store.lit("usage: nano-ideogram <generate|serve|bench-dit|bench-vae> ...")) else
+  let cmd:=Cli.argStore(1);
+  if strEq(cmd,Store.lit("generate")) then cmdGenerate(argc)
+  else if strEq(cmd,Store.lit("serve")) then cmdServe(argc)
+  else if strEq(cmd,Store.lit("bench-dit")) then cmdBenchDit(argc)
+  else if strEq(cmd,Store.lit("bench-vae")) then cmdBenchVae(argc)
+  else die(Store.lit("unknown command"))

@@ -2284,4 +2284,435 @@ kernel void id_m4_flash_attn_fast_impl<512, 16, 64>(
     const device uchar *, const device uchar *, const device uchar *, const device uchar *,
     device uchar *, constant IdParams &, uint, uint);
 
+// ============================================================================
+// 5. Native MSL 4.1 half x metal_fp8_e4m3_format GEMM (zero 17 GB unpack!)
+//    - id_m4_cast_bf16_to_f16: 0=x_bf16, 1=dst_f16, 8=IdParams (a_off, b_off, m, n)
+//    - id_m4_gemm_f16_fp8_{32,64}x64: 0=x_f16, 1=w_fp8, 2=w_scale, 3=bias, 4=dst, 8=IdParams
+//      Params: a_off=x_off, b_off=w_off, c_off=scale_off, d_off=dst_off
+//              extra0=x_stride (0=>k), extra1=w_stride (0=>k), extra2=dst_stride (0=>n)
+//              extra3/extra4 = bias byte offset (lo, hi)
+// ============================================================================
+#if defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__)
+
+kernel void id_m4_cast_bf16_to_f16(
+    const device uchar *x_buf [[buffer(0)]],
+    device uchar *dst_buf [[buffer(1)]],
+    constant IdParams &p [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (p.m == 0u) return;
+    const ulong n_elems = p.n ? ulong(p.n) : 1ul;
+    const ulong total = ulong(p.m) * n_elems;
+    const ulong base = ulong(gid) * 4ul;
+    if (base >= total) return;
+
+    const device ushort *src = reinterpret_cast<const device ushort *>(x_buf + p.a_off);
+    device half *dst = reinterpret_cast<device half *>(dst_buf + p.b_off);
+
+    if (base + 4ul <= total && (((ulong(src) | ulong(dst)) & 7ul) == 0ul)) {
+        const ushort4 b = *reinterpret_cast<const device ushort4 *>(src + base);
+        const float4 raw = float4(id_bf16_to_f32(b.x), id_bf16_to_f32(b.y),
+                                  id_bf16_to_f32(b.z), id_bf16_to_f32(b.w));
+        const float4 f = select(clamp(raw, float4(-65504.0f), float4(65504.0f)), raw, isnan(raw));
+        *reinterpret_cast<device half4 *>(dst + base) = half4(f);
+        return;
+    }
+
+    const uint rem = uint(min(4ul, total - base));
+    for (uint i = 0u; i < rem; ++i) {
+        const float raw = id_bf16_to_f32(src[base + i]);
+        dst[base + i] = half(isnan(raw) ? raw : clamp(raw, -65504.0f, 65504.0f));
+    }
+}
+
+template <int BM, int BN, int NSG>
+kernel void id_m4_gemm_f16_fp8_impl(
+    const device uchar *x_buf [[buffer(0)]],
+    const device uchar *w_fp8_buf [[buffer(1)]],
+    const device uchar *w_scale_buf [[buffer(2)]],
+    const device uchar *bias_buf [[buffer(3)]],
+    device uchar *dst_buf [[buffer(4)]],
+    constant IdParams &p [[buffer(8)]],
+    uint tg_lin [[threadgroup_position_in_grid]])
+{
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+
+    const uint m_tiles = (p.m + uint(BM) - 1u) / uint(BM);
+    const uint n_tiles = (p.n + uint(BN) - 1u) / uint(BN);
+    const uint2 mn_t = id_m4_swizzle_mn(tg_lin, m_tiles, n_tiles);
+    const uint m0 = mn_t.x * uint(BM);
+    const uint n0 = mn_t.y * uint(BN);
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    const uint M_rem = min(uint(BM), p.m - m0);
+    const uint N_rem = min(uint(BN), p.n - n0);
+    const uint x_stride = p.extra0 ? p.extra0 : p.k;
+    const uint w_stride = p.extra1 ? p.extra1 : p.k;
+    const uint dst_stride = p.extra2 ? p.extra2 : p.n;
+    const ulong bias_off = id_m4_u64(p.extra3, p.extra4);
+
+    const bool has_bias = (p.flags & ID_GEMM_HAS_BIAS) != 0u;
+    const bool add_dst = (p.flags & ID_GEMM_ADD_DST) != 0u;
+    const bool swiglu_dst = (p.flags & ID_GEMM_SWIGLU_DST) != 0u;
+    const bool out_bf16 = (p.flags & ID_GEMM_OUT_BF16) != 0u;
+    const bool bias_bf16 = (p.flags & ID_GEMM_BIAS_BF16) != 0u;
+
+    const device uchar *x_base = x_buf + p.a_off;
+    const device uchar *w_base = w_fp8_buf + p.b_off;
+    const device float *w_scale = reinterpret_cast<const device float *>(w_scale_buf + p.c_off);
+    const device uchar *bias_base = bias_buf + bias_off;
+    device uchar *dst_base = dst_buf + p.d_off;
+
+    const device float *bias_f32 = reinterpret_cast<const device float *>(bias_base);
+    const device ushort *bias_u16 = reinterpret_cast<const device ushort *>(bias_base);
+    device float *dst_f32 = reinterpret_cast<device float *>(dst_base);
+    device ushort *dst_u16 = reinterpret_cast<device ushort *>(dst_base);
+
+    auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        (device half *)(x_base + ulong(m0) * ulong(x_stride) * 2ul),
+        dextents<int32_t, 2>(int32_t(p.k), int32_t(M_rem)),
+        array<int32_t, 2>{1, int32_t(x_stride)});
+    auto tW = tensor<device metal::metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)(w_base + ulong(n0) * ulong(w_stride)),
+        dextents<int32_t, 2>(int32_t(p.k), int32_t(N_rem)),
+        array<int32_t, 2>{1, int32_t(w_stride)});
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, true);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
+    op.run(tX, tW, acc);
+
+    const bool inside = (m0 + uint(BM) <= p.m) && (n0 + uint(BN) <= p.n);
+    const uint16_t cap = acc.get_capacity();
+    if (inside && !has_bias && !add_dst && !swiglu_dst && out_bf16) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint n = n0 + uint(idx[0]);
+            const ulong out_idx = ulong(m0 + uint(idx[1])) * ulong(dst_stride) + ulong(n);
+            dst_u16[out_idx] = id_f32_to_bf16(acc[i] * w_scale[n]);
+        }
+        return;
+    }
+
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const uint n = n0 + uint(idx[0]);
+        const uint m = m0 + uint(idx[1]);
+        if (!inside && (m >= p.m || n >= p.n)) continue;
+        float v = acc[i] * w_scale[n];
+        if (has_bias) {
+            v += bias_bf16 ? id_bf16_to_f32(bias_u16[n]) : bias_f32[n];
+        }
+        const ulong out_idx = ulong(m) * ulong(dst_stride) + ulong(n);
+        if (add_dst) {
+            v += out_bf16 ? id_bf16_to_f32(dst_u16[out_idx]) : dst_f32[out_idx];
+        } else if (swiglu_dst) {
+            const float g = out_bf16 ? id_bf16_to_f32(dst_u16[out_idx]) : dst_f32[out_idx];
+            v = id_m4_silu(g) * v;
+        }
+        if (out_bf16) {
+            dst_u16[out_idx] = id_f32_to_bf16(v);
+        } else {
+            dst_f32[out_idx] = v;
+        }
+    }
+}
+
+template [[host_name("id_m4_gemm_f16_fp8_32x64")]]
+kernel void id_m4_gemm_f16_fp8_impl<32, 64, 4>(
+    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
+    device uchar *, constant IdParams &, uint);
+
+template [[host_name("id_m4_gemm_f16_fp8_64x64")]]
+kernel void id_m4_gemm_f16_fp8_impl<64, 64, 4>(
+    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
+    device uchar *, constant IdParams &, uint);
+
+#endif // defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__)
+
+// ============================================================================
+// 6. Native Apple10 W8A8 INT8 (int8_t x int8_t -> int32_t)
+//    - id_m4_quant_bf16_to_i8_rowwise: 0=x_bf16, 1=dst_i8, 2=x_scale_f32, 8=IdParams
+//      Grid: M TGs, tg = 256 (8 simdgroups). Params: a_off, b_off, c_off, m, n, extra0/1 strides
+//    - id_m4_quant_fp8_to_i8_rowwise: 0=w_fp8, 1=w_scale_in, 2=dst_i8, 3=w_scale_out, 8=IdParams
+//      Grid: N TGs, tg = 256 (8 simdgroups). Params: a_off, b_off, c_off, d_off, m=N, n=K
+//    - id_m4_gemm_i8_i8_64x128: 0=x_i8, 1=w_i8, 2=x_scale, 3=w_scale, 4=bias, 5=dst, 8=IdParams
+//      Params: a_off=x_off, b_off=w_off, c_off=x_scale_off, d_off=dst_off
+//              extra0=x_stride (0=>k), extra1=w_stride (0=>k), extra2=dst_stride (0=>n)
+//              extra3/extra4 = w_scale byte offset (lo, hi)
+//              extra5/extra6 = bias byte offset (lo, hi)
+// ============================================================================
+kernel void id_m4_quant_bf16_to_i8_rowwise(
+    const device uchar *x_buf [[buffer(0)]],
+    device uchar *dst_buf [[buffer(1)]],
+    device uchar *scale_buf [[buffer(2)]],
+    constant IdParams &p [[buffer(8)]],
+    uint tg_row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg_row >= p.m || p.n == 0u) return;
+
+    const uint x_stride = p.extra0 ? p.extra0 : p.n;
+    const uint dst_stride = p.extra1 ? p.extra1 : p.n;
+    const device ushort *src = reinterpret_cast<const device ushort *>(x_buf + p.a_off) + ulong(tg_row) * ulong(x_stride);
+    device int8_t *dst = reinterpret_cast<device int8_t *>(dst_buf + p.b_off) + ulong(tg_row) * ulong(dst_stride);
+    device float *x_scale = reinterpret_cast<device float *>(scale_buf + p.c_off);
+
+    threadgroup float sg_max[8];
+    // Lane zero publishes to all threads across the threadgroup barrier.
+    threadgroup float s_inv[1];
+
+    const bool vec_ok = (((ulong(src) & 7ul) == 0ul) && ((ulong(dst) & 3ul) == 0ul));
+    const uint n4 = vec_ok ? (p.n & ~3u) : 0u;
+
+    float lmax = 0.0f;
+    uint has_nan = 0u;
+    for (uint j = tid * 4u; j < n4; j += 1024u) {
+        const ushort4 b = *reinterpret_cast<const device ushort4 *>(src + j);
+        const float4 raw = float4(
+            id_bf16_to_f32(b.x), id_bf16_to_f32(b.y),
+            id_bf16_to_f32(b.z), id_bf16_to_f32(b.w));
+        has_nan |= (uint(isnan(raw.x) || isnan(raw.y) || isnan(raw.z) || isnan(raw.w)));
+        const float4 v = select(fabs(raw), float4(0.0f), !isfinite(raw));
+        lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    for (uint j = n4 + tid; j < p.n; j += 256u) {
+        const float raw = id_bf16_to_f32(src[j]);
+        has_nan |= uint(isnan(raw));
+        lmax = max(lmax, isfinite(raw) ? fabs(raw) : 0.0f);
+    }
+
+    lmax = simd_max(lmax);
+    const uint sg_nan = simd_max(has_nan);
+    if (lane == 0u) sg_max[sg_id] = (sg_nan != 0u) ? NAN : lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float v = (lane < 8u) ? sg_max[lane] : 0.0f;
+        const bool any_nan = (simd_max(uint(isnan(v))) != 0u);
+        v = simd_max(isnan(v) ? 0.0f : v);
+        if (lane == 0u) {
+            if (any_nan) {
+                x_scale[tg_row] = NAN;
+                s_inv[0] = 0.0f;
+            } else {
+                const float scale = max(v / 127.0f, 1e-8f);
+                x_scale[tg_row] = scale;
+                s_inv[0] = 1.0f / scale;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv = s_inv[0];
+    for (uint j = tid * 4u; j < n4; j += 1024u) {
+        const ushort4 b = *reinterpret_cast<const device ushort4 *>(src + j);
+        const float4 raw = float4(
+            id_bf16_to_f32(b.x), id_bf16_to_f32(b.y),
+            id_bf16_to_f32(b.z), id_bf16_to_f32(b.w));
+        const float4 fin = select(clamp(raw, float4(-3.4e38f), float4(3.4e38f)), float4(0.0f), isnan(raw));
+        const float4 q = clamp(rint(fin * inv), float4(-127.0f), float4(127.0f));
+        *reinterpret_cast<device char4 *>(dst + j) = char4(q);
+    }
+    for (uint j = n4 + tid; j < p.n; j += 256u) {
+        const float raw = id_bf16_to_f32(src[j]);
+        const float fin = isnan(raw) ? 0.0f : clamp(raw, -3.4e38f, 3.4e38f);
+        dst[j] = char(clamp(rint(fin * inv), -127.0f, 127.0f));
+    }
+}
+
+kernel void id_m4_quant_fp8_to_i8_rowwise(
+    const device uchar *w_fp8_buf [[buffer(0)]],
+    const device uchar *w_scale_in_buf [[buffer(1)]],
+    device uchar *dst_buf [[buffer(2)]],
+    device uchar *w_scale_out_buf [[buffer(3)]],
+    constant IdParams &p [[buffer(8)]],
+    uint tg_row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg_row >= p.m || p.n == 0u) return;
+
+    threadgroup float lut[256];
+    threadgroup float sg_max[8];
+    threadgroup float s_inv[1];
+
+    lut[tid] = id_e4m3_to_f32(uchar(tid));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint w_stride = p.extra0 ? p.extra0 : p.n;
+    const uint dst_stride = p.extra1 ? p.extra1 : p.n;
+    const device uchar *src = w_fp8_buf + p.a_off + ulong(tg_row) * ulong(w_stride);
+    const device float *w_scale_in = reinterpret_cast<const device float *>(w_scale_in_buf + p.b_off);
+    device int8_t *dst = reinterpret_cast<device int8_t *>(dst_buf + p.c_off) + ulong(tg_row) * ulong(dst_stride);
+    device float *w_scale_out = reinterpret_cast<device float *>(w_scale_out_buf + p.d_off);
+
+    const bool vec_ok = (((ulong(src) | ulong(dst)) & 3ul) == 0ul);
+    const uint n4 = vec_ok ? (p.n & ~3u) : 0u;
+
+    float lmax = 0.0f;
+    uint has_nan = 0u;
+    for (uint j = tid * 4u; j < n4; j += 1024u) {
+        const uchar4 b = *reinterpret_cast<const device uchar4 *>(src + j);
+        const float4 raw = float4(lut[b.x], lut[b.y], lut[b.z], lut[b.w]);
+        has_nan |= uint(isnan(raw.x) || isnan(raw.y) || isnan(raw.z) || isnan(raw.w));
+        const float4 v = select(fabs(raw), float4(0.0f), !isfinite(raw));
+        lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    for (uint j = n4 + tid; j < p.n; j += 256u) {
+        const float raw = lut[src[j]];
+        has_nan |= uint(isnan(raw));
+        lmax = max(lmax, isfinite(raw) ? fabs(raw) : 0.0f);
+    }
+
+    lmax = simd_max(lmax);
+    const uint sg_nan = simd_max(has_nan);
+    if (lane == 0u) sg_max[sg_id] = (sg_nan != 0u) ? NAN : lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float v = (lane < 8u) ? sg_max[lane] : 0.0f;
+        const bool any_nan = (simd_max(uint(isnan(v))) != 0u);
+        v = simd_max(isnan(v) ? 0.0f : v);
+        if (lane == 0u) {
+            if (any_nan) {
+                w_scale_out[tg_row] = NAN;
+                s_inv[0] = 0.0f;
+            } else {
+                const float q_scale = max(v / 127.0f, 1e-8f);
+                w_scale_out[tg_row] = (v > 0.0f) ? (w_scale_in[tg_row] * (v / 127.0f)) : 0.0f;
+                s_inv[0] = (v > 0.0f) ? (1.0f / q_scale) : 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv = s_inv[0];
+    for (uint j = tid * 4u; j < n4; j += 1024u) {
+        const uchar4 b = *reinterpret_cast<const device uchar4 *>(src + j);
+        const float4 raw = float4(lut[b.x], lut[b.y], lut[b.z], lut[b.w]);
+        const float4 fin = select(clamp(raw, float4(-448.0f), float4(448.0f)), float4(0.0f), isnan(raw));
+        const float4 q = clamp(rint(fin * inv), float4(-127.0f), float4(127.0f));
+        *reinterpret_cast<device char4 *>(dst + j) = char4(q);
+    }
+    for (uint j = n4 + tid; j < p.n; j += 256u) {
+        const float raw = lut[src[j]];
+        const float fin = isnan(raw) ? 0.0f : clamp(raw, -448.0f, 448.0f);
+        dst[j] = char(clamp(rint(fin * inv), -127.0f, 127.0f));
+    }
+}
+
+template <int BM, int BN, int NSG>
+kernel void id_m4_gemm_i8_i8_impl(
+    const device uchar *x_buf [[buffer(0)]],
+    const device uchar *w_buf [[buffer(1)]],
+    const device uchar *x_scale_buf [[buffer(2)]],
+    const device uchar *w_scale_buf [[buffer(3)]],
+    const device uchar *bias_buf [[buffer(4)]],
+    device uchar *dst_buf [[buffer(5)]],
+    constant IdParams &p [[buffer(8)]],
+    uint tg_lin [[threadgroup_position_in_grid]])
+{
+    if (p.m == 0u || p.n == 0u || p.k == 0u) return;
+
+    const uint m_tiles = (p.m + uint(BM) - 1u) / uint(BM);
+    const uint n_tiles = (p.n + uint(BN) - 1u) / uint(BN);
+    const uint2 mn_t = id_m4_swizzle_mn(tg_lin, m_tiles, n_tiles);
+    const uint m0 = mn_t.x * uint(BM);
+    const uint n0 = mn_t.y * uint(BN);
+    if (m0 >= p.m || n0 >= p.n) return;
+
+    const uint M_rem = min(uint(BM), p.m - m0);
+    const uint N_rem = min(uint(BN), p.n - n0);
+    const uint x_stride = p.extra0 ? p.extra0 : p.k;
+    const uint w_stride = p.extra1 ? p.extra1 : p.k;
+    const uint dst_stride = p.extra2 ? p.extra2 : p.n;
+    const ulong w_scale_off = id_m4_u64(p.extra3, p.extra4);
+    const ulong bias_off = id_m4_u64(p.extra5, p.extra6);
+
+    const bool has_bias = (p.flags & ID_GEMM_HAS_BIAS) != 0u;
+    const bool add_dst = (p.flags & ID_GEMM_ADD_DST) != 0u;
+    const bool swiglu_dst = (p.flags & ID_GEMM_SWIGLU_DST) != 0u;
+    const bool out_bf16 = (p.flags & ID_GEMM_OUT_BF16) != 0u;
+    const bool bias_bf16 = (p.flags & ID_GEMM_BIAS_BF16) != 0u;
+
+    const device uchar *x_base = x_buf + p.a_off;
+    const device uchar *w_base = w_buf + p.b_off;
+    const device float *x_scale = reinterpret_cast<const device float *>(x_scale_buf + p.c_off);
+    const device float *w_scale = reinterpret_cast<const device float *>(w_scale_buf + w_scale_off);
+    const device uchar *bias_base = bias_buf + bias_off;
+    device uchar *dst_base = dst_buf + p.d_off;
+
+    const device float *bias_f32 = reinterpret_cast<const device float *>(bias_base);
+    const device ushort *bias_u16 = reinterpret_cast<const device ushort *>(bias_base);
+    device float *dst_f32 = reinterpret_cast<device float *>(dst_base);
+    device ushort *dst_u16 = reinterpret_cast<device ushort *>(dst_base);
+
+    auto tX = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        (device int8_t *)(x_base + ulong(m0) * ulong(x_stride)),
+        dextents<int32_t, 2>(int32_t(p.k), int32_t(M_rem)),
+        array<int32_t, 2>{1, int32_t(x_stride)});
+    auto tW = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        (device int8_t *)(w_base + ulong(n0) * ulong(w_stride)),
+        dextents<int32_t, 2>(int32_t(p.k), int32_t(N_rem)),
+        array<int32_t, 2>{1, int32_t(w_stride)});
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), int32_t>();
+    op.run(tX, tW, acc);
+
+    const bool inside = (m0 + uint(BM) <= p.m) && (n0 + uint(BN) <= p.n);
+    const uint16_t cap = acc.get_capacity();
+    if (inside && !has_bias && !add_dst && !swiglu_dst && out_bf16) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto idx = acc.get_multidimensional_index(i);
+            const uint n = n0 + uint(idx[0]);
+            const uint m = m0 + uint(idx[1]);
+            const float v = float(acc[i]) * (x_scale[m] * w_scale[n]);
+            dst_u16[ulong(m) * ulong(dst_stride) + ulong(n)] = id_f32_to_bf16(v);
+        }
+        return;
+    }
+
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const uint n = n0 + uint(idx[0]);
+        const uint m = m0 + uint(idx[1]);
+        if (!inside && (m >= p.m || n >= p.n)) continue;
+        float v = float(acc[i]) * (x_scale[m] * w_scale[n]);
+        if (has_bias) {
+            v += bias_bf16 ? id_bf16_to_f32(bias_u16[n]) : bias_f32[n];
+        }
+        const ulong out_idx = ulong(m) * ulong(dst_stride) + ulong(n);
+        if (add_dst) {
+            v += out_bf16 ? id_bf16_to_f32(dst_u16[out_idx]) : dst_f32[out_idx];
+        } else if (swiglu_dst) {
+            const float g = out_bf16 ? id_bf16_to_f32(dst_u16[out_idx]) : dst_f32[out_idx];
+            v = id_m4_silu(g) * v;
+        }
+        if (out_bf16) {
+            dst_u16[out_idx] = id_f32_to_bf16(v);
+        } else {
+            dst_f32[out_idx] = v;
+        }
+    }
+}
+
+template [[host_name("id_m4_gemm_i8_i8_64x128")]]
+kernel void id_m4_gemm_i8_i8_impl<64, 128, 4>(
+    const device uchar *, const device uchar *, const device uchar *, const device uchar *,
+    const device uchar *, device uchar *, constant IdParams &, uint);
+
 #endif // __METAL_VERSION__ >= 400

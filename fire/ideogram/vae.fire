@@ -1,0 +1,522 @@
+-- Flux2 KL VAE (NHWC-native encoder + decoder, GPU OIHW->OHWI repack, Welford GroupNorm, fused RGB output).
+-- ConvWeight (13 words = 104 B, prefix 0..8 matches LinearWeight directly!):
+--   [0]=wBuf [1]=wOff [2]=wDt [3]=0 [4]=0 [5]=0 [6]=bBuf [7]=bOff [8]=bDt [9]=outC [10]=inC [11]=k [12]=colK
+-- GroupNormWeight (5 words = 40 B): [0]=gBuf [1]=gOff [2]=bBuf [3]=bOff [4]=bf16
+-- ResnetBlock (8 words = 64 B, child Store handles):
+--   [0]=norm1(40) [1]=conv1(104) [2]=norm2(40) [3]=conv2(104) [4]=hasSkip [5]=inC [6]=outC [7]=skip(104)
+-- AttnBlock (6 words = 48 B, child Store handles):
+--   [0]=norm(40) [1]=q(104) [2]=k(104) [3]=v(104) [4]=proj(104) [5]=c
+def vaeColK(inC:u64,k:u64):u64:=if k=1 then inC else alignUp(cM(cM(inC,k),k),32)
+partial def vaeAllocRes():u64 uses [Store]:=
+  let b:=zalloc(64);let a0:=st(b,0,zalloc(40));let a1:=st(b,1,zalloc(104));
+  let a2:=st(b,2,zalloc(40));let a3:=st(b,3,zalloc(104));let a7:=st(b,7,zalloc(104));b
+partial def vaeAllocAttn():u64 uses [Store]:=
+  let a:=zalloc(48);let a0:=st(a,0,zalloc(40));let a1:=st(a,1,zalloc(104));
+  let a2:=st(a,2,zalloc(104));let a3:=st(a,3,zalloc(104));let a4:=st(a,4,zalloc(104));a
+partial def vaeAllocResArr(arr:u64,i:u64,n:u64):u64 uses [Store]:=
+  if i>=n then 0 else let w:=st(arr,i,vaeAllocRes());vaeAllocResArr(arr,cA(i,1),n)
+partial def vaeAllocLevel(nBlks:u64):u64 uses [Store]:=
+  let blks:=zalloc(cM(nBlks,8));let f:=vaeAllocResArr(blks,0,nBlks);
+  let e:=zalloc(16);let w0:=st(e,0,blks);let w1:=st(e,1,zalloc(104));e
+partial def vaeAllocLvls(arr:u64,i:u64,nBlks:u64):u64 uses [Store]:=
+  if i>=4 then arr else let w:=st(arr,i,vaeAllocLevel(nBlks));vaeAllocLvls(arr,cA(i,1),nBlks)
+
+partial def vaeLoadGn(store:u64,pfx:u64,c:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  if c%32!=0 then die(Store.lit("vae ch % 32 != 0")) else
+  let wk:=cat2(pfx,Store.lit(".weight"));let bk:=cat2(pfx,Store.lit(".bias"));
+  let mg:=zalloc(40);let mb:=zalloc(40);let sg:=zalloc(32);let sb:=zalloc(32);
+  let r0:=stReqMeta(store,wk,mg);let r1:=stGetShape(store,wk,sg);
+  let r2:=stReqMeta(store,bk,mb);let r3:=stGetShape(store,bk,sb);
+  if ld(mg,4)!=1||ld(sg,0)!=c||ld(mb,4)!=1||ld(sb,0)!=c then die(Store.lit("vae gn shape")) else
+  let gBf:=idCheckDt(ld(mg,3));let bBf:=idCheckDt(ld(mb,3));
+  if gBf!=bBf then die(Store.lit("vae gn dtype")) else
+  let w0:=st(dst,0,ld(mg,0));let w1:=st(dst,1,ld(mg,1));let w2:=st(dst,2,ld(mb,0));
+  let w3:=st(dst,3,ld(mb,1));let w4:=st(dst,4,gBf);
+  let f0:=Store.free(wk);let f1:=Store.free(bk);let f2:=Store.free(mg);
+  let f3:=Store.free(mb);let f4:=Store.free(sg);Store.free(sb)
+
+partial def vaeLoadConv(store:u64,pfx:u64,outC:u64,inC:u64,k:u64,a2d:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let wk:=cat2(pfx,Store.lit(".weight"));let bk:=cat2(pfx,Store.lit(".bias"));
+  let mw:=zalloc(40);let sw:=zalloc(32);let mb:=zalloc(40);let sb:=zalloc(32);
+  let r0:=stReqMeta(store,wk,mw);let r1:=stGetShape(store,wk,sw);
+  let wDt:=ld(mw,3);let ck:=idCheckDt(wDt);
+  let ok4:=ld(mw,4)=4&&ld(sw,0)=outC&&ld(sw,1)=inC&&ld(sw,2)=k&&ld(sw,3)=k;
+  let ok2:=a2d=1&&k=1&&ld(mw,4)=2&&ld(sw,0)=outC&&ld(sw,1)=inC;
+  if !ok4&&!ok2 then (let e:=errStr(Store.lit("vae conv shape: "));die(pfx)) else
+  let hb:=stGetMeta(store,bk,mb);
+  let bOk:=if hb!=0 then (
+    let r2:=stGetShape(store,bk,sb);let cb:=idCheckDt(ld(mb,3));
+    if ld(mb,4)!=1||ld(sb,0)!=outC then die(Store.lit("vae bias shape")) else
+    let a0:=st(dst,6,ld(mb,0));let a1:=st(dst,7,ld(mb,1));st(dst,8,ld(mb,3))
+  ) else (let a0:=st(dst,6,0);let a1:=st(dst,7,0);st(dst,8,0));
+  let w0:=st(dst,0,ld(mw,0));let w1:=st(dst,1,ld(mw,1));let w2:=st(dst,2,wDt);
+  let w3:=st(dst,3,0);let w4:=st(dst,4,0);let w5:=st(dst,5,0);
+  let w9:=st(dst,9,outC);let w10:=st(dst,10,inC);let w11:=st(dst,11,k);let w12:=st(dst,12,vaeColK(inC,k));
+  let f0:=Store.free(wk);let f1:=Store.free(bk);let f2:=Store.free(mw);
+  let f3:=Store.free(sw);let f4:=Store.free(mb);Store.free(sb)
+
+partial def vaeLoadRes(store:u64,pfx:u64,inC:u64,outC:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let k1:=cat2(pfx,Store.lit(".norm1"));let r0:=vaeLoadGn(store,k1,inC,ld(dst,0));
+  let k2:=cat2(pfx,Store.lit(".conv1"));let r1:=vaeLoadConv(store,k2,outC,inC,3,0,ld(dst,1));
+  let k3:=cat2(pfx,Store.lit(".norm2"));let r2:=vaeLoadGn(store,k3,outC,ld(dst,2));
+  let k4:=cat2(pfx,Store.lit(".conv2"));let r3:=vaeLoadConv(store,k4,outC,outC,3,0,ld(dst,3));
+  let hs:=if inC!=outC then 1 else 0;
+  let w0:=st(dst,4,hs);let w1:=st(dst,5,inC);let w2:=st(dst,6,outC);
+  let rs:=if hs=1 then (let ks:=cat2(pfx,Store.lit(".nin_shortcut"));let r:=vaeLoadConv(store,ks,outC,inC,1,0,ld(dst,7));Store.free(ks)) else 0;
+  let f0:=Store.free(k1);let f1:=Store.free(k2);let f2:=Store.free(k3);Store.free(k4)
+
+partial def vaeLoadAttn(store:u64,pfx:u64,c:u64,dst:u64):u64 uses [Console.Write,Store]:=
+  let kn:=cat2(pfx,Store.lit(".norm"));let r0:=vaeLoadGn(store,kn,c,ld(dst,0));
+  let kq:=cat2(pfx,Store.lit(".q"));let r1:=vaeLoadConv(store,kq,c,c,1,1,ld(dst,1));
+  let kk:=cat2(pfx,Store.lit(".k"));let r2:=vaeLoadConv(store,kk,c,c,1,1,ld(dst,2));
+  let kv:=cat2(pfx,Store.lit(".v"));let r3:=vaeLoadConv(store,kv,c,c,1,1,ld(dst,3));
+  let kp:=cat2(pfx,Store.lit(".proj_out"));let r4:=vaeLoadConv(store,kp,c,c,1,1,ld(dst,4));
+  let w0:=st(dst,5,c);
+  let f0:=Store.free(kn);let f1:=Store.free(kq);let f2:=Store.free(kk);let f3:=Store.free(kv);Store.free(kp)
+
+partial def vaeRepackConv(ctx:u64,psos:u64,cw:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  if ld(cw,11)!=3 then 0 else
+  let isBf:=idCheckDt(ld(cw,2));let eb:=idElemB(isBf);
+  let outC:=ld(cw,9);let inC:=ld(cw,10);let colK:=ld(cw,12);
+  let off:=alignUp(ld(curP,0),16);let len:=chkMulStrict(chkMulStrict(outC,colK),eb);
+  let uc:=st(curP,0,cA(off,len));
+  if dry=1 then 0 else
+  let p:=ld(psos,56);let z:=idParamsReset(p);
+  let o0:=idPSetOff(p,0,ld(cw,1));let o1:=idPSetOff(p,1,off);
+  let dm:=idPSetDims(p,outC,inC,colK,isBf);
+  let b0:=mSetBuf(ctx,0,ld(cw,0),0);let b1:=mSetBuf(ctx,1,dstB,0);
+  let dp:=mDisp1D(ctx,idPso(psos,psoRepackConv()),p,cM(outC,colK),256);
+  let w0:=st(cw,0,dstB);st(cw,1,off)
+
+partial def vaeRepackRes(ctx:u64,psos:u64,blk:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let a:=vaeRepackConv(ctx,psos,ld(blk,1),dstB,curP,dry);
+  vaeRepackConv(ctx,psos,ld(blk,3),dstB,curP,dry)
+
+partial def vaeRepackBlocks(ctx:u64,psos:u64,arr:u64,i:u64,n:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=n then 0 else
+  let r:=vaeRepackRes(ctx,psos,ld(arr,i),dstB,curP,dry);
+  vaeRepackBlocks(ctx,psos,arr,cA(i,1),n,dstB,curP,dry)
+
+-- Level layout: arrays of 4 LevelEntry handles, each 2 words: [0]=blocksArr [1]=sampleConv(104B)
+partial def vaeLoadDownBlks(store:u64,lvl:u64,inC:u64,outC:u64,arr:u64,j:u64,nrb:u64):u64 uses [Console.Write,Store]:=
+  if j>=nrb then outC else
+  let pfx:=fmtLevelBlock(Store.lit("encoder.down."),lvl,j,Store.lit(""));
+  let pl:=Store.len(pfx);let p2:=sliceDup(pfx,0,cS(pl,1));let f0:=Store.free(pfx);
+  let r:=vaeLoadRes(store,p2,inC,outC,ld(arr,j));let f1:=Store.free(p2);
+  vaeLoadDownBlks(store,lvl,outC,outC,arr,cA(j,1),nrb)
+partial def vaeLoadDownLvls(store:u64,cfg:u64,dArr:u64,lvl:u64,inC:u64):u64 uses [Console.Write,Store]:=
+  if lvl>=4 then 0 else
+  let outC:=cM(ld(cfg,2),ld(cfg,cA(4,lvl)));let nrb:=ld(cfg,8);
+  let e:=ld(dArr,lvl);let ci:=vaeLoadDownBlks(store,lvl,inC,outC,ld(e,0),0,nrb);
+  let ds:=if lvl<3 then (
+    let pfx:=idKeyIdx(Store.lit("encoder.down."),lvl,Store.lit(".downsample.conv"));
+    let r:=vaeLoadConv(store,pfx,outC,outC,3,0,ld(e,1));Store.free(pfx)
+  ) else 0;
+  vaeLoadDownLvls(store,cfg,dArr,cA(lvl,1),outC)
+
+partial def vaeLoadUpBlks(store:u64,lvl:u64,inC:u64,outC:u64,arr:u64,j:u64,cnt:u64):u64 uses [Console.Write,Store]:=
+  if j>=cnt then outC else
+  let pfx:=fmtLevelBlock(Store.lit("decoder.up."),lvl,j,Store.lit(""));
+  let pl:=Store.len(pfx);let p2:=sliceDup(pfx,0,cS(pl,1));let f0:=Store.free(pfx);
+  let r:=vaeLoadRes(store,p2,inC,outC,ld(arr,j));let f1:=Store.free(p2);
+  vaeLoadUpBlks(store,lvl,outC,outC,arr,cA(j,1),cnt)
+partial def vaeLoadUpLvls(store:u64,cfg:u64,uArr:u64,rem:u64,inC:u64):u64 uses [Console.Write,Store]:=
+  if rem=0 then inC else
+  let lvl:=cS(rem,1);let outC:=cM(ld(cfg,2),ld(cfg,cA(4,lvl)));let cnt:=cA(ld(cfg,8),1);
+  let e:=ld(uArr,lvl);let ci:=vaeLoadUpBlks(store,lvl,inC,outC,ld(e,0),0,cnt);
+  let up:=if lvl!=0 then (
+    let pfx:=idKeyIdx(Store.lit("decoder.up."),lvl,Store.lit(".upsample.conv"));
+    let r:=vaeLoadConv(store,pfx,outC,outC,3,0,ld(e,1));Store.free(pfx)
+  ) else 0;
+  vaeLoadUpLvls(store,cfg,uArr,lvl,outC)
+
+partial def vaeRepackDown(ctx:u64,psos:u64,dArr:u64,nrb:u64,i:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=4 then 0 else let e:=ld(dArr,i);
+  let r0:=vaeRepackBlocks(ctx,psos,ld(e,0),0,nrb,dstB,curP,dry);
+  let r1:=if i<3 then vaeRepackConv(ctx,psos,ld(e,1),dstB,curP,dry) else 0;
+  vaeRepackDown(ctx,psos,dArr,nrb,cA(i,1),dstB,curP,dry)
+partial def vaeRepackUp(ctx:u64,psos:u64,uArr:u64,cnt:u64,rem:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  if rem=0 then 0 else let i:=cS(rem,1);let e:=ld(uArr,i);
+  let r0:=vaeRepackBlocks(ctx,psos,ld(e,0),0,cnt,dstB,curP,dry);
+  let r1:=if i!=0 then vaeRepackConv(ctx,psos,ld(e,1),dstB,curP,dry) else 0;
+  vaeRepackUp(ctx,psos,uArr,cnt,i,dstB,curP,dry)
+
+-- vae struct (24 words):
+--   [0]=ctx [1]=psos [2]=cfg [3]=actBf16 [4]=shiftBuf [5]=scaleBuf [6]=dummy [7]=store [8]=repackBuf
+--   encoder: [9]=eConvIn(104) [10]=eDown(4*128) [11]=eMid1(416) [12]=eAttn(464) [13]=eMid2(416) [14]=eNormOut(40) [15]=eConvOut(104) [16]=eQuant(104)
+--   decoder: [17]=dPostQ(104) [18]=dConvIn(104) [19]=dMid1(416) [20]=dAttn(464) [21]=dMid2(416) [22]=dUp(4*128) [23]=dNormOut(40) [24]=dConvOut(104)
+partial def vaeRepackPass(vae:u64,dstB:u64,curP:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(vae,0);let psos:=ld(vae,1);let nrb:=ld(ld(vae,2),8);
+  let r0:=vaeRepackConv(ctx,psos,ld(vae,9),dstB,curP,dry);
+  let r1:=vaeRepackDown(ctx,psos,ld(vae,10),nrb,0,dstB,curP,dry);
+  let r2:=vaeRepackRes(ctx,psos,ld(vae,11),dstB,curP,dry);
+  let r3:=vaeRepackRes(ctx,psos,ld(vae,13),dstB,curP,dry);
+  let r4:=vaeRepackConv(ctx,psos,ld(vae,15),dstB,curP,dry);
+  let r5:=vaeRepackConv(ctx,psos,ld(vae,18),dstB,curP,dry);
+  let r6:=vaeRepackRes(ctx,psos,ld(vae,19),dstB,curP,dry);
+  let r7:=vaeRepackRes(ctx,psos,ld(vae,21),dstB,curP,dry);
+  let r8:=vaeRepackUp(ctx,psos,ld(vae,22),cA(nrb,1),4,dstB,curP,dry);
+  vaeRepackConv(ctx,psos,ld(vae,24),dstB,curP,dry)
+
+partial def vaeAllocStruct(ctx:u64,psos:u64,cfg:u64):u64 uses [Console.Write,Metal,Store]:=
+  let nrb:=ld(cfg,8);
+  let v:=zalloc(200);let w0:=st(v,0,ctx);let w1:=st(v,1,psos);let w2:=st(v,2,cfg);
+  let w4:=st(v,4,uploadLatentShift(ctx));let w5:=st(v,5,uploadLatentScale(ctx));let w6:=st(v,6,ld(psos,2));
+  let a0:=st(v,9,zalloc(104));let a1:=st(v,10,vaeAllocLvls(zalloc(32),0,nrb));let a2:=st(v,11,vaeAllocRes());
+  let a3:=st(v,12,vaeAllocAttn());let a4:=st(v,13,vaeAllocRes());let a5:=st(v,14,zalloc(40));
+  let a6:=st(v,15,zalloc(104));let a7:=st(v,16,zalloc(104));
+  let b0:=st(v,17,zalloc(104));let b1:=st(v,18,zalloc(104));let b2:=st(v,19,vaeAllocRes());
+  let b3:=st(v,20,vaeAllocAttn());let b4:=st(v,21,vaeAllocRes());let b5:=st(v,22,vaeAllocLvls(zalloc(32),0,cA(nrb,1)));
+  let b6:=st(v,23,zalloc(40));let b7:=st(v,24,zalloc(104));v
+
+partial def vaeHasBytes(hay:u64,hl:u64,nd:u64,nl:u64,i:u64):bool uses [Store]:=
+  if nl=0 then true else if cA(i,nl)>hl then false
+  else if Store.cmp(hay,i,nd,0,nl)=0 then true else vaeHasBytes(hay,hl,nd,nl,cA(i,1))
+partial def vaeNeedsRewrite(dir:u64):u64 uses [Files.Read,Store]:=
+  let nd:=Store.lit("encoder.down.0.block.0.norm1.weight");let nl:=Store.len(nd);
+  let ip:=joinPath(dir,Store.lit("diffusion_pytorch_model.safetensors.index.json"));
+  let idx:=Files.readStore(ip,0,Store.len(ip));let fi:=Store.free(ip);
+  if idx!=0 then (let r:=if vaeHasBytes(idx,Store.len(idx),nd,nl,0) then 0 else 1;let f:=Store.free(idx);r) else
+  let sp:=joinPath(dir,Store.lit("diffusion_pytorch_model.safetensors"));
+  let mh:=Files.mmapOpen(sp,0,Store.len(sp));let fs:=Store.free(sp);
+  if mh=0 then 0 else
+  let fl:=Files.mmapLen(mh);if fl<8 then 0 else
+  let hl:=Files.mmapU64(mh,0);if hl=0||hl>cS(fl,8) then 0 else
+  let hdr:=zalloc(hl);let cp:=Files.mmapCopy(mh,8,hdr,0,hl);
+  let r:=if vaeHasBytes(hdr,hl,nd,nl,0) then 0 else 1;let fh:=Store.free(hdr);r
+partial def vaeProbeDiffusers(ctx:u64,dir:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  openTensorStore(ctx,dir,Store.lit("diffusion_pytorch_model.safetensors.index.json"),Store.lit("diffusion_pytorch_model.safetensors"),vaeNeedsRewrite(dir))
+
+partial def vaeLoad(ctx:u64,psos:u64,modelDir:u64,cfg:u64):u64 uses [Console.Write,Files.Read,Metal,Store]:=
+  let ch:=ld(cfg,2);let zc:=ld(cfg,9);
+  if cM(zc,4)!=128||ch%32!=0 then die(Store.lit("bad vae config")) else
+  let dir:=joinPath(modelDir,Store.lit("vae"));
+  let store:=vaeProbeDiffusers(ctx,dir);let fd:=Store.free(dir);
+  let v:=vaeAllocStruct(ctx,psos,cfg);let ws:=st(v,7,store);
+  let midCh:=cM(ch,ld(cfg,7));
+  let e0:=vaeLoadConv(store,Store.lit("encoder.conv_in"),ch,ld(cfg,1),3,0,ld(v,9));
+  let e1:=vaeLoadDownLvls(store,cfg,ld(v,10),0,ch);
+  let e2:=vaeLoadRes(store,Store.lit("encoder.mid.block_1"),midCh,midCh,ld(v,11));
+  let e3:=vaeLoadAttn(store,Store.lit("encoder.mid.attn_1"),midCh,ld(v,12));
+  let e4:=vaeLoadRes(store,Store.lit("encoder.mid.block_2"),midCh,midCh,ld(v,13));
+  let e5:=vaeLoadGn(store,Store.lit("encoder.norm_out"),midCh,ld(v,14));
+  let e6:=vaeLoadConv(store,Store.lit("encoder.conv_out"),cM(2,zc),midCh,3,0,ld(v,15));
+  let e7:=vaeLoadConv(store,Store.lit("encoder.quant_conv"),cM(2,zc),cM(2,zc),1,0,ld(v,16));
+  let d0:=vaeLoadConv(store,Store.lit("decoder.post_quant_conv"),zc,zc,1,0,ld(v,17));
+  let d1:=vaeLoadConv(store,Store.lit("decoder.conv_in"),midCh,zc,3,0,ld(v,18));
+  let d2:=vaeLoadRes(store,Store.lit("decoder.mid.block_1"),midCh,midCh,ld(v,19));
+  let d3:=vaeLoadAttn(store,Store.lit("decoder.mid.attn_1"),midCh,ld(v,20));
+  let d4:=vaeLoadRes(store,Store.lit("decoder.mid.block_2"),midCh,midCh,ld(v,21));
+  let lastC:=vaeLoadUpLvls(store,cfg,ld(v,22),4,midCh);
+  let d5:=vaeLoadGn(store,Store.lit("decoder.norm_out"),lastC,ld(v,23));
+  let d6:=vaeLoadConv(store,Store.lit("decoder.conv_out"),ld(cfg,3),lastC,3,0,ld(v,24));
+  let wa:=st(v,3,idCheckDt(ld(ld(v,18),2)));
+  let cur:=zalloc(8);let dry:=vaeRepackPass(v,0,cur,1);let rB:=ld(cur,0);
+  let uR:=if rB>0 then (
+    let rb:=mAllocPriv(ctx,rB);let wr:=st(v,8,rb);let zc2:=st(cur,0,0);
+    let rp:=vaeRepackPass(v,rb,cur,0);let br:=mBarrier(ctx);mSync(ctx)
+  ) else 0;
+  let fc:=Store.free(cur);v
+
+-- Scratch (8 words): [0]=ctx [1]=psos [2]=actBf [3]=dummy [4]=colBuf [5]=tmp1 [6]=tmp2 [7]=gnStats [8]=gnMeanInv [9]=colCap
+partial def vaeScratchNew(vae:u64,maxActB:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(vae,0);let colCap:=134217728;let ab:=u64Max2(maxActB,64);
+  let sc:=zalloc(80);let w0:=st(sc,0,ctx);let w1:=st(sc,1,ld(vae,1));
+  let w2:=st(sc,2,ld(vae,3));let w3:=st(sc,3,ld(vae,6));
+  let w4:=st(sc,4,mAllocPriv(ctx,colCap));let w5:=st(sc,5,mAllocPriv(ctx,ab));
+  let w6:=st(sc,6,mAllocPriv(ctx,ab));let w7:=st(sc,7,mAllocPriv(ctx,24576));
+  let w8:=st(sc,8,mAllocPriv(ctx,256));let w9:=st(sc,9,colCap);sc
+partial def vaeScratchFree(sc:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(sc,0);let s:=mSync(ctx);
+  let f0:=mFreeBuf(ctx,ld(sc,4));let f1:=mFreeBuf(ctx,ld(sc,5));let f2:=mFreeBuf(ctx,ld(sc,6));
+  let f3:=mFreeBuf(ctx,ld(sc,7));let f4:=mFreeBuf(ctx,ld(sc,8));Store.free(sc)
+
+partial def vaeGroupNorm(sc:u64,xB:u64,gn:u64,outB:u64,c:u64,sp:u64,silu:u64):u64 uses [Console.Write,Metal,Store]:=
+  if c=0||c%32!=0 then die(Store.lit("vae gn ch")) else
+  let ctx:=ld(sc,0);let psos:=ld(sc,1);let p:=ld(psos,56);let actBf:=ld(sc,2);
+  let ch:=u64Min(64,u64Max2(1,ceilDiv(sp,1024)));
+  let br0:=mBarrier(ctx);let z0:=idParamsReset(p);
+  let d0:=idPSetDims(p,sp,c,0,actBf);let e0:=idPSetU32(p,16,32);let e1:=idPSetU32(p,17,ch);
+  let b0:=mSetBuf(ctx,0,xB,0);let b1:=mSetBuf(ctx,1,ld(sc,7),0);
+  let dp0:=mDispGroups(ctx,idPso(psos,psoGnStats()),p,cM(32,ch),256);
+  let br1:=mBarrier(ctx);let z1:=idParamsReset(p);
+  let e2:=idPSetU32(p,16,32);let e3:=idPSetU32(p,17,ch);let ep:=idPSetF32(p,24,897988541);
+  let q0:=mSetBuf(ctx,0,ld(sc,7),0);let q1:=mSetBuf(ctx,1,ld(sc,8),0);
+  let dp1:=mDispGroups(ctx,idPso(psos,psoGnRed()),p,32,64);
+  let v4:=if actBf=1&&(c/32)%4=0&&c%4=0 then 1 else 0;
+  let fl:=cA(cA(cM(actBf,5),cM(ld(gn,4),2)),cA(cM(silu,8),cM(v4,16)));
+  let br2:=mBarrier(ctx);let z2:=idParamsReset(p);
+  let o1:=idPSetOff(p,1,ld(gn,1));let o2:=idPSetOff(p,2,ld(gn,3));
+  let d2:=idPSetDims(p,sp,c,0,fl);let e4:=idPSetU32(p,16,32);
+  let r0:=mSetBuf(ctx,0,xB,0);let r1:=mSetBuf(ctx,1,ld(gn,0),0);
+  let r2:=mSetBuf(ctx,2,ld(gn,2),0);let r3:=mSetBuf(ctx,3,ld(sc,8),0);let r4:=mSetBuf(ctx,4,outB,0);
+  let thr:=if v4=1 then cM(sp,c/4) else cM(sp,c);
+  mDisp1D(ctx,idPso(psos,psoGnApply()),p,thr,256)
+
+partial def vaeConv1x1(sc:u64,xB:u64,cw:u64,outB:u64,h:u64,w:u64):u64 uses [Console.Write,Metal,Store]:=
+  let psos:=ld(sc,1);let la:=ld(psos,57);let actBf:=ld(sc,2);
+  let s0:=setLin(la,xB,0,cw,cM(h,w),ld(cw,9),ld(cw,10),outB);
+  let s1:=setLinX(la,actBf,0,0,actBf,0,0);idDispatchLinear(ld(sc,0),psos,la)
+
+partial def vaeConv3x3Loop(sc:u64,xB:u64,cw:u64,outB:u64,hw:u64,sp:u64,pixStart:u64,outPix:u64):u64 uses [Console.Write,Metal,Store]:=
+  if pixStart>=outPix then 0 else
+  let ctx:=ld(sc,0);let psos:=ld(sc,1);let p:=ld(psos,56);let la:=ld(psos,57);
+  let actBf:=ld(sc,2);let eb:=idElemB(actBf);let colK:=ld(cw,12);
+  let strip:=u64Min(outPix,chkDiv(ld(sc,9),chkMulStrict(colK,eb)));
+  if strip=0 then die(Store.lit("vae col_buf too small")) else
+  let pixCnt:=u64Min(strip,cS(outPix,pixStart));
+  let h:=hw/4294967296;let w:=hw%4294967296;
+  let stR:=sp/4294967296;let padM:=(sp/2)%2;let addD:=sp%2;
+  let outH:=if stR=1 then h else h/2;let outW:=if stR=1 then w else w/2;
+  let inC:=ld(cw,10);let v4:=if actBf=1&&inC%4=0&&colK=cM(inC,9) then 1 else 0;
+  let thr:=if v4=1 then cM(pixCnt,colK/4) else cM(pixCnt,colK);
+  let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+  let d:=idPSetDims(p,inC,h,w,cA(cM(actBf,3),cM(v4,4)));
+  let e0:=idPSetU32(p,16,stR);let e1:=idPSetU32(p,17,padM);
+  let e2:=idPSetU32(p,18,outH);let e3:=idPSetU32(p,19,outW);
+  let e4:=idPSetU32(p,20,pixStart);let e5:=idPSetU32(p,21,pixCnt);let e6:=idPSetU32(p,22,colK);
+  let b0:=mSetBuf(ctx,0,xB,0);let b1:=mSetBuf(ctx,1,ld(sc,4),0);
+  let dp:=mDisp1D(ctx,idPso(psos,psoIm2col()),p,thr,256);
+  let dOff:=cM(cM(pixStart,ld(cw,9)),eb);
+  let s0:=setLin(la,ld(sc,4),0,cw,pixCnt,ld(cw,9),colK,outB);
+  let s1:=setLinX(la,actBf,0,dOff,actBf,0,addD);let dl:=idDispatchLinear(ctx,psos,la);
+  vaeConv3x3Loop(sc,xB,cw,outB,hw,sp,cA(pixStart,pixCnt),outPix)
+
+partial def vaeConv3x3(sc:u64,xB:u64,cw:u64,outB:u64,hw:u64,stR:u64,padM:u64,addD:u64):u64 uses [Console.Write,Metal,Store]:=
+  let h:=hw/4294967296;let w:=hw%4294967296;
+  let oh:=if stR=1 then h else h/2;let ow:=if stR=1 then w else w/2;
+  vaeConv3x3Loop(sc,xB,cw,outB,hw,cA(cM(stR,4294967296),cA(cM(padM,2),addD)),0,cM(oh,ow))
+
+-- Returns updated curX|curAlt packed in pair store cell `pair`.
+partial def vaeResnet(sc:u64,blk:u64,pair:u64,hw:u64):u64 uses [Console.Write,Metal,Store]:=
+  let h:=hw/4294967296;let w:=hw%4294967296;let sp:=cM(h,w);
+  let cx:=ld(pair,0);let ca:=ld(pair,1);let hs:=ld(blk,4);
+  let sk:=if hs=1 then vaeConv1x1(sc,cx,ld(blk,7),ca,h,w) else 0;
+  let g1:=vaeGroupNorm(sc,cx,ld(blk,0),ld(sc,5),ld(blk,5),sp,1);
+  let c1:=vaeConv3x3(sc,ld(sc,5),ld(blk,1),ld(sc,6),hw,1,0,0);
+  let g2:=vaeGroupNorm(sc,ld(sc,6),ld(blk,2),ld(sc,5),ld(blk,6),sp,1);
+  if hs=1 then (
+    let c2:=vaeConv3x3(sc,ld(sc,5),ld(blk,3),ca,hw,1,0,1);
+    let w0:=st(pair,0,ca);st(pair,1,cx)
+  ) else vaeConv3x3(sc,ld(sc,5),ld(blk,3),cx,hw,1,0,1)
+
+partial def vaeAttn(sc:u64,attn:u64,xB:u64,h:u64,w:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(sc,0);let psos:=ld(sc,1);let la:=ld(psos,57);let aa:=ld(psos,58);
+  let c:=ld(attn,5);let sp:=cM(h,w);let actBf:=ld(sc,2);let eb:=idElemB(actBf);
+  let stB:=alignUp(chkMulStrict(chkMulStrict(c,sp),eb),256);
+  let g0:=vaeGroupNorm(sc,xB,ld(attn,0),ld(sc,5),c,sp,0);
+  let fits:=stB<=ld(sc,9)/4;
+  let workB:=if fits then ld(sc,4) else mAllocPriv(ctx,chkMulStrict(stB,4));
+  let qO:=0;let kO:=stB;let vO:=cM(stB,2);let oO:=cM(stB,3);
+  let sq0:=setLin(la,ld(sc,5),0,ld(attn,1),sp,c,c,workB);let sq1:=setLinX(la,actBf,0,qO,actBf,0,0);
+  let dq:=idDispatchLinear(ctx,psos,la);
+  let sk0:=setLin(la,ld(sc,5),0,ld(attn,2),sp,c,c,workB);let sk1:=setLinX(la,actBf,0,kO,actBf,0,4);
+  let dk:=idDispatchLinear(ctx,psos,la);
+  let sv0:=setLin(la,ld(sc,5),0,ld(attn,3),sp,c,c,workB);let sv1:=setLinX(la,actBf,0,vO,actBf,0,4);
+  let dv:=idDispatchLinear(ctx,psos,la);
+  let scBits:=f64ToF32Bits(Float.div(4607182418800017408,Float.sqrt(Float.fromU64(c))));
+  let z0:=st(aa,0,workB);let z1:=st(aa,1,qO);let z2:=st(aa,2,workB);let z3:=st(aa,3,kO);
+  let z4:=st(aa,4,workB);let z5:=st(aa,5,vO);let z6:=st(aa,6,0);let z7:=st(aa,7,0);
+  let z8:=st(aa,8,workB);let z9:=st(aa,9,oO);let z10:=st(aa,10,sp);let z11:=st(aa,11,sp);
+  let z12:=st(aa,12,1);let z13:=st(aa,13,1);let z14:=st(aa,14,c);let z15:=st(aa,15,scBits);
+  let z16:=st(aa,16,0);let z17:=st(aa,17,0);let z18:=st(aa,18,0);let z19:=st(aa,19,0);
+  let z20:=st(aa,20,cM(actBf,24));let da:=idDispatchAttn(ctx,psos,aa);
+  let sp0:=setLin(la,workB,oO,ld(attn,4),sp,c,c,xB);let sp1:=setLinX(la,actBf,0,0,actBf,0,1);
+  let dp:=idDispatchLinear(ctx,psos,la);
+  if !fits then (let sy:=mSync(ctx);mFreeBuf(ctx,workB)) else 0
+
+partial def vaeRunResBlks(sc:u64,arr:u64,i:u64,n:u64,pair:u64,hw:u64):u64 uses [Console.Write,Metal,Store]:=
+  if i>=n then 0 else let r:=vaeResnet(sc,ld(arr,i),pair,hw);vaeRunResBlks(sc,arr,cA(i,1),n,pair,hw)
+
+partial def vaeDecUp(vae:u64,sc:u64,pair:u64,rem:u64,hw:u64):u64 uses [Console.Write,Metal,Store]:=
+  if rem=0 then hw else
+  let lvl:=cS(rem,1);let e:=ld(ld(vae,22),lvl);let cnt:=cA(ld(ld(vae,2),8),1);
+  let rb:=vaeRunResBlks(sc,ld(e,0),0,cnt,pair,hw);
+  let h:=hw/4294967296;let w:=hw%4294967296;
+  let nhw:=if lvl!=0 then (
+    let ctx:=ld(sc,0);let psos:=ld(sc,1);let p:=ld(psos,56);let up:=ld(e,1);
+    let actBf:=ld(sc,2);let ic:=ld(up,10);let v4:=if actBf=1&&ic%4=0 then 1 else 0;
+    let thr:=cM(cM(if v4=1 then ic/4 else ic,cM(h,2)),cM(w,2));
+    let br:=mBarrier(ctx);let zp:=idParamsReset(p);
+    let dm:=idPSetDims(p,ic,h,w,cA(cM(actBf,3),cM(v4,4)));
+    let b0:=mSetBuf(ctx,0,ld(pair,0),0);let b1:=mSetBuf(ctx,1,ld(pair,1),0);
+    let dp:=mDisp1D(ctx,idPso(psos,psoUpsample()),p,thr,256);
+    let hw2:=cA(cM(cM(h,2),4294967296),cM(w,2));
+    let cv:=vaeConv3x3(sc,ld(pair,1),up,ld(pair,0),hw2,1,0,0);hw2
+  ) else hw;
+  vaeDecUp(vae,sc,pair,lvl,nhw)
+
+partial def vaeEncDown(vae:u64,sc:u64,pair:u64,lvl:u64,hw:u64):u64 uses [Console.Write,Metal,Store]:=
+  if lvl>=4 then hw else
+  let e:=ld(ld(vae,10),lvl);let nrb:=ld(ld(vae,2),8);
+  let rb:=vaeRunResBlks(sc,ld(e,0),0,nrb,pair,hw);
+  let h:=hw/4294967296;let w:=hw%4294967296;
+  let nhw:=if lvl<3 then (
+    let cv:=vaeConv3x3(sc,ld(pair,0),ld(e,1),ld(pair,1),hw,2,1,0);
+    let cx:=ld(pair,0);let ca:=ld(pair,1);let w0:=st(pair,0,ca);let w1:=st(pair,1,cx);
+    cA(cM(h/2,4294967296),w/2)
+  ) else hw;
+  vaeEncDown(vae,sc,pair,cA(lvl,1),nhw)
+
+partial def vaeMaxDecBytes(cfg:u64,lh:u64,lw:u64,eb:u64):u64 uses [Store]:=
+  let ch:=ld(cfg,2);let midC:=cM(ch,ld(cfg,7));
+  let m0:=u64Max2(cM(cM(ld(cfg,9),cM(lh,lw)),eb),cM(cM(midC,cM(lh,lw)),eb));
+  let m1:=u64Max2(m0,cM(cM(cM(ch,u64Max2(ld(cfg,7),ld(cfg,6))),cM(cM(lh,2),cM(lw,2))),eb));
+  let m2:=u64Max2(m1,cM(cM(cM(ch,u64Max2(ld(cfg,6),ld(cfg,5))),cM(cM(lh,4),cM(lw,4))),eb));
+  let m3:=u64Max2(m2,cM(cM(cM(ch,u64Max2(ld(cfg,5),ld(cfg,4))),cM(cM(lh,8),cM(lw,8))),eb));
+  u64Max2(m3,cM(cM(ld(cfg,3),cM(cM(lh,8),cM(lw,8))),eb))
+partial def vaeMaxEncBytes(cfg:u64,h:u64,w:u64,eb:u64):u64 uses [Store]:=
+  let ch:=ld(cfg,2);
+  let m0:=cM(cM(ld(cfg,1),cM(h,w)),eb);
+  let m1:=u64Max2(m0,cM(cM(cM(ch,ld(cfg,4)),cM(h,w)),eb));
+  let m2:=u64Max2(m1,cM(cM(cM(ch,ld(cfg,5)),cM(h/2,w/2)),eb));
+  let m3:=u64Max2(m2,cM(cM(cM(ch,ld(cfg,6)),cM(h/4,w/4)),eb));
+  let m4:=u64Max2(m3,cM(cM(cM(ch,ld(cfg,7)),cM(h/8,w/8)),eb));
+  u64Max2(m4,cM(cM(cM(2,ld(cfg,9)),cM(h/8,w/8)),eb))
+
+partial def vaeDecEmitRgb(vae:u64,sc:u64,pair:u64,fhw:u64,rgbBuf:u64,outRgb:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(vae,0);let psos:=ld(vae,1);let cfg:=ld(vae,2);let p:=ld(psos,56);
+  let actBf:=ld(vae,3);let fh:=fhw/4294967296;let fw:=fhw%4294967296;
+  let rgbB:=chkMulStrict(chkMulStrict(fh,fw),ld(cfg,3));let cw:=ld(vae,24);
+  let gn:=vaeGroupNorm(sc,ld(pair,0),ld(vae,23),ld(pair,1),ld(cw,10),cM(fh,fw),1);
+  let out:=if ld(cfg,3)=3 then (
+    let wBf:=idCheckDt(ld(cw,2));let bBuf:=ld(cw,6);let hasB:=if bBuf!=0 then 1 else 0;
+    let bBf:=if hasB=1 then idCheckDt(ld(cw,8)) else 0;
+    let br:=mBarrier(ctx);let z1:=idParamsReset(p);
+    let q1:=idPSetOff(p,1,ld(cw,1));let q2:=idPSetOff(p,2,if hasB=1 then ld(cw,7) else 0);
+    let d1:=idPSetDims(p,fh,fw,ld(cw,10),cA(cA(actBf,cM(wBf,2)),cA(cM(hasB,4),cM(bBf,8))));
+    let ex0:=idPSetU32(p,16,ld(cw,12));
+    let u0:=mSetBuf(ctx,0,ld(pair,1),0);let u1:=mSetBuf(ctx,1,ld(cw,0),0);
+    let u2:=mSetBuf(ctx,2,if hasB=1 then bBuf else ld(vae,6),0);let u3:=mSetBuf(ctx,3,rgbBuf,0);
+    mDispGroups(ctx,idPso(psos,psoConvRgb()),p,cM(ceilDiv(fw,16),ceilDiv(fh,16)),256)
+  ) else (
+    let cv:=vaeConv3x3(sc,ld(pair,1),cw,ld(pair,0),fhw,1,0,0);
+    let br:=mBarrier(ctx);let z1:=idParamsReset(p);let d1:=idPSetDims(p,fh,fw,0,actBf);
+    let u0:=mSetBuf(ctx,0,ld(pair,0),0);let u1:=mSetBuf(ctx,1,rgbBuf,0);
+    mDisp1D(ctx,idPso(psos,psoNhwcToRgb()),p,rgbB,256)
+  );
+  mDownload(ctx,outRgb,0,rgbBuf,0,rgbB)
+
+partial def vaeDecode(vae:u64,zInB:u64,zInO:u64,gh:u64,gw:u64,outRgb:u64):u64 uses [Console.Write,Metal,Store]:=
+  if gh=0||gw=0 then die(Store.lit("bad vae grid")) else
+  let ctx:=ld(vae,0);let psos:=ld(vae,1);let cfg:=ld(vae,2);let p:=ld(psos,56);
+  let actBf:=ld(vae,3);let eb:=idElemB(actBf);let zc:=ld(cfg,9);
+  let lh:=cM(gh,2);let lw:=cM(gw,2);let lhw:=cA(cM(lh,4294967296),lw);
+  let rgbB:=chkMulStrict(chkMulStrict(cM(lh,8),cM(lw,8)),ld(cfg,3));
+  let maxB:=vaeMaxDecBytes(cfg,lh,lw,eb);let sc:=vaeScratchNew(vae,maxB);
+  let xB:=mAllocPriv(ctx,maxB);let altB:=mAllocPriv(ctx,maxB);let rgbBuf:=mAllocFast(ctx,rgbB);
+  let pair:=zalloc(16);let w0:=st(pair,0,altB);let w1:=st(pair,1,xB);
+  let z0:=idParamsReset(p);let o0:=idPSetOff(p,0,zInO);
+  let dm:=idPSetDims(p,gh,gw,zc,actBf);let e0:=idPSetU32(p,16,2);
+  let b0:=mSetBuf(ctx,0,zInB,0);let b1:=mSetBuf(ctx,1,ld(vae,4),0);
+  let b2:=mSetBuf(ctx,2,ld(vae,5),0);let b3:=mSetBuf(ctx,3,altB,0);
+  let dp0:=mDisp1D(ctx,idPso(psos,psoUnpatch()),p,cM(cM(gh,gw),cM(4,zc)),256);
+  let c0:=vaeConv1x1(sc,altB,ld(vae,17),xB,lh,lw);
+  let c1:=vaeConv3x3(sc,xB,ld(vae,18),altB,lhw,1,0,0);
+  let m1:=vaeResnet(sc,ld(vae,19),pair,lhw);
+  let ma:=vaeAttn(sc,ld(vae,20),ld(pair,0),lh,lw);
+  let m2:=vaeResnet(sc,ld(vae,21),pair,lhw);
+  let fhw:=vaeDecUp(vae,sc,pair,4,lhw);
+  let dl:=vaeDecEmitRgb(vae,sc,pair,fhw,rgbBuf,outRgb);
+  let f0:=mFreeBuf(ctx,rgbBuf);let f1:=mFreeBuf(ctx,altB);let f2:=mFreeBuf(ctx,xB);
+  let f3:=Store.free(pair);vaeScratchFree(sc)
+
+partial def vaeEncode(vae:u64,rgbStore:u64,h:u64,w:u64,outB:u64,outOff:u64,patchMode:u64):u64 uses [Console.Write,Metal,Store]:=
+  let al:=if patchMode=4 then 32 else 16;
+  if h=0||w=0||h%al!=0||w%al!=0 then die(Store.lit("bad vae encode dims")) else
+  let ctx:=ld(vae,0);let psos:=ld(vae,1);let cfg:=ld(vae,2);let p:=ld(psos,56);
+  let actBf:=ld(vae,3);let eb:=idElemB(actBf);let zc:=ld(cfg,9);
+  let rgbB:=chkMulStrict(chkMulStrict(h,w),ld(cfg,1));
+  let maxB:=vaeMaxEncBytes(cfg,h,w,eb);
+  let sc:=vaeScratchNew(vae,maxB);
+  let xB:=mAllocPriv(ctx,maxB);let altB:=mAllocPriv(ctx,maxB);let rgbBuf:=mAllocFast(ctx,rgbB);
+  let up:=mUpload(ctx,rgbBuf,0,rgbStore,0,rgbB);
+  let z0:=idParamsReset(p);let d0:=idPSetDims(p,h,w,0,actBf);
+  let b0:=mSetBuf(ctx,0,rgbBuf,0);let b1:=mSetBuf(ctx,1,altB,0);
+  let dp0:=mDisp1D(ctx,idPso(psos,psoRgbToNhwc()),p,rgbB,256);
+  let c0:=vaeConv3x3(sc,altB,ld(vae,9),xB,cA(cM(h,4294967296),w),1,0,0);
+  let pair:=zalloc(16);let w0:=st(pair,0,xB);let w1:=st(pair,1,altB);
+  let mhw:=vaeEncDown(vae,sc,pair,0,cA(cM(h,4294967296),w));
+  let mh:=mhw/4294967296;let mw:=mhw%4294967296;
+  let r1:=vaeResnet(sc,ld(vae,11),pair,mhw);
+  let ra:=vaeAttn(sc,ld(vae,12),ld(pair,0),mh,mw);
+  let r2:=vaeResnet(sc,ld(vae,13),pair,mhw);
+  let gn:=vaeGroupNorm(sc,ld(pair,0),ld(vae,14),ld(pair,1),ld(ld(vae,15),10),cM(mh,mw),1);
+  let c1:=vaeConv3x3(sc,ld(pair,1),ld(vae,15),ld(pair,0),mhw,1,0,0);
+  let c2:=vaeConv1x1(sc,ld(pair,0),ld(vae,16),ld(pair,1),mh,mw);
+  let br:=mBarrier(ctx);let z1:=idParamsReset(p);let q3:=idPSetOff(p,3,outOff);
+  let d1:=idPSetDims(p,mh,mw,zc,actBf);let e0:=idPSetU32(p,16,cM(2,zc));
+  let u0:=mSetBuf(ctx,0,ld(pair,1),0);let u1:=mSetBuf(ctx,1,ld(vae,4),0);
+  let u2:=mSetBuf(ctx,2,ld(vae,5),0);let u3:=mSetBuf(ctx,3,outB,0);
+  let pkSlot:=if patchMode=4 then psoPatch4() else psoPatch2();
+  let dp1:=mDisp1D(ctx,idPso(psos,pkSlot),p,cM(cM(zc,mh),mw),256);
+  let sy:=mSync(ctx);
+  let f0:=mFreeBuf(ctx,rgbBuf);let f1:=mFreeBuf(ctx,altB);let f2:=mFreeBuf(ctx,xB);
+  let f3:=Store.free(pair);vaeScratchFree(sc)
+
+-- Synthetic VAE init for bench-vae (BF16 or F32).
+partial def vaeSynthConv(ctx:u64,bh:u64,curP:u64,oi:u64,k:u64,dtD:u64,dst:u64):u64 uses [Console.Write,Metal,Store]:=
+  let outC:=oi/4294967296;let inC:=oi%4294967296;let dt:=dtD/2;let dry:=dtD%2;
+  let colK:=vaeColK(inC,k);let eb:=if dt=2 then 2 else 4;
+  let oW:=alignUp(ld(curP,0),16);let lW:=cM(cM(outC,colK),eb);
+  let oB:=alignUp(cA(oW,lW),16);let lB:=cM(outC,eb);let uc:=st(curP,0,cA(oB,lB));
+  if dry=1 then 0 else
+  let wVal:=if dt=2 then f32ToBf16(1008981770) else 1008981770;
+  let f0:=if dt=2 then fillU16Buf(ctx,bh,oW,cM(outC,colK),wVal) else fillU32Buf(ctx,bh,oW,cM(outC,colK),wVal);
+  let s0:=st(dst,0,bh);let s1:=st(dst,1,oW);let s2:=st(dst,2,dt);
+  let s3:=st(dst,3,0);let s4:=st(dst,4,0);let s5:=st(dst,5,0);
+  let s6:=st(dst,6,bh);let s7:=st(dst,7,oB);let s8:=st(dst,8,dt);
+  let s9:=st(dst,9,outC);let s10:=st(dst,10,inC);let s11:=st(dst,11,k);st(dst,12,colK)
+partial def vaeSynthGn(ctx:u64,bh:u64,curP:u64,c:u64,dt:u64,dst:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let eb:=if dt=2 then 2 else 4;
+  let oG:=alignUp(ld(curP,0),16);let oB:=alignUp(cA(oG,cM(c,eb)),16);let uc:=st(curP,0,cA(oB,cM(c,eb)));
+  if dry=1 then 0 else
+  let gVal:=if dt=2 then 16256 else 1065353216;
+  let f0:=if dt=2 then fillU16Buf(ctx,bh,oG,c,gVal) else fillU32Buf(ctx,bh,oG,c,gVal);
+  let s0:=st(dst,0,bh);let s1:=st(dst,1,oG);let s2:=st(dst,2,bh);let s3:=st(dst,3,oB);st(dst,4,if dt=2 then 1 else 0)
+partial def vaeSynthRes(ctx:u64,bh:u64,curP:u64,inC:u64,outC:u64,dt:u64,dst:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let dtD:=cA(cM(dt,2),dry);let oi:=cA(cM(outC,4294967296),inC);let oo:=cA(cM(outC,4294967296),outC);
+  let a:=vaeSynthGn(ctx,bh,curP,inC,dt,ld(dst,0),dry);
+  let b:=vaeSynthConv(ctx,bh,curP,oi,3,dtD,ld(dst,1));
+  let c:=vaeSynthGn(ctx,bh,curP,outC,dt,ld(dst,2),dry);
+  let d:=vaeSynthConv(ctx,bh,curP,oo,3,dtD,ld(dst,3));
+  let hs:=if inC!=outC then 1 else 0;
+  let w:=if dry=0 then (let w0:=st(dst,4,hs);let w1:=st(dst,5,inC);st(dst,6,outC)) else 0;
+  if hs=1 then vaeSynthConv(ctx,bh,curP,oi,1,dtD,ld(dst,7)) else 0
+partial def vaeSynthAttn(ctx:u64,bh:u64,curP:u64,c:u64,dt:u64,dst:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let dtD:=cA(cM(dt,2),dry);let cc:=cA(cM(c,4294967296),c);
+  let a:=vaeSynthGn(ctx,bh,curP,c,dt,ld(dst,0),dry);
+  let b:=vaeSynthConv(ctx,bh,curP,cc,1,dtD,ld(dst,1));
+  let d:=vaeSynthConv(ctx,bh,curP,cc,1,dtD,ld(dst,2));
+  let e:=vaeSynthConv(ctx,bh,curP,cc,1,dtD,ld(dst,3));
+  let f:=vaeSynthConv(ctx,bh,curP,cc,1,dtD,ld(dst,4));
+  if dry=0 then st(dst,5,c) else 0
+partial def vaeSynthUpBlks(ctx:u64,bh:u64,curP:u64,io:u64,dtD:u64,arr:u64,j:u64,cnt:u64):u64 uses [Console.Write,Metal,Store]:=
+  let inC:=io/4294967296;let outC:=io%4294967296;
+  if j>=cnt then outC else
+  let r:=vaeSynthRes(ctx,bh,curP,inC,outC,dtD/2,ld(arr,j),dtD%2);
+  vaeSynthUpBlks(ctx,bh,curP,cA(cM(outC,4294967296),outC),dtD,arr,cA(j,1),cnt)
+partial def vaeSynthUp(v:u64,bh:u64,curP:u64,dt:u64,rem:u64,inC:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  if rem=0 then inC else
+  let ctx:=ld(v,0);let cfg:=ld(v,2);let lvl:=cS(rem,1);
+  let outC:=cM(ld(cfg,2),ld(cfg,cA(4,lvl)));let cnt:=cA(ld(cfg,8),1);
+  let e:=ld(ld(v,22),lvl);
+  let ci:=vaeSynthUpBlks(ctx,bh,curP,cA(cM(inC,4294967296),outC),cA(cM(dt,2),dry),ld(e,0),0,cnt);
+  let up:=if lvl!=0 then vaeSynthConv(ctx,bh,curP,cA(cM(outC,4294967296),outC),3,cA(cM(dt,2),dry),ld(e,1)) else 0;
+  vaeSynthUp(v,bh,curP,dt,lvl,outC,dry)
+partial def vaeSynthDecPass(v:u64,bh:u64,curP:u64,dt:u64,dry:u64):u64 uses [Console.Write,Metal,Store]:=
+  let ctx:=ld(v,0);let cfg:=ld(v,2);let zc:=ld(cfg,9);let midC:=cM(ld(cfg,2),ld(cfg,7));
+  let dtD:=cA(cM(dt,2),dry);
+  let a:=vaeSynthConv(ctx,bh,curP,cA(cM(zc,4294967296),zc),1,dtD,ld(v,17));
+  let b:=vaeSynthConv(ctx,bh,curP,cA(cM(midC,4294967296),zc),3,dtD,ld(v,18));
+  let c:=vaeSynthRes(ctx,bh,curP,midC,midC,dt,ld(v,19),dry);
+  let d:=vaeSynthAttn(ctx,bh,curP,midC,dt,ld(v,20),dry);
+  let e:=vaeSynthRes(ctx,bh,curP,midC,midC,dt,ld(v,21),dry);
+  let lc:=vaeSynthUp(v,bh,curP,dt,4,midC,dry);
+  let f:=vaeSynthGn(ctx,bh,curP,lc,dt,ld(v,23),dry);
+  vaeSynthConv(ctx,bh,curP,cA(cM(ld(cfg,3),4294967296),lc),3,dtD,ld(v,24))
+partial def vaeInitSynthetic(ctx:u64,psos:u64,cfg:u64,bf16:u64):u64 uses [Console.Write,Metal,Store]:=
+  let dt:=if bf16=1 then 2 else 0;let v:=vaeAllocStruct(ctx,psos,cfg);let wa:=st(v,3,bf16);
+  let cur:=zalloc(8);let dry:=vaeSynthDecPass(v,0,cur,dt,1);
+  let bh:=mAlloc(ctx,cA(ld(cur,0),256));let wr:=st(v,8,bh);let z:=mZero(ctx,bh,0,ld(cur,0));
+  let zc:=st(cur,0,0);let fill:=vaeSynthDecPass(v,bh,cur,dt,0);let fc:=Store.free(cur);v

@@ -38,6 +38,9 @@ MAX_WORKER_RESP_LINE_BYTES = 256 * 1024 * 1024
 MAX_MULTIPART_PARTS = 64
 MAX_MULTIPART_HEADER_BYTES = 16384
 MAX_IMAGES_PER_REQUEST = 4
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ZIG_BINARY = PROJECT_ROOT / "zig-out/bin/nano-ideogram"
+FIRE_BINARY = PROJECT_ROOT / "build/ideogram/nano-ideogram"
 MIN_DIM = 256
 MAX_DIM = 8192
 MAX_PIXELS = 4096 * 4096
@@ -127,13 +130,24 @@ def build_native_command(
     model,
     *,
     unpack_fp8=None,
+    int8=False,
+    shaders=None,
     min_image_side=None,
 ):
+    # Both workers speak NDJSON. Only Fire accepts INT8 and external shaders.
+    if binary is None:
+        binary = FIRE_BINARY if int8 or shaders is not None else ZIG_BINARY
+    if binary == FIRE_BINARY and shaders is None:
+        shaders = PROJECT_ROOT / "build"
     cmd = [str(binary), "serve", "--model", str(model)]
-    if unpack_fp8 is True:
+    if int8:
+        cmd.append("--int8")
+    elif unpack_fp8 is True:
         cmd.append("--unpack-fp8")
     elif unpack_fp8 is False:
         cmd.append("--no-unpack-fp8")
+    if shaders is not None:
+        cmd += ["--shaders", str(shaders)]
     if min_image_side is not None:
         if type(min_image_side) is not int or min_image_side <= 0:
             raise ValueError("min_image_side must be a positive integer")
@@ -1482,6 +1496,20 @@ def self_test():
     assert proc.returncode == 2, f"expected rc=2, got {proc.returncode}: {proc.stderr!r}"
 
     # 2. Command builder & model aliases.
+    assert build_native_command(None, "/models/m") == [
+        str(ZIG_BINARY), "serve", "--model", "/models/m",
+    ]
+    assert build_native_command(None, "/models/m", int8=True) == [
+        str(FIRE_BINARY), "serve", "--model", "/models/m",
+        "--int8", "--shaders", str(PROJECT_ROOT / "build"),
+    ]
+    assert build_native_command(None, "/models/m", shaders="/s") == [
+        str(FIRE_BINARY), "serve", "--model", "/models/m", "--shaders", "/s",
+    ]
+    assert build_native_command(FIRE_BINARY, "/models/m", unpack_fp8=False) == [
+        str(FIRE_BINARY), "serve", "--model", "/models/m",
+        "--no-unpack-fp8", "--shaders", str(PROJECT_ROOT / "build"),
+    ]
     cmd = build_native_command(
         "/bin/nano-ideogram", "/models/ideogram-4.6-ckpt", unpack_fp8=False, min_image_side=512
     )
@@ -1492,6 +1520,9 @@ def self_test():
     assert build_native_command("/bin/nano-ideogram", "/models/m", unpack_fp8=True) == [
         "/bin/nano-ideogram", "serve", "--model", "/models/m", "--unpack-fp8",
     ]
+    assert build_native_command(
+        "/bin/nano-ideogram", "/models/m", int8=True, shaders="/s"
+    ) == ["/bin/nano-ideogram", "serve", "--model", "/models/m", "--int8", "--shaders", "/s"]
     aliases = derive_model_aliases("/models/ideogram-4.6-ckpt")
     assert aliases == ("ideogram-4.6-ckpt", "ideogram-4.6-dev", "ideogram")
     assert derive_model_aliases("/models/ideogram-4.6-dev") == ("ideogram-4.6-dev", "ideogram")
@@ -1900,9 +1931,9 @@ def main():
     ap.add_argument(
         "--binary",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "zig-out/bin/nano-ideogram",
-        help="path to nano-ideogram binary (default: zig-out/bin/nano-ideogram)",
+        help="worker path (defaults to zig-out/bin/nano-ideogram, or build/ideogram/nano-ideogram with --int8 or --shaders)",
     )
+    ap.add_argument("--shaders", type=Path, default=None, help="optional --shaders directory override for worker")
     ap.add_argument("--host", default=DEFAULT_HOST, help=f"bind host (default: {DEFAULT_HOST})")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"bind port (default: {DEFAULT_PORT})")
     ap.add_argument("--model-id", default=None, help="primary model ID override for /v1/models and /health")
@@ -1921,7 +1952,8 @@ def main():
     fp8_group = ap.add_mutually_exclusive_group()
     fp8_group.add_argument("--unpack-fp8", dest="unpack_fp8", action="store_true", help="pass --unpack-fp8 to worker")
     fp8_group.add_argument("--no-unpack-fp8", dest="unpack_fp8", action="store_false", help="pass --no-unpack-fp8 to worker")
-    ap.set_defaults(unpack_fp8=None)
+    fp8_group.add_argument("--int8", dest="int8", action="store_true", help="pass --int8 (Apple10 W8A8 INT8) to worker")
+    ap.set_defaults(unpack_fp8=None, int8=False)
     ap.add_argument("--min-image-side", type=int, default=None, help="optional --min-image-side override for worker")
     ap.add_argument(
         "--ready-timeout",
@@ -1965,9 +1997,11 @@ def main():
     ckpt = args.model.resolve()
     aliases = derive_model_aliases(ckpt, model_id=args.model_id)
     cmd = build_native_command(
-        args.binary.resolve(),
+        args.binary.resolve() if args.binary is not None else None,
         ckpt,
         unpack_fp8=args.unpack_fp8,
+        int8=args.int8,
+        shaders=args.shaders.resolve() if args.shaders is not None else None,
         min_image_side=args.min_image_side,
     )
     worker = IdeogramSubprocessWorker(
