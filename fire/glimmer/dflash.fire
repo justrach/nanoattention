@@ -193,6 +193,12 @@ partial def draftCompactSelector(eng: u64, selRank: u64, selInt8: u64, dumpRanks
     let f2 := mFreeBuf(ctx, partB);
     mFreeBuf(ctx, rankBuf)
 
+-- Official assistants store bare codebook tensors. MLX exports the same
+-- BF16 tables as module weights. Prefer the native names when both exist.
+partial def draftCodebook(storeObj: u64, nativeName: u64, mlxName: u64) : u64 uses [Console.Write, Store] :=
+  let native := htGet(ld(storeObj, 0), nativeName);
+  if native != 0 then native else stRequire(storeObj, mlxName)
+
 partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
@@ -206,7 +212,7 @@ partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) :
   else 0;
   let selInt8 := chkMod(selFlags, 2);
   let dumpRanks := chkDiv(selFlags, 2);
-  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128), ld(eng, 242));
+  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128), ld(eng, 242), ld(eng, 280));
   let w80 := st(eng, 80, stD);
   let w103 := st(eng, 103, ld(stD, 10));
   let w223 := st(eng, 223, selRank);
@@ -216,8 +222,8 @@ partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) :
   let w86 := st(eng, 86, stRequire(stD, Store.lit("hidden_norm.weight")));
   let w87 := st(eng, 87, stRequire(stD, Store.lit("norm.weight")));
   let w88 := st(eng, 88, stRequire(stD, Store.lit("candidate_selector.hidden_projection.weight")));
-  let w89 := st(eng, 89, stRequire(stD, Store.lit("candidate_selector.predecessor_codebook")));
-  let w90 := st(eng, 90, stRequire(stD, Store.lit("candidate_selector.successor_codebook")));
+  let w89 := st(eng, 89, draftCodebook(stD, Store.lit("candidate_selector.predecessor_codebook"), Store.lit("candidate_selector.predecessor_codebook.weight")));
+  let w90 := st(eng, 90, draftCodebook(stD, Store.lit("candidate_selector.successor_codebook"), Store.lit("candidate_selector.successor_codebook.weight")));
   let uSel := draftCompactSelector(eng, selRank, selInt8, dumpRanks);
 
   let dDescBuf := mAlloc(ctx, chkMul(64, 32));
@@ -405,7 +411,7 @@ partial def dispDraftConv(eng: u64, inpBuf: u64, baseKTR: u64, streamBuf: u64, b
 
 -- Climb 16 Step 3: Fused conv_stage1 (from eng[214]) + residual (eng[50]) + next RMSNorm (gs=64 or gs=256 final)
 partial def dispDraftConv1ResNorm(eng: u64, baseKTR: u64, wNormTR: u64, totalRows: u64, blockR: u64, rowShift: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let gs64Mode := if rowShift = 0 then 1 else 0;
+  let gs64Mode := if rowShift = 0 then 1 else ld(eng, 284);
   let writeF32 := if rowShift = 0 then 1 else 0;
   let skipOb := if rowShift = 0 && ld(eng, 16) = 0 && totalRows >= 2 && totalRows <= 16 then 1 else 0;
   let s0 := eSetBuf(eng, 0, ld(eng, 214), 0);
@@ -609,7 +615,7 @@ partial def draftForwardTop16(eng: u64, anchorTok: u64, anchorPos: u64, blockR: 
   let tp13 := profBegin(eng);
   let fusedFinal := if ld(eng, 243) = 0 && hDim = 6656 && ld(eng, 239) > 0 then 1 else 0;
   let ufn := if fusedFinal = 0 then
-    let un := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, 0);
+    let un := dispRmsNormBf16(eng, chkMul(hDim, 4), ld(eng, 87), propP, ld(cfg, 12), 0, 0, ld(eng, 284));
     eBarrier(eng)
   else 0;
 
@@ -656,6 +662,62 @@ partial def draftPropose(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) 
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
   profEnd(eng, 13, tp13)
+
+partial def draftProposeChainSample(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let propP := chkSub(blockR, 1);
+  let tp13 := draftForwardTop16(eng, anchorTok, anchorPos, blockR);
+  let cfg := ld(eng, 1);
+  let seed := ld(eng, 298);
+  let step := ld(eng, 299);
+  let wStep := st(eng, 299, chkAdd(step, 1));
+
+  let c0 := eSetBuf(eng, 0, ld(eng, 99), 0);
+  let c1 := eSetBuf(eng, 1, ld(eng, 100), 0);
+  let c2 := eSetBuf(eng, 2, ld(eng, 98), 0);
+  let c3 := eSetTR(eng, 3, ld(eng, 89));
+  let c4 := eSetTR(eng, 4, ld(eng, 90));
+  let c5 := eSetBuf(eng, 5, ld(eng, 68), 0);
+  let c6 := eSetBuf(eng, 6, ld(eng, 294), 0);
+  let cp0 := eSetParam(eng, 0, propP);
+  let cp1 := eSetParam(eng, 1, anchorTok);
+  let cp2 := eSetParam(eng, 2, 16);
+  let cp3 := eSetParam(eng, 3, ld(eng, 223));
+  let cp4 := eSetParam(eng, 4, ld(eng, 296));
+  let cp5 := eSetParam(eng, 5, 1065353216); -- 1.0f (matches draft selector scale; lossless for any >0 scale)
+  let cp6 := eSetParam(eng, 6, seed % 4294967296);
+  let cp7 := eSetParam(eng, 7, seed / 4294967296);
+  let cp8 := eSetParam(eng, 8, step % 4294967296);
+  let cp9 := eSetParam(eng, 9, step / 4294967296);
+  let cp11 := eSetParam(eng, 11, ld(eng, 224));
+  let cp12 := eSetParam(eng, 12, ld(cfg, 6));
+  let d3 := eDisp(eng, ld(eng, 292), 1, 1, 1, 512);
+  let b5 := eBarrier(eng);
+  let te := tapeEnd(eng);
+  profEnd(eng, 13, tp13)
+
+partial def dispSpecVerifySample(eng: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let vSize := ld(ld(eng, 1), 6);
+  let propP := chkSub(blockR, 1);
+  let seed := ld(eng, 298);
+  let step := ld(eng, 299);
+  let wStep := st(eng, 299, chkAdd(step, 1));
+  let v0 := eSetBuf(eng, 0, ld(eng, 63), 0);
+  let v1 := eSetBuf(eng, 1, ld(eng, 68), 0);
+  let v2 := eSetBuf(eng, 2, ld(eng, 100), 0);
+  let v3 := eSetBuf(eng, 3, ld(eng, 294), 0);
+  let v4 := eSetBuf(eng, 4, ld(eng, 295), 0);
+  let p0 := eSetParam(eng, 0, blockR);
+  let p1 := eSetParam(eng, 1, vSize);
+  let p2 := eSetParam(eng, 2, ld(eng, 296));
+  let p3 := eSetParam(eng, 3, ld(eng, 297));
+  let p4 := eSetParam(eng, 4, 16);
+  let p5 := eSetParam(eng, 5, propP);
+  let p6 := eSetParam(eng, 6, seed % 4294967296);
+  let p7 := eSetParam(eng, 7, seed / 4294967296);
+  let p8 := eSetParam(eng, 8, step % 4294967296);
+  let p9 := eSetParam(eng, 9, step / 4294967296);
+  let dv := eDisp(eng, ld(eng, 293), 1, 1, 1, 256);
+  eBarrier(eng)
 
 partial def draftProposeTree(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64, treeBudget: u64, histPack: u64, ignoreEos: u64, calPack: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let propP := chkSub(blockR, 1);
