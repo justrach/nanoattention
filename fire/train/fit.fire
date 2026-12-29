@@ -1,0 +1,156 @@
+-- Packed next-token learning. Train and evaluation streams remain disjoint.
+-- Slots 320,323,326 store triples (mmap, GPU buffer, count of updates).
+partial def fitRemember(e: u64, at: u64) : u64 uses [Store] :=
+  let m := st(e, at, ld(e, 277));
+  let b := st(e, chkAdd(at, 1), ld(e, 278));
+  st(e, chkAdd(at, 2), ld(e, 291))
+
+partial def fitUse(e: u64, at: u64) : u64 uses [Store] :=
+  let b := st(e, 278, ld(e, chkAdd(at, 1)));
+  st(e, 291, ld(e, chkAdd(at, 2)))
+
+partial def metricsLoop(e: u64, i: u64, count: u64, total: u64) : u64
+  uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  if i >= ld(e, 291) then (
+    let sb := sbNew(128);
+    let a := sbStr(sb, if ld(e, 332) = 323 then Store.lit("probe") else Store.lit("heldout"));
+    let b := field(sb, ld(e, 331));
+    let c := field(sb, count);
+    let d := field(sb, Metal.readU32(ctx, ld(e, 330), 0));
+    let f := field(sb, total);
+    emitLine(sb))
+  else
+    let data := sftBatch(e, i);
+    let run := forwardPass(e);
+    let bind := elemBind3(ctx, ld(e, 283), ld(e, 63), ld(e, 330));
+    let acc := mDisp1(ctx, ld(e, 329), 1024, 32);
+    let sync := mSync(ctx);
+    let n := supervisedCount(e);
+    let loss := readLoss(e);
+    metricsLoop(e, chkAdd(i, 1), chkAdd(count, n), chkAdd(total, chkMul(n, loss)))
+
+partial def metrics(e: u64, step: u64, at: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let num := st(e, 331, step);
+  let name := st(e, 332, at);
+  let sel := fitUse(e, at);
+  let reset := mZeroBuf(ld(e, 0), ld(e, 330), 0, 4);
+  let run := metricsLoop(e, 0, 0, 0);
+  fitUse(e, 320)
+
+partial def measurePair(e: u64, step: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let probe := metrics(e, step, 323);
+  metrics(e, step, 326)
+
+-- Repeated epochs for the algorithmic study, one pass for a packed corpus.
+def nextBatch(j: u64, size: u64) : u64
+  requires j < size && size <= 4194304
+  ensures result < size
+  ensures j + 1 = size -> result = 0
+  ensures j + 1 < size -> result = j + 1
+:= if j + 1 = size then 0 else j + 1
+
+partial def fitSteps(e: u64, i: u64, j: u64, stop: u64, horizon: u64) : u64
+  uses [Clock, Console.Write, Metal, Store]
+  requires i <= stop && stop <= horizon && horizon <= 1000000 :=
+  if i >= stop then 0 else
+  let peak := ld(e, 333);
+  let interval := ld(e, 334);
+  let batches := ld(e, 322);
+  if j >= batches || batches > 4194304 || peak = 0 || peak > 10000000 || interval = 0 then die(Store.lit("bad fit schedule")) else
+  let start := Clock.ns();
+  let rate := if studyMode() then (
+    if i < 100 then (peak * (i + 1) + 99) / 100 else peak)
+    else stepRate(i, horizon, peak);
+  let data := sftBatch(e, j);
+  let fwd := forwardPass(e);
+  let rev := backwardPass(e, i);
+  let opt := optDecayStep(e, i + 1, rate, ld(e, 335));
+  let encoded := Clock.ns();
+  let sync := mSync(ld(e, 0));
+  let done := Clock.ns();
+  let log := logStep(e, i + 1, rate, chkSub(done, start), chkSub(encoded, start));
+  let measure := if (i + 1) % interval = 0 || i + 1 = stop then measurePair(e, i + 1) else 0;
+  fitSteps(e, i + 1, nextBatch(j, batches), stop, horizon)
+
+-- Evaluation only, using a full or weights-only NAFIRE01 file.
+partial def fitScore() : u64 uses [Cli, Console.Write, Files.Read, Metal, Store] :=
+  let e := zalloc(2688);
+  let load := evalSetup(e, true);
+  let ctx := ld(e, 0);
+  let acc := trainPso(e, 329, Store.lit("fit_correct"));
+  let hits := st(e, 330, mAlloc(ctx, 4));
+  let probe := fitRemember(e, 323);
+  let dev := tokOpen(e, Cli.argStore(4), false);
+  let held := fitRemember(e, 326);
+  let score := measurePair(e, 0);
+  let close := Metal.close(ctx);
+  let m0 := Files.mmapClose(ld(e, 323));
+  let m1 := Files.mmapClose(ld(e, 326));
+  0
+
+partial def main() : u64 uses [Cli, Clock, Console.Write, Files.Read, Disk.Write, Metal, Store] :=
+  let argc := Cli.argc();
+  if argc = 5 then fitScore() else
+  if argc != 12 && argc != 13 && argc != 14 then die(Store.lit("usage: fire-fit SHADER TRAIN PROBE HELDOUT STOP HORIZON POLICY PEAK_NANO WD_MILLI EVERY OUT [INPUT [RESET]] or SHADER CHECKPOINT PROBE HELDOUT")) else
+  if argc = 14 && parseU64Strict(Cli.argStore(13)) != 1 then die(Store.lit("expected 1 for optimizer reset")) else
+  let stop := parseU64Strict(Cli.argStore(5));
+  let horizon := parseU64Strict(Cli.argStore(6));
+  let policy := parseU64Strict(Cli.argStore(7));
+  let peak := parseU64Strict(Cli.argStore(8));
+  let decay := parseU64Strict(Cli.argStore(9));
+  let every := parseU64Strict(Cli.argStore(10));
+  let out := Cli.argStore(11);
+  if stop = 0 || stop > horizon || horizon > 1000000 || policy > 2 || peak = 0 || peak > 10000000 || decay > 10000 || every = 0 then die(Store.lit("invalid configuration")) else
+  if Files.exists(out, 0, Store.len(out)) != 0 then die(Store.lit("checkpoint already exists")) else
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let e := zalloc(2688);
+  let c := st(e, 0, ctx);
+  let lib := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
+  let choice := st(e, 6, policy);
+  let resume := st(e, 8, if argc = 13 then 1 else 0);
+  let packed := st(e, 290, 1);
+  let a := st(e, 333, peak);
+  let b := st(e, 334, every);
+  let d := st(e, 335, decay);
+  let g := gemmInit(e);
+  let elem := elemInit(e);
+  let att := attnInit(e);
+  let opt := optInit(e);
+  let acc := trainPso(e, 329, Store.lit("fit_correct"));
+  let hits := st(e, 330, mAlloc(ctx, 4));
+  let train := tokensInit(e, Cli.argStore(2));
+  let t := fitRemember(e, 320);
+  if studyMode() = false && horizon != ld(e, 322) then die(Store.lit("expected one pass through training stream")) else
+  let probe := tokOpen(e, Cli.argStore(3), false);
+  let p := fitRemember(e, 323);
+  let test := tokOpen(e, Cli.argStore(4), false);
+  let v := fitRemember(e, 326);
+  let model := buildModel(e);
+  let sync := mSync(ctx);
+  let start := if argc = 14 then checkpointParent(e, Cli.argStore(12)) else
+               if argc = 13 then checkpointLoad(e, Cli.argStore(12), horizon) else 0;
+  if start >= stop then die(Store.lit("checkpoint already reached stop")) else
+  let sb := sbNew(256);
+  let tag := sbStr(sb, Store.lit("fit"));
+  let n := field(sb, ld(e, 5));
+  let bytes := field(sb, Metal.stat(ctx, 4));
+  let mode := field(sb, policy);
+  let h := field(sb, horizon);
+  let r := field(sb, peak);
+  let w := field(sb, decay);
+  let num := field(sb, ld(e, 322));
+  let segmented := field(sb, if studyMode() then 1 else 0);
+  let sent := emitLine(sb);
+  let first := measurePair(e, start);
+  let batches := ld(e, 322);
+  if batches = 0 then die(Store.lit("empty stream")) else
+  let run := fitSteps(e, start, start % batches, stop, horizon);
+  let save := checkpointSave(e, out, stop, 1, horizon);
+  let close := Metal.close(ctx);
+  let m0 := Files.mmapClose(ld(e, 320));
+  let m1 := Files.mmapClose(ld(e, 323));
+  let m2 := Files.mmapClose(ld(e, 326));
+  0

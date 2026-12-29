@@ -1,0 +1,13 @@
+-- Warm up for ceil(steps/10) updates, then decay to zero. Round up to nanounits.
+def stepRate(i: u64, steps: u64, peak: u64) : u64
+  requires steps <= 1_000_000_000 && 0 < peak && peak <= 1_000_000_000
+  ensures i >= steps -> result = 0
+  ensures i < steps -> 0 < result && result <= peak
+  ensures i < steps && i + 1 = (steps + 9) / 10 -> result = peak
+:= if i >= steps then 0 else
+   let warm := (steps + 9) / 10;
+   if i + 1 = warm then peak else
+   let n := if i < warm then i + 1 else steps - i;
+   let k := if i < warm then warm else steps - warm + 1;
+   let r := (peak * n + k - 1) / k;
+   if r = 0 then 1 else if r > peak then peak else r

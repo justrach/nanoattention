@@ -1,0 +1,115 @@
+-- Each tensor record: 0 BF16 weights, 1 FP32 gradients, 2 FP32 master,
+-- 3 and 4 FP32 moments, 5 element count. Slots 244..246 hold partials,
+-- next-stage sums, and [raw norm, clip coefficient].
+partial def optInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let a := trainPso(e, 240, Store.lit("train_init"));
+  let b := trainPso(e, 241, Store.lit("train_squares"));
+  let c := trainPso(e, 242, Store.lit("train_sum"));
+  let d := trainPso(e, 243, Store.lit("train_adam"));
+  let p := st(e, 244, mAlloc(ctx, 16777216));
+  let q := st(e, 245, mAlloc(ctx, 8192));
+  st(e, 246, mAlloc(ctx, 8))
+
+-- Covers each element exactly once, with at most 2047 inactive lanes.
+def optGroups(n: u64) : u64
+  requires 0 < n && n <= 4294967295
+  ensures 1 <= result && result <= 2097152
+  ensures result * 2048 >= n && result * 2048 < n + 2048
+:= (n + 2047) / 2048
+
+partial def optBind(ctx: u64, h: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let w := mSetBuf(ctx, 0, ld(h, 0), 0);
+  let g := mSetBuf(ctx, 1, ld(h, 1), 0);
+  let a := mSetBuf(ctx, 2, ld(h, 2), 0);
+  let b := mSetBuf(ctx, 3, ld(h, 3), 0);
+  mSetBuf(ctx, 4, ld(h, 4), 0)
+
+-- The caller supplies a distinct seed per tensor and puts a barrier between
+-- the complete initialization batch and the first forward pass.
+partial def initParam(e: u64, h: u64, seed: u64, fanIn: u64, kind: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let n := ld(h, 5);
+  if n = 0 || n > 4294967295 || n % 4 != 0 || fanIn = 0 || fanIn > 4294967295 || kind > 3 then die(Store.lit("invalid parameter shape")) else
+  let ctx := ld(e, 0);
+  let scale := F32.rsqrtU32Bits(fanIn);
+  let s := if kind = 2 then F32.div(scale, F32.fromU64(8)) else scale;
+  let bind := optBind(ctx, h);
+  let p := mSetP3(ctx, n, seed, s);
+  let k := mSetP(ctx, 3, kind);
+  mDisp1(ctx, ld(e, 240), (n + 255) / 256, 256)
+
+-- Each dispatch writes a disjoint interval. No per-tensor barriers needed.
+partial def optSquares(e: u64, i: u64, offset: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= ld(e, 3) then offset else
+  let h := ld(ld(e, 2), i);
+  let n := ld(h, 5);
+  if n = 0 || n > 4294967295 || n % 4 != 0 then die(Store.lit("invalid gradient length")) else
+  let groups := optGroups(n);
+  if offset > 4194304 - groups then die(Store.lit("gradient scratch exhausted")) else
+  let ctx := ld(e, 0);
+  let g := mSetBuf(ctx, 1, ld(h, 1), 0);
+  let p := mSetP(ctx, 0, n);
+  let o := mSetP(ctx, 1, offset);
+  let d := mDisp1(ctx, ld(e, 241), groups, 256);
+  optSquares(e, chkAdd(i, 1), offset + groups)
+
+partial def optReduce(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let r := mSetBuf(ctx, 6, ld(e, 244), 0);
+  let count := optSquares(e, 0, 0);
+  if count = 0 || count > 4194304 then die(Store.lit("invalid gradient reduction size")) else
+  let groups := optGroups(count);
+  let b0 := mBarrier(ctx);
+  let a := mSetBuf(ctx, 7, ld(e, 245), 0);
+  let p0 := mSetP3(ctx, count, 0, 0);
+  let d0 := mDisp1(ctx, ld(e, 242), groups, 256);
+  let b1 := mBarrier(ctx);
+  let u := mSetBuf(ctx, 6, ld(e, 245), 0);
+  let v := mSetBuf(ctx, 7, ld(e, 246), 0);
+  let p1 := mSetP3(ctx, groups, 1, 0);
+  let d1 := mDisp1(ctx, ld(e, 242), 1, 256);
+  mBarrier(ctx)
+
+partial def optApply(e: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if i >= ld(e, 3) then 0 else
+  let h := ld(ld(e, 2), i);
+  let n := ld(h, 5);
+  let ctx := ld(e, 0);
+  let w := optBind(ctx, h);
+  let p := mSetP(ctx, 0, n);
+  let d := mDisp1(ctx, ld(e, 243), ceilDiv(n, 1024), 256);
+  optApply(e, chkAdd(i, 1))
+
+partial def optDecayStep(e: u64, step: u64, lrNano: u64, wdMilli: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if step = 0 || wdMilli > 10000 || lrNano > 1000000000 || ld(e, 3) > 300 then die(Store.lit("invalid AdamW schedule")) else
+  let ctx := ld(e, 0);
+  let barrier := mBarrier(ctx);
+  let squares := optReduce(e);
+  let t := F32.fromU64(step);
+  let lr := F32.div(F32.fromU64(lrNano), F32.fromU64(1000000000));
+  let one := F32.fromU64(1);
+  let betaM := F32.div(F32.fromU64(9), F32.fromU64(10));
+  let betaV := F32.div(F32.fromU64(19), F32.fromU64(20));
+  let mScale := F32.div(lr, F32.sub(one, F32.pow(betaM, t)));
+  let vScale := F32.div(one, F32.sqrt(F32.sub(one, F32.pow(betaV, t))));
+  let regularizer := if wdMilli = 100 then F32.div(lr, F32.fromU64(10)) else
+    F32.mul(lr, F32.div(F32.fromU64(wdMilli), F32.fromU64(1000)));
+  let decay := F32.sub(one, regularizer);
+  let clip := mSetBuf(ctx, 5, ld(e, 246), 0);
+  let p1 := mSetP(ctx, 1, mScale);
+  let p2 := mSetP(ctx, 2, vScale);
+  let p3 := mSetP(ctx, 3, decay);
+  let update := optApply(e, 0);
+  mBarrier(ctx)
+
+partial def optStep(e: u64, step: u64, lrNano: u64) : u64 uses [Console.Write, Metal, Store] :=
+  optDecayStep(e, step, lrNano, 100)
+
+-- Read only after mSync. The Metal update skips nonfinite norms.
+partial def optNormBits(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  Metal.readU32(ld(e, 0), ld(e, 246), 0)
+
+partial def optNormMicro(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let bits := optNormBits(e);
+  if (bits / 8388608) % 256 = 255 then die(Store.lit("nonfinite gradient norm")) else
+  F32.toU64(F32.add(F32.mul(bits, F32.fromU64(1000000)), 1056964608))
