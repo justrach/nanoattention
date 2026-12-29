@@ -4502,7 +4502,25 @@ pub fn runRequest(
 // CLI entry point: `nano decide CHECKPOINT [--attention state|set|causal|prompt] [--no-prefix-cache] ...`
 // ---------------------------------------------------------------------------
 
+const decide_help =
+    \\Usage: nano decide CHECKPOINT --request FILE|JSON [options]
+    \\       nano decide CHECKPOINT --serve [options]
+    \\
+    \\  --serve                  Read one JSON request per line from stdin
+    \\  --image PATH             Add an image (repeatable)
+    \\  --attention MODE         state, set, causal or prompt
+    \\  --no-prefix-cache        Disable reuse of cached prefixes
+    \\  --set-size N             Override the size of the decision set
+    \\  --score-readout MODE     median, mean or argmax
+    \\  --abstain-below F        Set the abstention threshold
+    \\  --context N              Set the context size
+    \\  --max-pixels N           Limit image pixels
+    \\  --bench N                Measure repeated decisions
+    \\
+;
+
 pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
+    if (args.len > 0 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) return io.out(decide_help);
     if (args.len == 0) return error.MissingCheckpoint;
     const directory = args[0];
 
@@ -4522,6 +4540,7 @@ pub fn runCli(gpa: Allocator, a: Allocator, args: []const []const u8) !void {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
+        if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) return io.out(decide_help);
         if (std.mem.eql(u8, flag, "--no-prefix-cache")) {
             no_prefix_cache = true;
             continue;
