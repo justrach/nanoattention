@@ -32,6 +32,10 @@ KV ownership, protocol adapters, proofs, tests and tuning tools are kept here.
   and `licenses/incoai-APACHE-2.0.txt` for the native DFlash 2 block-diffusion
   speculative decoding engine and kernels (`src/mega/dflash2.zig`,
   `src/mega/dflash2.metal`, and `THIRD_PARTY_NOTICES.md`).
+- The standalone [2DSD CPU experiment](docs/TWOSD.md) implements the
+  scheduler and last-loop KV window rules from
+  [SqueezeAILab/2DSD](https://github.com/SqueezeAILab/2DSD). See
+  `THIRD_PARTY_NOTICES.md` for attribution.
 - Checkpoints and tokenizers: not included in this source repository. Their
   licenses are separate; the source MIT license does not relicense model files.
 

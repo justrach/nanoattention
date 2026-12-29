@@ -158,3 +158,15 @@ checkpoints and builds with external toolchains:
   (MIT License — see `licenses/mlx-MIT.txt`) are invoked strictly as external comparison
   engines in `tools/bench_glimmer_vs_splash_mlx.py` and optional CPU reference checks;
   `nano-glimmer` does not link to or execute Splash, MLX, Python, PyTorch, or Zig.
+
+## 2DSD (Two-Dimensional Speculative Decoding)
+
+The CPU experiment in `src/twodsd.zig` and `src/twodsd_bench.zig` and the
+integer contracts in `proofs/TwoDsd.lean` follow *2DSD: Two-Dimensional
+Speculative Decoding for Looped Language Models* by Kim, Chavan, Seo, Hu,
+Lee, Kang, Mahoney, Keutzer, Hooper and Gholami (2026).
+
+The [reference implementation](https://github.com/SqueezeAILab/2DSD)
+and its paper describe the algorithm, stage names, last-loop KV window
+constraint and rejection-sampling residual. The Zig scheduler, tiny
+looped model and Lean contracts were written for this project.

@@ -1,5 +1,7 @@
 # Benchmark evidence
 
+[2DSD CPU experiment](../docs/TWOSD.md) and [benchmark results](twodsd.md) for the tiny looped model.
+
 [`local-flint-int4.json`](local-flint-int4.json) and [`local-flint-v1.1-int4.json`](local-flint-v1.1-int4.json) record local builds and runs without model weights, raw local logs, or machine paths.
 
 ## Flint 1.1 (`group_size=32` INT4)

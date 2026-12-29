@@ -10,6 +10,7 @@ python3 tools/check_resident_proofs.py --generate  # intentional regeneration
 python3 tools/check_resident_proofs.py             # build proofs + exact drift check
 PYTHONDONTWRITEBYTECODE=1 python3 proofs/test_verifier.py
 zig test --dep plan -Mroot=proofs/check_bindings.zig -Mplan=src/resident_plan.zig
+(cd proofs && lean TwoDsd.lean)                  # optional CPU scheduler contracts
 (cd proofs && lake env lean Audit.lean)            # inspect proof axiom dependencies
 ```
 
