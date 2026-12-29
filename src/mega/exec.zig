@@ -14,6 +14,8 @@ const io = @import("io.zig"); // decode climb 2
 const exact2 = @import("exact2.zig");
 const inkling_plan = @import("inkling_plan.zig");
 const packed_weights = @import("packed.zig");
+const cls_router = @import("cls/router.zig");
+const hkv_l4_mod = @import("cls/hkv_l4.zig");
 
 pub fn bindWeight(store: *const weights.Store, spec: ir.Weight) !weights.Weight {
     if (spec.raw_dtype) |dtype| {
@@ -323,6 +325,12 @@ pub const Engine = struct {
     tree_conv_gated: ?[]?metal.Buffer = null,
     tree_conv_u_view: ?[]?ir.View = null,
     tree_path_buf: ?metal.Buffer = null,
+
+    // Reusable CLS Stage-1 telemetry temporary GPU buffers (released via releaseClsTempBuffers / deinit).
+    cls_stats_buf: ?metal.Buffer = null,
+    cls_stats_cap: u32 = 0,
+    cls_targets_buf: ?metal.Buffer = null,
+    cls_targets_cap: u32 = 0,
     /// knobs.relative_bias16: the distance-bias states one grouped projection writes
     /// and one staged-tile attention reads, and the rows of the one written 16-bit
     /// in this forward until its attention has read them.
@@ -472,6 +480,8 @@ pub const Engine = struct {
     gdn_tape_step_active: bool = false,
     gdn_tape_step_fold: u32 = 0,
     aligned_q4_buf: ?metal.Buffer = null,
+    /// Optional HorizonKV-style NVMe L4 virtual attention manager (0% overhead when null).
+    hkv_l4: ?*hkv_l4_mod.Manager = null,
     aligned_moe_bufs: []metal.Buffer = &.{},
     /// Lazy 3D interleaved M-RoPE state (allocated only when multimodal vision is used).
     mrope_enabled: bool = false,
@@ -598,7 +608,7 @@ pub const Engine = struct {
             };
         }
     };
-    const LsaLayer = struct {
+    pub const LsaLayer = struct {
         dim: u32,
         kv_heads: u32,
         capacity: u32,
@@ -1900,6 +1910,7 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         self.d2Release() catch {}; // decode climb 2: no committed work may outlive the buffers
+        self.freeClsTempBuffers();
         if (self.d2_redos != 0) std.debug.print("nano: d2_gate recomputed {d} token(s) whose gate gave up first\n", .{self.d2_redos});
         if (self.d2_gate_buf) |b| b.deinit();
         if (self.d2_logits) |l| self.gpa.free(l);
@@ -2109,6 +2120,7 @@ pub const Engine = struct {
     /// Logical rewind without draining pending async command buffers; caller must
     /// have already synchronized GPU execution of the batch being rewound.
     pub fn rewindNoDrain(self: *Engine, new_position: u32) !void {
+        if (self.hkv_l4 != null) return error.HkvUnsupportedOperation;
         self.d1_prefix_gen +%= 1;
         if (new_position > self.position) return error.InvalidRewindPosition;
         if (new_position == self.position) return;
@@ -2204,6 +2216,7 @@ pub const Engine = struct {
             self.failed = true;
         };
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        if (self.hkv_l4) |hkv| hkv.reset();
         if (self.growable_seq and self.seq_cap > self.initial_seq_cap) {
             if (self.gpa.alloc(?metal.Buffer, self.program.states.len) catch null) |new_bufs| {
                 defer self.gpa.free(new_bufs);
@@ -2352,6 +2365,15 @@ pub const Engine = struct {
         try self.d2Release();
     }
 
+    /// Release any speculative `d2_ahead` forward without keeping logits or incrementing `d2_redos`.
+    pub fn d2DiscardAhead(self: *Engine) !void {
+        self.d2_last = null;
+        self.d2_kept = false;
+        self.out_first = 0;
+        self.out_end = 0;
+        try self.d2Release();
+    }
+
     /// The last gated forward's logits, copied to the host while they are still its
     /// own. Its buffer has to have completed (all but the one waiting at the gate).
     /// The waiting forward's embedding raises gate[1] before anything else of it
@@ -2400,6 +2422,93 @@ pub const Engine = struct {
     fn words(self: *const Engine, v: ir.View) struct { off: u32, stride: u32 } {
         const s = self.program.states[v.state];
         return .{ .off = self.offsets[v.state] + v.col, .stride = s.width };
+    }
+
+    pub fn viewWords(self: *const Engine, v: ir.View) struct { off: u32, stride: u32 } {
+        const w = self.words(v);
+        return .{ .off = w.off, .stride = w.stride };
+    }
+
+    /// Attach a HorizonKV-style NVMe L4 virtual attention manager:
+    /// validates engine invariants upfront, atomically allocates replacement `.ring`
+    /// and O(1) `mgr.ring_cap` `.sequence` buffers before swapping, disables growable-seq,
+    /// and raises `self.context` to `logical_context`.
+    pub fn attachHkvL4(self: *Engine, mgr: *hkv_l4_mod.Manager, logical_context: u32) !void {
+        if (metal.is_cuda) return error.HkvMetalOnly;
+        if (logical_context == 0 or logical_context > self.program.meta.max_context) {
+            return error.InvalidContextLength;
+        }
+        if (self.slots != 1 or self.kv_dtype != 0 or self.relative_half != null or
+            self.lsa_layers != null or self.qsa_layers != null or self.mrope_pos_buf != null)
+        {
+            return error.HkvUnsupportedEngineState;
+        }
+        for (self.program.states, 0..) |s, i| {
+            if (s.kind == .sequence and !mgr.isManagedState(@intCast(i))) {
+                return error.HkvUnmanagedSequenceState;
+            }
+        }
+        try self.d2Settle();
+        try self.ctx.finish();
+        if (self.position != 0) self.reset();
+
+        const n = self.program.states.len;
+        const new_bufs = try self.gpa.alloc(?metal.Buffer, n);
+        defer self.gpa.free(new_bufs);
+        @memset(new_bufs, null);
+        const new_caps = try self.gpa.alloc(u32, n);
+        defer self.gpa.free(new_caps);
+        @memcpy(new_caps, self.cache_caps);
+        errdefer for (new_bufs) |mb| if (mb) |b| b.deinit();
+
+        for (self.program.states, 0..) |s, i| {
+            if (s.kind != .ring) continue;
+            const need_cap = @min(s.horizon + self.batch, logical_context);
+            if (self.cache_caps[i] < need_cap) {
+                const nb = try self.ctx.allocBytes(@as(usize, need_cap) * s.width * @sizeOf(f32));
+                errdefer nb.deinit();
+                try nb.zero(self.ctx);
+                new_bufs[i] = nb;
+                new_caps[i] = need_cap;
+            }
+        }
+
+        for (mgr.layers) |l| {
+            const ids = [_]ir.StateId{ l.k_state, l.v_state };
+            for (ids) |id| {
+                const s = self.program.states[id];
+                const nb = try self.ctx.allocBytes(@as(usize, mgr.ring_cap) * s.width * @sizeOf(f32));
+                errdefer nb.deinit();
+                try nb.zero(self.ctx);
+                new_bufs[id] = nb;
+                new_caps[id] = mgr.ring_cap;
+            }
+        }
+
+        for (new_bufs, 0..) |mb, i| {
+            if (mb) |nb| {
+                if (self.caches[i]) |old| old.deinit();
+                self.caches[i] = nb;
+                self.cache_caps[i] = new_caps[i];
+                self.slot_caps[i] = new_caps[i];
+            }
+        }
+
+        self.growable_seq = false;
+        self.seq_cap = mgr.ring_cap;
+        self.initial_seq_cap = mgr.ring_cap;
+        self.d2_gate_disabled = true;
+        self.context = logical_context;
+        self.hkv_l4 = mgr;
+    }
+
+    pub fn detachHkvL4(self: *Engine) void {
+        self.d2Settle() catch {};
+        self.ctx.finish() catch {};
+        self.hkv_l4 = null;
+        self.context = @min(self.context, self.seq_cap);
+        self.d2_gate_disabled = true;
+        if (self.position > self.context) self.reset();
     }
 
     pub fn stateCapacity(self: *const Engine, id: ir.StateId) u32 {
@@ -2461,6 +2570,358 @@ pub const Engine = struct {
             };
         }
         return .{ .allocated = allocated, .valid = valid };
+    }
+
+    fn freeClsTempBuffers(self: *Engine) void {
+        if (self.cls_stats_buf) |b| b.deinit();
+        self.cls_stats_buf = null;
+        self.cls_stats_cap = 0;
+        if (self.cls_targets_buf) |b| b.deinit();
+        self.cls_targets_buf = null;
+        self.cls_targets_cap = 0;
+    }
+
+    /// Release all temporary CLS Stage-1 telemetry scratch GPU buffers immediately
+    /// and restore full-speed decode state (including shrinking compact logits arena back to initial cap).
+    pub fn releaseClsTempBuffers(self: *Engine) void {
+        self.d2DiscardAhead() catch {};
+        self.freeClsTempBuffers();
+        self.ctx.nano_dispatch_flags = null;
+        self.force_barrier = false;
+        self.cur_traced = false;
+        self.d2_slow_streak = 0;
+        self.d2_ungated_s = 0;
+        const base_logits_cap: u32 = @min(self.batch, 8);
+        if (self.compact_logits and self.logits_cap > base_logits_cap) {
+            const lw = self.program.states[self.program.logits.state].width;
+            const orig_total = self.logits_base_words + (@as(usize, base_logits_cap) * lw + 63) / 64 * 64;
+            if (orig_total <= std.math.maxInt(u32)) {
+                if (self.ctx.alloc(@max(orig_total, 1))) |shrunk| {
+                    if (shrunk.zero(self.ctx)) |_| {
+                        self.arena.deinit();
+                        self.arena = shrunk;
+                        self.logits_cap = base_logits_cap;
+                    } else |_| {
+                        shrunk.deinit();
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    /// Actual allocated Metal bytes across persistent `.sequence`, `.ring`, and `.recurrent` states
+    /// (plus derived KV mirrors / LSA blocks when allocated).
+    pub fn warmLiveKvBytes(self: *const Engine) u64 {
+        var total: u64 = self.stateBytes(self.position).allocated;
+        if (self.relative_half) |hs| {
+            for (hs) |mb| if (mb) |b| {
+                total += b.len;
+            };
+        }
+        if (self.lsa_layers) |ls| {
+            for (ls) |entry| if (entry) |l| {
+                if (l.fine) |f| total += f.len;
+                if (l.coarse) |c| total += c.len;
+            };
+        }
+        if (self.hkv_l4) |hkv| {
+            total += hkv.totalGpuBytes();
+        }
+        return total;
+    }
+
+    /// Finalize logical engine position and clear transient execution caches after a
+    /// zero-clone CLS Hippocampus rollback (only `.ring` / `.recurrent` states blitted).
+    pub fn clsSetPositionAfterRollback(self: *Engine, pos: u32) void {
+        self.d2_last = null;
+        self.d2_kept = false;
+        self.d2_slow_streak = 0;
+        self.d2_ungated_s = 0;
+        self.ctx.nano_dispatch_flags = null;
+        self.force_barrier = false;
+        self.cur_traced = false;
+        self.prep_key = null;
+        self.x2_key = null;
+        if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        self.gdn_committed_pos = pos;
+        self.gdn_tape_valid_end = pos;
+        self.gdn_tape_active = false;
+        self.gdn_tape_curr_idx = 0;
+        self.gdn_tape_step_active = false;
+        self.gdn_tape_step_fold = 0;
+        self.last_batch_start = pos;
+        self.last_batch_rows = 0;
+        self.out_first = 0;
+        self.out_end = 0;
+        self.position = pos;
+        self.failed = false;
+        if (self.mrope_enabled) {
+            if (self.mrope_after) |ma| {
+                if (pos < ma.len) self.mrope_cursor = ma[pos];
+            }
+        }
+    }
+
+    /// Dispatch the 2-pass Metal Stage-1 telemetry kernel (`mk_cls_stage1_telemetry`),
+    /// producing exact `(nll_bits, entropy_bits, p1..p4)` (24 bytes/row) without sorting `V`.
+    pub fn dispatchClsStage1Telemetry(
+        ctx: metal.Context,
+        logits_buf: metal.Buffer,
+        targets_buf: metal.Buffer,
+        out_stats_buf: metal.Buffer,
+        rows: u32,
+        vocab: u32,
+        logits_off: u32,
+        logits_stride: u32,
+        out_off: u32,
+        out_stride: u32,
+        targets_off: u32,
+    ) !void {
+        if (rows == 0 or vocab == 0) return;
+        const p: gpu.ClsParams = .{
+            .m = rows,
+            .n = vocab,
+            .x_off = logits_off,
+            .x_stride = logits_stride,
+            .y_off = out_off,
+            .y_stride = out_stride,
+            .pad0 = targets_off,
+        };
+        try gpu.dispatch(
+            ctx,
+            "mk_cls_stage1_telemetry",
+            &.{ logits_buf, targets_buf, out_stats_buf },
+            &p,
+            @as(usize, rows) * 256,
+            256,
+        );
+    }
+
+    /// Stage-1 O(1)-memory tiled telemetry forward.
+    /// Runs the full model body across `tokens[0..T]` (bypassing head_trim/tail_trim so all `T`
+    /// rows reach `program.head_start`), streams `program.head_start..logits` in bounded tiles
+    /// (`<= 64` rows, never allocating `[L, V]`), dispatches `mk_cls_stage1_telemetry` directly
+    /// into `[T, 6] f32` (24 B/token), and returns the mean active CE loss in nats.
+    pub fn forwardClsTelemetry(
+        self: *Engine,
+        tokens: []const u32,
+        next_targets: []const u32,
+        active_mask: ?[]const u32,
+        out_stats: []cls_router.TelemetryRow,
+    ) !f32 {
+        const T: u32 = @intCast(tokens.len);
+        if (self.hkv_l4 != null) return error.HkvUnsupportedOperation;
+        if (self.failed) return error.EngineNeedsReset;
+        if (T == 0 or T > self.batch) return error.InvalidBatchLength;
+        if (next_targets.len != T or out_stats.len != T) return error.LengthMismatch;
+        if (active_mask) |am| if (am.len != T) return error.LengthMismatch;
+        if (@as(u64, self.position) + T > self.context) return error.ContextExhausted;
+        const vocab = self.program.meta.vocab;
+        for (tokens) |t| if (t >= vocab) return error.InvalidToken;
+
+        errdefer self.failed = true;
+        defer {
+            self.ctx.nano_dispatch_flags = null;
+            self.force_barrier = false;
+            self.cur_traced = false;
+        }
+        try self.d2Release();
+        self.d2_last = null;
+        if (self.gdn_tape_active) try self.flushGdnTape();
+        try self.ensureSequenceCapacity(self.position + T);
+
+        // Grow compact_logits cap once up to min(T, 64) so head streaming uses fast prefill tiles
+        // while strictly bounding logits memory to O(1) (never allocating [T, V] for large T or [L, V]).
+        const max_head_tile: u32 = @min(T, 64);
+        if (self.compact_logits and self.logits_cap < max_head_tile) {
+            const new_cap: u32 = @min(self.batch, max_head_tile);
+            const lw = self.program.states[self.program.logits.state].width;
+            const new_total = self.logits_base_words + (@as(usize, new_cap) * lw + 63) / 64 * 64;
+            if (new_total > std.math.maxInt(u32)) return error.ArenaTooLarge;
+            const new_arena = try self.ctx.alloc(@max(new_total, 1));
+            errdefer new_arena.deinit();
+            try new_arena.zero(self.ctx);
+            self.arena.deinit();
+            self.arena = new_arena;
+            self.logits_cap = new_cap;
+        }
+        const head_tile: u32 = if (self.compact_logits) @min(T, self.logits_cap) else @min(T, 64);
+
+        // Ensure reusable Stage-1 telemetry buffers ([T, 6] f32 + [T] u32 targets).
+        if (self.cls_stats_cap < T) {
+            if (self.cls_stats_buf) |b| b.deinit();
+            self.cls_stats_buf = null;
+            self.cls_stats_cap = 0;
+            self.cls_stats_buf = try self.ctx.alloc(@as(usize, T) * 6);
+            self.cls_stats_cap = T;
+        }
+        if (self.cls_targets_cap < T) {
+            if (self.cls_targets_buf) |b| b.deinit();
+            self.cls_targets_buf = null;
+            self.cls_targets_cap = 0;
+            self.cls_targets_buf = try self.ctx.alloc(T);
+            self.cls_targets_cap = T;
+        }
+        const stats_buf = self.cls_stats_buf.?;
+        const targets_buf = self.cls_targets_buf.?;
+        try targets_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(next_targets));
+
+        // Upload tokens to arena.
+        const tok_w = self.words(self.program.tokens);
+        if (metal.is_cuda) {
+            try self.ctx.uploadTokens(self.arena, tok_w.off, tok_w.stride, tokens);
+        } else {
+            const words_ = self.arena.structs(u32);
+            for (tokens, 0..) |t, i| words_[tok_w.off + i * tok_w.stride] = t;
+        }
+
+        // Reset transient per-forward flags.
+        self.cur_T = T;
+        self.cur_out_first = 0;
+        self.cur_traced = true;
+        if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        self.prep_key = null;
+        self.x2_key = null;
+        self.expert_routes = null;
+        self.expert_up_bf16 = null;
+        self.bias16 = null;
+        self.inline_bias = null;
+        self.force_barrier = false;
+        self.moe_group_ready = null;
+        self.moe_prefill64_active = false;
+        self.moe_down_deferred = null;
+        self.moe_defer_reduce = false;
+        self.m1_sh_down_defer = null;
+        self.m1_sh_glu_defer = null;
+        self.m1_sh_route_defer = null;
+        self.m1_sh_already_combined = false;
+        self.m1_skip_shared_gate_add = false;
+        self.m1_skip_gdn_norm_gate = false;
+
+        // Phase A: Run ALL body steps (`first < program.head_start`) on all T rows without head_trim/tail_trim.
+        for (self.steps) |step| {
+            const first = step.first();
+            if (first >= self.program.head_start) break;
+            switch (step) {
+                .op => |i| if (self.program.ops[i] != .linear) {
+                    self.prep_key = null;
+                    self.x2_key = null;
+                },
+                .projections, .glu => {},
+                else => {
+                    self.prep_key = null;
+                    self.x2_key = null;
+                },
+            }
+            if (self.moe_down_deferred != null and step != .shared_combine_norm) {
+                try self.flushDeferredMoeReduce();
+            }
+            self.ctx.nano_dispatch_flags = null;
+            self.force_barrier = false;
+            switch (step) {
+                .op => |i| {
+                    const op_val = self.program.ops[i];
+                    if (self.moe_group_ready) |gr| {
+                        if (op_val != .mlx_expert_gate_up and op_val != .mlx_expert_down and !(op_val == .linear and op_val.linear.out.state != gr.out_state)) {
+                            self.moe_group_ready = null;
+                        }
+                    }
+                    self.expert_bf16_out = false;
+                    self.moe_defer_reduce = false;
+                    try self.encode(op_val, 0, T);
+                    if (self.moe_group_ready) |gr| {
+                        if (op_val != .route_topk_softmax and op_val != .mlx_expert_gate_up and !(op_val == .linear and op_val.linear.out.state != gr.out_state)) {
+                            self.moe_group_ready = null;
+                        }
+                    }
+                },
+                else => {
+                    const keep_group = step == .sh_scalar_route_softmax or (step == .glu and if (self.moe_group_ready) |gr| self.program.ops[step.glu + 2].binary.out.state != gr.out_state else false);
+                    if (!keep_group) self.moe_group_ready = null;
+                    self.expert_routes = null;
+                    self.expert_up_bf16 = null;
+                    try encodeFused(self, step, 0, T);
+                    if (self.moe_down_deferred != null) try self.flushDeferredMoeReduce();
+                    if (!keep_group) self.moe_group_ready = null;
+                },
+            }
+        }
+        try self.flushDeferredMoeReduce();
+        self.moe_group_ready = null;
+        self.expert_routes = null;
+        self.expert_up_bf16 = null;
+
+        // Phase B: Stream head steps (`first >= program.head_start`, skipping `.argmax`) in bounded tiles.
+        const logits_w = self.words(self.program.logits);
+        var t0: u32 = 0;
+        while (t0 < T) {
+            const hm: u32 = @min(head_tile, T - t0);
+            self.prep_key = null;
+            self.x2_key = null;
+            for (self.steps) |step| {
+                const first = step.first();
+                if (first < self.program.head_start) continue;
+                switch (step) {
+                    .op => |i| if (self.program.ops[i] == .argmax) continue,
+                    else => {},
+                }
+                self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = false;
+                switch (step) {
+                    .op => |i| try self.encode(self.program.ops[i], t0, hm),
+                    else => try encodeFused(self, step, t0, hm),
+                }
+            }
+            const tile_logits_off: u32 = if (self.compact_logits) logits_w.off else logits_w.off + t0 * logits_w.stride;
+            self.ctx.nano_dispatch_flags = null;
+            try dispatchClsStage1Telemetry(
+                self.ctx,
+                self.arena,
+                targets_buf,
+                stats_buf,
+                hm,
+                vocab,
+                tile_logits_off,
+                logits_w.stride,
+                t0 * 6,
+                6,
+                t0,
+            );
+            t0 += hm;
+        }
+        try self.ctx.finish();
+
+        // Copy compact [T, 6] telemetry rows (24 B/token) back to host.
+        try stats_buf.download(self.ctx, 0, std.mem.sliceAsBytes(out_stats));
+
+        var total_loss_nats_sum: f64 = 0.0;
+        var total_active_cnt: u64 = 0;
+        for (0..T) |r| {
+            const is_act = (if (active_mask) |am| am[r] != 0 else true) and next_targets[r] < vocab;
+            if (is_act) {
+                const nb: f64 = out_stats[r].nll_bits;
+                if (std.math.isFinite(nb) and nb >= 0.0) {
+                    total_loss_nats_sum += nb * std.math.ln2;
+                    total_active_cnt += 1;
+                }
+            }
+        }
+
+        self.last_batch_start = self.position;
+        self.last_batch_rows = T;
+        self.position += T;
+        if (self.gdn_tapes != null) {
+            self.gdn_committed_pos = self.position;
+            self.gdn_tape_valid_end = self.position;
+            self.gdn_tape_active = false;
+        }
+        self.out_first = T;
+        self.out_end = T;
+
+        return if (total_active_cnt > 0)
+            @floatCast(total_loss_nats_sum / @as(f64, @floatFromInt(total_active_cnt)))
+        else
+            0.0;
     }
 
     /// Run tokens.len (<= batch) consecutive positions. Head ops (final norm,
@@ -4559,7 +5020,7 @@ pub const Engine = struct {
         // decode climb 2 (knob d2_gate): single-row forwards with logits go gated;
         // anything else first settles a forward waiting at the gate.
         if (slot_positions == null) {
-            if (self.d2_gate_buf != null and !self.d2_gate_disabled) {
+            if (self.d2_gate_buf != null and !self.d2_gate_disabled and self.hkv_l4 == null) {
                 if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
                 try self.d2Release();
             } else if (self.d2_ahead != null) {
@@ -5311,6 +5772,9 @@ pub const Engine = struct {
             self.last_batch_start = self.position;
             self.last_batch_rows = T;
             self.position += T;
+            if (self.hkv_l4) |hkv| {
+                try hkv.evictAfterForward(self, wait_finish);
+            }
         }
         if (self.mrope_enabled) self.mrope_cursor = next_mrope_cursor;
         if (self.tap) |tap| tap.forwards += 1;
@@ -7015,6 +7479,9 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, "mk_qsa_attention", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, ql.pooled_k }, &ap, @as(usize, rows) * a.heads * 256, 256);
                     return;
                 };
+                if (self.hkv_l4) |hkv| {
+                    if (try hkv.tryEncodeAttention(self, a, row0, rows)) return;
+                }
                 if (try encodeDecodeAttention(self, a, null, row0, rows)) return;
                 if (try encodeVerifyAttentionGqa6(self, a, null, row0, rows)) return;
                 if (try encodeMlxAttention(self, a, null, row0, rows)) return;
@@ -10329,6 +10796,14 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         .gate => |i| {
             const a = ops[i].attention;
             const b = ops[i + 1].binary;
+            if (self.hkv_l4) |hkv| {
+                if (try hkv.tryEncodeAttention(self, a, row0, rows)) {
+                    self.ctx.nano_dispatch_flags = null;
+                    self.force_barrier = true;
+                    try self.encode(.{ .binary = b }, row0, rows);
+                    return;
+                }
+            }
             if (try encodeDecodeAttention(self, a, b, row0, rows)) return;
             if (try encodeMlxAttention(self, a, b, row0, rows)) return;
             if (try encodeX2Attention(self, a, b, row0, rows)) return; // climb 2, exact prefill

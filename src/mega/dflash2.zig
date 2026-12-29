@@ -1850,6 +1850,21 @@ pub const Draft = struct {
         self.vocab_widened = false;
     }
 
+    /// Synchronize draft KV rings and position after CLS materialization or rollback.
+    /// Because CLS does not snapshot draft KV rings or history, unconditionally clears
+    /// draft rings and history on both cold switches and rollbacks so no prior-query
+    /// or cross-tenant state leaks into draft attention or history copy.
+    pub fn syncClsState(self: *Draft, ctx: metal.Context, hippo_pos: u32, clear_rings: bool) !void {
+        _ = clear_rings;
+        try ctx.finish();
+        for (self.k_rings, self.v_rings) |kr, vr| {
+            try kr.zero(ctx);
+            try vr.zero(ctx);
+        }
+        self.reset();
+        self.ctx_pos = hippo_pos;
+    }
+
     fn observeVocabTokens(self: *Draft, ids: []const u32) void {
         if (!self.active_vocab_enabled or self.vocab_widened) return;
         for (ids) |tok| {
@@ -1960,6 +1975,8 @@ pub const Draft = struct {
         self.ctx_pos = ctx_pos;
         self.dcut.reset();
         self.history.clear();
+        self.oob_hits = 0;
+        self.vocab_widened = false;
     }
 
     pub fn makeCapture(self: *const Draft, row0: u32, rows: u32, dst_row0: u32) exec.Capture {

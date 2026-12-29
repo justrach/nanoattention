@@ -20,10 +20,17 @@ partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u
     let f2 := Store.free(p2);
     if l2 != 0 then l2
     else
-      let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+      let relSrc := joinPath(dirH, Store.lit("../../src/glimmer"));
+      let p3 := joinPath(relSrc, srcFileH);
+      let fRel := Store.free(relSrc);
       let l3 := mLoadLib(ctx, p3, ver);
       let f3 := Store.free(p3);
-      if l3 = 0 then dieMetal(ctx, srcFileH) else l3
+      if l3 != 0 then l3
+      else
+        let p4 := joinPath(Store.lit("src/glimmer"), srcFileH);
+        let l4 := mLoadLib(ctx, p4, ver);
+        let f4 := Store.free(p4);
+        if l4 = 0 then dieMetal(ctx, srcFileH) else l4
 
 partial def writeKvDescsLoop(ctx: u64, kvDescBuf: u64, nLayers: u64, layerIdx: u64, kcAddr: u64, vcAddr: u64, laneKvBytes: u64, pack: u64) : u64 uses [Metal] :=
   let b := pack / 65536;
@@ -546,7 +553,8 @@ partial def loadLoopAdapter(eng: u64, adpPath: u64) : u64 uses [Console.Write, F
 partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, flagsPack: u64, batchSize: u64, schedCfg: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let forceM3 := chkMod(flagsPack, 2);
   let profile := chkMod(chkDiv(flagsPack, 2), 2);
-  let wantDraft := chkDiv(flagsPack, 4);
+  let wantDraft := chkMod(chkDiv(flagsPack, 4), 2);
+  let wantCls := chkMod(chkDiv(flagsPack, 8), 2);
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1, 2, 4, or 8)"))
   else
   let minChunk := if batchSize = 1 then 64 else u64Max2(64, chkMul(batchSize, 16));
@@ -571,6 +579,8 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let l4 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
     let up3 := loadPsosM3(eng, ctx, l3);
     let up4 := loadPsosM4(eng, ctx, l4);
+    let s300 := if wantCls != 0 then st(eng, 300, mPipe(ctx, l3, Store.lit("mg_cls_telemetry"))) else 0;
+    let s301 := if wantCls != 0 then st(eng, 301, mPipe(ctx, l4, Store.lit("mg_cls_telemetry"))) else 0;
     let up6 := loadPsosClimb6(eng, ctx, l3, l4);
     let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);

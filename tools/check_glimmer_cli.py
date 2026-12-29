@@ -32,6 +32,12 @@ def main():
         (["--batch", "2", "--image-feats", "unused"], "require --batch 1"),
         (["--batch", "3"], "Unsupported --batch"),
         (["--draft-block", "17"], "Invalid --draft-block"),
+        (["--cls-serve"], usage),
+        (["--cls-telemetry"], "--cls-telemetry requires"),
+        (["--model", "unused", "--cls-serve", "--batch", "2"], "CLS requires"),
+        (["--model", "unused", "--cls-serve", "--temperature", ".7"], "CLS requires"),
+        (["--model", "unused", "--cls-serve", "--image-feats", "unused"], "CLS requires"),
+        (["--model", "unused", "--cls-serve", "--skip-layers", "28,33"], "CLS requires"),
     ]
     for flag in ("--image-feats", "--temperature", "--top-p", "--seed"):
         cases.append(([flag], f"Missing value for {flag}"))

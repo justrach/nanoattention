@@ -559,7 +559,7 @@ partial def loadShadersM5b(ctx: u64, eng: u64, l3: u64, l4: u64) : u64 uses [Con
   let s252 := st(eng, 252, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_scan_f16")));
   st(eng, 253, loadPso(ctx, l4, Store.lit("nc_m4_gdp_wy_out")))
 
-partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def loadShadersAndPsos(eng: u64, shadersDir: u64, wantCls: bool) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let p3 := joinPath(shadersDir, Store.lit("nc_kernels_m3.metal"));
   let p4 := joinPath(shadersDir, Store.lit("nc_kernels_m4.metal"));
@@ -572,6 +572,7 @@ partial def loadShadersAndPsos(eng: u64, shadersDir: u64) : u64 uses [Console.Wr
   let c2 := loadShadersBatch(ctx, eng, l3);
   let c3 := loadShadersBatchOpt(ctx, eng, l3, l4);
   let c4 := loadShadersM5(ctx, eng, l3, l4);
+  let s256 := if wantCls then st(eng, 256, loadPso(ctx, if ld(eng, 80) != 0 then l3 else l4, Store.lit("nc_cls_telemetry"))) else 0;
   loadShadersM5b(ctx, eng, l3, l4)
 
 partial def allocScratchMain(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -857,7 +858,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let isHf := ld(cfg, 34) != 0;
   let hasLmPfx := isHf && stTry(store, Store.lit("language_model.model.norm.weight")) != 0;
   let hfStem := if hasLmPfx then Store.lit("language_model.") else Store.lit("");
-  let eng := zalloc(256 * 8);
+  let eng := zalloc(264 * 8);
   let s0 := st(eng, 0, ctx);
   let s1 := st(eng, 1, cfg);
   let s2 := st(eng, 2, store);
@@ -885,7 +886,7 @@ partial def createEngine(modelDir: u64, shadersDir: u64, tek: u64, kvMax: u64, w
   let s217 := st(eng, 217, 65536);
 
   let pv := checkProvisioning(eng, wantMtp, flags);
-  let sh := loadShadersAndPsos(eng, shadersDir);
+  let sh := loadShadersAndPsos(eng, shadersDir, (flags / 64) % 2 != 0);
 
   let rp := if isHf then (
     let tEmb := st(eng, 5, loadLinear(eng, hfStem, Store.len(hfStem), Store.lit("model.embed_tokens"), chkMul(ld(cfg, 7), ld(cfg, 0))));

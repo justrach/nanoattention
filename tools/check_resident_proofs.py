@@ -15,6 +15,23 @@ import subprocess
 import sys
 
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+CLS_THEOREMS = (
+    "Cls.cls_constants_valid",
+    "Cls.budget_partition_exact",
+    "Cls.hippo_token_cap_fits",
+    "Cls.hippo_token_cap_u32_bounds",
+    "Cls.bloom_probe_in_bounds",
+    "Cls.bloom_probes_distinct_full",
+    "Cls.bloom_probes_distinct",
+    "Cls.bloom_probe_u64_exact",
+    "Cls.bloom_saturation_monotone",
+    "Cls.spill_fail_closed_iff",
+    "Cls.spill_clean_disjoint",
+    "Cls.span_geometry_bounded",
+    "Cls.lora_pack_monotone_and_disjoint",
+)
+
+
 TREE_WY_THEOREMS = (
     "TreeWy.WyRing.euler_neumann_telescope",
     "TreeWy.WyRing.euler_neumann_exact",
@@ -85,6 +102,7 @@ def main() -> int:
         subprocess.run(["lake", "env", "lean", "Transpose.lean"], cwd=proofs, check=True)
         subprocess.run(["lake", "env", "lean", "Prepared.lean"], cwd=proofs, check=True)
         audit_tree_wy_axioms(proofs)
+        audit_module_axioms(proofs, "ClsProofs", CLS_THEOREMS)
         emitter = proofs / ".lake" / "build" / "bin" / "resident_emit"
         # Obtain all results before touching any destination.
         generated = [
@@ -95,7 +113,8 @@ def main() -> int:
                                    ("resident_plan.metal", "--metal"),
                                    ("replay_limits.h", "--replay-c"),
                                    ("mega/inkling_plan.zig", "--inkling-zig"),
-                                   ("mega/inkling_plan.metal", "--inkling-metal"))
+                                   ("mega/inkling_plan.metal", "--inkling-metal"),
+                                   ("mega/cls/plan.zig", "--cls-zig"))
         ]
         failed = False
         for path, expected in generated:

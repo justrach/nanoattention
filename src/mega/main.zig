@@ -27,6 +27,7 @@ const usage =
     \\        [--logits-out PATH] [--hidden-out PATH] [--greedy N] [--heads-out PATH [--heads-from POS] [--attention-out PATH]]
     \\  nano generate CHECKPOINT --tokens-file F [--max-tokens N]
     \\  nano session CHECKPOINT [--context N] [--kv-in PATH] [--draft PATH] [--tree] [--tree-nodes N]
+    \\  nano cls eval CHECKPOINT --mode full-kv|sink-recent|cls-zero-ttt|cls ...
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
@@ -143,6 +144,11 @@ fn runMain(init: std.process.Init) !void {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |v| try rest.append(a, v);
         return @import("serve_bench.zig").run(gpa, a, rest.items);
+    }
+    if (std.mem.eql(u8, command, "cls")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |v| try rest.append(a, v);
+        return @import("cls/cls.zig").runCli(gpa, a, rest.items);
     }
     const directory = args.next() orelse return error.MissingCheckpoint;
     var common: Common = .{};
@@ -293,15 +299,23 @@ fn runMain(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "session")) {
         if (kv_in) |path| _ = try kv_cartridge.load(&loaded.engine, a, path);
         var vision: ?vision_mod.VisionEncoder = null;
+        var model_cfg_hash: u64 = 0;
         const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
         if (loader.readFile(a, cfg_path)) |cfg_bytes| {
+            model_cfg_hash = std.hash.Wyhash.hash(0, cfg_bytes);
             if (vision_mod.hasVisionConfig(a, cfg_bytes)) {
                 vision = vision_mod.VisionEncoder.init(gpa, loaded.ctx, loaded.store, cfg_bytes) catch null;
             }
         } else |_| {}
         defer if (vision) |*v| v.deinit();
         const session_tree_nodes: u32 = if (tree_nodes_set) bench_input.tree_nodes else 7;
-        return session.runWithOptions(&loaded.engine, gpa, draft, if (vision) |*v| v else null, .{ .tree = bench_input.tree, .tree_nodes = session_tree_nodes });
+        return session.runWithOptions(
+            &loaded.engine,
+            gpa,
+            draft,
+            if (vision) |*v| v else null,
+            .{ .tree = bench_input.tree, .tree_nodes = session_tree_nodes, .cls_model_dir = directory, .model_cfg_hash = model_cfg_hash },
+        );
     }
     if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
     const prompt = tokens orelse return error.MissingTokens;
@@ -608,6 +622,7 @@ test {
     _ = @import("qwen4_vision.zig");
     _ = @import("vision.zig");
     _ = @import("kernel_tests.zig");
+    _ = @import("cls/cls.zig");
 }
 test { _ = @import("plan.zig"); }
 test { _ = @import("decode2_tests.zig"); } // decode climb 2
