@@ -59,6 +59,13 @@ pub const EmbedOverride = struct {
     mrope_rel: ?[]const [4]u32 = null,
 };
 
+pub const D1MaskSpec = struct {
+    state_len: u32,
+    /// Null => `state` mode: (kv <= q) || (q < s && kv < s).
+    /// Non-null (len == tokens.len) => `set` mode: (q < s) || (kv < s) || (g[q] == g[kv]).
+    question_ids: ?[]const i32 = null,
+};
+
 /// Chunk-aware multimodal prefill helper: binds visual embeddings to `token_id`
 /// positions across chunked `Engine.forward` calls.
 pub const VisionStream = struct {
@@ -267,6 +274,9 @@ pub const Engine = struct {
     capture: ?*const Capture = null,
     /// Optional multimodal embedding override scattered right after embed_norm (trace 0).
     embed_override: ?*const EmbedOverride = null,
+    /// Optional single-pass System One attention mask (active only during forwardD1).
+    d1_mask: ?D1MaskSpec = null,
+    d1_qids_buf: ?metal.Buffer = null,
     /// knobs.relative_bias16: the distance-bias states one grouped projection writes
     /// and one staged-tile attention reads, and the rows of the one written 16-bit
     /// in this forward until its attention has read them.
@@ -1894,6 +1904,7 @@ pub const Engine = struct {
         }
         if (self.mrope_pos_buf) |mb| mb.deinit();
         if (self.mrope_after) |ma| self.gpa.free(ma);
+        if (self.d1_qids_buf) |b| b.deinit();
     }
 
     /// Enable 3D interleaved M-RoPE tracking for multimodal turns, backfilling prior text positions.
@@ -2368,6 +2379,270 @@ pub const Engine = struct {
     pub fn forwardSlots(self: *Engine, tokens: []const u32, slot_positions: []const u32) !void {
         if (tokens.len != self.slots or slot_positions.len != self.slots) return error.InvalidSlots;
         return self.forwardTracedImpl(tokens, 0, null, true, slot_positions);
+    }
+
+    /// Single-pass System One forward: runs all layers under `mask` (full-attention layers use
+    /// exact Sees.rows mask; sliding-window attention and short-conv stay standard causal),
+    /// applies `embedding_norm`, skips full T x V lm_head, and writes ONLY:
+    /// - `out_code_logits`: flattened [total_opts] f32 where slot s reads `code_opt_counts[s]`
+    ///   rows from `code_opt_ids[code_opt_offsets[s]..]` dotted against `norm_h[code_slot_pos[s]]`.
+    /// - `out_ptr_logits`: flattened [ptr_query_pos.len * ptr_state_len] f32 where
+    ///   `out_ptr_logits[p * ptr_state_len + t] = dot(norm_h[ptr_query_pos[p]], norm_h[t]) / sqrt(H)`.
+    pub fn forwardD1(
+        self: *Engine,
+        tokens: []const u32,
+        mask: D1MaskSpec,
+        embed_override: ?*const EmbedOverride,
+        code_slot_pos: []const u32,
+        code_opt_ids: []const u32,
+        code_opt_offsets: []const u32,
+        code_opt_counts: []const u32,
+        ptr_query_pos: []const u32,
+        ptr_state_len: u32,
+        out_code_logits: []f32,
+        out_ptr_logits: []f32,
+    ) !void {
+        if (@import("builtin").os.tag == .ios) return error.UnsupportedOnIos;
+        if (self.failed) return error.EngineNeedsReset;
+        if (tokens.len == 0 or tokens.len > self.batch) return error.InvalidBatchLength;
+        const T: u32 = @intCast(tokens.len);
+        if (T > self.context) return error.ContextExhausted;
+        for (tokens) |t| if (t >= self.program.meta.vocab) return error.InvalidToken;
+        if (mask.state_len > T) return error.InvalidMaskStateLen;
+        if (mask.question_ids) |qids| {
+            if (qids.len != tokens.len) return error.InvalidMaskQuestionIds;
+        }
+        if (code_slot_pos.len != code_opt_offsets.len or code_opt_offsets.len != code_opt_counts.len) {
+            return error.InvalidCodeSlots;
+        }
+        var total_opts: u64 = 0;
+        for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+            if (sp >= T) return error.InvalidCodeSlotPos;
+            if (@as(u64, off) + cnt > code_opt_ids.len) return error.InvalidCodeOptRange;
+            for (code_opt_ids[off..][0..cnt]) |oid| {
+                if (oid >= self.program.meta.vocab) return error.InvalidCodeOptId;
+            }
+            total_opts += cnt;
+        }
+        if (total_opts != out_code_logits.len or total_opts > std.math.maxInt(u32)) {
+            return error.InvalidCodeLogitsLen;
+        }
+        if (ptr_state_len > T) return error.InvalidPtrStateLen;
+        for (ptr_query_pos) |qp| {
+            if (qp >= T) return error.InvalidPtrQueryPos;
+        }
+        const total_ptr: u64 = @as(u64, ptr_query_pos.len) * ptr_state_len;
+        if (total_ptr != out_ptr_logits.len or total_ptr > std.math.maxInt(u32)) {
+            return error.InvalidPtrLogitsLen;
+        }
+        if (embed_override) |ov| {
+            const hook = self.program.embed_hook orelse if (self.program.traces.len > 0) self.program.traces[0] else return error.MissingEmbedTrace;
+            if (ov.width != hook.view.width) return error.InvalidEmbedOverrideWidth;
+            if (ov.row_map.len < @as(usize, T) * @sizeOf(i32)) return error.InvalidEmbedOverrideMap;
+        }
+        const head = self.program.head_start;
+        if (head + 1 >= self.program.ops.len) return error.InvalidD1Program;
+        const norm_op = self.program.ops[head];
+        const lm_op = self.program.ops[head + 1];
+        if (norm_op != .rmsnorm or lm_op != .linear) return error.InvalidD1Program;
+        const norm_out = norm_op.rmsnorm.out;
+        const H = norm_out.width;
+        if (H == 0 or lm_op.linear.x.width != H) return error.InvalidD1Program;
+        const embed_w = self.bound[lm_op.linear.w];
+
+        errdefer self.failed = true;
+        if (self.d2_ahead != null) try self.d2Release();
+        self.d2_last = null;
+        if (metal.is_cuda) self.ctx.clearSlotMode();
+        try self.ensureSequenceCapacity(T);
+
+        const prev_nano_flags = self.ctx.nano_dispatch_flags;
+        self.ctx.nano_dispatch_flags = null;
+        self.d1_mask = mask;
+        self.embed_override = embed_override;
+        self.position = 0;
+        self.cur_T = T;
+        self.cur_out_first = 0;
+        self.cur_traced = false;
+        if (self.lsa_slot_valid) |sv| @memset(sv, null);
+        self.prep_key = null;
+        self.x2_key = null;
+        self.expert_routes = null;
+        self.expert_up_bf16 = null;
+        self.bias16 = null;
+        self.inline_bias = null;
+        self.force_barrier = false;
+        self.moe_group_ready = null;
+        self.moe_prefill64_active = false;
+        self.moe_down_deferred = null;
+        self.moe_defer_reduce = false;
+        self.m1_sh_down_defer = null;
+        self.m1_sh_glu_defer = null;
+        self.m1_sh_route_defer = null;
+        self.m1_sh_already_combined = false;
+        self.m1_skip_shared_gate_add = false;
+        self.m1_skip_gdn_norm_gate = false;
+        defer {
+            self.ctx.nano_dispatch_flags = prev_nano_flags;
+            self.d1_mask = null;
+            self.embed_override = null;
+            self.position = 0;
+            self.prep_key = null;
+            self.x2_key = null;
+            self.m1_sh_down_defer = null;
+            self.m1_sh_glu_defer = null;
+            self.m1_sh_route_defer = null;
+            self.m1_sh_already_combined = false;
+            self.m1_skip_shared_gate_add = false;
+            self.m1_skip_gdn_norm_gate = false;
+        }
+
+        const tok = self.words(self.program.tokens);
+        if (metal.is_cuda) {
+            try self.ctx.uploadTokens(self.arena, tok.off, tok.stride, tokens);
+        } else {
+            const words_ = self.arena.structs(u32);
+            for (tokens, 0..) |t, i| words_[tok.off + i * tok.stride] = t;
+        }
+
+        if (mask.question_ids) |qids| {
+            const need_bytes = qids.len * @sizeOf(i32);
+            if (self.d1_qids_buf == null or self.d1_qids_buf.?.len < need_bytes) {
+                const new_buf = try self.ctx.alloc(qids.len);
+                if (self.d1_qids_buf) |old| old.deinit();
+                self.d1_qids_buf = new_buf;
+            }
+            const qb = self.d1_qids_buf.?;
+            if (metal.is_cuda) {
+                try qb.upload(self.ctx, 0, std.mem.sliceAsBytes(qids));
+            } else {
+                @memcpy(qb.structs(i32)[0..qids.len], qids);
+            }
+        }
+
+        var embed_override_done = false;
+        for (self.program.ops[0..head], 0..) |op, op_i| {
+            if (op != .linear) {
+                self.prep_key = null;
+                self.x2_key = null;
+            }
+            try self.encode(op, 0, T);
+            if (embed_override) |ov| {
+                const hook = self.program.embed_hook orelse self.program.traces[0];
+                if (!embed_override_done and hook.after_op == op_i) {
+                    embed_override_done = true;
+                    const v = hook.view;
+                    const dst = self.words(v);
+                    var sp: gpu.Params = .{
+                        .rows = T,
+                        .row0 = 0,
+                        .x = 0,
+                        .xs = ov.width,
+                        .y = dst.off,
+                        .ys = dst.stride,
+                        .n = ov.width,
+                        .flags = gpu.flag_round_out,
+                    };
+                    try gpu.dispatch(self.ctx, "mk_scatter_embeds", &.{ self.arena, ov.buffer, ov.row_map }, &sp, @as(usize, T) * ov.width, 256);
+                }
+            }
+        }
+
+        // Run embedding_norm on ALL T rows (skip full T x V lm_head and argmax).
+        self.prep_key = null;
+        self.x2_key = null;
+        try self.encode(norm_op, 0, T);
+
+        const norm_v = self.words(norm_out);
+        var code_meta_buf: ?metal.Buffer = null;
+        defer if (code_meta_buf) |b| b.deinit();
+        var code_out_buf: ?metal.Buffer = null;
+        defer if (code_out_buf) |b| b.deinit();
+        if (total_opts > 0) {
+            const n_opts: u32 = @intCast(total_opts);
+            const meta_buf = try self.ctx.alloc(@as(usize, n_opts) * 2);
+            code_meta_buf = meta_buf;
+            const out_buf = try self.ctx.alloc(@as(usize, n_opts));
+            code_out_buf = out_buf;
+            if (metal.is_cuda) {
+                const tmp = try self.gpa.alloc(u32, @as(usize, n_opts) * 2);
+                defer self.gpa.free(tmp);
+                var cursor: usize = 0;
+                for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+                    for (code_opt_ids[off..][0..cnt]) |oid| {
+                        tmp[cursor * 2 + 0] = sp;
+                        tmp[cursor * 2 + 1] = oid;
+                        cursor += 1;
+                    }
+                }
+                try meta_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(tmp));
+            } else {
+                const dst = meta_buf.structs(u32);
+                var cursor: usize = 0;
+                for (code_slot_pos, code_opt_offsets, code_opt_counts) |sp, off, cnt| {
+                    for (code_opt_ids[off..][0..cnt]) |oid| {
+                        dst[cursor * 2 + 0] = sp;
+                        dst[cursor * 2 + 1] = oid;
+                        cursor += 1;
+                    }
+                }
+            }
+            var cp: gpu.Params = .{
+                .x = norm_v.off,
+                .xs = norm_v.stride,
+                .n = H,
+                .m = n_opts,
+            };
+            quantParams(&cp, embed_w);
+            const qb = quantBuffers(embed_w);
+            const threads = ((@as(usize, n_opts) + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_d1_code_slot_logits", &.{ qb[0], qb[1], qb[2], self.arena, meta_buf, out_buf }, &cp, threads, 128);
+        }
+
+        var ptr_qpos_buf: ?metal.Buffer = null;
+        defer if (ptr_qpos_buf) |b| b.deinit();
+        var ptr_out_buf: ?metal.Buffer = null;
+        defer if (ptr_out_buf) |b| b.deinit();
+        if (ptr_query_pos.len > 0 and ptr_state_len > 0) {
+            const n_ptr: u32 = @intCast(total_ptr);
+            const qpos_buf = try self.ctx.alloc(ptr_query_pos.len);
+            ptr_qpos_buf = qpos_buf;
+            const out_buf = try self.ctx.alloc(@as(usize, n_ptr));
+            ptr_out_buf = out_buf;
+            if (metal.is_cuda) {
+                try qpos_buf.upload(self.ctx, 0, std.mem.sliceAsBytes(ptr_query_pos));
+            } else {
+                @memcpy(qpos_buf.structs(u32)[0..ptr_query_pos.len], ptr_query_pos);
+            }
+            var pp: gpu.Params = .{
+                .x = norm_v.off,
+                .xs = norm_v.stride,
+                .n = H,
+                .m = @intCast(ptr_query_pos.len),
+                .pad_r = ptr_state_len,
+                .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(H))),
+            };
+            const threads = ((@as(usize, n_ptr) + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_d1_pointer_logits", &.{ self.arena, qpos_buf, out_buf }, &pp, threads, 128);
+        }
+
+        try self.ctx.finish();
+        if (code_out_buf) |b| {
+            if (metal.is_cuda) {
+                try b.download(self.ctx, 0, std.mem.sliceAsBytes(out_code_logits));
+            } else {
+                @memcpy(out_code_logits, b.floats()[0..out_code_logits.len]);
+            }
+        }
+        if (ptr_out_buf) |b| {
+            if (metal.is_cuda) {
+                try b.download(self.ctx, 0, std.mem.sliceAsBytes(out_ptr_logits));
+            } else {
+                @memcpy(out_ptr_logits, b.floats()[0..out_ptr_logits.len]);
+            }
+        }
+        self.out_first = 0;
+        self.out_end = 0;
     }
 
     fn captureNeedsInline(self: *const Engine, cap: *const Capture) bool {
@@ -4630,6 +4905,32 @@ pub const Engine = struct {
                 try gpu.dispatch(self.ctx, "mk_rope", &.{ self.arena, self.tables }, &p, @as(usize, rows) * r.heads * (r.rot / 2), 64);
             },
             .attention => |a| {
+                if (a.window == 0 and self.d1_mask != null) {
+                    const mask = self.d1_mask.?;
+                    if (a.dim > 256) return error.InvalidAttentionDim;
+                    const q = self.words(a.q);
+                    const o = self.words(a.out);
+                    p.x = q.off;
+                    p.xs = q.stride;
+                    p.y = o.off;
+                    p.ys = o.stride;
+                    p.pad_r = mask.state_len;
+                    p.heads = a.heads;
+                    p.kv_heads = a.kv_heads;
+                    p.dim = a.dim;
+                    p.window = 0;
+                    p.scale = a.scale;
+                    p.flags = if (mask.question_ids != null) 1 else 0;
+                    if (metal.is_cuda) p.dtype = self.kv_dtype;
+                    p.capacity = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
+                    const qids_buf = if (mask.question_ids != null) self.d1_qids_buf.? else self.arena;
+                    if (a.dim == 128 and !metal.is_cuda and p.capacity > 0 and a.kv_heads > 0 and (a.heads % a.kv_heads) == 0) {
+                        try gpu.dispatch(self.ctx, "mk_d1_full_attn_flash128", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, qids_buf }, &p, ((@as(usize, rows) + 31) / 32) * a.heads * 128, 128);
+                    } else {
+                        try gpu.dispatch(self.ctx, "mk_d1_full_attn_masked", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].?, qids_buf }, &p, @as(usize, rows) * a.heads * 256, 256);
+                    }
+                    return;
+                }
                 if (a.qsa) |qsa| if (self.qsa_layers) |qls| if (qls[a.keys]) |ql| {
                     const k_norm_w = self.bound[qsa.k_norm];
                     if (k_norm_w.quant != null or !k_norm_w.tensor.dtype.isFloat()) return error.InvalidNormWeight;

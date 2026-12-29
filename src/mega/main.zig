@@ -32,6 +32,7 @@ const usage =
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
     \\        (uses the model's tuned preset; pass --knobs reference for the unoptimized reference)
     \\  nano attnbench [REPEATS] [KEYS...] [rows=N]  (Inkling relative attention on synthetic K/V)
+    \\  nano decide CHECKPOINT --request FILE|JSON [--image PATH]... [--set-size N] [--score-readout median|mean|argmax] [--abstain-below F] [--bench N] [--max-pixels N]
     \\Common: --context N (default 4096), --knobs PRESET|FILE.json (presets: reference, inkling, exact,
     \\        mlx-prefill, qwen38, nanbeige, lfm-ios), --knob name=value (repeatable, applied after --knobs),
     \\        --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
@@ -112,6 +113,12 @@ fn runMain(init: std.process.Init) !void {
         var rest: std.ArrayList([]const u8) = .empty;
         while (args.next()) |v| try rest.append(a, v);
         return @import("attnbench.zig").run(a, rest.items);
+    }
+    // LiquidAI d1-2B System One typed decisions.
+    if (std.mem.eql(u8, command, "decide")) {
+        var rest: std.ArrayList([]const u8) = .empty;
+        while (args.next()) |v| try rest.append(a, v);
+        return @import("d1.zig").runCli(gpa, a, rest.items);
     }
     // decode climb 2: dispatch, barrier and read-back costs (synthetic; run under the lock).
     if (std.mem.eql(u8, command, "d2-probe")) {
@@ -584,6 +591,7 @@ test {
     _ = @import("session.zig");
     _ = @import("kv_cartridge.zig");
     _ = @import("dflash2.zig");
+    _ = @import("d1.zig");
     _ = @import("inkling_vision.zig");
     _ = @import("qwen4_vision.zig");
     _ = @import("vision.zig");

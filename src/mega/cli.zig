@@ -14,6 +14,7 @@ const tokenizer = @import("tokenizer.zig");
 const sample = @import("sample.zig");
 const dflash2 = @import("dflash2.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
+const lfm3 = @import("lfm3.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
@@ -34,6 +35,7 @@ const usage =
     \\  nano chat [MODEL]               a conversation (interactive, or one turn per input line)
     \\  nano tokenize [MODEL] "text"    token ids as a JSON array
     \\  nano detokenize [MODEL] IDS...  the text of token ids
+    \\  nano decide MODEL --request F   typed System One decisions (d1-2B)
     \\  nano COMMAND --help, nano --version
     \\MODEL is a checkpoint folder (config.json, tokenizer.json, weights). If omitted:
     \\$NANO_MODEL, then $LFM3_CHECKPOINT. See docs/CLI.md.
@@ -901,6 +903,8 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
                     preset_bytes = presets.qwen38;
                 } else if (std.mem.eql(u8, mt, "nanbeige")) {
                     preset_bytes = presets.nanbeige;
+                } else if (std.mem.eql(u8, mt, "lfm3") or std.mem.eql(u8, mt, "lfm3_vl")) {
+                    if (o.prefill != .mlx) preset_bytes = presets.defaultJsonForModel(mt);
                 }
             } else |_| {}
         } else |_| {}
@@ -1083,8 +1087,8 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var vision_seconds: f64 = 0;
     if (o.images.items.len > 0) {
         const mt = loaded.program.meta.model_type;
-        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text"))
-            return fail("--image is currently supported for inkling2_loop and qwen4_moe models only", .{});
+        if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text") and !std.mem.eql(u8, mt, "lfm3_vl"))
+            return fail("--image is currently supported for inkling2_loop, qwen4_moe, and lfm3_vl models only", .{});
         const v_start = try io.now();
         encoded_batch = vision.?.encodeFiles(ctx.a, o.images.items, o.max_image_tokens) catch |err|
             return fail("image encoding failed: {s}", .{@errorName(err)});
@@ -1094,7 +1098,9 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     const text = if (o.raw)
         prompt_text
     else if (encoded_batch) |eb|
-        (if (eb.uses_mrope)
+        (if (std.mem.eql(u8, loaded.program.meta.model_type, "lfm3_vl"))
+            try lfm3.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
+        else if (eb.uses_mrope)
             try qwen4_moe.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking)
         else
             try inkling2_loop.renderImageTurn(ctx.a, if (o.system) |s| try sanitize(ctx.a, s) else null, try sanitize(ctx.a, prompt_text), eb.counts, o.thinking))
@@ -1279,6 +1285,12 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         defer if (encoded_batch) |*eb| eb.deinit(ctx.gpa);
         turn.vision_seconds = 0;
         if (pending_images.items.len > 0) {
+            const mt = loaded.program.meta.model_type;
+            if (!std.mem.eql(u8, mt, "inkling2_loop") and !std.mem.eql(u8, mt, "qwen4_moe") and !std.mem.eql(u8, mt, "qwen4_moe_text") and !std.mem.eql(u8, mt, "lfm3_vl")) {
+                printErr("nano: --image is currently supported for inkling2_loop, qwen4_moe, and lfm3_vl models only\n", .{});
+                pending_images.clearRetainingCapacity();
+                continue;
+            }
             const v_start = try io.now();
             encoded_batch = vision.?.encodeFiles(ctx.a, pending_images.items, o.max_image_tokens) catch |err| {
                 printErr("nano: image encoding failed: {s}\n", .{@errorName(err)});
@@ -1290,14 +1302,19 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         }
 
         const user = try sanitize(ctx.a, message);
+        const mt = loaded.program.meta.model_type;
         const text = if (encoded_batch) |eb|
             (if (!started)
-                (if (eb.uses_mrope)
+                (if (std.mem.eql(u8, mt, "lfm3_vl"))
+                    try lfm3.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
+                else if (eb.uses_mrope)
                     try qwen4_moe.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking)
                 else
                     try inkling2_loop.renderImageTurn(ctx.a, if (system) |s| try sanitize(ctx.a, s) else null, user, eb.counts, o.thinking))
             else
-                (if (eb.uses_mrope)
+                (if (std.mem.eql(u8, mt, "lfm3_vl"))
+                    try lfm3.renderImageNextTurn(ctx.a, closed, user, eb.counts, o.thinking)
+                else if (eb.uses_mrope)
                     try qwen4_moe.renderImageNextTurn(ctx.a, closed, user, eb.counts, o.thinking)
                 else
                     try inkling2_loop.renderImageNextTurn(ctx.a, closed, user, eb.counts)))
@@ -1392,4 +1409,5 @@ test "the embedded presets are valid knob sets" {
     _ = try Knobs.parseJson(arena.allocator(), presets.inkling);
     _ = try Knobs.parseJson(arena.allocator(), presets.qwen4);
     _ = try Knobs.parseJson(arena.allocator(), presets.nanbeige);
+    _ = try Knobs.parseJson(arena.allocator(), presets.lfm3);
 }
