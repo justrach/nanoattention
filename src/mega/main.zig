@@ -26,7 +26,7 @@ const usage =
     \\  nano eval CHECKPOINT --tokens-file F [--feed T] [--positions-file F | --positions all|i,j,..]
     \\        [--logits-out PATH] [--hidden-out PATH] [--greedy N] [--heads-out PATH [--heads-from POS] [--attention-out PATH]]
     \\  nano generate CHECKPOINT --tokens-file F [--max-tokens N]
-    \\  nano session CHECKPOINT [--context N] [--kv-in PATH]
+    \\  nano session CHECKPOINT [--context N] [--kv-in PATH] [--draft PATH] [--tree] [--tree-nodes N]
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
@@ -162,10 +162,15 @@ fn runMain(init: std.process.Init) !void {
     var max_tokens: u32 = 32;
     var draft_dir: ?[]const u8 = null;
     var bench_input: bench.Input = .{};
+    var tree_nodes_set = false;
     var knobs_arg: ?[]const u8 = null;
     // --knob flags apply after --knobs FILE whatever their order on the line.
     var knob_flags: std.ArrayList([]const u8) = .empty;
     while (args.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--tree")) {
+            bench_input.tree = true;
+            continue;
+        }
         const value = args.next() orelse return error.MissingArgumentValue;
         if (std.mem.eql(u8, flag, "--context")) {
             common.context = try std.fmt.parseInt(u32, value, 10);
@@ -239,6 +244,12 @@ fn runMain(init: std.process.Init) !void {
             kv_dtype = kv_cartridge.parseDType(value) orelse return error.InvalidKvDType;
         } else if (std.mem.eql(u8, flag, "--draft")) {
             draft_dir = value;
+        } else if (std.mem.eql(u8, flag, "--tree-nodes")) {
+            const tn = try std.fmt.parseInt(u32, value, 10);
+            if (tn < 1 or tn > 31) return error.InvalidTreeNodes;
+            bench_input.tree_nodes = tn;
+            bench_input.tree = true;
+            tree_nodes_set = true;
         } else {
             std.debug.print("Unknown flag {s}\n", .{flag});
             return error.UnknownFlag;
@@ -289,7 +300,8 @@ fn runMain(init: std.process.Init) !void {
             }
         } else |_| {}
         defer if (vision) |*v| v.deinit();
-        return session.runWithVision(&loaded.engine, gpa, draft, if (vision) |*v| v else null);
+        const session_tree_nodes: u32 = if (tree_nodes_set) bench_input.tree_nodes else 7;
+        return session.runWithOptions(&loaded.engine, gpa, draft, if (vision) |*v| v else null, .{ .tree = bench_input.tree, .tree_nodes = session_tree_nodes });
     }
     if (std.mem.eql(u8, command, "bench")) return bench.runWithDraft(&loaded.engine, a, bench_input, common.knobs, draft);
     const prompt = tokens orelse return error.MissingTokens;

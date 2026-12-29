@@ -32,6 +32,11 @@ fn catchCancel() void {
 
 pub const max_line_bytes = 64 * 1024 * 1024;
 
+pub const Options = struct {
+    tree: bool = false,
+    tree_nodes: u32 = 7,
+};
+
 pub const Request = struct {
     id: u32 = 0,
     tokens: []const u32,
@@ -52,9 +57,17 @@ pub const Request = struct {
     presence_penalty: f32 = 0,
     frequency_penalty: f32 = 0,
     repetition_penalty: f32 = 1,
+    dry_multiplier: f32 = 0,
+    dry_base: f32 = 1.75,
+    dry_allowed_length: u32 = 2,
+    dry_penalty_last_n: u32 = 512,
+    dry_breakers: []const u32 = &.{},
+    loop_breaker_repeats: u32 = 0,
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
     think_end_token: u32 = 0,
+    tree: ?bool = null,
+    tree_nodes: ?u32 = null,
 };
 
 pub const Response = struct {
@@ -138,6 +151,15 @@ fn jsonU64(value: std.json.Value) !u64 {
         else => error.InvalidRequestInteger,
     };
 }
+fn jsonU32Slice(a: Allocator, value: std.json.Value) ![]const u32 {
+    const items = switch (value) {
+        .array => |array| array.items,
+        else => return error.InvalidRequestArray,
+    };
+    const out = try a.alloc(u32, items.len);
+    for (items, out) |item, *dst| dst.* = try jsonU32(item);
+    return out;
+}
 
 /// Rejects coercions, duplicate and unknown fields, and missing tokens.
 pub fn parse(a: Allocator, line: []const u8) !Request {
@@ -154,7 +176,7 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
     var fields = object.iterator();
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
-        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "max_thinking_tokens", "think_end_token" }) |known| {
+        inline for (.{ "id", "tokens", "images", "max_image_tokens", "max_tokens", "reset", "return_logits", "stream", "kv_in", "kv_out", "kv_dtype", "kv_async", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_breakers", "loop_breaker_repeats", "seed", "max_thinking_tokens", "think_end_token", "tree", "tree_nodes" }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
@@ -176,6 +198,11 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         for (arr, out) |item, *dst| dst.* = try jsonString(item);
         images = out;
     }
+    const tree_nodes: ?u32 = if (object.get("tree_nodes")) |v| blk: {
+        const tn = try jsonU32(v);
+        if (tn == 0 or tn > 31) return error.InvalidTreeSize;
+        break :blk tn;
+    } else null;
     return .{
         .id = if (object.get("id")) |v| try jsonU32(v) else 0,
         .tokens = tokens,
@@ -196,9 +223,17 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
         .frequency_penalty = if (object.get("frequency_penalty")) |v| try jsonF32(v) else 0,
         .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
+        .dry_multiplier = if (object.get("dry_multiplier")) |v| try jsonF32(v) else 0,
+        .dry_base = if (object.get("dry_base")) |v| try jsonF32(v) else 1.75,
+        .dry_allowed_length = if (object.get("dry_allowed_length")) |v| try jsonU32(v) else 2,
+        .dry_penalty_last_n = if (object.get("dry_penalty_last_n")) |v| try jsonU32(v) else 512,
+        .dry_breakers = if (object.get("dry_breakers")) |v| try jsonU32Slice(a, v) else &.{},
+        .loop_breaker_repeats = if (object.get("loop_breaker_repeats")) |v| try jsonU32(v) else 0,
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
         .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
+        .tree = if (object.get("tree")) |v| try jsonBool(v) else null,
+        .tree_nodes = tree_nodes,
     };
 }
 
@@ -281,7 +316,7 @@ fn saveCartridgeOut(
     }
 }
 
-fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter) !void {
+fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, kv_writer: *kv_cartridge.AsyncWriter, opts: Options) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -322,6 +357,15 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         try io.out("\n");
         return;
     }
+
+    const tree_nodes: u32 = request.tree_nodes orelse opts.tree_nodes;
+    if (tree_nodes == 0 or tree_nodes > 31) return error.InvalidTreeSize;
+    const use_tree: bool = if (draft) |d| blk: {
+        const use_t = if (request.tree) |t| t else (opts.tree or d.cfg.is_lfm3_dflash2);
+        if (!use_t and d.cfg.is_lfm3_dflash2) return error.UnsupportedNonTreeDraft;
+        if (use_t and !engine.supportsTree()) return error.UnsupportedTreeModel;
+        break :blk use_t;
+    } else false;
 
     var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
@@ -435,6 +479,12 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
         .presence_penalty = request.presence_penalty,
         .frequency_penalty = request.frequency_penalty,
         .repetition_penalty = request.repetition_penalty,
+        .dry_multiplier = request.dry_multiplier,
+        .dry_base = request.dry_base,
+        .dry_allowed_length = request.dry_allowed_length,
+        .dry_penalty_last_n = request.dry_penalty_last_n,
+        .dry_breakers = request.dry_breakers,
+        .loop_breaker_repeats = request.loop_breaker_repeats,
         .seed = sample_seed,
     };
     try sample_params.validate();
@@ -474,14 +524,18 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
                     try s.sample(gpa, try engine.logits(row))
                 else
                     try engine.next(row);
-                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                const d_opts: dflash2.DecodeOptions = .{
                     .stop_on_eos = true,
                     .commit_all = true,
                     .stream = stream_hook,
                     .stop_token = stop_tok,
                     .sampler = if (sampler_val) |*s| s else null,
                     .sampler_gpa = gpa,
-                });
+                };
+                const res = if (use_tree)
+                    try d.decodeTree(engine, first_tok, generated[count..phase_end], d_opts, tree_nodes)
+                else
+                    try d.decodeGreedy(engine, first_tok, generated[count..phase_end], d_opts);
                 count += res.count;
                 eos = res.eos;
                 if (res.interrupted) cancelled = true;
@@ -581,21 +635,27 @@ fn handle(engine: *exec.Engine, gpa: Allocator, line: []const u8, draft: ?*dflas
 }
 
 pub fn run(engine: *exec.Engine, gpa: Allocator) !void {
-    return runWithVision(engine, gpa, null, null);
+    return runWithOptions(engine, gpa, null, null, .{});
 }
 
 pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft) !void {
-    return runWithVision(engine, gpa, draft, null);
+    return runWithOptions(engine, gpa, draft, null, .{});
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runImpl(engine, gpa, draft, vision) catch |err| {
+    return runWithOptions(engine, gpa, draft, vision, .{});
+}
+
+pub fn runWithOptions(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
+    if (opts.tree_nodes == 0 or opts.tree_nodes > 31) return error.InvalidTreeSize;
+    if (draft) |d| if ((opts.tree or d.cfg.is_lfm3_dflash2) and !engine.supportsTree()) return error.UnsupportedTreeModel;
+    return runImpl(engine, gpa, draft, vision, opts) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
@@ -611,7 +671,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, opts);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -622,7 +682,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, opts);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -679,4 +739,34 @@ test "session request parses images and expands image placeholders" {
     const passthrough = try expandImagePlaceholders(a, expanded, &.{ 3, 2 }, 5, 200054);
     try std.testing.expectEqualSlices(u32, expanded, passthrough);
     try std.testing.expectError(error.VisionTokenCountMismatch, expandImagePlaceholders(a, &.{ 1, 200054, 2 }, &.{ 3, 2 }, 5, 200054));
+}
+
+test "session request parses DRY and loop_breaker_repeats fields strictly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const defaults = try parse(a, "{\"tokens\":[1]}");
+    try std.testing.expectEqual(@as(f32, 0), defaults.dry_multiplier);
+    try std.testing.expectEqual(@as(f32, 1.75), defaults.dry_base);
+    try std.testing.expectEqual(@as(u32, 2), defaults.dry_allowed_length);
+    try std.testing.expectEqual(@as(u32, 512), defaults.dry_penalty_last_n);
+    try std.testing.expectEqual(@as(usize, 0), defaults.dry_breakers.len);
+    try std.testing.expectEqual(@as(u32, 0), defaults.loop_breaker_repeats);
+
+    const r = try parse(a, "{\"tokens\":[1],\"dry_multiplier\":0.8,\"dry_base\":2.0,\"dry_allowed_length\":3,\"dry_penalty_last_n\":0,\"dry_breakers\":[10,20],\"loop_breaker_repeats\":4}");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), r.dry_multiplier, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), r.dry_base, 1e-6);
+    try std.testing.expectEqual(@as(u32, 3), r.dry_allowed_length);
+    try std.testing.expectEqual(@as(u32, 0), r.dry_penalty_last_n);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, r.dry_breakers);
+    try std.testing.expectEqual(@as(u32, 4), r.loop_breaker_repeats);
+
+    try std.testing.expectError(error.InvalidRequestNumber, parse(a, "{\"tokens\":[1],\"dry_multiplier\":\"0.8\"}"));
+    try std.testing.expectError(error.InvalidRequestNumber, parse(a, "{\"tokens\":[1],\"dry_base\":true}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_allowed_length\":2.5}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_penalty_last_n\":-1}"));
+    try std.testing.expectError(error.InvalidRequestArray, parse(a, "{\"tokens\":[1],\"dry_breakers\":10}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_breakers\":[10.0]}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"loop_breaker_repeats\":\"4\"}"));
 }
