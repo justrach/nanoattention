@@ -76,6 +76,19 @@ Configure hybrid ANE prefill with `--ane-f <N>` (default `7168`), `--ane-s <N>` 
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 
+### Muse checks and optional modes
+
+After building, run `python3 tools/check_glimmer_cli.py` without a checkpoint. To replay the v0.3.92 M3 Ultra baseline against local INT4 checkpoints, run the following command.
+
+```sh
+python3 tools/check_muse.py --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant
+```
+
+The check compares each mode to its own previous output across 19 sequences. The baseline already differs between chunk sizes 1 and 512 on one prompt and between greedy and speculative decoding on the JSON prompt. Use `tools/verify_glimmer_fire.py` for cross-mode parity and reference logits.
+
+With a single lane, `nano-glimmer` also accepts MLX affine 4-bit text checkpoints with group size 64. For seeded sampling, pass `--temperature 0.7 --top-p 0.9 --seed 42`. Greedy decoding remains the default. Image features require `nano-glimmer-vision` with BF16 vision tensors, a matching number of image tokens and a single lane. A checkpoint with a quantized vision tower cannot supply those BF16 tensors.
+
 ## NVIDIA CUDA (Linux)
 
 Starting in `v0.3.85`, nanoattention also builds a zero-Python native CUDA executable (`sm_120a` Blackwell default) on Linux while keeping CUDA completely disabled on non-CUDA targets (macOS, iOS, and Linux builds without `nvcc` or with `-Dcuda=false`).
