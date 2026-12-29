@@ -22,3 +22,5 @@ weights/
 
 /build/train-20m*/
 /build/decode-20m*/
+
+/build/jepa/
