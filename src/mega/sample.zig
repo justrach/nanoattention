@@ -298,8 +298,43 @@ pub const Sampler = struct {
         }
     }
 
-    pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
-        if (logits.len == 0) return 0;
+    pub fn drawUniform(self: *Sampler) f64 {
+        return self.rng.random().float(f64);
+    }
+
+    /// Copies the bitset words into `dst` (u32 words, little-endian bit order: bit `id` is `(dst[id>>5] >> (id&31)) & 1`).
+    fn copyBitsetU32(bs: *const std.DynamicBitSetUnmanaged, dst: []u32) void {
+        const n_words = std.math.divCeil(usize, bs.bit_length, @bitSizeOf(usize)) catch unreachable;
+        const src_bytes = std.mem.sliceAsBytes(bs.masks[0..n_words]);
+        const dst_bytes = std.mem.sliceAsBytes(dst);
+        const n = @min(src_bytes.len, dst_bytes.len);
+        @memcpy(dst_bytes[0..n], src_bytes[0..n]);
+        if (dst_bytes.len > n) @memset(dst_bytes[n..], 0);
+    }
+
+    pub fn copySeenBits(self: *const Sampler, dst: []u32) void {
+        copyBitsetU32(&self.seen, dst);
+    }
+
+    pub fn copyGenSeenBits(self: *const Sampler, dst: []u32) void {
+        copyBitsetU32(&self.gen_seen, dst);
+    }
+
+    pub fn copyGenCountsU16(self: *const Sampler, dst: []u16) void {
+        const n = @min(self.gen_counts.len, dst.len);
+        @memcpy(dst[0..n], self.gen_counts[0..n]);
+        if (dst.len > n) @memset(dst[n..], 0);
+    }
+
+    const Prepared = struct {
+        greedy_id: ?u32,
+        total: f64,
+    };
+
+    /// Populates `self.candidates` with unnormalized weights summing to `total`,
+    /// or returns `greedy_id != null` when `temperature == 0`.
+    fn prepareCandidates(self: *Sampler, gpa: Allocator, logits: []const f32) !Prepared {
+        if (logits.len == 0) return .{ .greedy_id = 0, .total = 1 };
         const p = self.params;
         const has_penalty = p.hasPenalties();
         var max_raw: f32 = -std.math.inf(f32);
@@ -307,7 +342,7 @@ pub const Sampler = struct {
         const x: []const f32 = if (!has_penalty) blk: {
             if (fire_sampling.enabled()) {
                 best_idx = try fire_sampling.greedy(logits);
-                if (p.temperature == 0) return best_idx;
+                if (p.temperature == 0) return .{ .greedy_id = best_idx, .total = 1 };
                 max_raw = logits[best_idx];
             } else {
                 for (logits, 0..) |v, i| {
@@ -317,7 +352,7 @@ pub const Sampler = struct {
                         best_idx = @intCast(i);
                     }
                 }
-                if (p.temperature == 0) return best_idx;
+                if (p.temperature == 0) return .{ .greedy_id = best_idx, .total = 1 };
             }
             break :blk logits;
         } else blk: {
@@ -347,7 +382,7 @@ pub const Sampler = struct {
                     }
                 }
             }
-            if (p.temperature == 0) return best_idx;
+            if (p.temperature == 0) return .{ .greedy_id = best_idx, .total = 1 };
             break :blk xm;
         };
         // Pre-filter logits on raw scores before dividing/exponentiating, avoiding full-vocab scaling + exp.
@@ -439,12 +474,141 @@ pub const Sampler = struct {
             c.items.len -= drop;
             total = kept;
         }
-        var r = self.rng.random().float(f64) * total;
+        return .{ .greedy_id = null, .total = total };
+    }
+
+    pub fn sample(self: *Sampler, gpa: Allocator, logits: []const f32) !u32 {
+        const prep = try self.prepareCandidates(gpa, logits);
+        if (prep.greedy_id) |gid| return gid;
+        const c = &self.candidates;
+        var r = self.rng.random().float(f64) * prep.total;
         for (c.items) |e| {
             r -= e.logit;
             if (r < 0) return e.id;
         }
         return c.items[c.items.len - 1].id;
+    }
+
+    /// Verify one draft token `x_d`
+    /// proposed from sparse sorted distribution `q_dist` (`len <= 16`).
+    /// Returns `null` if `x_d` is accepted, or the exact residual-sampled replacement token if rejected.
+    pub fn verifyDraftToken(self: *Sampler, gpa: Allocator, logits: []const f32, x_d: u32, q_dist: *const Distribution) !?u32 {
+        const prep = try self.prepareCandidates(gpa, logits);
+        if (prep.greedy_id) |gid| {
+            return if (gid == x_d) null else gid;
+        }
+        const c = self.candidates.items;
+        if (c.len == 0 or !(prep.total > 0.0)) return 0;
+        const inv_total = 1.0 / prep.total;
+        var p_x: f64 = 0.0;
+        for (c) |e| {
+            if (e.id == x_d) {
+                p_x = @as(f64, e.logit) * inv_total;
+                break;
+            }
+        }
+        const q_x = q_dist.probOf(x_d);
+        if (!(q_x > 0)) return error.InvalidDraftDistribution;
+        const accept_prob: f64 = @min(1.0, p_x / q_x);
+        if (accept_prob >= 1.0) return null;
+        if (self.drawUniform() < accept_prob) return null;
+
+        // Rejected: sample directly from normalized `max(p(y) - q(y), 0)` without sorting `c`!
+        var res_total: f64 = 0.0;
+        for (c) |e| {
+            const pv = @as(f64, e.logit) * inv_total;
+            const qv = q_dist.probOf(e.id);
+            const diff = pv - qv;
+            if (diff > 0.0) res_total += diff;
+        }
+        if (!(res_total > 0.0) or !std.math.isFinite(res_total)) {
+            var r = self.drawUniform() * prep.total;
+            for (c) |e| {
+                r -= e.logit;
+                if (r < 0.0) return e.id;
+            }
+            return c[c.len - 1].id;
+        }
+        var r = self.drawUniform() * res_total;
+        var last_pos: u32 = c[c.len - 1].id;
+        for (c) |e| {
+            const pv = @as(f64, e.logit) * inv_total;
+            const qv = q_dist.probOf(e.id);
+            const diff = pv - qv;
+            if (diff > 0.0) {
+                last_pos = e.id;
+                r -= diff;
+                if (r < 0.0) return e.id;
+            }
+        }
+        return last_pos;
+    }
+};
+
+pub const ProbEntry = struct {
+    id: u32,
+    prob: f64,
+
+    pub fn lessById(_: void, a: ProbEntry, b: ProbEntry) bool {
+        return a.id < b.id;
+    }
+};
+
+/// Normalized sparse distribution with entries sorted strictly ascending by `id`.
+pub const Distribution = struct {
+    entries: std.ArrayList(ProbEntry) = .empty,
+
+    pub fn deinit(self: *Distribution, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    pub fn setFromUnsorted(self: *Distribution, gpa: Allocator, ids: []const u32, probs: []const f32) !void {
+        self.entries.clearRetainingCapacity();
+        if (ids.len != probs.len or ids.len == 0 or ids.len > 16) return error.InvalidDraftDistribution;
+        try self.entries.ensureTotalCapacity(gpa, ids.len);
+        for (ids, probs) |id, pr| {
+            const pf: f64 = @floatCast(pr);
+            if (!std.math.isFinite(pf) or pf < 0) return error.InvalidDraftDistribution;
+            if (pf > 0) {
+                self.entries.appendAssumeCapacity(.{ .id = id, .prob = pf });
+            }
+        }
+        if (self.entries.items.len == 0) return error.InvalidDraftDistribution;
+        std.sort.pdq(ProbEntry, self.entries.items, {}, ProbEntry.lessById);
+        // Merge duplicate IDs if any, then normalize in f64.
+        var w: usize = 0;
+        for (self.entries.items) |e| {
+            if (w > 0 and self.entries.items[w - 1].id == e.id) {
+                self.entries.items[w - 1].prob += e.prob;
+            } else {
+                self.entries.items[w] = e;
+                w += 1;
+            }
+        }
+        self.entries.items.len = w;
+        var total: f64 = 0.0;
+        for (self.entries.items) |e| total += e.prob;
+        if (total > 0.0) {
+            const inv = 1.0 / total;
+            for (self.entries.items) |*e| e.prob *= inv;
+        }
+    }
+
+    pub fn probOf(self: *const Distribution, id: u32) f64 {
+        const items = self.entries.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].id < id) {
+                lo = mid + 1;
+            } else if (items[mid].id > id) {
+                hi = mid;
+            } else {
+                return items[mid].prob;
+            }
+        }
+        return 0.0;
     }
 };
 
@@ -972,4 +1136,94 @@ test "DRY clamps huge exponential penalties to finite 1e6" {
     try std.testing.expect(std.math.isFinite(out[25]));
     try std.testing.expectApproxEqAbs(@as(f32, 4.0 - 1e6), out[25], 1.0);
     try std.testing.expectEqual(@as(f32, 0.5), out[26]);
+}
+
+test "speculative verifyDraftToken: exact lossless target marginal with sharpened and partial draft support" {
+    const gpa = std.testing.allocator;
+    // Target logits over V=6 with temperature=0.8, top_p=0.95; draft q is sharper (0.75*T) and only covers top-3!
+    const logits = [_]f32{ 3.0, 2.6, 2.1, 1.4, 0.8, -1.0 };
+    const cfg: Params = .{ .temperature = 0.8, .top_p = 0.95, .seed = 1234 };
+
+    // Reuse the verified target filters to isolate the rejection sampling step.
+    var s_ref = try Sampler.init(gpa, cfg, logits.len);
+    defer s_ref.deinit(gpa);
+    const prep = try s_ref.prepareCandidates(gpa, &logits);
+    var p_exact: [logits.len]f64 = @splat(0.0);
+    for (s_ref.candidates.items) |e| p_exact[e.id] = @as(f64, e.logit) / prep.total;
+
+    // Build sharpened partial-support draft q over only tokens {0, 1, 2}.
+    var q_dist: Distribution = .{};
+    defer q_dist.deinit(gpa);
+    const q_ids = [_]u32{ 2, 0, 1 };
+    const q_probs = [_]f32{ 0.15, 0.55, 0.30 };
+    try q_dist.setFromUnsorted(gpa, &q_ids, &q_probs);
+
+    // Monte Carlo check over 60,000 draws: empirical marginal of verifyDraftToken matches p_exact!
+    var s = try Sampler.init(gpa, cfg, logits.len);
+    defer s.deinit(gpa);
+    var counts: [logits.len]usize = @splat(0);
+    const N: usize = 60_000;
+    var accepts: usize = 0;
+    for (0..N) |_| {
+        // Draw x_d ~ q_dist
+        var r = s.drawUniform();
+        var x_d: u32 = q_dist.entries.items[q_dist.entries.items.len - 1].id;
+        for (q_dist.entries.items) |e| {
+            r -= e.prob;
+            if (r < 0.0) {
+                x_d = e.id;
+                break;
+            }
+        }
+        const emitted = if (try s.verifyDraftToken(gpa, &logits, x_d, &q_dist)) |repl| repl else blk: {
+            accepts += 1;
+            break :blk x_d;
+        };
+        counts[emitted] += 1;
+    }
+    for (0..logits.len) |i| {
+        const emp = @as(f64, @floatFromInt(counts[i])) / @as(f64, @floatFromInt(N));
+        try std.testing.expect(@abs(emp - p_exact[i]) < 0.008);
+    }
+    // Acceptance rate should be near sum_x min(p(x), q(x)) and strictly above greedy p_exact[0]!
+    const emp_acc = @as(f64, @floatFromInt(accepts)) / @as(f64, @floatFromInt(N));
+    try std.testing.expect(emp_acc > p_exact[0] + 0.15);
+}
+
+test "sampler: copySeenBits and copyGenSeenBits little-endian u32 layout" {
+    const gpa = std.testing.allocator;
+    var s = try Sampler.init(gpa, .{ .temperature = 0.7, .presence_penalty = 1.5 }, 130);
+    defer s.deinit(gpa);
+    s.observe(&.{ 0, 31, 32, 63, 64, 129 });
+    s.observeGenerated(&.{ 5, 33, 65, 129 });
+    var seen_u32: [6]u32 = undefined;
+    var gen_u32: [6]u32 = undefined;
+    s.copySeenBits(&seen_u32);
+    s.copyGenSeenBits(&gen_u32);
+    for ([_]u32{ 0, 5, 31, 32, 33, 63, 64, 65, 129 }) |id| {
+        try std.testing.expectEqual(@as(u32, 1), (seen_u32[id >> 5] >> @intCast(id & 31)) & 1);
+    }
+    try std.testing.expectEqual(@as(u32, 0), (seen_u32[1 >> 5] >> 1) & 1);
+    for ([_]u32{ 5, 33, 65, 129 }) |id| {
+        try std.testing.expectEqual(@as(u32, 1), (gen_u32[id >> 5] >> @intCast(id & 31)) & 1);
+    }
+    try std.testing.expectEqual(@as(u32, 0), (gen_u32[0] >> 0) & 1);
+    try std.testing.expectEqual(@as(u32, 0), (gen_u32[32 >> 5] >> 0) & 1);
+}
+
+test "sampler: sparse proposals reject invalid mass and exclude penalized tokens" {
+    const gpa = std.testing.allocator;
+    var q: Distribution = .{};
+    defer q.deinit(gpa);
+    try std.testing.expectError(error.InvalidDraftDistribution, q.setFromUnsorted(gpa, &.{ 0, 1 }, &.{1}));
+    try std.testing.expectError(error.InvalidDraftDistribution, q.setFromUnsorted(gpa, &.{0}, &.{std.math.nan(f32)}));
+    try std.testing.expectError(error.InvalidDraftDistribution, q.setFromUnsorted(gpa, &.{0}, &.{0}));
+    try q.setFromUnsorted(gpa, &.{ 1, 1 }, &.{ 0.4, 0.6 });
+    try std.testing.expectEqual(@as(f64, 1), q.probOf(1));
+    var sampler = try Sampler.init(gpa, .{ .temperature = 0.7, .top_k = 1, .presence_penalty = 3 }, 3);
+    defer sampler.deinit(gpa);
+    const logits = [_]f32{ 1, 3, 2 };
+    sampler.observeGenerated(&.{1});
+    try std.testing.expectEqual(@as(?u32, 2), try sampler.verifyDraftToken(gpa, &logits, 1, &q));
+    try std.testing.expectError(error.InvalidDraftDistribution, sampler.verifyDraftToken(gpa, &logits, 0, &q));
 }

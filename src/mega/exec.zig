@@ -9260,8 +9260,11 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 mx.mat[0].m = ring_cap;
                 mx.mat[0].y = st.src.width;
                 const use_8s = rows <= 8 and g.v_head_dim % 32 == 0;
+                const walk = !metal.is_cuda and self.knobs.gdn_bwalk and use_8s and rows > 4;
                 const kname: [:0]const u8 = if (rows <= 4)
                     (if (use_8s) "mk_gdn_conv_verify_tape_r4_8s" else "mk_gdn_conv_verify_tape_r4")
+                else if (walk)
+                    "mk_gdn_conv_verify_tape_r8_8s_walk"
                 else if (rows <= 8)
                     (if (use_8s) "mk_gdn_conv_verify_tape_r8_8s" else "mk_gdn_conv_verify_tape_r8")
                 else
