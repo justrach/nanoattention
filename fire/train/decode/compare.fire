@@ -1,0 +1,15 @@
+-- One fixed-size teacher-forced forward pass. Output is 1024 x 8192 BF16.
+partial def main() : u64 uses [Cli, Console.Write, Files.Read, Metal, Store] :=
+  if Cli.argc() != 4 then die(Store.lit("usage: compare SHADER WEIGHTS IDS")) else
+  let e := zalloc(2560);
+  let setup := evalSetup(e, false);
+  let ctx := ld(e, 0);
+  let data := validationBatch(e);
+  let forward := forwardPass(e);
+  let done := mSync(ctx);
+  let logits := Store.alloc(16777216);
+  let copy := mDownload(ctx, logits, 0, ld(e, 63), 0, 16777216);
+  let close := Metal.close(ctx);
+  let files := tokensClose(e);
+  let out := writeSliceFd(1, logits, 0, 16777216);
+  0

@@ -1,6 +1,12 @@
 -- Nano-Glimmer engine loader: Metal 3.2/4.0 libraries, PSOs, target weights,
 -- GPU linear descriptor table (MGLinearDesc), KV descriptor table (MGKvDesc), and KV caches.
 
+-- Engine extension (u64 slots, reserved separately from scheduling and batching):
+-- 280..283 MLX repack, embedding and fused prefill kernels, 284 target gs64, 285 alternate key prefix,
+-- 286..290 image scatter PSO, feature buffer, patch count, cursor and active flag,
+-- 291..295 AR sampling, draft sampling and verification PSOs, proposal probabilities and output,
+-- 296..299 temperature, top-p, seed and RNG step.
+
 partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u64) : u64 uses [Console.Write, Files.Read, Metal, Store]
   requires ver = 3 || ver = 4
 :=
@@ -14,10 +20,31 @@ partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u
     let f2 := Store.free(p2);
     if l2 != 0 then l2
     else
-      let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+      let relSrc := joinPath(dirH, Store.lit("../../src/glimmer"));
+      let p3 := joinPath(relSrc, srcFileH);
+      let fRel := Store.free(relSrc);
       let l3 := mLoadLib(ctx, p3, ver);
       let f3 := Store.free(p3);
-      if l3 = 0 then dieMetal(ctx, srcFileH) else l3
+      if l3 != 0 then l3
+      else
+        let p4 := joinPath(Store.lit("src/glimmer"), srcFileH);
+        let l4 := mLoadLib(ctx, p4, ver);
+        let f4 := Store.free(p4);
+        if l4 = 0 then dieMetal(ctx, srcFileH) else l4
+
+partial def writeKvDescsLoop(ctx: u64, kvDescBuf: u64, nLayers: u64, layerIdx: u64, kcAddr: u64, vcAddr: u64, laneKvBytes: u64, pack: u64) : u64 uses [Metal] :=
+  let b := pack / 65536;
+  let bSize := (pack / 256) % 256;
+  let isSl := pack % 256;
+  if b >= bSize then 0
+  else
+    let kdOff := chkMul(chkAdd(chkMul(b, nLayers), layerIdx), 24);
+    let laneOff := chkMul(b, laneKvBytes);
+    let kd0 := Metal.writeU64(ctx, kvDescBuf, kdOff, chkAdd(kcAddr, laneOff));
+    let kd1 := Metal.writeU64(ctx, kvDescBuf, chkAdd(kdOff, 8), chkAdd(vcAddr, laneOff));
+    let kd2 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 16), isSl);
+    let kd3 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 20), 0);
+    writeKvDescsLoop(ctx, kvDescBuf, nLayers, layerIdx, kcAddr, vcAddr, laneKvBytes, chkAdd(pack, 65536))
 
 partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -31,7 +58,7 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let dBase := chkMul(i, 8);
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
-  let pfx := Store.lit("model.language_model.layers.");
+  let pfx := if ld(eng, 285) = 1 then Store.lit("language_model.model.layers.") else Store.lit("model.language_model.layers.");
 
   let kIn := buildLayerKey(pfx, i, Store.lit(".input_layernorm.weight"));
   let w0 := st(layersArr, base, stRequire(stObj, kIn));
@@ -88,34 +115,55 @@ partial def loadTargetLayer(eng: u64, i: u64) : u64 uses [Console.Write, Metal, 
   let umd := stLoadLinear(stObj, kMd, layersArr, chkAdd(base, 32));
   let fmd := Store.free(kMd);
   let dmd := mWriteDesc(ctx, descBuf, chkAdd(dBase, 7), layersArr, chkAdd(base, 32), hDim, ffnDim);
-
-  let isSl := if chkMod(i, 4) != 3 then 1 else 0;
-  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
-  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
-  -- KV cache: [kvCap, 2, 128] BF16 = kvCap * 256 * 2 bytes = kvCap * 512 bytes
-  let kvBytes := chkMul(kvCap, 512);
-  let kc := mAllocPrivate(ctx, kvBytes);
-  let vc := mAllocPrivate(ctx, kvBytes);
-  let zk := mZero(ctx, kc, 0, kvBytes);
-  let zv := mZero(ctx, vc, 0, kvBytes);
-  let w36 := st(layersArr, chkAdd(base, 36), kc);
-  let w37 := st(layersArr, chkAdd(base, 37), vc);
-  let w38 := st(layersArr, chkAdd(base, 38), isSl);
-  let w39 := st(layersArr, chkAdd(base, 39), kvCap);
-
-  -- Write 24-byte MGKvDesc { kc, vc, is_sliding, pad } for 1-dispatch mg_compact_kv_all
-  let kdOff := chkMul(i, 24);
-  let kd0 := Metal.writeU64(ctx, kvDescBuf, kdOff, Metal.bufGpuAddr(ctx, kc));
-  let kd1 := Metal.writeU64(ctx, kvDescBuf, chkAdd(kdOff, 8), Metal.bufGpuAddr(ctx, vc));
-  let kd2 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 16), isSl);
-  let kd3 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 20), 0);
   1
 
 partial def loadTargetLayersLoop(eng: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= nLayers then 0
   else
-    let u := loadTargetLayer(eng, i);
+    let mask := ld(eng, 238);
+    let u := if mask = u64Max() || maskHasBit(mask, i) = 1 then loadTargetLayer(eng, i) else 0;
     loadTargetLayersLoop(eng, chkAdd(i, 1), nLayers)
+
+partial def allocSchedKvStep(eng: u64, s: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let layersArr := ld(eng, 3);
+  let kvDescBuf := ld(eng, 78);
+  let maxCtx := ld(eng, 13);
+  let bSize := ld(eng, 215);
+  let schedKvArr := ld(eng, 236);
+  let phys := ld(ld(eng, 233), s);
+  let isSl := if chkMod(phys, 4) != 3 then 1 else 0;
+  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
+  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
+  let laneKvBytes := chkMul(kvCap, 512);
+  let kvBytes := chkMul(bSize, laneKvBytes);
+  let kc := mAllocPrivate(ctx, kvBytes);
+  let vc := mAllocPrivate(ctx, kvBytes);
+  let zk := mZero(ctx, kc, 0, kvBytes);
+  let zv := mZero(ctx, vc, 0, kvBytes);
+  let kvBase := chkMul(s, 4);
+  let k0 := st(schedKvArr, kvBase, kc);
+  let k1 := st(schedKvArr, chkAdd(kvBase, 1), vc);
+  let k2 := st(schedKvArr, chkAdd(kvBase, 2), isSl);
+  let k3 := st(schedKvArr, chkAdd(kvBase, 3), kvCap);
+  let uId := if ld(eng, 232) = 1 then
+    let base := chkMul(s, 40);
+    let w36 := st(layersArr, chkAdd(base, 36), kc);
+    let w37 := st(layersArr, chkAdd(base, 37), vc);
+    let w38 := st(layersArr, chkAdd(base, 38), isSl);
+    st(layersArr, chkAdd(base, 39), kvCap)
+  else 0;
+  let kcAddr := Metal.bufGpuAddr(ctx, kc);
+  let vcAddr := Metal.bufGpuAddr(ctx, vc);
+  let pack0 := chkAdd(chkMul(bSize, 256), isSl);
+  let uwk := writeKvDescsLoop(ctx, kvDescBuf, schedLen, s, kcAddr, vcAddr, laneKvBytes, pack0);
+  1
+
+partial def allocSchedKvLoop(eng: u64, s: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if s >= schedLen then 0
+  else
+    let u := allocSchedKvStep(eng, s, schedLen);
+    allocSchedKvLoop(eng, chkAdd(s, 1), schedLen)
 
 partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s20 := st(eng, 20, mPipe(ctx, l3, Store.lit("mg_embed_q4")));
@@ -154,9 +202,23 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s132 := st(eng, 132, mPipe(ctx, l3, Store.lit("mg_draft_select_tree")));
   let s133 := st(eng, 133, mPipe(ctx, l3, Store.lit("mg_compact_kv_all")));
   let s134 := st(eng, 134, mPipe(ctx, l3, Store.lit("mg_compact_trace")));
+  let s218 := st(eng, 218, mPipe(ctx, l3, Store.lit("mg_gather_trace_rows")));
   let s135 := st(eng, 135, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_prefill")));
   let s136 := st(eng, 136, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m4")));
   let s137 := st(eng, 137, mPipe(ctx, l3, Store.lit("mg_attn_gqa16_split_m8")));
+  let s220 := st(eng, 220, mPipe(ctx, l3, Store.lit("mg_selector_energy_part")));
+  let s221 := st(eng, 221, mPipe(ctx, l3, Store.lit("mg_selector_energy_rank")));
+  let s222 := st(eng, 222, mPipe(ctx, l3, Store.lit("mg_compact_selector_latents")));
+  let s244 := st(eng, 244, mPipe(ctx, l3, Store.lit("mg_layer_act_stats")));
+  let s256 := st(eng, 256, mPipe(ctx, l3, Store.lit("mg_loop_skip_blend_f32")));
+  let s257 := st(eng, 257, mPipe(ctx, l3, Store.lit("mg_lora_down_f32")));
+  let s258 := st(eng, 258, mPipe(ctx, l3, Store.lit("mg_lora_up_add_f32")));
+  let s280 := st(eng, 280, mPipe(ctx, l3, Store.lit("mg_repack_mlx_q4_gs64_tiles")));
+  let s281 := st(eng, 281, mPipe(ctx, l3, Store.lit("mg_embed_mlx_q4")));
+  let s286 := st(eng, 286, mPipe(ctx, l3, Store.lit("mg_scatter_image_feats")));
+  let s291 := st(eng, 291, mPipe(ctx, l3, Store.lit("mg_ar_sample_logits")));
+  let s292 := st(eng, 292, mPipe(ctx, l3, Store.lit("mg_draft_select_chain_sample")));
+  let s293 := st(eng, 293, mPipe(ctx, l3, Store.lit("mg_spec_verify_sample")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -168,6 +230,8 @@ partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Writ
   let s143 := st(eng, 143, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gu_sk_m16")));
   let s144 := st(eng, 144, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gemm_m32")));
   let s145 := st(eng, 145, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m32")));
+  let s282 := st(eng, 282, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m32")));
+  let s283 := st(eng, 283, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m64")));
   1
 
 partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -220,6 +284,14 @@ partial def loadPsosDecodeC12(eng: u64, ctx: u64, l3: u64, l4: u64) : u64 uses [
   let s195 := st(eng, 195, mPipe(ctx, l4, Store.lit("candC_bf_gu_fused_n32")));
   let s196 := st(eng, 196, mPipe(ctx, l4, Store.lit("candC_bf_gs64_gu_fused_n32")));
   let s197 := st(eng, 197, mPipe(ctx, l3, Store.lit("mg_post_res_prenorm_dec_v4")));
+  let s225 := st(eng, 225, mPipe(ctx, l4, Store.lit("candC_bf_m16_u2_n64")));
+  let s226 := st(eng, 226, mPipe(ctx, l4, Store.lit("candC_bf_gs64_m16_u2_n64")));
+  let s227 := st(eng, 227, mPipe(ctx, l4, Store.lit("candC_bf_m16_multi_u2_n64")));
+  let s228 := st(eng, 228, mPipe(ctx, l4, Store.lit("candC_bf_gs64_m16_multi_u2_n64")));
+  let s229 := st(eng, 229, mPipe(ctx, l4, Store.lit("candC_bf_m16_gu_fused_n32")));
+  let s230 := st(eng, 230, mPipe(ctx, l4, Store.lit("candC_bf_gs64_m16_gu_fused_n32")));
+  let s271 := st(eng, 271, mPipe(ctx, l3, Store.lit("cand_attn_m8_16q_4sg_sal")));
+  let s273 := st(eng, 273, mPipe(ctx, l3, Store.lit("mg_draft_conv1_res_rmsnorm")));
   1
 
 partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -234,17 +306,17 @@ partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Cons
   let s213 := st(eng, 213, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_ane_tmp")));
   1
 
-partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64, metaBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   let z0 := mZero(ctx, b61, 0, 4096);
   let z1 := mZero(ctx, b108, 0, 32768);
-  let z2 := mZero(ctx, b70, 0, 64);
-  let z3 := mZero(ctx, b71, 0, 64);
+  let z2 := mZero(ctx, b70, 0, metaBytes);
+  let z3 := mZero(ctx, b71, 0, metaBytes);
   mBarrier(ctx)
 
 partial def allocClimb6Scratch(eng: u64, ctx: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s53 := st(eng, 53, mAllocPrivate(ctx, 638976));
   let s58 := st(eng, 58, mAllocPrivate(ctx, 319488));
-  let s96 := st(eng, 96, mAllocPrivate(ctx, 319488));
+  let s96 := st(eng, 96, mAllocPrivate(ctx, 638976));
   let s60 := st(eng, 60, mAllocPrivate(ctx, 16384));
   let b61 := mAllocPrivate(ctx, 4096);
   let s61 := st(eng, 61, b61);
@@ -254,6 +326,9 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
   let vSize := ld(cfg, 6);
+  let bSize := ld(eng, 215);
+  let decCap := if bSize = 1 then 16 else chkMul(bSize, 16);
+  let metaBytes := chkMul(decCap, 4);
   let s50 := st(eng, 50, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)));
   let s51 := st(eng, 51, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)));
   let s52 := st(eng, 52, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 2)));
@@ -264,44 +339,230 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s59 := st(eng, 59, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
   let s62 := st(eng, 62, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 2)));
   let s214 := st(eng, 214, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, ffnDim), 4)));
-  let s63 := st(eng, 63, mAllocFast(ctx, chkMul(chkMul(16, vSize), 4)));
-  let s64 := st(eng, 64, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
-  let s65 := st(eng, 65, mAllocPrivate(ctx, chkMul(chkMul(16, 4096), 4)));
-  -- Split-K attention scratch: up to M=8 x 32 heads x 128 splits x 128 dim = 16 MiB
-  let s66 := st(eng, 66, mAllocPrivate(ctx, 16777216));
-  let s67 := st(eng, 67, mAllocPrivate(ctx, 262144));
-  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 4096), 2)));
-  let tokCap := u64Max2(ld(eng, 13), maxChunk);
+  let s63 := st(eng, 63, mAllocFast(ctx, chkMul(chkMul(decCap, vSize), 4)));
+  let s64 := st(eng, 64, mAllocPrivate(ctx, chkMul(chkMul(decCap, 4096), 4)));
+  let s65 := st(eng, 65, mAllocPrivate(ctx, chkMul(chkMul(decCap, 4096), 4)));
+  -- Split-K attention scratch: B * 16 MiB part_o + B * 256 KiB part_ml (exact 16 MiB/256 KiB for B=1!)
+  let s66 := st(eng, 66, mAllocPrivate(ctx, chkMul(bSize, 16777216)));
+  let s67 := st(eng, 67, mAllocPrivate(ctx, chkMul(bSize, 262144)));
+  let qpkRows := u64Max2(maxChunk, decCap);
+  let s187 := st(eng, 187, mAllocPrivate(ctx, chkMul(chkMul(qpkRows, 4096), 2)));
+  let tokCap0 := u64Max2(ld(eng, 13), maxChunk);
+  let tokCap := if bSize = 1 then tokCap0 else u64Max2(tokCap0, chkMul(bSize, maxChunk));
   let s68 := st(eng, 68, mAlloc(ctx, chkMul(tokCap, 4)));
-  let s69 := st(eng, 69, mAlloc(ctx, 64));
-  let b70 := mAllocPrivate(ctx, 64);
-  let b71 := mAllocPrivate(ctx, 64);
+  let s69 := st(eng, 69, mAlloc(ctx, metaBytes));
+  let b70 := if bSize = 1 then mAllocPrivate(ctx, 64) else mAlloc(ctx, metaBytes);
+  let b71 := mAllocPrivate(ctx, metaBytes);
   let s70 := st(eng, 70, b70);
   let s71 := st(eng, 71, b71);
   -- +64 rows pad keeps offset-sliced draftCut trace commits in-bounds for BM<=64 matmul2d
   let trBytes := if wantDraft = 1 then chkMul(chkMul(chkAdd(maxChunk, 64), chkMul(5, hDim)), 2) else 64;
   let s72 := st(eng, 72, mAllocPrivate(ctx, trBytes));
+  let s216 := st(eng, 216, if bSize > 1 && wantDraft = 1 then mAllocPrivate(ctx, trBytes) else 0);
+  let s217 := st(eng, 217, if bSize > 1 then mAlloc(ctx, chkMul(maxChunk, 4)) else 0);
+  let s219 := st(eng, 219, if bSize > 1 then zalloc(512) else 0);
   -- Climb 5A/6B scratch: x_sum [maxChunk, 520] f32 + 32 MiB PartSal + GPU-zeroed Private SAL locks + 256 KiB execBatch tape!
   let s74 := st(eng, 74, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 520), 4)));
   let s75 := st(eng, 75, mAllocPrivate(ctx, 33554432));
-  let s76 := st(eng, 76, mAlloc(ctx, 64));
-  let s77 := st(eng, 77, mAlloc(ctx, 64));
-  let s79 := st(eng, 79, mAlloc(ctx, 64));
+  let s76 := st(eng, 76, mAlloc(ctx, metaBytes));
+  let s77 := st(eng, 77, mAlloc(ctx, metaBytes));
+  let s79 := st(eng, 79, mAlloc(ctx, metaBytes));
+  let s294 := st(eng, 294, mAlloc(ctx, 1024));
+  let s295 := st(eng, 295, mAlloc(ctx, 128));
   let s105 := st(eng, 105, Store.alloc(chkMul(1024, 256)));
   let s106 := st(eng, 106, 0);
   let s107 := st(eng, 107, 0);
   let b108 := mAllocPrivate(ctx, 32768);
   let s108 := st(eng, 108, b108);
   let b61 := allocClimb6Scratch(eng, ctx);
-  let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108);
+  let uz := zeroPrivateScratch(ctx, b61, b70, b71, b108, metaBytes);
+  let uStats := if ld(eng, 243) = 1 then
+    let nSlots := chkAdd(chkMul(ld(eng, 231), 2), ld(eng, 239));
+    let stBytes := chkMul(nSlots, 64);
+    let stBuf := mAllocPrivate(ctx, stBytes);
+    let zs := mZero(ctx, stBuf, 0, stBytes);
+    let snapBytes := chkMul(chkMul(maxChunk, hDim), 4);
+    let w245 := st(eng, 245, stBuf);
+    let w246 := st(eng, 246, mAllocPrivate(ctx, snapBytes));
+    let w247 := st(eng, 247, mAllocPrivate(ctx, snapBytes));
+    let w248 := st(eng, 248, mAlloc(ctx, chkMul(nSlots, 128)));
+    mBarrier(ctx)
+  else 0;
   1
 
-partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, forceM3: u64, profile: u64, wantDraft: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
-  let maxChunk := chkMul(ceilDiv(u64Max2(maxChunk0, 64), 64), 64);
+partial def storeSchedIntoEng(eng: u64, schedCfg: u64) : u64 uses [Store] :=
+  let s231 := st(eng, 231, ld(schedCfg, 0));
+  let s232 := st(eng, 232, ld(schedCfg, 1));
+  let s233 := st(eng, 233, ld(schedCfg, 2));
+  let s234 := st(eng, 234, ld(schedCfg, 3));
+  let s235 := st(eng, 235, ld(schedCfg, 4));
+  let s238 := st(eng, 238, ld(schedCfg, 5));
+  let s237 := st(eng, 237, ld(schedCfg, 6));
+  let s239 := st(eng, 239, ld(schedCfg, 7));
+  let s240 := st(eng, 240, ld(schedCfg, 8));
+  let s241 := st(eng, 241, ld(schedCfg, 9));
+  let s242 := st(eng, 242, ld(schedCfg, 10));
+  let s243 := st(eng, 243, ld(schedCfg, 11));
+  let s270 := st(eng, 270, ld(schedCfg, 12));
+  st(eng, 275, ld(schedCfg, 14))
+
+partial def adpCheckBytes(sizeHt: u64, nameH: u64, expectBytes: u64) : u64 uses [Console.Write, Store] :=
+  if sizeHt = 0 then die(Store.lit("Missing size table for --loop-adapter"))
+  else
+    let got := htGet(sizeHt, nameH);
+    if got != chkAdd(expectBytes, 1) then
+      die2(Store.lit("Invalid byte size for --loop-adapter tensor: "), nameH)
+    else 1
+
+partial def adpLookupStepKey(adpHt: u64, s: u64, sufH: u64) : u64 uses [Store] :=
+  let k := buildLayerKey(Store.lit("step."), s, sufH);
+  let tr := htGet(adpHt, k);
+  let f := Store.free(k);
+  tr
+
+partial def adpCheckStepBytes(sizeHt: u64, s: u64, sufH: u64, tr: u64, expectBytes: u64) : u64 uses [Console.Write, Store] :=
+  if tr = 0 then 0
+  else
+    let k := buildLayerKey(Store.lit("step."), s, sufH);
+    let u := adpCheckBytes(sizeHt, k, expectBytes);
+    let f := Store.free(k);
+    u
+
+partial def loadAdapterStepsLoop(adpStore: u64, adpTable: u64, s: u64, schedLen: u64, hDim: u64, rQkvg: u64, rO: u64, rMlp: u64) : u64 uses [Console.Write, Store] :=
+  if s >= schedLen then 0
+  else
+    let adpHt := ld(adpStore, 0);
+    let sizeHt := ld(adpStore, 25);
+    let inTR := adpLookupStepKey(adpHt, s, Store.lit(".in_norm"));
+    let paTR := adpLookupStepKey(adpHt, s, Store.lit(".pa_norm"));
+    let pfTR := adpLookupStepKey(adpHt, s, Store.lit(".pf_norm"));
+    let pffTR := adpLookupStepKey(adpHt, s, Store.lit(".pff_norm"));
+    let aQTR := adpLookupStepKey(adpHt, s, Store.lit(".a_qkvg"));
+    let bQTR := adpLookupStepKey(adpHt, s, Store.lit(".b_qkvg"));
+    let aOTR := adpLookupStepKey(adpHt, s, Store.lit(".a_o"));
+    let bOTR := adpLookupStepKey(adpHt, s, Store.lit(".b_o"));
+    let aGTR := adpLookupStepKey(adpHt, s, Store.lit(".a_gu"));
+    let bMTR := adpLookupStepKey(adpHt, s, Store.lit(".b_mlp"));
+    let badQ := if (aQTR != 0 && bQTR = 0) || (aQTR = 0 && bQTR != 0) then 1 else 0;
+    let badO := if (aOTR != 0 && bOTR = 0) || (aOTR = 0 && bOTR != 0) then 1 else 0;
+    let badM := if (aGTR != 0 && bMTR = 0) || (aGTR = 0 && bMTR != 0) then 1 else 0;
+    let badZeroR := if (aQTR != 0 && rQkvg = 0) || (aOTR != 0 && rO = 0) || (aGTR != 0 && rMlp = 0) then 1 else 0;
+    if badQ = 1 || badO = 1 || badM = 1 then die(Store.lit("Incomplete LoRA A/B tensor pair in --loop-adapter"))
+    else if badZeroR = 1 then die(Store.lit("Rank=0 LoRA tensor pair in --loop-adapter"))
+    else
+      let normB := chkMul(hDim, 2);
+      let c0 := adpCheckStepBytes(sizeHt, s, Store.lit(".in_norm"), inTR, normB);
+      let c1 := adpCheckStepBytes(sizeHt, s, Store.lit(".pa_norm"), paTR, normB);
+      let c2 := adpCheckStepBytes(sizeHt, s, Store.lit(".pf_norm"), pfTR, normB);
+      let c3 := adpCheckStepBytes(sizeHt, s, Store.lit(".pff_norm"), pffTR, normB);
+      let c4 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_qkvg"), aQTR, chkMul(chkMul(rQkvg, hDim), 2));
+      let c5 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_qkvg"), bQTR, chkMul(chkMul(8704, rQkvg), 2));
+      let c6 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_o"), aOTR, chkMul(chkMul(rO, 4096), 2));
+      let c7 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_o"), bOTR, chkMul(chkMul(hDim, rO), 2));
+      let c8 := adpCheckStepBytes(sizeHt, s, Store.lit(".a_gu"), aGTR, chkMul(chkMul(chkMul(2, rMlp), hDim), 2));
+      let c9 := adpCheckStepBytes(sizeHt, s, Store.lit(".b_mlp"), bMTR, chkMul(chkMul(hDim, rMlp), 2));
+      let hasAdp := if inTR != 0 || paTR != 0 || pfTR != 0 || pffTR != 0 || aQTR != 0 || aOTR != 0 || aGTR != 0 then 1 else 0;
+      let b := chkMul(s, 12);
+      let w0 := st(adpTable, b, hasAdp);
+      let w1 := st(adpTable, chkAdd(b, 1), inTR);
+      let w2 := st(adpTable, chkAdd(b, 2), paTR);
+      let w3 := st(adpTable, chkAdd(b, 3), pfTR);
+      let w4 := st(adpTable, chkAdd(b, 4), pffTR);
+      let w5 := st(adpTable, chkAdd(b, 5), aQTR);
+      let w6 := st(adpTable, chkAdd(b, 6), bQTR);
+      let w7 := st(adpTable, chkAdd(b, 7), aOTR);
+      let w8 := st(adpTable, chkAdd(b, 8), bOTR);
+      let w9 := st(adpTable, chkAdd(b, 9), aGTR);
+      let w10 := st(adpTable, chkAdd(b, 10), bMTR);
+      loadAdapterStepsLoop(adpStore, adpTable, chkAdd(s, 1), schedLen, hDim, rQkvg, rO, rMlp)
+
+partial def applyAdapterTraceSteps(eng: u64, stageBuf: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 270) = 1 then 0
+  else
+    let ctx := ld(eng, 0);
+    let t0 := Metal.readU32(ctx, stageBuf, 28);
+    let t1 := Metal.readU32(ctx, stageBuf, 32);
+    let t2 := Metal.readU32(ctx, stageBuf, 36);
+    let t3 := Metal.readU32(ctx, stageBuf, 40);
+    let t4 := Metal.readU32(ctx, stageBuf, 44);
+    if t0 = 999 && t1 = 999 && t2 = 999 && t3 = 999 && t4 = 999 then 0
+    else if t0 >= schedLen || t1 >= schedLen || t2 >= schedLen || t3 >= schedLen || t4 >= schedLen then
+      die(Store.lit("Invalid trace_steps in --loop-adapter meta.cfg"))
+    else
+      let stArr := ld(eng, 235);
+      let uClr := initU64ArrLoop(stArr, 0, schedLen, 99);
+      let a0 := setExplicitTraceSlot(stArr, t0, 0);
+      let a1 := setExplicitTraceSlot(stArr, t1, 1);
+      let a2 := setExplicitTraceSlot(stArr, t2, 2);
+      let a3 := setExplicitTraceSlot(stArr, t3, 3);
+      setExplicitTraceSlot(stArr, t4, 4)
+
+partial def loadLoopAdapter(eng: u64, adpPath: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  if adpPath = 0 then 0
+  else
+    let ctx := ld(eng, 0);
+    let schedLen := ld(eng, 231);
+    let hDim := ld(ld(eng, 1), 0);
+    let adpStore := stLoadSingleFile(ctx, adpPath, ld(eng, 47), ld(eng, 128));
+    let wSt := st(eng, 260, adpStore);
+    let trMeta := stRequire(adpStore, Store.lit("meta.cfg"));
+    let sizeHt := ld(adpStore, 25);
+    let cMeta := adpCheckBytes(sizeHt, Store.lit("meta.cfg"), 64);
+    let stageBuf := mAlloc(ctx, 64);
+    let cpM := mCopyBuf(ctx, stageBuf, 0, trBuf(trMeta), trOff(trMeta), 64);
+    let syM := mSync(ctx);
+    let magic := Metal.readU32(ctx, stageBuf, 0);
+    let sLenA := Metal.readU32(ctx, stageBuf, 4);
+    let rQkvg := Metal.readU32(ctx, stageBuf, 8);
+    let rO := Metal.readU32(ctx, stageBuf, 12);
+    let rMlp := Metal.readU32(ctx, stageBuf, 16);
+    let ancSt := Metal.readU32(ctx, stageBuf, 20);
+    let bldSt := Metal.readU32(ctx, stageBuf, 24);
+    let skipOk := if (ancSt = 999 && bldSt = 999) || (ancSt != 999 && bldSt != 999 && ancSt < schedLen && bldSt < schedLen && ancSt < bldSt) then 1 else 0;
+    if magic != 1280266064 then die(Store.lit("Invalid --loop-adapter meta.cfg magic (expected LOOP)"))
+    else if sLenA != schedLen then die(Store.lit("--loop-adapter meta.cfg sched_len mismatch with active schedule"))
+    else if rQkvg > 256 || rO > 256 || rMlp > 256 then die(Store.lit("--loop-adapter rank exceeds max 256"))
+    else if skipOk = 0 then
+      die(Store.lit("Invalid anchor_step/blend_step in --loop-adapter meta.cfg"))
+    else
+      let uTr := applyAdapterTraceSteps(eng, stageBuf, schedLen);
+      let frStg := mFreeBuf(ctx, stageBuf);
+      let useSkip := if ancSt != 999 then 1 else 0;
+      let alphaTR := if useSkip = 1 then
+        let trA := stRequire(adpStore, Store.lit("blend.alpha"));
+        let cA := adpCheckBytes(sizeHt, Store.lit("blend.alpha"), chkMul(hDim, 2));
+        trA
+      else 0;
+      let adpTable := zalloc(chkMul(chkMul(schedLen, 12), 8));
+      let uSteps := loadAdapterStepsLoop(adpStore, adpTable, 0, schedLen, hDim, rQkvg, rO, rMlp);
+      let maxChunk := ld(eng, 14);
+      let maxR := u64Max2(256, u64Max2(rQkvg, u64Max2(rO, rMlp)));
+      let hAncBuf := if useSkip = 1 then mAllocPrivate(ctx, chkMul(chkMul(maxChunk, hDim), 4)) else 0;
+      let loraZBuf := mAllocPrivate(ctx, chkMul(chkMul(maxChunk, maxR), 4));
+      let w259 := st(eng, 259, 1);
+      let w261 := st(eng, 261, adpTable);
+      let w262 := st(eng, 262, rQkvg);
+      let w263 := st(eng, 263, rO);
+      let w264 := st(eng, 264, rMlp);
+      let w265 := st(eng, 265, ancSt);
+      let w266 := st(eng, 266, bldSt);
+      let w267 := st(eng, 267, alphaTR);
+      let w268 := st(eng, 268, hAncBuf);
+      st(eng, 269, loraZBuf)
+
+partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u64, flagsPack: u64, batchSize: u64, schedCfg: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let forceM3 := chkMod(flagsPack, 2);
+  let profile := chkMod(chkDiv(flagsPack, 2), 2);
+  let wantDraft := chkMod(chkDiv(flagsPack, 4), 2);
+  let wantCls := chkMod(chkDiv(flagsPack, 8), 2);
+  if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1, 2, 4, or 8)"))
+  else
+  let minChunk := if batchSize = 1 then 64 else u64Max2(64, chkMul(batchSize, 16));
+  let maxChunk := chkMul(ceilDiv(u64Max2(maxChunk0, minChunk), 64), 64);
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
   else
-    let eng := zalloc(2048);
+    let eng := zalloc(2560);
     let w0 := st(eng, 0, ctx);
     let cfg := cfgLoadTarget(modelDir);
     let w1 := st(eng, 1, cfg);
@@ -310,36 +571,52 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let w15 := st(eng, 15, 0);
     let w16 := st(eng, 16, forceM3);
     let w17 := st(eng, 17, profile);
+    let w215 := st(eng, 215, batchSize);
     let w104 := st(eng, 104, zalloc(128));
+    let uSc := storeSchedIntoEng(eng, schedCfg);
 
     let l3 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m3.metallib"), Store.lit("mg_kernels_m3.metal"), 3);
     let l4 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
     let up3 := loadPsosM3(eng, ctx, l3);
     let up4 := loadPsosM4(eng, ctx, l4);
+    let s300 := if wantCls != 0 then st(eng, 300, mPipe(ctx, l3, Store.lit("mg_cls_telemetry"))) else 0;
+    let s301 := if wantCls != 0 then st(eng, 301, mPipe(ctx, l4, Store.lit("mg_cls_telemetry"))) else 0;
     let up6 := loadPsosClimb6(eng, ctx, l3, l4);
     let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
 
-    -- Text-only LM: skipVision = 1, streaming shard-by-shard GPU tile repack!
-    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128));
+    -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280));
     let w2 := st(eng, 2, stObj);
+    let w284 := st(eng, 284, ld(stObj, 10));
+    let uMlxBatch := if ld(eng, 284) = 1 && batchSize > 1 then die(Store.lit("MLX gs=64 targets require --batch 1")) else 0;
+    let isMlxPfx := if htGet(ld(stObj, 0), Store.lit("language_model.model.norm.weight")) != 0 then 1 else 0;
+    let w285 := st(eng, 285, isMlxPfx);
 
-    let uEmb := stLoadEmbed(stObj, Store.lit("model.language_model.embed_tokens"), eng, 4);
-    let w8 := st(eng, 8, stRequire(stObj, Store.lit("model.language_model.norm.weight")));
-    let uLm := stLoadLinear(stObj, Store.lit("lm_head"), eng, 9);
+    let embPfx := if isMlxPfx = 1 then Store.lit("language_model.model.embed_tokens") else Store.lit("model.language_model.embed_tokens");
+    let normKey := if isMlxPfx = 1 then Store.lit("language_model.model.norm.weight") else Store.lit("model.language_model.norm.weight");
+    let lmPfx := if isMlxPfx = 1 then Store.lit("language_model.lm_head") else Store.lit("lm_head");
+    let uEmb := stLoadEmbed(stObj, embPfx, eng, 4);
+    let w8 := st(eng, 8, stRequire(stObj, normKey));
+    let uLm := stLoadLinear(stObj, lmPfx, eng, 9);
 
     let nLayers := ld(cfg, 2);
+    let schedLen := ld(eng, 231);
     let hDim := ld(cfg, 0);
     let vSize := ld(cfg, 6);
     let descBuf := mAlloc(ctx, chkMul(chkAdd(chkMul(nLayers, 8), 4), 32));
     let w73 := st(eng, 73, descBuf);
     let dLm := mWriteDesc(ctx, descBuf, chkMul(nLayers, 8), eng, 9, vSize, hDim);
 
-    let kvDescBuf := mAlloc(ctx, chkMul(nLayers, 24));
+    let kvDescBuf := mAlloc(ctx, chkMul(chkMul(batchSize, schedLen), 24));
     let w78 := st(eng, 78, kvDescBuf);
 
     let layersArr := zalloc(chkMul(chkMul(nLayers, 40), 8));
     let w3 := st(eng, 3, layersArr);
+    let schedKvArr := zalloc(chkMul(chkMul(schedLen, 4), 8));
+    let w236 := st(eng, 236, schedKvArr);
     let uLay := loadTargetLayersLoop(eng, 0, nLayers);
+    let uKv := allocSchedKvLoop(eng, 0, schedLen);
     let uScr := allocTargetScratch(eng, ctx, cfg, maxChunk, wantDraft);
+    let uAdp := loadLoopAdapter(eng, ld(schedCfg, 13));
     eng

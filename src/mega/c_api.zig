@@ -21,7 +21,7 @@ const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
 
-const version_str: [*:0]const u8 = "0.3.91";
+const version_str: [*:0]const u8 = "0.3.93";
 
 threadlocal var last_error_buf: [2048]u8 = @splat(0);
 

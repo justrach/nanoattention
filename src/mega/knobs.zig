@@ -78,6 +78,10 @@ pub const Knobs = struct {
     dflash_dcut: bool = false,
     /// Draft-only GPU on-load quantization for DFlash2 (0 = bf16, 1 = q8, 2 = q4, 3 = q4 layers + q8 head).
     dflash_quant: u32 = 0,
+    /// Opt into sparse rejection sampling for Metal Qwen4 DFlash2 at positive temperature.
+    dflash_rejection: bool = false,
+    /// Opt into backward query-walk MMA for 5–8 row Metal GDN verification.
+    gdn_bwalk: bool = false,
     /// Optional causal DFlash2 maximum speculative block width (0 = checkpoint default, up to 16).
     dflash_max_block: u32 = 0,
     /// Enable history n-gram suffix copy drafting alongside DFlash2 when beneficial.
@@ -381,4 +385,15 @@ test "knob flags and JSON configuration select variants and fail closed" {
     try std.testing.expectEqual(@as(u32, 2), j.prefill_tokens);
     try std.testing.expectError(error.UnknownField, Knobs.parseJson(arena.allocator(), "{\"nope\":1}"));
     try std.testing.expectError(error.InvalidLinearRows, Knobs.parseJson(arena.allocator(), "{\"decode_rows\":3}"));
+}
+
+test "Qwen verification optimizations require explicit opt-in" {
+    const defaults: Knobs = .{};
+    try std.testing.expect(!defaults.gdn_bwalk and !defaults.dflash_rejection);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const options = try Knobs.parseJson(arena.allocator(),
+        \\{"gdn_bwalk":true,"dflash_rejection":true}
+    );
+    try std.testing.expect(options.gdn_bwalk and options.dflash_rejection);
 }

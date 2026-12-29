@@ -1,0 +1,26 @@
+-- Load only the leading BF16 weight group of a full or weights-only NAFIRE01.
+partial def evalSetup(e: u64, packed: bool) : u64 uses [Cli, Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let shape := requireShape(e);
+  let resume := st(e, 8, 1);
+  let gemm := gemmInit(e);
+  let elem := elemInit(e);
+  let att := attnInit(e);
+  let stage := st(e, 290, if packed then 1 else 0);
+  let tokens := tokensInit(e, Cli.argStore(3));
+  let val := if packed then 0 else validationInit(e, Cli.argStore(3));
+  let model := buildModel(e);
+  let sync := mSync(ctx);
+  let path := Cli.argStore(2);
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) < 48 then die(Store.lit("missing checkpoint")) else
+  let hdr := ckHeader(e, Files.mmapU64(mm, 16), Files.mmapU64(mm, 32), Files.mmapU64(mm, 24));
+  let check := ckVerify(mm, hdr);
+  let tmp := Store.alloc(8388608);
+  let loaded := ckRestoreAll(e, mm, tmp, 0, ld(e, 3), Store.len(hdr));
+  let release := Store.free(tmp);
+  let freeHdr := Store.free(hdr);
+  Files.mmapClose(mm)

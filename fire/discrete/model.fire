@@ -1,0 +1,35 @@
+-- The fixed GEMM grid covers 16 sequences of 64 positions. Each projection
+-- must be tile-aligned in both directions, including the backward pass.
+partial def dMatrix(e: u64, i: u64, k: u64, n: u64) : u64 uses [Console.Write, Metal, Store]
+  requires i < 8
+  requires 128 <= k && k <= 8192 && k % 128 = 0
+  requires 128 <= n && n <= 8192 && n % 128 = 0 :=
+  if ld(e, 3) != i then die(Store.lit("discrete parameter order")) else
+  st(e, 20 + i, param(e, k, n, 0))
+
+partial def dInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(e, 3) != 0 || ld(e, 5) != 0 then die(Store.lit("discrete model already initialized")) else
+  let g := gemmInit(e);
+  let o := optInit(e);
+  let corrupt := trainPso(e, 60, Store.lit("d_corrupt"));
+  let features := trainPso(e, 61, Store.lit("d_features"));
+  let reveal := trainPso(e, 62, Store.lit("d_reveal"));
+  let mix := trainPso(e, 63, Store.lit("d_mix"));
+  let mixB := trainPso(e, 64, Store.lit("d_mix_b"));
+  let add := trainPso(e, 65, Store.lit("d_add"));
+  let count := trainPso(e, 66, Store.lit("d_count"));
+  let loss := trainPso(e, 67, Store.lit("d_loss"));
+  let reduce := trainPso(e, 68, Store.lit("d_reduce"));
+  let silu := trainPso(e, 69, Store.lit("je_silu"));
+  let siluB := trainPso(e, 70, Store.lit("je_silu_b"));
+  let params := st(e, 2, zalloc(64));
+  let w0 := dMatrix(e, 0, 2176, 768);
+  let w1 := dMatrix(e, 1, 768, 1408);
+  let w2 := dMatrix(e, 2, 1408, 768);
+  let w3 := dMatrix(e, 3, 768, 1408);
+  let w4 := dMatrix(e, 4, 1408, 768);
+  let w5 := dMatrix(e, 5, 768, 1408);
+  let w6 := dMatrix(e, 6, 1408, 768);
+  let w7 := dMatrix(e, 7, 768, 1024);
+  if ld(e, 3) != 8 || ld(e, 5) != 8945664 then die(Store.lit("discrete parameter count")) else
+  if ld(e, 8) = 0 then mBarrier(ld(e, 0)) else 0

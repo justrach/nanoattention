@@ -1,0 +1,68 @@
+-- Build the frozen target cache before the first optimizer update.
+-- 305 FP32 targets [horizon,4,width], 306 absolute prompt rows [horizon,4].
+-- 307..309 pipelines, 311 code lengths [4], 312 diagnostic count and variance.
+
+def targetBytes(horizon: u64, small: bool) : u64
+  requires 0 < horizon && horizon <= 65536
+  ensures small -> result = horizon * 4 * 512 * 4 && result <= 536870912
+  ensures small = false -> result = horizon * 4 * 3072 * 4 && result <= 3221225472
+  ensures result >= 8192
+:= if small then horizon * 8192 else horizon * 49152
+
+partial def targetSteps(e: u64, i: u64, horizon: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires i <= horizon && horizon <= 65536 :=
+  if i >= horizon then 0 else
+  let ctx := ld(e, 0);
+  let data := sftBatch(e, i);
+  let inputs := elemBind3(ctx, ld(e, 283), ld(e, 306), ld(e, 311));
+  let index := mSetP(ctx, 0, i);
+  let convert := mDisp1(ctx, ld(e, 307), 4, 256);
+  let ready := mBarrier(ctx);
+  -- The same encoder as forwardPass, stopping before the vocabulary head.
+  let x := lookupF(e, ld(ld(e, 67), 0), ld(e, 60));
+  let body := forwardLayers(e, 0);
+  let norm := rmsF(e, ld(e, 61), ld(ld(e, 66), 0), ld(e, 62));
+  let hidden := elemBind3(ctx, ld(e, 62), ld(e, 311), ld(e, 305));
+  let batchIndex := mSetP(ctx, 0, i);
+  let pool := mDisp1(ctx, ld(e, 308), 4, if compactModel() then 128 else 256);
+  let done := mBarrier(ctx);
+  let sync := mSync(ctx);
+  targetSteps(e, i + 1, horizon)
+
+partial def targetStats(e: u64, horizon: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires 0 < horizon && horizon <= 65536 :=
+  let ctx := ld(e, 0);
+  let output := ld(e, 312);
+  let bind := elemBind3(ctx, ld(e, 305), ld(e, 306), output);
+  let n := mSetP(ctx, 0, horizon);
+  let d := mDisp1(ctx, ld(e, 309), 1, if compactModel() then 128 else 256);
+  let bar := mBarrier(ctx);
+  let sync := mSync(ctx);
+  let count := Metal.readU32(ctx, output, 0);
+  let variance := Metal.readU32(ctx, output, 4);
+  if count > horizon * 4 || variance = 4294967295 then die(Store.lit("Invalid target statistics")) else
+  let sb := sbNew(64);
+  let a := sbStr(sb, Store.lit("targets"));
+  let b := sbByte(sb, 9);
+  let c := sbU64(sb, count);
+  let f := sbByte(sb, 9);
+  let g := sbU64(sb, variance);
+  let h := sbNl(sb);
+  let sent := sbFlush(sb, 1);
+  sbFree(sb)
+
+partial def prepareTargets(e: u64, horizon: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(e, 290) != 1 || horizon = 0 || horizon > 65536 || horizon > ld(e, 291)
+  then die(Store.lit("Invalid target horizon")) else
+  let ctx := ld(e, 0);
+  let z := st(e, 305, mAlloc(ctx, targetBytes(horizon, compactModel())));
+  let rows := st(e, 306, mAlloc(ctx, horizon * 16));
+  let p0 := trainPso(e, 307, Store.lit("target_pack"));
+  let p1 := trainPso(e, 308, Store.lit("target_pool"));
+  let p2 := trainPso(e, 309, Store.lit("target_variance"));
+  let lengths := st(e, 311, mAlloc(ctx, 64));
+  let stats := st(e, 312, mAlloc(ctx, 64));
+  let run := targetSteps(e, 0, horizon);
+  targetStats(e, horizon)

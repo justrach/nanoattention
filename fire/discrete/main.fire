@@ -1,0 +1,102 @@
+partial def dCycle(e: u64, i: u64, block: u64, total: u64, every: u64, saved: u64) : u64
+  uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store]
+  requires i <= total && total <= 1000000 && every > 0 :=
+  if i = total then saved else
+  let ctx := ld(e, 0);
+  let start := Clock.ns();
+  let blocks := ld(e, 102);
+  let peak := ld(e, 111);
+  if peak = 0 || peak > 10000000 || block >= blocks || blocks > 1000000 then die(Store.lit("invalid training configuration")) else
+  let lr := stepRate(i, total, peak);
+  let read := dRead(e, block);
+  let seed := mSetP3(ctx, i + 1, 0, 0);
+  let noisy := dPair(e, 60, 31, 32, 4);
+  let fwd := dForward(e, if ld(e, 113) = 1 then i + 4 else 0);
+  let ce := dLoss(e, ld(e, 110));
+  let back := dBackward(e);
+  let opt := optDecayStep(e, i + 1, lr, ld(e, 112));
+  let ready := mSync(ctx);
+  let time := chkSub(Clock.ns(), start);
+  let m := ld(e, 55);
+  if Metal.readU32(ctx, m, 12) != 0 then die(Store.lit("invalid discrete training batch")) else
+  let sb := sbNew(256);
+  let tag := sbStr(sb, Store.lit("step"));
+  let a := field(sb, i + 1);
+  let b := field(sb, lr);
+  let c := field(sb, Metal.readU32(ctx, m, 0));
+  let d := field(sb, optNormMicro(e));
+  let f := field(sb, time);
+  let g := field(sb, Metal.readU32(ctx, m, 4));
+  let h := field(sb, Metal.readU32(ctx, m, 8));
+  let row := emitLine(sb);
+  let count := if (i + 1) % every = 0 then (
+    let file := dSave(e, Cli.argStore(chkAdd(saved, 9)));
+    chkAdd(saved, 1)) else saved;
+  dCycle(e, i + 1, if block + 1 = blocks then 0 else block + 1, total, every, count)
+
+partial def dTrain(e: u64, files: u64) : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let steps := parseU64Strict(Cli.argStore(6));
+  let lr := parseU64Strict(Cli.argStore(7));
+  let wd := parseU64Strict(Cli.argStore(8));
+  if steps = 0 || steps > 1000000 || files = 0 || files > steps || steps % files != 0 || wd > 10000 then die(Store.lit("bad decoder schedule")) else
+  let every := steps / files;
+  if every = 0 then die(Store.lit("bad checkpoint spacing")) else
+  let a := st(e, 111, lr);
+  let b := st(e, 112, wd);
+  let sync := mSync(ld(e, 0));
+  let count := dCycle(e, 0, 0, steps, every, 0);
+  if count != files then die(Store.lit("checkpoint count")) else 0
+
+partial def dGenerate(e: u64, i: u64, seed: u64, temp: u64, ablate: u64) : u64
+  uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  if i >= ld(e, 102) then 0 else
+  let ctx := ld(e, 0);
+  let input := dRead(e, i);
+  let start := Clock.ns();
+  let p := mSetP3(ctx, 0, 1, 0);
+  let masks := dPair(e, 60, 31, 32, 4);
+  let loop := dDenoise(e, 16, chkAdd(seed, i) % 4294967296, temp, ablate);
+  let ready := mSync(ctx);
+  let elapsed := chkSub(Clock.ns(), start);
+  let dump := dDump(e, Cli.argStore(chkAdd(i, 9)));
+  let sb := sbNew(128);
+  let a := sbStr(sb, Store.lit("sample"));
+  let b := field(sb, i);
+  let c := field(sb, elapsed);
+  let row := emitLine(sb);
+  dGenerate(e, chkAdd(i, 1), seed, temp, ablate)
+
+partial def main() : u64 uses [Cli, Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let argc := Cli.argc();
+  if argc < 10 then die(Store.lit("SHADER train CONDITIONS IDS VOCAB STEPS LR_NANO WD_MILLI OUT... or SHADER sample CONDITIONS WEIGHTS VOCAB SEED TEMP_MILLI ABLATION OUT...")) else
+  let dropout := strEq(Cli.argStore(2), Store.lit("train-drop"));
+  let train := dropout || strEq(Cli.argStore(2), Store.lit("train"));
+  let vocab := parseU64Strict(Cli.argStore(5));
+  if vocab < 3 || vocab > 1024 then die(Store.lit("bad vocabulary count")) else
+  if train = false && strEq(Cli.argStore(2), Store.lit("sample")) = false then die(Store.lit("expected train or sample")) else
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let e := zalloc(2048);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Cli.argStore(1), 4));
+  let inf := st(e, 8, if train then 0 else 1);
+  let v := st(e, 110, vocab);
+  let variant := st(e, 113, if dropout then 1 else 0);
+  let data := dData(e, Cli.argStore(3), if train then Cli.argStore(4) else 0);
+  let init := dInit(e);
+  let buffers := dBuffers(e, 30);
+  let setup := sbNew(128);
+  let tag := sbStr(setup, Store.lit("discrete"));
+  let count := field(setup, ld(e, 5));
+  let memory := field(setup, Metal.stat(ctx, 4));
+  let info := emitLine(setup);
+  let run := if train then dTrain(e, argc - 9) else (
+    let seed := parseU64Strict(Cli.argStore(6));
+    let temp := parseU64Strict(Cli.argStore(7));
+    let ablate := parseU64Strict(Cli.argStore(8));
+    if ablate > 3 || seed > 4294967295 || temp > 5000 || data != argc - 9 then die(Store.lit("invalid sampler arguments")) else
+    let weights := dLoad(e, Cli.argStore(4));
+    dGenerate(e, 0, seed, temp, ablate));
+  let close := dClose(e);
+  let finish := Metal.close(ctx);
+  0

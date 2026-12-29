@@ -8,6 +8,11 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 | `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
 | `./nano transcribe` | Transcribe an English WAV file with NVIDIA Parakeet Unified English 0.6B, or transcribe 14 languages (WAV or live `--stdin --stream` raw PCM) with Cohere Transcribe 2.0 Nano. |
 | `./build/glimmer/nano-glimmer` | Run Muse-Glimmer-1.5-30B-INT4 (with optional DFlash2 speculative decoding) using a pure checked Firelang (`v0.0.3.12`) + Metal 3.2/4.0 + public CoreML/IOSurface runtime. |
+| `./zig-out/bin/nano-ideogram` | Generate and edit images with Ideogram 4.6 dev (DiT + Qwen3-VL text encoder + Flux2 VAE) up to 4096×4096 on Metal 3.2/4.0. [Guide and benchmarks](docs/IDEOGRAM.md). |
+
+For experimental training from random weights on Apple Silicon, see [the 3B Firelang trainer](fire/train/README.md). It builds separate training and decoding executables from source.
+
+The [experimental training path](training/README.md) runs a randomly initialized decoder on Apple Silicon with checked Firelang programs and MLX. It is separate from the released CLI.
 
 ## Transcribe a WAV file
 
@@ -71,6 +76,19 @@ Configure hybrid ANE prefill with `--ane-f <N>` (default `7168`), `--ane-s <N>` 
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
 
+### Muse checks and optional modes
+
+After building, run `python3 tools/check_glimmer_cli.py` without a checkpoint. To replay the v0.3.92 M3 Ultra baseline against local INT4 checkpoints, run the following command.
+
+```sh
+python3 tools/check_muse.py --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --draft /path/to/Muse-Glimmer-1.5-30B-INT4-assistant
+```
+
+The check compares each mode to its own previous output across 19 sequences. The baseline already differs between chunk sizes 1 and 512 on one prompt and between greedy and speculative decoding on the JSON prompt. Use `tools/verify_glimmer_fire.py` for cross-mode parity and reference logits.
+
+With a single lane, `nano-glimmer` also accepts MLX affine 4-bit text checkpoints with group size 64. For seeded sampling, pass `--temperature 0.7 --top-p 0.9 --seed 42`. Greedy decoding remains the default. Image features require `nano-glimmer-vision` with BF16 vision tensors, a matching number of image tokens and a single lane. A checkpoint with a quantized vision tower cannot supply those BF16 tensors.
+
 ## NVIDIA CUDA (Linux)
 
 Starting in `v0.3.85`, nanoattention also builds a zero-Python native CUDA executable (`sm_120a` Blackwell default) on Linux while keeping CUDA completely disabled on non-CUDA targets (macOS, iOS, and Linux builds without `nvcc` or with `-Dcuda=false`).
@@ -86,6 +104,7 @@ See the [Qwen4-35B-A3B RTX PRO 6000 benchmark report](https://standardharness.co
 
 - To build the Mac CLI from source, run `zig build nano -Doptimize=ReleaseFast` with Zig 0.17.0, the macOS SDK, Lean/Lake 4.35.0 and Python 3.9+. The executable is `zig-out/bin/nano`.
 - [LFM3 command-line guide](docs/CLI.md) and [CodeGraff local provider setup](docs/CODEGRAFF.md)
+- [Ideogram 4.6 dev image generation and editing guide](docs/IDEOGRAM.md)
 - [Engine design](docs/MEGAKERNEL.md) and [C API for embedding the engine](include/nano.h)
 - [Nanbeige4.3-3B benchmarks](benchmarks/nanbeige-hillclimb.md), [Muse-Glimmer-1.5-30B hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) ([raw JSON vs Splash & MLX](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json)), [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
 - [Lean proofs](proofs/README.md) for scheduling, indexing, and kernel launch geometry

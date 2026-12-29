@@ -1,0 +1,152 @@
+-- NAFIRE01, little endian. Header and matching footer contain the magic, then
+-- u64 parameter count, completed steps, LR horizon, full flag, total bytes,
+-- and an element count per parameter. Payload follows parameter-table order,
+-- all BF16 weights first, then FP32 masters, first moments and second moments
+-- for full checkpoints only. Gradients are transient. Use fresh output paths.
+-- Structural validation detects interrupted writes, not arbitrary bit errors.
+
+def ckChunk(left: u64) : u64
+  ensures result <= left && result <= 8388608
+  ensures left > 0 -> result > 0
+:= if left > 8388608 then 8388608 else left
+
+def ckSlot(group: u64) : u64
+  requires group <= 3
+  ensures result <= 4 && result != 1
+  ensures group = 0 -> result = 0
+  ensures group > 0 -> result = group + 1
+:= if group = 0 then 0 else group + 1
+
+partial def ckSizes(e: u64, hdr: u64, i: u64, n: u64, total: u64) : u64
+  uses [Console.Write, Store] :=
+  if i >= n then total else
+  let count := ld(ld(ld(e, 2), i), 5);
+  if count = 0 || count > 4294967296 || total > 17592186044416 then
+    die(Store.lit("invalid checkpoint tensor size")) else
+  let put := st(hdr, chkAdd(6, i), count);
+  ckSizes(e, hdr, i + 1, n, total + count)
+
+partial def ckHeader(e: u64, step: u64, full: u64, horizon: u64) : u64
+  uses [Console.Write, Store] :=
+  let n := ld(e, 3);
+  if n = 0 || n > 4096 || full > 1 || horizon = 0 || step > horizon then
+    die(Store.lit("invalid checkpoint metadata")) else
+  let bytes := 48 + n * 8;
+  let hdr := Store.alloc(bytes);
+  let magic := Store.copy(hdr, 0, Store.lit("NAFIRE01"), 0, 8);
+  let a := st(hdr, 1, n);
+  let b := st(hdr, 2, step);
+  let c := st(hdr, 3, horizon);
+  let d := st(hdr, 4, full);
+  let total := ckSizes(e, hdr, 0, n, 0);
+  let payload := chkMul(total, if full = 1 then 14 else 2);
+  let size := st(hdr, 5, chkAdd(payload, 2 * bytes));
+  hdr
+
+-- Compare the entire directory twice before overwriting any training state.
+partial def ckVerify(mm: u64, hdr: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let len := Files.mmapLen(mm);
+  let n := Store.len(hdr);
+  if len < n || len != ld(hdr, 5) then die(Store.lit("wrong checkpoint length")) else
+  let tmp := Store.alloc(n);
+  let first := Files.mmapCopy(mm, 0, tmp, 0, n);
+  if Store.cmp(tmp, 0, hdr, 0, n) != 0 then
+    die(Store.lit("wrong checkpoint format, shape or horizon")) else
+  let last := Files.mmapCopy(mm, len - n, tmp, 0, n);
+  if Store.cmp(tmp, 0, hdr, 0, n) != 0 then die(Store.lit("missing checkpoint footer")) else
+  Store.free(tmp)
+
+partial def ckWrite(fd: u64, buf: u64, n: u64) : u64 uses [Console.Write, Disk.Write, Store] :=
+  if Disk.writeStore(fd, buf, 0, n) != n then die(Store.lit("short checkpoint write")) else 0
+
+partial def ckDump(ctx: u64, fd: u64, tmp: u64, tensor: u64, pos: u64, size: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  if pos >= size then 0 else
+  let n := ckChunk(size - pos);
+  let getData := mDownload(ctx, tmp, 0, tensor, pos, n);
+  let written := ckWrite(fd, tmp, n);
+  ckDump(ctx, fd, tmp, tensor, pos + n, size)
+
+partial def ckDumpAll(e: u64, fd: u64, tmp: u64, i: u64, stop: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= stop then 0 else
+  let n := ld(e, 3);
+  if n = 0 || i / n > 3 then die(Store.lit("bad checkpoint index")) else
+  let h := ld(ld(e, 2), i % n);
+  let slot := ckSlot(i / n);
+  let size := chkMul(ld(h, 5), if slot = 0 then 2 else 4);
+  let done := ckDump(ld(e, 0), fd, tmp, ld(h, slot), 0, size);
+  ckDumpAll(e, fd, tmp, i + 1, stop)
+
+partial def checkpointSave(e: u64, path: u64, step: u64, full: u64, horizon: u64) : u64
+  uses [Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let sync := mSync(ld(e, 0));
+  let hdr := ckHeader(e, step, full, horizon);
+  if Files.exists(path, 0, Store.len(path)) != 0 then die(Store.lit("checkpoint already exists")) else
+  let fd := Disk.openWrite(path, 0, Store.len(path));
+  if fd = 0 then die(Store.lit("cannot create checkpoint")) else
+  let tmp := Store.alloc(8388608);
+  let begin := ckWrite(fd, hdr, Store.len(hdr));
+  let stop := chkMul(ld(e, 3), if full = 1 then 4 else 1);
+  let tensors := ckDumpAll(e, fd, tmp, 0, stop);
+  let endMark := ckWrite(fd, hdr, Store.len(hdr));
+  let closed := Disk.closeWrite(fd);
+  let release := Store.free(tmp);
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 then die(Store.lit("cannot verify checkpoint")) else
+  let check := ckVerify(mm, hdr);
+  let unmap := Files.mmapClose(mm);
+  Store.free(hdr)
+
+partial def ckRestore(ctx: u64, mm: u64, tmp: u64, tensor: u64, offset: u64, pos: u64, size: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  if pos >= size then offset else
+  let n := ckChunk(size - pos);
+  let data := Files.mmapCopy(mm, offset, tmp, 0, n);
+  let sent := mUpload(ctx, tensor, pos, tmp, 0, n);
+  ckRestore(ctx, mm, tmp, tensor, chkAdd(offset, n), pos + n, size)
+
+partial def ckRestoreAll(e: u64, mm: u64, tmp: u64, i: u64, stop: u64, offset: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= stop then offset else
+  let n := ld(e, 3);
+  if n = 0 || i / n > 3 then die(Store.lit("bad checkpoint index")) else
+  let h := ld(ld(e, 2), i % n);
+  let slot := ckSlot(i / n);
+  let size := chkMul(ld(h, 5), if slot = 0 then 2 else 4);
+  let next := ckRestore(ld(e, 0), mm, tmp, ld(h, slot), offset, 0, size);
+  ckRestoreAll(e, mm, tmp, i + 1, stop, next)
+
+partial def checkpointLoad(e: u64, path: u64, horizon: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  let sync := mSync(ld(e, 0));
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) < 48 then die(Store.lit("missing checkpoint or header")) else
+  let step := Files.mmapU64(mm, 16);
+  let hdr := ckHeader(e, step, 1, horizon);
+  let check := ckVerify(mm, hdr);
+  let tmp := Store.alloc(8388608);
+  let stop := chkMul(ld(e, 3), 4);
+  let endPos := ckRestoreAll(e, mm, tmp, 0, stop, Store.len(hdr));
+  if chkAdd(endPos, Store.len(hdr)) != Files.mmapLen(mm) then die(Store.lit("bad restore size")) else
+  let release := Store.free(tmp);
+  let endHdr := Store.free(hdr);
+  let unmap := Files.mmapClose(mm);
+  step
+
+-- Start a new schedule from a full parent. Restore the BF16 weights and FP32
+-- masters only. buildModel has already zeroed both moment arrays for this case.
+partial def checkpointParent(e: u64, path: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  let sync := mSync(ld(e, 0));
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) < 48 then die(Store.lit("missing parent checkpoint")) else
+  let hdr := ckHeader(e, Files.mmapU64(mm, 16), 1, Files.mmapU64(mm, 24));
+  let check := ckVerify(mm, hdr);
+  let tmp := Store.alloc(8388608);
+  let stop := chkMul(ld(e, 3), 2);
+  let loaded := ckRestoreAll(e, mm, tmp, 0, stop, Store.len(hdr));
+  let release := Store.free(tmp);
+  let endHdr := Store.free(hdr);
+  let unmap := Files.mmapClose(mm);
+  0

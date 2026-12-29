@@ -1,0 +1,46 @@
+-- Run the full [16,64,768] case for each dilation. Reuse the output
+-- buffer so omitted writes at a boundary cannot pass via zero initialization.
+partial def executeMix(ctx: u64, pso: u64, groups: u64, out: u64, tmp: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires groups = 1024 || groups = 3072 :=
+  let run := mDisp1(ctx, pso, groups, 256);
+  let wait := mSync(ctx);
+  let copy := mDownload(ctx, tmp, 0, out, 0, 1572864);
+  writeSliceFd(1, tmp, 0, 1572864)
+
+partial def testMix(ctx: u64, f: u64, b: u64, d: u64, dy: u64, out: u64, tmp: u64) : u64
+  uses [Console.Write, Metal, Store]
+  requires d = 0 || d = 1 || d = 2 || d = 4 :=
+  let param := mSetP(ctx, 0, d);
+  let dst := mSetBuf(ctx, 1, out, 0);
+  let fw := executeMix(ctx, f, 1024, out, tmp);
+  let grad := mSetBuf(ctx, 1, dy, 0);
+  let bindDx := mSetBuf(ctx, 2, out, 0);
+  executeMix(ctx, b, 1024, out, tmp)
+
+partial def mixPso(ctx: u64, lib: u64, name: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let p := Metal.pipeline(ctx, lib, name, 0, Store.len(name));
+  if p = 0 then dieMetal(name) else p
+
+partial def main() : u64 uses [Console.Write, Metal, Store, Files.Read] :=
+  let ctx := Metal.open();
+  let lib := mLoadLib(ctx, Store.lit("mix.metal"), 4);
+  let f := mixPso(ctx, lib, Store.lit("d_mix"));
+  let b := mixPso(ctx, lib, Store.lit("d_mix_b"));
+  let a := mixPso(ctx, lib, Store.lit("d_add"));
+  let path := Store.lit("fixture.bin");
+  let data := Files.readStore(path, 0, Store.len(path));
+  if data = 0 || Store.len(data) != 3145728 then die(Store.lit("bad mix fixture")) else
+  let x := mAlloc(ctx, 1572864);
+  let dy := mAlloc(ctx, 1572864);
+  let out := mAlloc(ctx, 1572864);
+  let ux := mUpload(ctx, x, 0, data, 0, 1572864);
+  let ud := mUpload(ctx, dy, 0, data, 1572864, 1572864);
+  let bind := mSetBuf(ctx, 0, x, 0);
+  let norm := testMix(ctx, f, b, 0, dy, out, data);
+  let first := testMix(ctx, f, b, 1, dy, out, data);
+  let second := testMix(ctx, f, b, 2, dy, out, data);
+  let fourth := testMix(ctx, f, b, 4, dy, out, data);
+  let add := executeMix(ctx, a, 3072, out, data);
+  let close := Metal.close(ctx);
+  0

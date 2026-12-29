@@ -1,0 +1,82 @@
+-- Raw fixture is gold [16,64] uint16, [16,1024] conditioning and
+-- [1024,1024] logits in BF16. Emit the entire state after every transition.
+partial def maskDump(e: u64, slot: u64, n: u64) : u64 uses [Console.Write, Metal, Store]
+  requires n <= 4456448 :=
+  let ctx := ld(e, 0);
+  let tmp := ld(e, 8);
+  let sync := mSync(ctx);
+  let got := mDownload(ctx, tmp, 0, ld(e, slot), 0, n);
+  writeSliceFd(1, tmp, 0, n)
+
+partial def maskCorrupt(e: u64, step: u64, full: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let gold := mSetBuf(ctx, 0, ld(e, 5), 0);
+  let state := mSetBuf(ctx, 1, ld(e, 6), 0);
+  let p := mSetP3(ctx, step, full, 0);
+  let run := mDisp1(ctx, ld(e, 2), 4, 256);
+  maskDump(e, 6, 2048)
+
+partial def maskSweep(e: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if n = 0 then 0 else
+  let corrupt := maskCorrupt(e, n, 0);
+  maskSweep(e, n - 1)
+
+partial def maskFeatures(e: u64, mode: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let state := mSetBuf(ctx, 0, ld(e, 6), 0);
+  let condition := mSetBuf(ctx, 1, ld(e, 5), 2048);
+  let out := mSetBuf(ctx, 2, ld(e, 7), 0);
+  let set := mSetP(ctx, 0, mode);
+  let run := mDisp1(ctx, ld(e, 3), 1024, 256);
+  maskDump(e, 7, 4456448)
+
+partial def maskReveal(e: u64, t: u64, seed: u64, temp: u64, vocab: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if t = 0 then 0 else
+  let ctx := ld(e, 0);
+  let logits := mSetBuf(ctx, 0, ld(e, 5), 34816);
+  let state := mSetBuf(ctx, 1, ld(e, 6), 0);
+  let p := mSetP3(ctx, t, seed, temp);
+  let v := mSetP(ctx, 3, vocab);
+  let run := mDisp1(ctx, ld(e, 4), 16, 256);
+  let record := maskDump(e, 6, 2048);
+  maskReveal(e, t - 1, seed, temp, vocab)
+
+partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  let e := zalloc(72);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Store.lit("mask.metal"), 4));
+  let a := trainPso(e, 2, Store.lit("d_corrupt"));
+  let b := trainPso(e, 3, Store.lit("d_features"));
+  let d := trainPso(e, 4, Store.lit("d_reveal"));
+  let path := Store.lit("fixture.bin");
+  let fixture := Files.readStore(path, 0, Store.len(path));
+  if Store.len(fixture) != 2131968 then die(Store.lit("bad mask fixture")) else
+  let src := st(e, 5, mAlloc(ctx, Store.len(fixture)));
+  let state := st(e, 6, mAlloc(ctx, 2048));
+  let out := st(e, 7, mAlloc(ctx, 4456448));
+  let host := st(e, 8, Store.alloc(4456448));
+  let copied := mUpload(ctx, ld(e, 5), 0, fixture, 0, Store.len(fixture));
+  let train := maskSweep(e, 32);
+  let both := maskFeatures(e, 0);
+  let neither := maskFeatures(e, 1);
+  let noZ := maskFeatures(e, 2);
+  let noH := maskFeatures(e, 3);
+  -- On the same state, check two distinct training steps and replay step 0.
+  let dropFirst := maskFeatures(e, 4);
+  let dropNext := maskFeatures(e, 5);
+  let dropRepeat := maskFeatures(e, 4);
+  let start := maskCorrupt(e, 0, 1);
+  let masked := maskFeatures(e, 0);
+  let greedy := maskReveal(e, 16, 1, 0, 37);
+  let done := maskFeatures(e, 0);
+  let seed := maskCorrupt(e, 7, 1);
+  let stochastic := maskReveal(e, 16, 29, 800, 37);
+  let again := maskCorrupt(e, 3, 1);
+  let repeat := maskReveal(e, 16, 29, 800, 37);
+  let other := maskCorrupt(e, 0, 1);
+  let changed := maskReveal(e, 16, 31, 800, 37);
+  let wide := maskCorrupt(e, 0, 1);
+  let allIDs := maskReveal(e, 16, 1, 0, 1024);
+  let close := Metal.close(ctx);
+  0

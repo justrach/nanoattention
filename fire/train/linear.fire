@@ -1,0 +1,30 @@
+partial def gemmInit(e: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let a := trainPso(e, 10, Store.lit("train_forward"));
+  let b := trainPso(e, 11, Store.lit("train_dx"));
+  let c := trainPso(e, 12, Store.lit("train_dw"));
+  let d := trainPso(e, 13, Store.lit("alt_forward"));
+  let f := trainPso(e, 14, Store.lit("alt_dx"));
+  trainPso(e, 15, Store.lit("alt_dw"))
+
+-- Independent projections can be encoded back to back. Callers fence consumers.
+partial def matmul(e: u64, op: u64, w: u64, x: u64, y: u64, out: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let n := ld(w, 7);
+  let k := ld(w, 6);
+  if op > 2 || n < 128 || n > 8192 || n % 128 != 0 || k < 128 || k > 8192 || k % 128 != 0 then die(Store.lit("GEMM dimensions")) else
+  let a := mSetBuf(ctx, 0, x, 0);
+  let b := mSetBuf(ctx, 1, y, 0);
+  let c := mSetBuf(ctx, 2, out, 0);
+  let p := mSetP3(ctx, 1024, n, k);
+  let gx := if op = 0 then tileCount(n) else tileCount(k);
+  let gy := if op = 2 then tileCount(n) else 16;
+  let policy := ld(e, 6);
+  let alt := if policy = 1 then true else if policy = 2 then op = 2 else false;
+  mDisp2(ctx, ld(e, (if alt then 13 else 10) + op), gx, gy, 128, 1)
+
+partial def linearF(e: u64, w: u64, x: u64, y: u64) : u64 uses [Console.Write, Metal, Store] :=
+  matmul(e, 0, w, x, ld(w, 0), y)
+
+partial def linearB(e: u64, w: u64, x: u64, dy: u64, dx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let dw := matmul(e, 2, w, dy, x, ld(w, 1));
+  matmul(e, 1, w, dy, ld(w, 0), dx)

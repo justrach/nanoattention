@@ -1,0 +1,122 @@
+-- Headerless little-endian BF16 snapshot in matrix order. Only inference
+-- weights are transferred, so loading does not restore optimizer state.
+def dLayerWidth(i: u64) : u64
+  requires i <= 8
+  ensures result > 0 && result <= 2176
+:= if i = 0 then 2176 else if i = 8 then 1024 else
+   if i % 2 = 1 then 768 else 1408
+
+partial def dWeightBuffer(e: u64, i: u64) : u64
+  uses [Console.Write, Store]
+  requires i < 8 :=
+  let w := ld(e, 20 + i);
+  let k := dLayerWidth(i);
+  let n := dLayerWidth(i + 1);
+  if w = 0 || ld(w, 0) = 0 || ld(w, 6) != k || ld(w, 7) != n || ld(w, 5) != k * n then
+    die(Store.lit("invalid decoder matrix shape")) else ld(w, 0)
+
+def dMatrixBytes(i: u64) : u64
+  requires i < 8
+  ensures result > 0 && result <= 3342336
+:= if i = 0 then 2 * 2176 * 768 else
+   if i = 7 then 2 * 768 * 1024 else 2 * 768 * 1408
+
+partial def dOpenOutput(path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Store] :=
+  if Files.exists(path, 0, Store.len(path)) != 0 then die(Store.lit("decoder output exists")) else
+  let fd := Disk.openWrite(path, 0, Store.len(path));
+  if fd = 0 then die(Store.lit("cannot create decoder output")) else fd
+
+partial def dFinish(fd: u64, path: u64, size: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Store] :=
+  let closed := Disk.closeWrite(fd);
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) != size then die(Store.lit("incomplete decoder output")) else
+  Files.mmapClose(mm)
+
+partial def dWrite(ctx: u64, fd: u64, tmp: u64, buf: u64, bytes: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  let got := mDownload(ctx, tmp, 0, buf, 0, bytes);
+  if Disk.writeStore(fd, tmp, 0, bytes) != bytes then die(Store.lit("short decoder write")) else 0
+
+partial def dSaveWeights(e: u64, fd: u64, tmp: u64, i: u64) : u64
+  uses [Console.Write, Disk.Write, Metal, Store] :=
+  if i >= 8 then 0 else
+  let written := dWrite(ld(e, 0), fd, tmp, dWeightBuffer(e, i), dMatrixBytes(i));
+  dSaveWeights(e, fd, tmp, i + 1)
+
+partial def dSave(e: u64, path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let sync := mSync(ld(e, 0));
+  let fd := dOpenOutput(path);
+  let tmp := Store.alloc(3342336);
+  let written := dSaveWeights(e, fd, tmp, 0);
+  let released := Store.free(tmp);
+  dFinish(fd, path, 17891328)
+
+partial def dCopyIn(ctx: u64, mm: u64, tmp: u64, off: u64, buf: u64, bytes: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  let got := Files.mmapCopy(mm, off, tmp, 0, bytes);
+  mUpload(ctx, buf, 0, tmp, 0, bytes)
+
+partial def dLoadWeights(e: u64, mm: u64, tmp: u64, i: u64, off: u64) : u64
+  uses [Console.Write, Files.Read, Metal, Store] :=
+  if i >= 8 then off else
+  let bytes := dMatrixBytes(i);
+  if off > 17891328 - bytes then die(Store.lit("invalid decoder weight offset")) else
+  let sent := dCopyIn(ld(e, 0), mm, tmp, off, dWeightBuffer(e, i), bytes);
+  dLoadWeights(e, mm, tmp, i + 1, off + bytes)
+
+partial def dLoad(e: u64, path: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let mm := Files.mmapOpen(path, 0, Store.len(path));
+  if mm = 0 || Files.mmapLen(mm) != 17891328 then die(Store.lit("wrong decoder checkpoint length")) else
+  let sync := mSync(ld(e, 0));
+  let tmp := Store.alloc(3342336);
+  let endPos := dLoadWeights(e, mm, tmp, 0, 0);
+  let released := Store.free(tmp);
+  let closed := Files.mmapClose(mm);
+  if endPos != 17891328 then die(Store.lit("incomplete decoder load")) else 0
+
+-- Slots 100..103 hold the condition mapping, staging buffer, block count and
+-- optional training-token mapping. A sampler never needs a gold token buffer.
+partial def dClose(e: u64) : u64 uses [Files.Read, Store] :=
+  if ld(e, 100) = 0 then 0 else
+  let cond := Files.mmapClose(ld(e, 100));
+  let gold := if ld(e, 103) = 0 then 0 else Files.mmapClose(ld(e, 103));
+  let released := Store.free(ld(e, 101));
+  let a := st(e, 100, 0);
+  let b := st(e, 101, 0);
+  let c := st(e, 102, 0);
+  st(e, 103, 0)
+
+partial def dData(e: u64, condpath: u64, tokpath: u64) : u64 uses [Console.Write, Files.Read, Store] :=
+  let cond := Files.mmapOpen(condpath, 0, Store.len(condpath));
+  if cond = 0 then die(Store.lit("cannot map decoder conditions")) else
+  let size := Files.mmapLen(cond);
+  if size = 0 || size % 32768 != 0 then die(Store.lit("expected whole decoder condition blocks")) else
+  let gold := if tokpath = 0 then 0 else Files.mmapOpen(tokpath, 0, Store.len(tokpath));
+  if tokpath != 0 && (gold = 0 || Files.mmapLen(gold) != size / 16) then
+    die(Store.lit("wrong decoder token length")) else
+  let closed := dClose(e);
+  let a := st(e, 100, cond);
+  let b := st(e, 101, Store.alloc(32768));
+  let c := st(e, 102, size / 32768);
+  let d := st(e, 103, gold);
+  size / 32768
+
+partial def dRead(e: u64, i: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let count := ld(e, 102);
+  if i >= count || count > 562949953421311 then die(Store.lit("decoder block out of range")) else
+  let ctx := ld(e, 0);
+  let sync := mSync(ctx);
+  let tmp := ld(e, 101);
+  let cond := dCopyIn(ctx, ld(e, 100), tmp, i * 32768, ld(e, 30), 32768);
+  let gold := ld(e, 103);
+  if gold = 0 then 0 else dCopyIn(ctx, gold, tmp, i * 2048, ld(e, 31), 2048)
+
+-- Sampled 16 x 64 little-endian uint16 token IDs.
+partial def dDump(e: u64, path: u64) : u64 uses [Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let ctx := ld(e, 0);
+  let sync := mSync(ctx);
+  let fd := dOpenOutput(path);
+  let tmp := Store.alloc(2048);
+  let written := dWrite(ctx, fd, tmp, ld(e, 32), 2048);
+  let released := Store.free(tmp);
+  dFinish(fd, path, 2048)

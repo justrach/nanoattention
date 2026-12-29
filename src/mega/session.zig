@@ -7,12 +7,19 @@ const dflash2 = @import("dflash2.zig");
 const vision_mod = @import("vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
+const loader = @import("loader.zig");
 const sample_mod = @import("sample.zig");
 const mongrelkv = @import("mongrelkv");
 const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
+const tokenizer_mod = @import("tokenizer.zig");
+const cls_router = @import("cls/serving_router.zig");
+const cls_config = @import("cls/config.zig");
+const cls_engine = @import("cls/engine.zig");
 const Allocator = std.mem.Allocator;
 
 extern "c" fn read(c_int, [*]u8, usize) isize;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+extern "c" fn close(c_int) c_int;
 
 /// Soft-cancellation flag set by SIGUSR1 so an adapter can stop an in-flight decode
 /// (client abort or stop-sequence match) without killing the session process or losing
@@ -34,9 +41,35 @@ fn catchCancel() void {
 
 pub const max_line_bytes = 64 * 1024 * 1024;
 
+pub const Options = struct {
+    tree: bool = false,
+    tree_nodes: u32 = 7,
+    cls_model_dir: ?[]const u8 = null,
+    model_cfg_hash: u64 = 0,
+    mongrel_kv_launch_cfg: ?*const mongrelkv.LaunchConfig = null,
+    mongrel_kv_model_dir: ?[]const u8 = null,
+};
+
+pub const ClsCmd = enum {
+    ingest,
+    load,
+    diff,
+    rollback,
+    query,
+
+    pub fn parse(s: []const u8) ?ClsCmd {
+        if (std.mem.eql(u8, s, "ingest")) return .ingest;
+        if (std.mem.eql(u8, s, "load")) return .load;
+        if (std.mem.eql(u8, s, "diff")) return .diff;
+        if (std.mem.eql(u8, s, "rollback")) return .rollback;
+        if (std.mem.eql(u8, s, "query")) return .query;
+        return null;
+    }
+};
+
 pub const Request = struct {
     id: u32 = 0,
-    tokens: []const u32,
+    tokens: []const u32 = &.{},
     images: []const []const u8 = &.{},
     max_image_tokens: u32 = vision_mod.default_max_image_tokens,
     max_tokens: u32 = 128,
@@ -54,6 +87,12 @@ pub const Request = struct {
     presence_penalty: f32 = 0,
     frequency_penalty: f32 = 0,
     repetition_penalty: f32 = 1,
+    dry_multiplier: f32 = 0,
+    dry_base: f32 = 1.75,
+    dry_allowed_length: u32 = 2,
+    dry_penalty_last_n: u32 = 512,
+    dry_breakers: []const u32 = &.{},
+    loop_breaker_repeats: u32 = 0,
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
     think_end_token: u32 = 0,
@@ -69,6 +108,20 @@ pub const Request = struct {
     mongrel_kv_expected_sha256: ?[]const u8 = null,
     mongrel_kv_tenant_id: ?[]const u8 = null,
     mongrel_kv_manifest_json: ?[]const u8 = null,
+    tree: ?bool = null,
+    tree_nodes: ?u32 = null,
+    cls_cmd: ?ClsCmd = null,
+    cls_session: ?[]const u8 = null,
+    cls_repo: ?[]const u8 = null,
+    cls_context_file: ?[]const u8 = null,
+    cls_diff_file: ?[]const u8 = null,
+    cls_load_path: ?[]const u8 = null,
+    cls_save_path: ?[]const u8 = null,
+    cls_tokenizer_path: ?[]const u8 = null,
+    cls_hippo_tokens: ?u32 = null,
+    cls_salience: ?[]const u8 = null,
+    cls_query_symbols: []const []const u8 = &.{},
+    cls_strict: bool = false,
 
     pub fn hasMongrelKvFields(self: Request) bool {
         return self.mongrel_kv_page != null or
@@ -164,6 +217,24 @@ fn jsonU64(value: std.json.Value) !u64 {
         else => error.InvalidRequestInteger,
     };
 }
+fn jsonU32Slice(a: Allocator, value: std.json.Value) ![]const u32 {
+    const items = switch (value) {
+        .array => |array| array.items,
+        else => return error.InvalidRequestArray,
+    };
+    const out = try a.alloc(u32, items.len);
+    for (items, out) |item, *dst| dst.* = try jsonU32(item);
+    return out;
+}
+fn jsonStringSlice(a: Allocator, value: std.json.Value) ![]const []const u8 {
+    const items = switch (value) {
+        .array => |array| array.items,
+        else => return error.InvalidRequestArray,
+    };
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |item, *dst| dst.* = try jsonString(item);
+    return out;
+}
 
 /// Rejects coercions, duplicate and unknown fields, and missing tokens.
 pub fn parse(a: Allocator, line: []const u8) !Request {
@@ -200,6 +271,12 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
             "presence_penalty",
             "frequency_penalty",
             "repetition_penalty",
+            "dry_multiplier",
+            "dry_base",
+            "dry_allowed_length",
+            "dry_penalty_last_n",
+            "dry_breakers",
+            "loop_breaker_repeats",
             "seed",
             "max_thinking_tokens",
             "think_end_token",
@@ -215,18 +292,46 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
             "mongrel_kv_expected_sha256",
             "mongrel_kv_tenant_id",
             "mongrel_kv_manifest_json",
+            "tree",
+            "tree_nodes",
+            "cls_cmd",
+            "cls_session",
+            "cls_repo",
+            "cls_context_file",
+            "cls_diff_file",
+            "cls_load_path",
+            "cls_save_path",
+            "cls_tokenizer_path",
+            "tokenizer_path",
+            "cls_hippo_tokens",
+            "cls_salience",
+            "cls_query_symbols",
+            "cls_strict",
         }) |known| {
             if (std.mem.eql(u8, name, known)) break;
         } else return error.UnknownRequestField;
     }
-    const token_value = object.get("tokens") orelse return error.MissingTokens;
-    const items = switch (token_value) {
-        .array => |array| array.items,
-        else => return error.InvalidTokens,
-    };
-    if (items.len == 0 and object.get("kv_out") == null) return error.EmptyPrompt;
-    const tokens = try a.alloc(u32, items.len);
-    for (items, tokens) |item, *token| token.* = try jsonU32(item);
+
+    const cls_cmd: ?ClsCmd = if (object.get("cls_cmd")) |v|
+        ClsCmd.parse(try jsonString(v)) orelse return error.InvalidClsCmd
+    else
+        null;
+
+    const needs_tokens = cls_cmd == null or cls_cmd.? == .query;
+    var tokens: []const u32 = &.{};
+    if (object.get("tokens")) |token_value| {
+        const items = switch (token_value) {
+            .array => |array| array.items,
+            else => return error.InvalidTokens,
+        };
+        if (needs_tokens and items.len == 0 and (cls_cmd != null or object.get("kv_out") == null)) return error.EmptyPrompt;
+        const out_toks = try a.alloc(u32, items.len);
+        for (items, out_toks) |item, *token| token.* = try jsonU32(item);
+        tokens = out_toks;
+    } else if (needs_tokens) {
+        return error.MissingTokens;
+    }
+
     var images: []const []const u8 = &.{};
     if (object.get("images")) |iv| {
         const arr = switch (iv) {
@@ -237,6 +342,68 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         for (arr, out) |item, *dst| dst.* = try jsonString(item);
         images = out;
     }
+    const tree_nodes: ?u32 = if (object.get("tree_nodes")) |v| blk: {
+        const tn = try jsonU32(v);
+        if (tn == 0 or tn > 31) return error.InvalidTreeSize;
+        break :blk tn;
+    } else null;
+
+    const cls_session = if (object.get("cls_session")) |v| try jsonString(v) else null;
+    const cls_repo = if (object.get("cls_repo")) |v| try jsonString(v) else null;
+    const cls_context_file = if (object.get("cls_context_file")) |v| try jsonString(v) else null;
+    const cls_diff_file = if (object.get("cls_diff_file")) |v| try jsonString(v) else null;
+    const cls_load_path = if (object.get("cls_load_path")) |v| try jsonString(v) else null;
+    const cls_save_path = if (object.get("cls_save_path")) |v| try jsonString(v) else null;
+
+    const cls_tok_raw = object.get("cls_tokenizer_path");
+    const tok_alias_raw = object.get("tokenizer_path");
+    if (cls_tok_raw != null and tok_alias_raw != null) return error.DuplicateField;
+    const cls_tokenizer_path: ?[]const u8 = if (cls_tok_raw) |v|
+        try jsonString(v)
+    else if (tok_alias_raw) |v|
+        try jsonString(v)
+    else
+        null;
+
+    const cls_hippo_tokens: ?u32 = if (object.get("cls_hippo_tokens")) |v| blk: {
+        const n = try jsonU32(v);
+        if (n == 0) return error.InvalidRequestInteger;
+        break :blk n;
+    } else null;
+
+    const cls_salience: ?[]const u8 = if (object.get("cls_salience")) |v| blk: {
+        const s = try jsonString(v);
+        if (cls_config.SalienceMode.parse(s) == null) return error.InvalidSalienceMode;
+        break :blk s;
+    } else null;
+
+    const cls_query_symbols: []const []const u8 = if (object.get("cls_query_symbols")) |v|
+        try jsonStringSlice(a, v)
+    else
+        &.{};
+    const cls_strict = if (object.get("cls_strict")) |v| try jsonBool(v) else false;
+
+    if (cls_cmd) |cmd| {
+        switch (cmd) {
+            .ingest => {
+                if (cls_session == null or cls_session.?.len == 0) return error.MissingClsSession;
+                if (cls_context_file == null or cls_context_file.?.len == 0) return error.MissingClsContextFile;
+            },
+            .load => {
+                if (cls_session == null or cls_session.?.len == 0) return error.MissingClsSession;
+                if (cls_load_path == null or cls_load_path.?.len == 0) return error.MissingClsLoadPath;
+            },
+            .diff => {
+                if (cls_session == null or cls_session.?.len == 0) return error.MissingClsSession;
+                if (cls_diff_file == null or cls_diff_file.?.len == 0) return error.MissingClsDiffFile;
+            },
+            .query => {
+                if (cls_session == null or cls_session.?.len == 0) return error.MissingClsSession;
+            },
+            .rollback => {},
+        }
+    }
+
     return .{
         .id = if (object.get("id")) |v| try jsonU32(v) else 0,
         .tokens = tokens,
@@ -257,6 +424,12 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .presence_penalty = if (object.get("presence_penalty")) |v| try jsonF32(v) else 0,
         .frequency_penalty = if (object.get("frequency_penalty")) |v| try jsonF32(v) else 0,
         .repetition_penalty = if (object.get("repetition_penalty")) |v| try jsonF32(v) else 1,
+        .dry_multiplier = if (object.get("dry_multiplier")) |v| try jsonF32(v) else 0,
+        .dry_base = if (object.get("dry_base")) |v| try jsonF32(v) else 1.75,
+        .dry_allowed_length = if (object.get("dry_allowed_length")) |v| try jsonU32(v) else 2,
+        .dry_penalty_last_n = if (object.get("dry_penalty_last_n")) |v| try jsonU32(v) else 512,
+        .dry_breakers = if (object.get("dry_breakers")) |v| try jsonU32Slice(a, v) else &.{},
+        .loop_breaker_repeats = if (object.get("loop_breaker_repeats")) |v| try jsonU32(v) else 0,
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
         .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
@@ -272,6 +445,20 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .mongrel_kv_expected_sha256 = if (object.get("mongrel_kv_expected_sha256")) |v| try jsonString(v) else null,
         .mongrel_kv_tenant_id = if (object.get("mongrel_kv_tenant_id")) |v| try jsonString(v) else null,
         .mongrel_kv_manifest_json = if (object.get("mongrel_kv_manifest_json")) |v| try jsonString(v) else null,
+        .tree = if (object.get("tree")) |v| try jsonBool(v) else null,
+        .tree_nodes = tree_nodes,
+        .cls_cmd = cls_cmd,
+        .cls_session = cls_session,
+        .cls_repo = cls_repo,
+        .cls_context_file = cls_context_file,
+        .cls_diff_file = cls_diff_file,
+        .cls_load_path = cls_load_path,
+        .cls_save_path = cls_save_path,
+        .cls_tokenizer_path = cls_tokenizer_path,
+        .cls_hippo_tokens = cls_hippo_tokens,
+        .cls_salience = cls_salience,
+        .cls_query_symbols = cls_query_symbols,
+        .cls_strict = cls_strict,
     };
 }
 
@@ -439,6 +626,256 @@ fn saveCartridgeOut(
     }
 }
 
+inline fn cleanF32(v: f32) f32 {
+    return if (std.math.isFinite(v)) v else 0.0;
+}
+
+inline fn cleanF64(v: f64) f64 {
+    return if (std.math.isFinite(v)) v else 0.0;
+}
+
+fn emitJsonLine(a: Allocator, val: anytype) !void {
+    const json = try std.json.Stringify.valueAlloc(a, val, .{});
+    try io.out(json);
+    try io.out("\n");
+}
+
+fn fileExists(a: Allocator, path: []const u8) bool {
+    const z = a.dupeSentinel(u8, path, 0) catch return false;
+    defer a.free(z);
+    const fd = open(z, 0);
+    if (fd < 0) return false;
+    _ = close(fd);
+    return true;
+}
+
+fn resolveTokenizerPath(a: Allocator, raw_path: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, raw_path, ".json")) return raw_path;
+    const primary = try std.fs.path.join(a, &.{ raw_path, "tokenizer.json" });
+    if (fileExists(a, primary)) return primary;
+    const compat = try std.fs.path.join(a, &.{ raw_path, "tokenizer-compat", "tokenizer.json" });
+    if (fileExists(a, compat)) return compat;
+    return raw_path;
+}
+
+fn parseHexKey32(hex: []const u8) ![32]u8 {
+    if (hex.len != 64) return error.InvalidHmacKey;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        out[i] = std.fmt.parseInt(u8, hex[i * 2 ..][0..2], 16) catch return error.InvalidHmacKey;
+    }
+    return out;
+}
+
+fn deriveClsHmacKey() ![32]u8 {
+    if (std.c.getenv("NANO_CLS_HMAC_KEY")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len == 64) return parseHexKey32(s);
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(s, &out, .{});
+        return out;
+    }
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("nanoattention:cls:cli:default-key:v1", &out, .{});
+    return out;
+}
+
+fn buildClsConfig(request: Request) !cls_config.Config {
+    var cfg: cls_config.Config = .{};
+    if (comptime @hasField(cls_config.Config, "ttt_enabled")) {
+        cfg.ttt_enabled = false;
+    }
+    if (request.cls_hippo_tokens) |ht| {
+        cfg.max_hippo_tokens = ht;
+        const cap = cfg.effectiveHippoCap();
+        if (cfg.recency_tail_tokens >= cap) {
+            cfg.recency_tail_tokens = if (cap > 4) cap / 4 else 0;
+        }
+    }
+    if (request.cls_salience) |sal| {
+        cfg.salience_mode = cls_config.SalienceMode.parse(sal) orelse return error.InvalidSalienceMode;
+    }
+    try cfg.validate();
+    return cfg;
+}
+
+const ClsIngestEvent = struct {
+    id: u32,
+    cls_event: []const u8 = "ingested",
+    cls_session: []const u8,
+    cls_repo: []const u8,
+    context_tokens: u32,
+    hippo_tokens: u32,
+    spans_retained: u32,
+    spans_evicted: u32,
+    noise_shed_ratio: f32,
+    cold_bytes: u64,
+    bloom_popcount: u32,
+    prefill_ms: f64,
+    saved_bytes: ?u64 = null,
+};
+
+const ClsLoadEvent = struct {
+    id: u32,
+    cls_event: []const u8 = "loaded",
+    cls_session: []const u8,
+    cls_repo: ?[]const u8 = null,
+    context_tokens: u32,
+    hippo_tokens: u32,
+    spans_retained: u32,
+    spans_evicted: u32,
+    noise_shed_ratio: f32,
+    cold_bytes: u64,
+    bloom_popcount: u32,
+    prefill_ms: f64,
+};
+
+const ClsDiffEvent = struct {
+    id: u32,
+    cls_event: []const u8 = "diff_applied",
+    cls_session: []const u8,
+    cls_repo: []const u8,
+    diff_tokens: u32,
+    hippo_tokens: u32,
+    spans_retained: u32,
+    spans_evicted: u32,
+    cold_bytes: u64,
+    bloom_popcount: u32,
+    diff_ms: f64,
+    generation: u32,
+    saved_bytes: ?u64 = null,
+};
+
+const ClsRollbackEvent = struct {
+    id: u32,
+    cls_event: []const u8 = "rolled_back",
+    rollback_us: f64,
+    cache_pos: u32,
+};
+
+const ClsRoutedEvent = struct {
+    id: u32,
+    cls_event: []const u8 = "routed",
+    cls_session: []const u8,
+    cls_repo: []const u8,
+    route: []const u8,
+    spill_status: []const u8,
+    spill_reason: []const u8,
+    escalated: bool,
+    spill_eval_us: f64,
+    materialized: bool,
+    materialize_ms: f64,
+    rollback_us: f64,
+    hippo_pos: u32,
+};
+
+fn initClsRouter(
+    gpa: Allocator,
+    cfg: cls_config.Config,
+    hmac_key: [32]u8,
+    model_cfg_hash: u64,
+    max_resident_sessions: usize,
+) cls_router.HybridServingRouter {
+    var r = cls_router.HybridServingRouter.init(gpa, hmac_key, max_resident_sessions);
+    r.cfg = cfg;
+    r.model_cfg_hash = model_cfg_hash;
+    return r;
+}
+
+const ClsState = struct {
+    gpa: Allocator,
+    default_tok_dir: ?[]const u8 = null,
+    default_tok: ?tokenizer_mod.Tokenizer = null,
+    owned_tok: ?tokenizer_mod.Tokenizer = null,
+    owned_tok_path: ?[]u8 = null,
+    router: ?cls_router.HybridServingRouter = null,
+    model_cfg_hash: u64 = 0,
+    max_resident_sessions: usize = 64,
+
+    // Ordinary sessions never read tokenizer files or allocate a CLS tokenizer.
+    fn loadDefaultTokenizer(self: *ClsState, a: Allocator) !void {
+        const directory = self.default_tok_dir orelse return;
+        const tok_candidates = [_][]const u8{
+            try std.fs.path.join(a, &.{ directory, "tokenizer.json" }),
+            try std.fs.path.join(a, &.{ directory, "tokenizer-compat", "tokenizer.json" }),
+        };
+        for (tok_candidates) |tok_path| {
+            if (loader.readFile(a, tok_path)) |tok_bytes| {
+                var diag: tokenizer_mod.Diagnostic = .{};
+                if (tokenizer_mod.Tokenizer.init(self.gpa, tok_bytes, &diag)) |loaded_tok| {
+                    self.default_tok = loaded_tok;
+                    break;
+                } else |_| {}
+            } else |_| {}
+        }
+        self.default_tok_dir = null;
+    }
+
+    fn deinit(self: *ClsState, engine: *exec.Engine) void {
+        if (self.default_tok) |*t| t.deinit();
+        if (self.router) |*r| {
+            r.deinit(engine);
+            self.router = null;
+        }
+        if (self.owned_tok) |*t| {
+            t.deinit();
+            self.owned_tok = null;
+        }
+        if (self.owned_tok_path) |p| {
+            self.gpa.free(p);
+            self.owned_tok_path = null;
+        }
+    }
+
+    fn ensureRouter(self: *ClsState, request: Request, apply_cfg: bool) !*cls_router.HybridServingRouter {
+        if (self.router == null) {
+            const cfg = try buildClsConfig(request);
+            const key = try deriveClsHmacKey();
+            self.router = initClsRouter(self.gpa, cfg, key, self.model_cfg_hash, self.max_resident_sessions);
+        } else if (apply_cfg) {
+            const cfg = try buildClsConfig(request);
+            if (comptime @hasField(cls_router.HybridServingRouter, "cfg")) {
+                self.router.?.cfg = cfg;
+            }
+        }
+        return &self.router.?;
+    }
+
+    fn availableTokenizer(self: *const ClsState) ?*const tokenizer_mod.Tokenizer {
+        if (self.owned_tok) |*ot| return ot;
+        if (self.default_tok) |*dt| return dt;
+        return null;
+    }
+
+    fn resolveTokenizer(self: *ClsState, a: Allocator, req_path: ?[]const u8) !*const tokenizer_mod.Tokenizer {
+        if (req_path) |raw_path| {
+            const resolved = try resolveTokenizerPath(a, raw_path);
+            if (self.owned_tok != null and self.owned_tok_path != null and std.mem.eql(u8, self.owned_tok_path.?, resolved)) {
+                return &self.owned_tok.?;
+            }
+            const bytes = try loader.readFile(a, resolved);
+            var diag: tokenizer_mod.Diagnostic = .{};
+            var loaded = tokenizer_mod.Tokenizer.init(self.gpa, bytes, &diag) catch |err| switch (err) {
+                error.UnsupportedTokenizer => {
+                    std.debug.print("Session CLS tokenizer error in {s}: {s}\n", .{ resolved, diag.message() });
+                    return err;
+                },
+                else => return err,
+            };
+            errdefer loaded.deinit();
+            const path_copy = try self.gpa.dupe(u8, resolved);
+            if (self.owned_tok) |*old_tok| old_tok.deinit();
+            if (self.owned_tok_path) |old_path| self.gpa.free(old_path);
+            self.owned_tok = loaded;
+            self.owned_tok_path = path_copy;
+            return &self.owned_tok.?;
+        }
+        if (self.default_tok) |*dt| return dt;
+        if (self.owned_tok) |*ot| return ot;
+        return error.MissingClsTokenizer;
+    }
+};
+
 fn handle(
     engine: *exec.Engine,
     gpa: Allocator,
@@ -446,8 +883,8 @@ fn handle(
     draft: ?*dflash2.Draft,
     vision: ?*const vision_mod.VisionEncoder,
     kv_writer: *kv_cartridge.AsyncWriter,
-    launch_cfg: ?*const mongrelkv.LaunchConfig,
-    model_dir: ?[]const u8,
+    cls_state: *ClsState,
+    opts: Options,
     isolation: *SessionIsolation,
 ) !void {
     cancel_requested.store(false, .seq_cst);
@@ -456,12 +893,157 @@ fn handle(
     const a = arena.allocator();
     const request = try parse(a, line);
     const has_mk = request.hasMongrelKvFields();
-
+    if (has_mk and request.cls_cmd != null) return error.MongrelKvClsConflict;
     const std_salt: ?[]u8 = if (!has_mk) try effectiveCacheSalt(a, request, null) else null;
     try isolation.checkTurn(engine.position, engine.mongrel_kv_isolated, request, has_mk, std_salt);
 
+    const is_cls_query = request.cls_cmd != null and request.cls_cmd.? == .query;
+
+    if (request.cls_cmd) |cmd| {
+        if (request.reset) {
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
+        }
+        try cls_state.loadDefaultTokenizer(a);
+        switch (cmd) {
+            .ingest => {
+                const session_id = request.cls_session.?;
+                const repo_id = request.cls_repo orelse session_id;
+                const ctx_file = request.cls_context_file.?;
+                const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
+                const context_bytes = try loader.readFile(a, ctx_file);
+                const router = try cls_state.ensureRouter(request, true);
+                const summary = try router.ingestAndStore(gpa, engine, tok, session_id, repo_id, context_bytes);
+                if (draft) |d| d.reset();
+                const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
+                    try router.saveSession(gpa, session_id, sp)
+                else
+                    null;
+                const ev: ClsIngestEvent = .{
+                    .id = request.id,
+                    .cls_session = session_id,
+                    .cls_repo = repo_id,
+                    .context_tokens = summary.context_tokens,
+                    .hippo_tokens = summary.hippo_tokens,
+                    .spans_retained = summary.spans_retained,
+                    .spans_evicted = summary.spans_evicted,
+                    .noise_shed_ratio = cleanF32(summary.noise_shed_ratio),
+                    .cold_bytes = summary.cold_bytes,
+                    .bloom_popcount = summary.bloom_popcount,
+                    .prefill_ms = cleanF64(summary.prefill_ms),
+                    .saved_bytes = saved_bytes,
+                };
+                try emitJsonLine(a, ev);
+                return;
+            },
+            .load => {
+                const session_id = request.cls_session.?;
+                const load_path = request.cls_load_path.?;
+                const router = try cls_state.ensureRouter(request, false);
+                const summary = try router.loadAndStore(gpa, engine, session_id, load_path, request.cls_repo);
+                const ev: ClsLoadEvent = .{
+                    .id = request.id,
+                    .cls_session = session_id,
+                    .cls_repo = request.cls_repo,
+                    .context_tokens = summary.context_tokens,
+                    .hippo_tokens = summary.hippo_tokens,
+                    .spans_retained = summary.spans_retained,
+                    .spans_evicted = summary.spans_evicted,
+                    .noise_shed_ratio = cleanF32(summary.noise_shed_ratio),
+                    .cold_bytes = summary.cold_bytes,
+                    .bloom_popcount = summary.bloom_popcount,
+                    .prefill_ms = cleanF64(summary.prefill_ms),
+                };
+                try emitJsonLine(a, ev);
+                return;
+            },
+            .diff => {
+                const session_id = request.cls_session.?;
+                const repo_id = request.cls_repo orelse session_id;
+                const diff_file = request.cls_diff_file.?;
+                const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
+                const diff_bytes = try loader.readFile(a, diff_file);
+                const router = try cls_state.ensureRouter(request, false);
+                const summary = try router.applyDiffToSession(gpa, engine, tok, session_id, repo_id, diff_bytes);
+                if (draft) |d| d.reset();
+                const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
+                    try router.saveSession(gpa, session_id, sp)
+                else
+                    null;
+                const ev: ClsDiffEvent = .{
+                    .id = request.id,
+                    .cls_session = session_id,
+                    .cls_repo = repo_id,
+                    .diff_tokens = summary.diff_tokens,
+                    .hippo_tokens = summary.hippo_tokens,
+                    .spans_retained = summary.spans_retained,
+                    .spans_evicted = summary.spans_evicted,
+                    .cold_bytes = summary.cold_bytes,
+                    .bloom_popcount = summary.bloom_popcount,
+                    .diff_ms = cleanF64(summary.diff_ms),
+                    .generation = summary.generation,
+                    .saved_bytes = saved_bytes,
+                };
+                try emitJsonLine(a, ev);
+                return;
+            },
+            .rollback => {
+                const router = try cls_state.ensureRouter(request, false);
+                const rollback_us = try router.rollbackActive(engine);
+                if (draft) |d| try d.syncClsState(engine.ctx, engine.position, false);
+                const ev: ClsRollbackEvent = .{
+                    .id = request.id,
+                    .rollback_us = cleanF64(rollback_us),
+                    .cache_pos = engine.position,
+                };
+                try emitJsonLine(a, ev);
+                return;
+            },
+            .query => {
+                if (request.kv_in != null) return error.ConflictingKvAndCls;
+                const session_id = request.cls_session.?;
+                const repo_id = request.cls_repo orelse session_id;
+                const router = try cls_state.ensureRouter(request, false);
+                var decoded_query: std.ArrayList(u8) = .empty;
+                if (request.cls_query_symbols.len == 0) {
+                    if (cls_state.availableTokenizer()) |tok| {
+                        tok.decode(a, request.tokens, true, &decoded_query) catch {};
+                    }
+                }
+                var probe_syms = try cls_engine.buildProbeSymbols(gpa, request.cls_query_symbols, decoded_query.items);
+                defer probe_syms.deinit(gpa);
+                const rdec = if (request.cls_strict)
+                    try router.routeQuery(engine, session_id, repo_id, probe_syms.slices.items, true, .strict_fail_closed)
+                else
+                    try router.routeQuery(engine, session_id, repo_id, probe_syms.slices.items, true, .cls_raw_with_spill_flag);
+                const escalated_strict = (request.cls_strict and rdec.escalated) or rdec.route == .escalate_ol;
+                const ev: ClsRoutedEvent = .{
+                    .id = request.id,
+                    .cls_session = session_id,
+                    .cls_repo = repo_id,
+                    .route = @tagName(rdec.route),
+                    .spill_status = @tagName(rdec.spill.status),
+                    .spill_reason = @tagName(rdec.spill.reason),
+                    .escalated = rdec.escalated,
+                    .spill_eval_us = cleanF64(rdec.spill_eval_us),
+                    .materialized = rdec.materialized,
+                    .materialize_ms = cleanF64(rdec.materialize_ms),
+                    .rollback_us = cleanF64(rdec.rollback_us),
+                    .hippo_pos = if (escalated_strict) 0 else engine.position,
+                };
+                try emitJsonLine(a, ev);
+                if (escalated_strict) {
+                    if (draft) |d| d.reset();
+                    return;
+                }
+                if (draft) |d| try d.syncClsState(engine.ctx, engine.position, rdec.materialized);
+            },
+        }
+    }
+
     // Wave 21: Fast save-only flush (tokens=[], max_tokens=0, kv_out!=null) + full DFlash2 cartridge support.
-    if (request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
+    if (!is_cls_query and request.tokens.len == 0 and request.max_tokens == 0 and request.kv_out != null and request.kv_in == null and !request.reset) {
         if (engine.failed) return error.ModelNeedsReset;
         const dtype = if (request.kv_dtype) |ds| kv_cartridge.parseDType(ds) orelse return error.InvalidKvDType else .f32;
         const out_path = request.kv_out.?;
@@ -496,6 +1078,15 @@ fn handle(
         return;
     }
 
+    const tree_nodes: u32 = request.tree_nodes orelse opts.tree_nodes;
+    if (tree_nodes == 0 or tree_nodes > 31) return error.InvalidTreeSize;
+    const use_tree: bool = if (draft) |d| blk: {
+        const use_t = if (request.tree) |t| t else (opts.tree or d.cfg.is_lfm3_dflash2);
+        if (!use_t and d.cfg.is_lfm3_dflash2) return error.UnsupportedNonTreeDraft;
+        if (use_t and !engine.supportsTree()) return error.UnsupportedTreeModel;
+        break :blk use_t;
+    } else false;
+
     var encoded_batch: ?vision_mod.EncodedBatch = null;
     defer if (encoded_batch) |*eb| eb.deinit(gpa);
     var prompt_tokens: []const u32 = request.tokens;
@@ -527,7 +1118,7 @@ fn handle(
             .enable_thinking = request.enable_thinking orelse false,
             .has_media = request.images.len > 0,
         };
-        if (mongrelkv.request.prepareDirect(gpa, direct, launch_cfg, &derived.geo, model_dir, &mk_prepared)) |rej| {
+        if (mongrelkv.request.prepareDirect(gpa, direct, opts.mongrel_kv_launch_cfg, &derived.geo, opts.mongrel_kv_model_dir, &mk_prepared)) |rej| {
             std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
             return error.MongrelKvRejected;
         }
@@ -540,6 +1131,11 @@ fn handle(
         const planned_end_u64 = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
         const suffix_tokens = prompt_tokens[p.staged.pos_offset..];
         if (planned_end_u64 + suffix_tokens.len + request.max_tokens > engine.context) return error.ContextExhausted;
+        if (cls_state.router) |*r| {
+            if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                r.clearActive(engine);
+            }
+        }
         mk_prefix_tokens = prompt_tokens[0..p.staged.pos_offset];
         prompt_tokens = suffix_tokens;
         mk_hydrated_end = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, mk_prefix_tokens, false, draft);
@@ -548,6 +1144,11 @@ fn handle(
     }
 
     if (request.kv_in) |kv_path| {
+        if (cls_state.router) |*r| {
+            if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                r.clearActive(engine);
+            }
+        }
         if (request.reset) {
             engine.reset();
             if (draft) |d| d.reset();
@@ -572,15 +1173,20 @@ fn handle(
 
     var check_req = request;
     check_req.tokens = prompt_tokens;
-    if (request.kv_in != null or has_mk) check_req.reset = false;
+    if (request.kv_in != null or has_mk or is_cls_query) check_req.reset = false;
     const preflight = try validate(check_req, if (has_mk) mk_hydrated_end else engine.position, engine.context, engine.program.meta.vocab);
-    if (engine.failed and !check_req.reset and request.kv_in == null and !has_mk) return error.ModelNeedsReset;
+    if (engine.failed and !check_req.reset and request.kv_in == null and !has_mk and !is_cls_query) return error.ModelNeedsReset;
     const vocab = engine.program.meta.vocab;
     const generated = try a.alloc(u32, request.max_tokens);
     const prefill_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
     const final_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
     if (request.kv_in == null and !has_mk) {
-        if (request.reset) {
+        if (!is_cls_query and request.reset) {
+            if (cls_state.router) |*r| {
+                if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                    r.clearActive(engine);
+                }
+            }
             engine.reset();
             if (draft) |d| d.reset();
             isolation.reset(gpa);
@@ -661,6 +1267,12 @@ fn handle(
         .presence_penalty = request.presence_penalty,
         .frequency_penalty = request.frequency_penalty,
         .repetition_penalty = request.repetition_penalty,
+        .dry_multiplier = request.dry_multiplier,
+        .dry_base = request.dry_base,
+        .dry_allowed_length = request.dry_allowed_length,
+        .dry_penalty_last_n = request.dry_penalty_last_n,
+        .dry_breakers = request.dry_breakers,
+        .loop_breaker_repeats = request.loop_breaker_repeats,
         .seed = sample_seed,
     };
     try sample_params.validate();
@@ -700,14 +1312,18 @@ fn handle(
                     try s.sample(gpa, try engine.logits(row))
                 else
                     try engine.next(row);
-                const res = try d.decodeGreedy(engine, first_tok, generated[count..phase_end], .{
+                const d_opts: dflash2.DecodeOptions = .{
                     .stop_on_eos = true,
                     .commit_all = true,
                     .stream = stream_hook,
                     .stop_token = stop_tok,
                     .sampler = if (sampler_val) |*s| s else null,
                     .sampler_gpa = gpa,
-                });
+                };
+                const res = if (use_tree)
+                    try d.decodeTree(engine, first_tok, generated[count..phase_end], d_opts, tree_nodes)
+                else
+                    try d.decodeGreedy(engine, first_tok, generated[count..phase_end], d_opts);
                 count += res.count;
                 eos = res.eos;
                 if (res.interrupted) cancelled = true;
@@ -807,15 +1423,15 @@ fn handle(
 }
 
 pub fn run(engine: *exec.Engine, gpa: Allocator) !void {
-    return runWithVision(engine, gpa, null, null);
+    return runWithOptions(engine, gpa, null, null, .{});
 }
 
 pub fn runWithDraft(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft) !void {
-    return runWithVision(engine, gpa, draft, null);
+    return runWithOptions(engine, gpa, draft, null, .{});
 }
 
 pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder) !void {
-    return runWithConfig(engine, gpa, draft, vision, null, null);
+    return runWithOptions(engine, gpa, draft, vision, .{});
 }
 
 pub fn runWithConfig(
@@ -826,25 +1442,33 @@ pub fn runWithConfig(
     launch_cfg: ?*const mongrelkv.LaunchConfig,
     model_dir: ?[]const u8,
 ) !void {
-    return runImpl(engine, gpa, draft, vision, launch_cfg, model_dir) catch |err| {
+    return runWithOptions(engine, gpa, draft, vision, .{
+        .mongrel_kv_launch_cfg = launch_cfg,
+        .mongrel_kv_model_dir = model_dir,
+    });
+}
+
+pub fn runWithOptions(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
+    if (opts.tree_nodes == 0 or opts.tree_nodes > 31) return error.InvalidTreeSize;
+    if (draft) |d| if ((opts.tree or d.cfg.is_lfm3_dflash2) and !engine.supportsTree()) return error.UnsupportedTreeModel;
+    return runImpl(engine, gpa, draft, vision, opts) catch |err| {
         std.debug.print("Session failed: {s}\n", .{@errorName(err)});
         return err;
     };
 }
 
-fn runImpl(
-    engine: *exec.Engine,
-    gpa: Allocator,
-    draft: ?*dflash2.Draft,
-    vision: ?*const vision_mod.VisionEncoder,
-    launch_cfg: ?*const mongrelkv.LaunchConfig,
-    model_dir: ?[]const u8,
-) !void {
+fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
     var isolation: SessionIsolation = .{};
     defer isolation.deinit(gpa);
+    var cls_state: ClsState = .{
+        .gpa = gpa,
+        .default_tok_dir = opts.cls_model_dir,
+        .model_cfg_hash = opts.model_cfg_hash,
+    };
+    defer cls_state.deinit(engine);
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);
     try line_buf.ensureTotalCapacity(gpa, 64 * 1024);
@@ -857,7 +1481,7 @@ fn runImpl(
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir, &isolation);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -868,7 +1492,7 @@ fn runImpl(
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, launch_cfg, model_dir, &isolation);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -993,4 +1617,128 @@ test "session isolation enforces MongrelKV-vs-standard and cross-tenant salt sep
     try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_none, false, null));
     const reset_b = try parse(a, "{\"tokens\":[3],\"reset\":true,\"cache_salt\":\"tenant-b\"}");
     try iso.checkTurn(4, false, reset_b, false, "tenant-b");
+}
+
+test "session request parses DRY and loop_breaker_repeats fields strictly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const defaults = try parse(a, "{\"tokens\":[1]}");
+    try std.testing.expectEqual(@as(f32, 0), defaults.dry_multiplier);
+    try std.testing.expectEqual(@as(f32, 1.75), defaults.dry_base);
+    try std.testing.expectEqual(@as(u32, 2), defaults.dry_allowed_length);
+    try std.testing.expectEqual(@as(u32, 512), defaults.dry_penalty_last_n);
+    try std.testing.expectEqual(@as(usize, 0), defaults.dry_breakers.len);
+    try std.testing.expectEqual(@as(u32, 0), defaults.loop_breaker_repeats);
+
+    const r = try parse(a, "{\"tokens\":[1],\"dry_multiplier\":0.8,\"dry_base\":2.0,\"dry_allowed_length\":3,\"dry_penalty_last_n\":0,\"dry_breakers\":[10,20],\"loop_breaker_repeats\":4}");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), r.dry_multiplier, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), r.dry_base, 1e-6);
+    try std.testing.expectEqual(@as(u32, 3), r.dry_allowed_length);
+    try std.testing.expectEqual(@as(u32, 0), r.dry_penalty_last_n);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20 }, r.dry_breakers);
+    try std.testing.expectEqual(@as(u32, 4), r.loop_breaker_repeats);
+
+    try std.testing.expectError(error.InvalidRequestNumber, parse(a, "{\"tokens\":[1],\"dry_multiplier\":\"0.8\"}"));
+    try std.testing.expectError(error.InvalidRequestNumber, parse(a, "{\"tokens\":[1],\"dry_base\":true}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_allowed_length\":2.5}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_penalty_last_n\":-1}"));
+    try std.testing.expectError(error.InvalidRequestArray, parse(a, "{\"tokens\":[1],\"dry_breakers\":10}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"dry_breakers\":[10.0]}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"tokens\":[1],\"loop_breaker_repeats\":\"4\"}"));
+}
+
+test "session request parses all 5 cls_cmd request shapes strictly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. ingest (with optional save_path, hippo_tokens, salience, tokenizer_path)
+    const ing = try parse(a, "{\"id\":1,\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_repo\":\"repo-a\",\"cls_context_file\":\"/tmp/ctx.txt\",\"cls_tokenizer_path\":\"/tmp/model/tokenizer.json\",\"cls_save_path\":\"/tmp/s1.ncls\",\"cls_hippo_tokens\":1024,\"cls_salience\":\"hybrid\"}");
+    try std.testing.expectEqual(@as(u32, 1), ing.id);
+    try std.testing.expectEqual(ClsCmd.ingest, ing.cls_cmd.?);
+    try std.testing.expectEqualStrings("s1", ing.cls_session.?);
+    try std.testing.expectEqualStrings("repo-a", ing.cls_repo.?);
+    try std.testing.expectEqualStrings("/tmp/ctx.txt", ing.cls_context_file.?);
+    try std.testing.expectEqualStrings("/tmp/model/tokenizer.json", ing.cls_tokenizer_path.?);
+    try std.testing.expectEqualStrings("/tmp/s1.ncls", ing.cls_save_path.?);
+    try std.testing.expectEqual(@as(u32, 1024), ing.cls_hippo_tokens.?);
+    try std.testing.expectEqualStrings("hybrid", ing.cls_salience.?);
+    try std.testing.expectEqual(@as(usize, 0), ing.tokens.len);
+
+    // tokenizer_path alias works when cls_tokenizer_path is omitted
+    const ing_alias = try parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_context_file\":\"/tmp/ctx.txt\",\"tokenizer_path\":\"/tmp/model\"}");
+    try std.testing.expectEqualStrings("/tmp/model", ing_alias.cls_tokenizer_path.?);
+    try std.testing.expectError(error.DuplicateField, parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_context_file\":\"/tmp/ctx.txt\",\"cls_tokenizer_path\":\"a\",\"tokenizer_path\":\"b\"}"));
+
+    // 2. load
+    const ld = try parse(a, "{\"id\":2,\"cls_cmd\":\"load\",\"cls_session\":\"s1\",\"cls_repo\":\"repo-a\",\"cls_load_path\":\"/tmp/s1.ncls\"}");
+    try std.testing.expectEqual(ClsCmd.load, ld.cls_cmd.?);
+    try std.testing.expectEqualStrings("s1", ld.cls_session.?);
+    try std.testing.expectEqualStrings("repo-a", ld.cls_repo.?);
+    try std.testing.expectEqualStrings("/tmp/s1.ncls", ld.cls_load_path.?);
+    try std.testing.expectEqual(@as(usize, 0), ld.tokens.len);
+
+    // 3. diff
+    const df = try parse(a, "{\"id\":3,\"cls_cmd\":\"diff\",\"cls_session\":\"s1\",\"cls_repo\":\"repo-a\",\"cls_diff_file\":\"/tmp/patch.diff\",\"cls_tokenizer_path\":\"/tmp/model/tokenizer.json\",\"cls_save_path\":\"/tmp/s1_v2.ncls\"}");
+    try std.testing.expectEqual(ClsCmd.diff, df.cls_cmd.?);
+    try std.testing.expectEqualStrings("s1", df.cls_session.?);
+    try std.testing.expectEqualStrings("/tmp/patch.diff", df.cls_diff_file.?);
+    try std.testing.expectEqualStrings("/tmp/s1_v2.ncls", df.cls_save_path.?);
+
+    // 4. rollback
+    const rb = try parse(a, "{\"id\":4,\"cls_cmd\":\"rollback\"}");
+    try std.testing.expectEqual(ClsCmd.rollback, rb.cls_cmd.?);
+    try std.testing.expect(rb.cls_session == null);
+    try std.testing.expectEqual(@as(usize, 0), rb.tokens.len);
+
+    // 5. query (combined with query_symbols, strict mode, and temperature)
+    const q = try parse(a, "{\"id\":5,\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"cls_repo\":\"repo-a\",\"cls_query_symbols\":[\"Clause 33.4\",\"CTR-8841\"],\"cls_strict\":true,\"tokens\":[10,20,30],\"max_tokens\":64,\"temperature\":0.6}");
+    try std.testing.expectEqual(ClsCmd.query, q.cls_cmd.?);
+    try std.testing.expectEqualStrings("s1", q.cls_session.?);
+    try std.testing.expectEqualStrings("repo-a", q.cls_repo.?);
+    try std.testing.expectEqual(@as(usize, 2), q.cls_query_symbols.len);
+    try std.testing.expectEqualStrings("Clause 33.4", q.cls_query_symbols[0]);
+    try std.testing.expectEqualStrings("CTR-8841", q.cls_query_symbols[1]);
+    try std.testing.expect(q.cls_strict);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 20, 30 }, q.tokens);
+    try std.testing.expectEqual(@as(u32, 64), q.max_tokens);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), q.temperature, 1e-6);
+
+    // Zero-TTT CLS config builder honors hippo_tokens & salience overrides and adjusts recency tail.
+    const cfg_tight = try buildClsConfig(try parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_context_file\":\"x\",\"cls_hippo_tokens\":256,\"cls_salience\":\"intrinsic\"}"));
+    if (comptime @hasField(cls_config.Config, "ttt_enabled")) {
+        try std.testing.expect(!cfg_tight.ttt_enabled);
+    }
+    try std.testing.expectEqual(@as(u32, 256), cfg_tight.max_hippo_tokens);
+    try std.testing.expectEqual(@as(u32, 64), cfg_tight.recency_tail_tokens);
+    try std.testing.expectEqual(cls_config.SalienceMode.intrinsic, cfg_tight.salience_mode);
+
+    // Strict validation failures for malformed CLS requests.
+    try std.testing.expectError(error.InvalidClsCmd, parse(a, "{\"cls_cmd\":\"bogus\"}"));
+    try std.testing.expectError(error.InvalidRequestString, parse(a, "{\"cls_cmd\":123}"));
+    try std.testing.expectError(error.MissingClsSession, parse(a, "{\"cls_cmd\":\"ingest\",\"cls_context_file\":\"x\"}"));
+    try std.testing.expectError(error.MissingClsContextFile, parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\"}"));
+    try std.testing.expectError(error.MissingClsLoadPath, parse(a, "{\"cls_cmd\":\"load\",\"cls_session\":\"s1\"}"));
+    try std.testing.expectError(error.MissingClsDiffFile, parse(a, "{\"cls_cmd\":\"diff\",\"cls_session\":\"s1\"}"));
+    try std.testing.expectError(error.MissingTokens, parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\"}"));
+    try std.testing.expectError(error.EmptyPrompt, parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[]}"));
+    try std.testing.expectError(error.MissingClsSession, parse(a, "{\"cls_cmd\":\"query\",\"tokens\":[1]}"));
+    try std.testing.expectError(error.InvalidSalienceMode, parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_context_file\":\"x\",\"cls_salience\":\"magic\"}"));
+    try std.testing.expectError(error.InvalidRequestInteger, parse(a, "{\"cls_cmd\":\"ingest\",\"cls_session\":\"s1\",\"cls_context_file\":\"x\",\"cls_hippo_tokens\":0}"));
+    try std.testing.expectError(error.InvalidRequestArray, parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1],\"cls_query_symbols\":\"foo\"}"));
+    try std.testing.expectError(error.InvalidRequestBoolean, parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1],\"cls_strict\":\"yes\"}"));
+
+    // Canonicalized probe symbols catch evicted canonical legal designators (e.g. "Clause 33.4" -> "clause:33.4").
+    var probe = try cls_engine.buildProbeSymbols(std.testing.allocator, q.cls_query_symbols, "");
+    defer probe.deinit(std.testing.allocator);
+    var saw_canonical_clause = false;
+    var saw_raw_ctr = false;
+    for (probe.slices.items) |sym| {
+        if (std.mem.eql(u8, sym, "clause:33.4")) saw_canonical_clause = true;
+        if (std.mem.eql(u8, sym, "CTR-8841")) saw_raw_ctr = true;
+    }
+    try std.testing.expect(saw_canonical_clause);
+    try std.testing.expect(saw_raw_ctr);
 }

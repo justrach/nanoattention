@@ -1,0 +1,53 @@
+-- Fixture layout: vocabulary u32, BF16 logits, uint16 gold, uint16 state.
+partial def lossPso(ctx: u64, lib: u64, name: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let p := Metal.pipeline(ctx, lib, name, 0, Store.len(name));
+  if p = 0 then dieMetal(name) else p
+
+partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  if ctx = 0 then dieMetal(Store.lit("open")) else
+  let lib := mLoadLib(ctx, Store.lit("loss.metal"), 4);
+  let count := lossPso(ctx, lib, Store.lit("d_count"));
+  let loss := lossPso(ctx, lib, Store.lit("d_loss"));
+  let reduce := lossPso(ctx, lib, Store.lit("d_reduce"));
+  let path := Store.lit("fixture.bin");
+  let fixture := Files.readStore(path, 0, Store.len(path));
+  if fixture = 0 || Store.len(fixture) != 2101252 then die(Store.lit("loss fixture size")) else
+  let z := mAlloc(ctx, 2097152);
+  let y := mAlloc(ctx, 2048);
+  let x := mAlloc(ctx, 2048);
+  let dz := mAlloc(ctx, 2097152);
+  let stats := mAlloc(ctx, 16384);
+  let norm := mAlloc(ctx, 4);
+  let metrics := mAlloc(ctx, 16);
+  let uz := mUpload(ctx, z, 0, fixture, 4, 2097152);
+  -- Seed output with the logits to expose missing writes on ignored positions.
+  let ud := mUpload(ctx, dz, 0, fixture, 4, 2097152);
+  let uy := mUpload(ctx, y, 0, fixture, 2097156, 2048);
+  let ux := mUpload(ctx, x, 0, fixture, 2099204, 2048);
+  let p := mSetP(ctx, 0, ld32(fixture, 0));
+  let c0 := mSetBuf(ctx, 0, y, 0);
+  let c1 := mSetBuf(ctx, 1, x, 0);
+  let c2 := mSetBuf(ctx, 2, norm, 0);
+  let run0 := mDisp1(ctx, count, 1, 256);
+  let sync0 := mBarrier(ctx);
+  let b0 := mSetBuf(ctx, 0, z, 0);
+  let b1 := mSetBuf(ctx, 1, y, 0);
+  let b2 := mSetBuf(ctx, 2, x, 0);
+  let b3 := mSetBuf(ctx, 3, dz, 0);
+  let b4 := mSetBuf(ctx, 4, stats, 0);
+  let b5 := mSetBuf(ctx, 5, norm, 0);
+  let run1 := mDisp1(ctx, loss, 1024, 256);
+  let sync1 := mBarrier(ctx);
+  let r0 := mSetBuf(ctx, 0, stats, 0);
+  let r1 := mSetBuf(ctx, 1, metrics, 0);
+  let run2 := mDisp1(ctx, reduce, 1, 256);
+  let sync2 := mSync(ctx);
+  let raw := Store.alloc(2113556);
+  let a := mDownload(ctx, raw, 0, metrics, 0, 16);
+  let b := mDownload(ctx, raw, 16, norm, 0, 4);
+  let c := mDownload(ctx, raw, 20, dz, 0, 2097152);
+  let d := mDownload(ctx, raw, 2097172, stats, 0, 16384);
+  let send := writeSliceFd(1, raw, 0, 2113556);
+  let close := Metal.close(ctx);
+  0

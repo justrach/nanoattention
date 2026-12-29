@@ -23,6 +23,8 @@
 --   175 = ane_init_ns (nanoseconds spent in aneEnsureInit, 0 if skipped)
 --   176 = ane_x_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
 --   177 = ane_y_buf[1] (double-buffered IOSurface FP16 [1, H, 1, S] for H1)
+--   274 = ane_verify (0 default, 1 = --ane-verify -> OR 64 FIRE_FANE_FLAG_VERIFY_ANE into FANE flags)
+--   275 = ane_sched_ok (1 iff ANE-compatible target schedule)
 
 partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Store] :=
   let cfg := ld(eng, 1);
@@ -38,6 +40,7 @@ partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console
   let wFj := st(eng, 174, 0);
   let wLj := st(eng, 173, 0);
   let wInitNs := st(eng, 175, 0);
+  let wVerify := st(eng, 274, ld(opts, 45));
   if disabled = 1 then
     let wF := st(eng, 158, 0);
     let wG := st(eng, 159, ffnDim);
@@ -53,6 +56,20 @@ partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console
 
 -- Persistent MIL flags: COMPACT_SILU (32) with 0.125f input / 8.0f free GPU join (no ANE trailing mul)
 def aneMilFlags() : u64 := 32
+
+-- Runtime-only ANE verify flag (64 = FIRE_FANE_FLAG_VERIFY_ANE); intentionally excluded from aneLayerCacheKey
+partial def aneVerifyFlag(eng: u64) : u64 uses [Store] :=
+  if ld(eng, 274) = 1 then 64 else 0
+
+partial def aneLayerActive(eng: u64, layerIdx: u64) : u64 uses [Store] :=
+  let mask := ld(eng, 238);
+  if mask = u64Max() || maskHasBit(mask, layerIdx) = 1 then 1 else 0
+
+partial def aneCountActiveLoop(eng: u64, i: u64, nLayers: u64, acc: u64) : u64 uses [Store] :=
+  if i >= nLayers then acc
+  else
+    let nxt := if aneLayerActive(eng, i) = 1 then chkAdd(acc, 1) else acc;
+    aneCountActiveLoop(eng, chkAdd(i, 1), nLayers, nxt)
 
 partial def aneLayerCacheKey(eng: u64, layerIdx: u64) : u64 uses [Store] :=
   let cfg := ld(eng, 1);
@@ -113,31 +130,65 @@ partial def aneFillSpec(eng: u64, layerIdx: u64, flags: u64, tmpBufs6: u64) : u6
     let cp := copySlice(sp, 128, cDir, 0, cLen);
     chkAdd(128, cLen)
 
--- Pass 0: parallel warm PRELOAD_BATCH (flags=17 = CACHE_ONLY | PRELOAD_BATCH) for O(1) claim in Pass 1.
-partial def aneFillPreloadKeysLoop(eng: u64, sp: u64, baseOff: u64, i: u64, nLayers: u64) : u64 uses [Store] :=
-  if i >= nLayers then 0
+-- Pass 0: parallel warm PRELOAD_BATCH (flags=17 = CACHE_ONLY | PRELOAD_BATCH, +64 if --ane-verify) for O(1) claim in Pass 1.
+partial def aneFillPreloadKeysLoop(eng: u64, sp: u64, baseOff: u64, i: u64, nLayers: u64, outIdx: u64) : u64 uses [Store] :=
+  if i >= nLayers then outIdx
+  else if aneLayerActive(eng, i) = 0 then
+    aneFillPreloadKeysLoop(eng, sp, baseOff, chkAdd(i, 1), nLayers, outIdx)
   else
-    let w := Store.setU64(sp, chkAdd(baseOff, chkMul(i, 8)), aneLayerCacheKey(eng, i));
-    aneFillPreloadKeysLoop(eng, sp, baseOff, chkAdd(i, 1), nLayers)
+    let w := Store.setU64(sp, chkAdd(baseOff, chkMul(outIdx, 8)), aneLayerCacheKey(eng, i));
+    aneFillPreloadKeysLoop(eng, sp, baseOff, chkAdd(i, 1), nLayers, chkAdd(outIdx, 1))
 
 partial def anePreloadBatch(eng: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let baseLen := aneFillSpec(eng, 0, 17, 0);
-  let totalLen := chkAdd(baseLen, chkMul(nLayers, 8));
-  if nLayers = 0 || nLayers > 256 || totalLen > 2048 then 0
+  let baseLen := aneFillSpec(eng, 0, bitOr(17, aneVerifyFlag(eng)), 0);
+  if nLayers = 0 || nLayers > 256 || chkAdd(baseLen, chkMul(nLayers, 8)) > 2048 then 0
   else
     let sp := ld(eng, 171);
-    let wr := Store.setU32(sp, 28, nLayers);
-    let wk := aneFillPreloadKeysLoop(eng, sp, baseLen, 0, nLayers);
-    mAneLoad(ld(eng, 0), sp, 0, totalLen)
+    let nKeys := aneFillPreloadKeysLoop(eng, sp, baseLen, 0, nLayers, 0);
+    if nKeys = 0 then 0
+    else
+      let totalLen := chkAdd(baseLen, chkMul(nKeys, 8));
+      let wr := Store.setU32(sp, 28, nKeys);
+      mAneLoad(ld(eng, 0), sp, 0, totalLen)
 
--- Pass 1: try CACHE_ONLY (flags=1) for all layers, returning count of misses.
-partial def aneLoadCacheOnlyLoop(eng: u64, i: u64, nLayers: u64, misses: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def aneCacheMarkerPath(eng: u64, layerIdx: u64) : u64 uses [Store] :=
+  let sb := sbNew(80);
+  let u1 := sbPushStr(sb, Store.lit("fane_"));
+  let u2 := pcPushHexNibbles(sb, aneLayerCacheKey(eng, layerIdx), 16);
+  let u3 := sbPushStr(sb, Store.lit(".mlmodelc/coremldata.bin"));
+  let fname := sbToStore(sb);
+  let f1 := sbFree(sb);
+  let full := joinPath(ld(eng, 170), fname);
+  let f2 := Store.free(fname);
+  full
+
+partial def aneDieVerifyCached(ctx: u64, layerIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sb := sbNew(64);
+  let u1 := sbPushStr(sb, Store.lit("Metal.aneLoad (verify cached layer "));
+  let u2 := sbPushU64(sb, layerIdx);
+  let u3 := sbPushByte(sb, 41);
+  let what := sbToStore(sb);
+  let f1 := sbFree(sb);
+  dieMetal(ctx, what)
+
+-- Pass 1: try CACHE_ONLY (flags=1, +64 if --ane-verify) for active layers, returning count of misses.
+-- When --ane-verify is enabled and a cached .mlmodelc already exists on disk, abort immediately
+-- instead of treating a verification failure as a cache miss and repacking weights.
+partial def aneLoadCacheOnlyLoop(eng: u64, i: u64, nLayers: u64, misses: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   if i >= nLayers then misses
+  else if aneLayerActive(eng, i) = 0 then
+    aneLoadCacheOnlyLoop(eng, chkAdd(i, 1), nLayers, misses)
   else
     let ctx := ld(eng, 0);
     let models := ld(eng, 166);
-    let specLen := aneFillSpec(eng, i, 1, 0);
+    let specLen := aneFillSpec(eng, i, bitOr(1, aneVerifyFlag(eng)), 0);
     let h := mAneLoad(ctx, ld(eng, 171), 0, specLen);
+    let uChk := if h = 0 && ld(eng, 274) = 1 && Store.len(ld(eng, 170)) > 0 then
+      let cPath := aneCacheMarkerPath(eng, i);
+      let ex := Files.exists(cPath, 0, Store.len(cPath));
+      let fc := Store.free(cPath);
+      if ex = 1 then aneDieVerifyCached(ctx, i) else 0
+    else 0;
     let w := st(models, i, h);
     let nMiss := if h = 0 then chkAdd(misses, 1) else misses;
     aneLoadCacheOnlyLoop(eng, chkAdd(i, 1), nLayers, nMiss)
@@ -187,9 +238,11 @@ partial def aneRepackLayerWeights(eng: u64, layerIdx: u64, tmpBufs6: u64) : u64 
   let dd := mDispatch(ctx, pCols, hDim, 1, 1, 256, 1, 1);
   mSync(ctx)
 
--- Pass 2: repack + compile & cache any missed layers using one shared set of 6 temp Metal.allocFast buffers.
+-- Pass 2: repack + compile & cache any missed active layers using one shared set of 6 temp Metal.allocFast buffers.
 partial def aneCompileMissedLoop(eng: u64, i: u64, nLayers: u64, tmpBufs6: u64) : u64 uses [Console.Write, Metal, Store] :=
   if i >= nLayers then 0
+  else if aneLayerActive(eng, i) = 0 then
+    aneCompileMissedLoop(eng, chkAdd(i, 1), nLayers, tmpBufs6)
   else
     let models := ld(eng, 166);
     let cur := ld(models, i);
@@ -197,13 +250,13 @@ partial def aneCompileMissedLoop(eng: u64, i: u64, nLayers: u64, tmpBufs6: u64) 
     else
       let ctx := ld(eng, 0);
       let rp := aneRepackLayerWeights(eng, i, tmpBufs6);
-      let specLen := aneFillSpec(eng, i, aneMilFlags(), tmpBufs6);
+      let specLen := aneFillSpec(eng, i, bitOr(aneMilFlags(), aneVerifyFlag(eng)), tmpBufs6);
       let h := mAneLoad(ctx, ld(eng, 171), 0, specLen);
       if h = 0 then dieMetal(ctx, Store.lit("Metal.aneLoad (cold compile)"))
       else st(models, i, h);
     aneCompileMissedLoop(eng, chkAdd(i, 1), nLayers, tmpBufs6)
 
-partial def aneLogInit(eng: u64, warmCnt: u64, coldCnt: u64, initNs: u64) : u64 uses [Console.Write, Store] :=
+partial def aneLogInit(eng: u64, activeCnt: u64, warmCnt: u64, coldCnt: u64, initNs: u64) : u64 uses [Console.Write, Store] :=
   let sb := sbNew(256);
   let a0 := sbPushStr(sb, Store.lit("ANE_INIT F_ane="));
   let a1 := sbPushU64(sb, ld(eng, 158));
@@ -211,10 +264,14 @@ partial def aneLogInit(eng: u64, warmCnt: u64, coldCnt: u64, initNs: u64) : u64 
   let a3 := sbPushU64(sb, ld(eng, 159));
   let a4 := sbPushStr(sb, Store.lit(" S="));
   let a5 := sbPushU64(sb, ld(eng, 160));
+  let a5b := sbPushStr(sb, Store.lit(" active="));
+  let a5c := sbPushU64(sb, activeCnt);
   let a6 := sbPushStr(sb, Store.lit(" warm="));
   let a7 := sbPushU64(sb, warmCnt);
   let a8 := sbPushStr(sb, Store.lit(" cold="));
   let a9 := sbPushU64(sb, coldCnt);
+  let a9b := sbPushStr(sb, Store.lit(" verify="));
+  let a9c := sbPushU64(sb, ld(eng, 274));
   let a10 := sbPushStr(sb, Store.lit(" init_ms="));
   let a11 := sbPushFixed2(sb, chkDiv(initNs, 10000));
   let a12 := sbPushByte(sb, 10);
@@ -232,9 +289,9 @@ partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 u
 -- Lazily initialize ANE IOSurfaces + 52 CoreML models ONLY when nPrompt >= aneS and ANE enabled.
 -- Allocates double-buffered (X0,Y0) and (X1,Y1) IOSurfaces for 2-half H0/H1 cross-layer pipelining.
 -- Returns init duration in nanoseconds (0 when skipped or already loaded).
-partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
   let aneS := ld(eng, 160);
-  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || nPrompt < aneS then 0
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || ld(eng, 275) = 0 || ld(eng, 284) = 1 || nPrompt < aneS then 0
   else
     let t0 := Clock.ns();
     let ctx := ld(eng, 0);
@@ -265,10 +322,11 @@ partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Wri
     let specBuf := Store.alloc(2048);
     let w171 := st(eng, 171, specBuf);
 
-    -- Pass 0 + 1: parallel warm PRELOAD_BATCH + O(1) CACHE_ONLY claim
+    -- Pass 0 + 1: parallel warm PRELOAD_BATCH + O(1) CACHE_ONLY claim (active layers only)
+    let activeCnt := aneCountActiveLoop(eng, 0, nLayers, 0);
     let preCnt := anePreloadBatch(eng, nLayers);
     let misses := aneLoadCacheOnlyLoop(eng, 0, nLayers, 0);
-    let warmCnt := chkSub(nLayers, misses);
+    let warmCnt := chkSub(activeCnt, misses);
 
     -- Pass 2: if any misses, allocate 6 temp Shared buffers, repack & compile, then free!
     let uCold := if misses = 0 then 0
@@ -295,7 +353,7 @@ partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Wri
     let w168 := st(eng, 168, 1);
     let initNs := chkSub(Clock.ns(), t0);
     let w175 := st(eng, 175, initNs);
-    let uLog := aneLogInit(eng, warmCnt, misses, initNs);
+    let uLog := aneLogInit(eng, activeCnt, warmCnt, misses, initNs);
     initNs
 
 -- Verify & drain all ANE jobs from the just-completed chunk (called after mSync: 0-stall error check!)

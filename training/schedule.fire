@@ -1,0 +1,54 @@
+-- Single zero-based clock. Both comparison branches start at the same step.
+def stepKind(i: u64, pre: u64, post: u64, flow: u64) : u64
+  requires pre <= 1_000_000_000 && post <= 1_000_000_000 && flow <= 1
+  ensures result <= 3
+  ensures i >= pre + post -> result = 0
+  ensures i < pre -> result = 1
+  ensures pre <= i && i < pre + post && flow = 0 -> result = 2
+  ensures pre <= i && i < pre + post && flow = 1 -> result = 3
+:= if i < pre then 1 else if i >= pre + post then 0 else 2 + flow
+
+-- Warm up for ceil(steps/10) updates, then decay to zero. Round up to nanounits.
+def stepRate(i: u64, steps: u64, peak: u64) : u64
+  requires steps <= 1_000_000_000 && 0 < peak && peak <= 1_000_000_000
+  ensures i >= steps -> result = 0
+  ensures i < steps -> 0 < result && result <= peak
+  ensures i < steps && i + 1 = (steps + 9) / 10 -> result = peak
+:= if i >= steps then 0 else
+   let warm := (steps + 9) / 10;
+   if i + 1 = warm then peak else
+   let n := if i < warm then i + 1 else steps - i;
+   let k := if i < warm then warm else steps - warm + 1;
+   let r := (peak * n + k - 1) / k;
+   if r = 0 then 1 else if r > peak then peak else r
+
+-- A training sample reads seq + 1 tokens for shifted causal targets.
+def sampleOffset(rand: u64, count: u64, width: u64) : u64
+  requires 0 < width && width < count
+  ensures result + width < count
+  ensures result = rand % (count - width)
+:= rand % (count - width)
+
+-- i is an original target index, not an index into shifted logits.
+def answerMask(i: u64, prompt: u64, total: u64) : u64
+  requires prompt <= total
+  ensures result <= 1
+  ensures i < prompt || i >= total -> result = 0
+  ensures prompt <= i && i < total -> result = 1
+:= if i < prompt || i >= total then 0 else 1
+
+-- C ABI op 0: kind, 1: rate, 2: offset, 3: mask.
+def main(op: u64, a: u64, b: u64, c: u64, d: u64) : u64
+  requires op <= 3
+  requires op = 0 -> b <= 1_000_000_000 && c <= 1_000_000_000 && d <= 1
+  requires op = 1 -> b <= 1_000_000_000 && 0 < c && c <= 1_000_000_000
+  requires op = 2 -> 0 < c && c < b
+  requires op = 3 -> b <= c
+  ensures op = 0 -> result = stepKind(a, b, c, d)
+  ensures op = 1 -> result = stepRate(a, b, c)
+  ensures op = 2 -> result = sampleOffset(a, b, c)
+  ensures op = 3 -> result = answerMask(a, b, c)
+:= if op = 0 then stepKind(a, b, c, d) else
+   if op = 1 then stepRate(a, b, c) else
+   if op = 2 then sampleOffset(a, b, c) else
+   answerMask(a, b, c)

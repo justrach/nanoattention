@@ -1,0 +1,45 @@
+-- Exercise the real head and a nonzero cache offset. The parent is represented
+-- by its tensor count only. No decoder weights are needed for this fixture.
+partial def main() : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let ctx := Metal.open();
+  let e := zalloc(2560);
+  let c := st(e, 0, ctx);
+  let l := st(e, 1, mLoadLib(ctx, Store.lit("flow.metal"), 4));
+  let width := modelWidth();
+  let states := width * 1024 * 2;
+  let targets := width * 4 * 4;
+  let weights := width * 4 * 2;
+  let parent := 2 + 9 * modelDepth();
+  let tensors := st(e, 2, zalloc(8 * (parent + 1)));
+  let n := st(e, 3, parent);
+  let optim := optInit(e);
+  let paired := st(e, 304, 1);
+  let steps := st(e, 291, 7);
+  let init := flowInit(e);
+  let ready := mSync(ctx);
+  let head := ld(e, 314);
+  if ld(e, 3) != parent + 1 || ld(head, 5) != width * 4 then die(Store.lit("bad head shape")) else
+  let path := Store.lit("data.bin");
+  let data := Files.readStore(path, 0, Store.len(path));
+  let rowOffset := 2 * states + targets;
+  if data = 0 || Store.len(data) != rowOffset + 16 + weights then die(Store.lit("bad flow fixture")) else
+  let h := st(e, 62, mAlloc(ctx, states));
+  let dh := st(e, 65, mAlloc(ctx, states));
+  let z := st(e, 305, mAlloc(ctx, targets * 7));
+  let rows := st(e, 306, mAlloc(ctx, 16 * 7));
+  let uh := mUpload(ctx, ld(e, 62), 0, data, 0, states);
+  let udh := mUpload(ctx, ld(e, 65), 0, data, states, states);
+  let uz := mUpload(ctx, ld(e, 305), targets * 6, data, 2 * states, targets);
+  let ur := mUpload(ctx, ld(e, 306), 16 * 6, data, rowOffset, 16);
+  let uw := mUpload(ctx, ld(head, 0), 0, data, rowOffset + 16, weights);
+  let run := flowBackward(e, 6);
+  let sync := mSync(ctx);
+  let endGrad := states + targets;
+  let endErrors := endGrad + width * 4;
+  let odh := mDownload(ctx, data, 0, ld(e, 65), 0, states);
+  let odw := mDownload(ctx, data, states, ld(head, 1), 0, targets);
+  let oe := mDownload(ctx, data, endGrad, ld(e, 317), 0, width * 4);
+  let oo := mDownload(ctx, data, endErrors, ld(e, 318), 0, 8);
+  let dump := writeSliceFd(1, data, 0, endErrors + 8);
+  let close := Metal.close(ctx);
+  0

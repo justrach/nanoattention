@@ -1,0 +1,77 @@
+
+partial def testAlloc(e: u64, i: u64, n: u64, kind: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let h := Store.alloc(48);
+  let ctx := ld(e,0);
+  let a := st(h,0,mAlloc(ctx,chkMul(2,n)));
+  let b := st(h,1,mAlloc(ctx,chkMul(4,n)));
+  let c := st(h,2,mAlloc(ctx,chkMul(4,n)));
+  let d := st(h,3,mAlloc(ctx,chkMul(4,n)));
+  let f := st(h,4,mAlloc(ctx,chkMul(4,n)));
+  let g := st(h,5,n);
+  let j := st(ld(e,2),i,h);
+  initParam(e,h,chkAdd(i,313),3072,kind)
+
+partial def field(sb: u64, value: u64) : u64 uses [Store] :=
+  let f := sbU64(sb,value);
+  sbByte(sb,32)
+
+partial def dumpH(e: u64, sb: u64, step: u64, i: u64, j: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let h := ld(ld(e,2),i);
+  if j >= ld(h,5) then 0 else
+  let x := chkMul(4,j);
+  let weightPair := Metal.readU32(ctx,ld(h,0),chkMul(4,j/2));
+  let weight := if j%2 = 0 then weightPair % 65536 else weightPair/65536;
+  let a := field(sb,step);
+  let b := field(sb,i);
+  let c := field(sb,j);
+  let d := field(sb,weight);
+  let f := field(sb,Metal.readU32(ctx,ld(h,1),x));
+  let g := field(sb,Metal.readU32(ctx,ld(h,2),x));
+  let k := field(sb,Metal.readU32(ctx,ld(h,3),x));
+  let l := sbU64(sb,Metal.readU32(ctx,ld(h,4),x));
+  let eol := sbNl(sb);
+  dumpH(e,sb,step,i,chkAdd(j,1))
+
+partial def dump(e: u64, step: u64) : u64 uses [Console.Write,Metal,Store] :=
+  let ctx := ld(e,0);
+  let s := mSync(ctx);
+  let sb := sbNew(262144);
+  let x := field(sb,step);
+  let y := sbU64(sb,optNormBits(e));
+  let z := sbNl(sb);
+  let a := dumpH(e,sb,step,0,0);
+  let b := dumpH(e,sb,step,1,0);
+  let c := dumpH(e,sb,step,2,0);
+  let d := dumpH(e,sb,step,3,0);
+  let f := sbFlush(sb,1);
+  sbFree(sb)
+
+partial def testSteps(e: u64, step: u64) : u64 uses [Console.Write,Metal,Store] :=
+  if step > 3 then 0 else
+  let g0 := ld(ld(ld(e,2),0),1);
+  let g1 := ld(ld(ld(e,2),1),1);
+  let x := if step = 1 then F32.fromU64(3) else if step = 2 then F32.neg(F32.div(F32.fromU64(3),F32.fromU64(10))) else 2143289344;
+  let y := if step = 1 then F32.fromU64(4) else F32.div(F32.fromU64(4),F32.fromU64(10));
+  let a := Metal.writeU32(ld(e,0),g0,8,x);
+  let b := Metal.writeU32(ld(e,0),g1,8204,y);
+  let c := optStep(e,step,1000000);
+  let d := dump(e,step);
+  testSteps(e,chkAdd(step,1))
+
+partial def main() : u64 uses [Console.Write,Metal,Store,Files.Read] :=
+  let e := Store.alloc(2400);
+  let ctx := Metal.open();
+  let c := st(e,0,ctx);
+  let l := st(e,1,mLoadLib(ctx,Store.lit("fire/train/optimizer.metal"),4));
+  let a := st(e,2,Store.alloc(32));
+  let b := st(e,3,4);
+  let o := optInit(e);
+  let t0 := testAlloc(e,0,8,0);
+  let t1 := testAlloc(e,1,2052,1);
+  let t2 := testAlloc(e,2,16,2);
+  let t3 := testAlloc(e,3,8,3);
+  let d := dump(e,0);
+  let t := testSteps(e,1);
+  let close := Metal.close(ctx);
+  0
