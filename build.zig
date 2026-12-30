@@ -11,25 +11,24 @@ const MongrelKvDeps = struct {
     }
 };
 
-fn resolveMongrelKvCDir(b: *std.Build) []const u8 {
+fn resolveMongrelKvCDir(b: *std.Build) std.Build.LazyPath {
     if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h C11 header")) |dir| {
-        return dir;
+        return .{ .cwd_relative = dir };
     }
     if (b.graph.environ_map.get("MONGRELKV_C_DIR")) |dir| {
-        if (dir.len > 0) return dir;
+        if (dir.len > 0) return .{ .cwd_relative = b.dupe(dir) };
     }
-    return "../mongrelkv/c";
+    return b.dependency("mongrelkv", .{}).path("c");
 }
 
 fn addMongrelKvDeps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    mk_c_dir: []const u8,
+    mk_c_dir: std.Build.LazyPath,
 ) MongrelKvDeps {
-    const header_path = b.pathJoin(&.{ mk_c_dir, "mongrelkv.h" });
     const translate = b.addTranslateC(.{
-        .root_source_file = .{ .cwd_relative = header_path },
+        .root_source_file = mk_c_dir.path(b, "mongrelkv.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -40,7 +39,7 @@ fn addMongrelKvDeps(
         .optimize = optimize,
         .link_libc = true,
     });
-    impl_mod.addIncludePath(.{ .cwd_relative = mk_c_dir });
+    impl_mod.addIncludePath(mk_c_dir);
     impl_mod.addCSourceFile(.{
         .file = b.path("lib/mongrelkv_impl.c"),
         .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },

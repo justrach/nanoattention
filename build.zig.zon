@@ -3,6 +3,11 @@
     .version = "0.3.93",
     .fingerprint = 0x84f207eba01c7f1f,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
+    .dependencies = .{
+        .mongrelkv = .{
+            .url = "git+https://github.com/visorcraft/MongrelKV.git#32055651dee1cbd1549d876656e5ef5a449c1d42",
+            .hash = "N-V-__8AABr0KADcLwudyt8oZ6O2lFmq1zBjG46v5PyoVxZJ",
+        },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "fire", "include", "src", "tools", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses" },
 }
