@@ -1,0 +1,257 @@
+-- Continuous-batching NDJSON server (--serve-batch): 4-state slot pool (FREE=0,
+-- PREFILL=1, DECODE=2, EMIT_FIRST=3), unified ragged ticks (useBat=2),
+-- per-slot T>=0 sampling, and pure-decode DFlash2 tree verification.
+-- srv (128B): 0=eng,1=opts,2=tok,3=maxB,4=chunk,5=nextSeed,6=nextOrd,7=bs,8=cBd,9=finSlot,10=slots,11=res3,12=jctx
+-- slot[s] stride-32: 0=state,1=id,2=tokArr,3=pLen,4=pOff,5=pos,6=curTok,7=gen,8=maxTok,
+--   9=tempB,10=topPB,11=kMinPack,12=seed,13=rngStep,14=stopArr,15=stopLen,16=dCtx,17=allBox,18=histIdx,19=ord,20=pfxAtt
+
+def cA(a:u64,b:u64):u64:=chkAdd(a,b)
+def cS(a:u64,b:u64):u64:=chkSub(a,b)
+def cM(a:u64,b:u64):u64:=chkMul(a,b)
+def i1(x:u64):u64:=chkAdd(x,1)
+def uM():u64:=18446744073709551615
+partial def sF(p:u64):u64 uses[Store]:=if p!=0 then Store.free(p) else 0
+partial def sG(v:u64,s:u64,f:u64):u64 uses[Store]:=ld(ld(v,10),cA(cM(s,32),f))
+partial def sS(v:u64,s:u64,f:u64,x:u64):u64 uses[Store]:=st(ld(v,10),cA(cM(s,32),f),x)
+partial def sW4(a:u64,p:u64,x:u64,y:u64,z:u64,w:u64):u64 uses[Store]:=let _:=st(a,p,x);let _:=st(a,i1(p),y);let _:=st(a,cA(p,2),z);st(a,cA(p,3),w)
+partial def jK(sb:u64,cm:u64,k:u64):u64 uses[Store]:=let _:=if cm!=0 then sbPushByte(sb,44) else 0;let _:=sbPushByte(sb,34);let _:=sbPushStr(sb,k);let _:=sbPushByte(sb,34);sbPushByte(sb,58)
+partial def jKU(sb:u64,cm:u64,k:u64,x:u64):u64 uses[Store]:=let _:=jK(sb,cm,k);sbPushU64(sb,x)
+partial def jKU2(sb:u64,k1:u64,v1:u64,k2:u64,v2:u64):u64 uses[Store]:=let _:=jKU(sb,1,k1,v1);jKU(sb,1,k2,v2)
+partial def jKS(sb:u64,cm:u64,k:u64,s:u64):u64 uses[Store]:=let _:=jK(sb,cm,k);let _:=sbPushByte(sb,34);let _:=sbPushStr(sb,s);sbPushByte(sb,34)
+partial def jOp(ty:u64):u64 uses[Store]:=let sb:=sbNew(256);let _:=sbPushByte(sb,123);let _:=jKS(sb,0,Store.lit("type"),ty);sb
+partial def jEnd(sb:u64):u64 uses[Console.Write,Store]:=let _:=sbPushByte(sb,125);let _:=sbPushByte(sb,10);let _:=sbFlushFd(1,sb);let _:=Console.flush();sbFree(sb)
+partial def jTy(ty:u64):u64 uses[Console.Write,Store]:=jEnd(jOp(ty))
+partial def sEr(id:u64,hi:u64,m:u64):u64 uses[Console.Write,Store]:=
+ let sb:=jOp(Store.lit("error"));let _:=if hi!=0 then jKU(sb,1,Store.lit("id"),id) else 0;let _:=jKS(sb,1,Store.lit("msg"),m);jEnd(sb)
+partial def sFEr(tA:u64,id:u64,m:u64):u64 uses[Console.Write,Store]:=let _:=sF(tA);sEr(id,1,m)
+-- Iterative RFC 8259 JSON validator & typed field extractors
+partial def jH(b:u64,e:u64,p:u64,k:u64):bool uses[Store]:=
+ if k=0 then true else if p>=e then false else let c:=ld8(b,p);((c>=48&&c<=57)||(c>=65&&c<=70)||(c>=97&&c<=102))&&jH(b,e,i1(p),cS(k,1))
+partial def jSB(b:u64,e:u64,p:u64):u64 uses[Store]:=
+ if p>=e then uM() else let c:=ld8(b,p);let p1:=i1(p);let p2:=cA(p,2);
+ if c=34 then p1 else if c=92 then (
+  if cS(e,p)<2 then uM() else let x:=ld8(b,p1);
+  if x=117 then (if !jH(b,e,p2,4) then uM() else let u:=parseHex4(b,p2);
+   if u>=55296&&u<=56319 then (if cS(e,p)<12||ld8(b,cA(p,6))!=92||ld8(b,cA(p,7))!=117||!jH(b,e,cA(p,8),4) then uM() else
+    let v:=parseHex4(b,cA(p,8));if v<56320||v>57343 then uM() else jSB(b,e,cA(p,12)))
+   else if u>=56320&&u<=57343 then uM() else jSB(b,e,cA(p,6)))
+  else if x=34||x=92||x=47||x=110||x=114||x=116||x=98||x=102 then jSB(b,e,p2) else uM()
+ ) else if c<32 then uM() else jSB(b,e,p1)
+partial def jNm(b:u64,e:u64,p:u64):u64 uses[Store]:=
+ let p0:=if p<e&&ld8(b,p)=45 then i1(p) else p;if p0>=e then uM() else let c0:=ld8(b,p0);
+ let p1:=if c0=48 then i1(p0) else if c0>=49&&c0<=57 then skipDigits(b,e,p0) else uM();if p1=uM() then uM() else
+ let p2:=if p1<e&&ld8(b,p1)=46 then (let f:=skipDigits(b,e,i1(p1));if f=i1(p1) then uM() else f) else p1;if p2=uM() then uM() else
+ if p2<e&&(ld8(b,p2)=101||ld8(b,p2)=69) then (let e0:=i1(p2);let e1:=if e0<e&&(ld8(b,e0)=43||ld8(b,e0)=45) then i1(e0) else e0;let e2:=skipDigits(b,e,e1);if e2=e1 then uM() else e2) else p2
+partial def jW(b:u64,e:u64,p:u64,sk:u64,sp:u64,st0:u64):u64 uses[Store]:=
+ let s:=jsonSkipWs(b,e,p);if sp=0&&st0=4 then s else if s>=e then uM() else let c:=ld8(b,s);let s1:=i1(s);let pm:=cS(sp,1);
+ if (st0=1&&c=125)||(st0=5&&c=93)||(st0=4&&sp>0&&((ld8(sk,pm)=1&&c=125)||(ld8(sk,pm)=0&&c=93))) then (if sp=0 then uM() else jW(b,e,s1,sk,pm,4))
+ else if st0=1 then jW(b,e,s,sk,sp,2)
+ else if st0=3 then (if c!=58 then uM() else jW(b,e,s1,sk,sp,0))
+ else if st0=4 then (if c=44 then jW(b,e,s1,sk,sp,if ld8(sk,pm)=1 then 2 else 0) else uM())
+ else if st0=2||c=34 then (if c!=34 then uM() else let k:=jSB(b,e,s1);if k=uM() then uM() else jW(b,e,k,sk,sp,if st0=2 then 3 else 4))
+ else if c=123||c=91 then (if sp>=64 then uM() else let _:=st8(sk,sp,if c=123 then 1 else 0);jW(b,e,s1,sk,i1(sp),if c=123 then 1 else 5))
+ else (let r:=cS(e,s);let pe:=if r>=4&&(Store.cmp(b,s,Store.lit("true"),0,4)=0||Store.cmp(b,s,Store.lit("null"),0,4)=0) then cA(s,4)
+  else if r>=5&&Store.cmp(b,s,Store.lit("false"),0,5)=0 then cA(s,5) else if c=45||(c>=48&&c<=57) then jNm(b,e,s) else uM();
+  if pe=uM() then uM() else jW(b,e,pe,sk,sp,4))
+partial def jU(b:u64,e:u64,p:u64,a:u64,sn:u64,i32:u64):u64 uses[Store]:=
+ if p>=e then (if sn!=0 then a else uM()) else let c:=ld8(b,p);
+ if c>=48&&c<=57 then (let d:=cS(c,48);let qm:=if i32!=0 then 429496729 else 1844674407370955161;let dm:=if i32!=0 then 5 else 3;
+  if a>qm||(a=qm&&d>dm) then uM() else jU(b,e,i1(p),cA(cM(a,10),d),1,i32))
+ else if sn!=0&&(c=32||c=9||c=10||c=13||c=44||c=125||c=93) then a else uM()
+partial def jFk(j:u64,k:u64):u64 uses[Store]:=jsonFindKey(ld(j,0),ld(j,1),ld(j,2),k)
+partial def j6(j:u64,k:u64,dv:u64):u64 uses[Store]:=let vp:=jFk(j,k);if vp=0 then dv else jU(ld(j,0),ld(j,1),vp,0,0,0)
+partial def jAL(b:u64,e:u64,p:u64,ar:u64,i:u64):u64 uses[Store]:=
+ let s:=jsonSkipWs(b,e,p);if s>=e||ld8(b,s)=93 then i else let v:=jU(b,e,s,0,0,1);if v=uM() then uM() else
+ let _:=if ar!=0 then st32(ar,i,v) else 0;let nx:=jsonSkipWs(b,e,skipDigits(b,e,s));let ni:=i1(i);
+ if nx<e&&ld8(b,nx)=44 then jAL(b,e,i1(nx),ar,ni) else if nx<e&&ld8(b,nx)=93 then ni else uM()
+partial def j3(j:u64,k:u64):u64 uses[Store]:=
+ let b:=ld(j,0);let e:=ld(j,1);let vp:=jFk(j,k);if vp=0 then 0 else if ld8(b,vp)!=91 then uM() else
+ let n:=jAL(b,e,i1(vp),0,0);if n=uM() then uM() else let ar:=zalloc(cM(u64Max2(n,1),4));let g:=jAL(b,e,i1(vp),ar,0);
+ if g=uM() then (let _:=Store.free(ar);uM()) else let pr:=zalloc(16);let _:=st(pr,0,ar);let _:=st(pr,1,g);pr
+partial def jFl(j:u64,k:u64,db:u64):u64 uses[Store]:=
+ let b:=ld(j,0);let e:=ld(j,1);let vp:=jFk(j,k);if vp=0 then db else
+ let c:=ld8(b,vp);if c!=45&&(c<48||c>57) then uM() else F32.parseStoreBits(b,vp,cS(jsonSkipPrim(b,e,vp),vp))
+partial def jPT(v:u64,j:u64):u64 uses[Store]:=
+ let b:=ld(j,0);let e:=ld(j,1);let vp:=jFk(j,Store.lit("prompt"));if vp=0 then 0 else if ld8(b,vp)!=34 then uM() else
+ let aB:=if ld(ld(v,1),20)=1 then 0 else 1;let sp:=zalloc(24);let ok:=jsonReadStr(b,e,vp,sp);let sO:=ld(sp,0);let sL:=ld(sp,1);let _:=Store.free(sp);
+ if ok=0 then uM() else let t:=Store.alloc(cA(sL,16));let dL:=jsonUnescape(b,sO,sL,t);
+ if dL=0 then (let _:=Store.free(t);if aB=1 then (let a:=zalloc(4);let _:=st32(a,0,ld(ld(ld(v,0),1),8));let p:=zalloc(16);let _:=st(p,0,a);let _:=st(p,1,1);p) else uM())
+ else (let sh:=sliceDup(t,0,dL);let _:=Store.free(t);let bx:=tokEncode(ld(v,2),sh,aB);let _:=Store.free(sh);
+  let a:=ld(bx,0);let n:=ld(bx,1);let _:=Store.free(bx);let p:=zalloc(16);let _:=st(p,0,a);let _:=st(p,1,n);p)
+partial def svVOk(a:u64,n:u64,vb:u64,i:u64):bool uses[Store]:=if i>=n then true else if ld32(a,i)>=vb then false else svVOk(a,n,vb,i1(i))
+-- 4-state slot pool management
+partial def svRel(v:u64,s:u64):u64 uses[Store]:=
+ let _:=sF(sG(v,s,2));let _:=sF(sG(v,s,14));let ab:=sG(v,s,17);let _:=if ab!=0 then (let _:=Store.free(ld(ab,0));Store.free(ab)) else 0;
+ let _:=histIdxFree(sG(v,s,18));let _:=sS(v,s,14,0);let _:=sS(v,s,17,0);let _:=sS(v,s,18,0);sW4(ld(v,10),cM(s,32),0,0,0,0)
+partial def svFnd(v:u64,id:u64,s:u64,mb:u64,wf:u64):u64 uses[Store]:=
+ if s>=mb then mb else let st0:=sG(v,s,0);if (wf!=0&&st0=0)||(wf=0&&st0!=0&&sG(v,s,1)=id) then s else svFnd(v,id,i1(s),mb,wf)
+partial def svCnt(v:u64,s:u64,mb:u64,ws:u64,c:u64):u64 uses[Store]:=
+ if s>=mb then c else let st0:=sG(v,s,0);svCnt(v,i1(s),mb,ws,cA(c,if ws=99 then (if st0!=0 then 1 else 0) else if st0=ws then 1 else 0))
+partial def svStp(a:u64,n:u64,tk:u64,i:u64):bool uses[Store]:=if i>=n||a=0 then false else if ld32(a,i)=tk then true else svStp(a,n,tk,i1(i))
+partial def svEm(v:u64,s:u64,tk:u64,sb:u64,cm:u64):u64 uses[Store]:=
+ let gc:=i1(sG(v,s,7));let _:=sS(v,s,7,gc);
+ let isS:=svStp(sG(v,s,14),sG(v,s,15),tk,0);let isL:=gc>=sG(v,s,8);let isM:=sG(v,s,5)>=ld(ld(v,0),13);let dn:=if isS||isL||isM then 1 else 0;
+ let _:=if cm!=0 then sbPushByte(sb,44) else 0;let _:=sbPushByte(sb,123);
+ let _:=jKU(sb,0,Store.lit("id"),sG(v,s,1));let _:=jKU(sb,1,Store.lit("tok"),tk);
+ let _:=jK(sb,1,Store.lit("done"));let _:=sbPushStr(sb,if dn!=0 then Store.lit("true") else Store.lit("false"));
+ let _:=jKS(sb,1,Store.lit("reason"),if isS then Store.lit("stop") else if isL then Store.lit("length") else if isM then Store.lit("max_ctx") else Store.lit(""));
+ let _:=sbPushByte(sb,125);
+ let _:=if dn!=0 then svRel(v,s) else 0;dn
+def svBF(b:u64,az:u64,mn:u64,mx:u64):bool:=if b=uM() then true else if b=0 then az=0 else b>=2147483648||((b/8388608)%256)=255||b<mn||b>mx
+partial def svAdd(v:u64,j:u64):u64 uses[Console.Write,Store]:=
+ let e:=ld(v,0);let o:=ld(v,1);let cfg:=ld(e,1);let mb:=ld(v,3);let mc:=ld(e,13);
+ let id:=j6(j,Store.lit("id"),uM());if id=uM() then sEr(0,0,Store.lit("bad id")) else
+ if svFnd(v,id,0,mb,0)<mb then sEr(id,1,Store.lit("duplicate id")) else
+ let s:=svFnd(v,0,0,mb,1);if s>=mb then sEr(id,1,Store.lit("batch full")) else
+ if j6(j,Store.lit("prefix_id"),0)!=0 then sEr(id,1,Store.lit("prefix not set")) else
+ let tp0:=j3(j,Store.lit("tokens"));let tp:=if tp0!=0 then tp0 else jPT(v,j);
+ if tp=0||tp=uM()||ld(tp,1)=0 then (let _:=if tp!=0&&tp!=uM() then (let _:=Store.free(ld(tp,0));Store.free(tp)) else 0;sEr(id,1,Store.lit("bad tokens"))) else
+ let tA:=ld(tp,0);let nT:=ld(tp,1);let _:=Store.free(tp);
+ if !svVOk(tA,nT,ld(cfg,6),0) then sFEr(tA,id,Store.lit("vocab oob")) else
+ let mT:=j6(j,Store.lit("max_tokens"),64);if mT=0||mT=uM() then sFEr(tA,id,Store.lit("bad max_tokens")) else if nT>=mc||mT>cS(mc,nT) then sFEr(tA,id,Store.lit("context overflow")) else
+ let tr:=jFl(j,Store.lit("temp"),jFl(j,Store.lit("temperature"),ld(o,47)));
+ let tB:=if tr=2147483648 then 0 else tr;let pB:=jFl(j,Store.lit("top_p"),ld(o,48));
+ let tK:=j6(j,Store.lit("top_k"),0);let mr:=jFl(j,Store.lit("min_p"),0);let mB:=if mr=2147483648 then 0 else mr;
+ if svBF(tB,1,897988541,2139095039)||svBF(pB,0,1,1065353216)||svBF(mB,1,1,1065353216)||tK=uM()||tK>4294967295 then sFEr(tA,id,Store.lit("bad sampling")) else
+ let s0:=ld(v,5);let sd0:=j6(j,Store.lit("seed"),18446744073709551614);if sd0=uM() then sFEr(tA,id,Store.lit("bad seed")) else
+ let sd:=if sd0=18446744073709551614 then (let _:=st(v,5,i1(s0));s0) else sd0;
+ let sp:=j3(j,Store.lit("stop_ids"));if sp=uM() then sFEr(tA,id,Store.lit("bad stop_ids")) else
+ let stL:=if sp!=0 then ld(sp,1) else if ld(o,17)=1 then 0 else 2;
+ let stA:=if sp!=0 then (let a:=ld(sp,0);let _:=Store.free(sp);if stL>0 then a else (let _:=Store.free(a);0))
+  else if stL=0 then 0 else (let d:=zalloc(8);let _:=st32(d,0,ld(cfg,9));let _:=st32(d,1,ld(cfg,10));d);
+ let wT:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&tB=0 then 1 else 0;
+ let ab:=if wT=1 then (let cp:=cA(cA(nT,mT),32);let x:=zalloc(24);let _:=st(x,0,Store.alloc(cM(cp,4)));let _:=st(x,2,cp);let _:=copyPromptToAll(x,tA,nT);x) else 0;
+ let hi:=if wT=1&&ld(o,24)=1 then histIdxNew(ld(ab,2)) else 0;
+ let ord:=ld(v,6);let _:=st(v,6,i1(ord));let sl:=ld(v,10);let bs:=cM(s,32);
+ let _:=sW4(sl,bs,1,id,tA,nT);let _:=sW4(sl,cA(bs,4),0,0,0,0);let _:=sW4(sl,cA(bs,8),mT,tB,pB,pack2x32(tK,mB));
+ let _:=sW4(sl,cA(bs,12),sd,1,stA,stL);let _:=sW4(sl,cA(bs,16),0,ab,hi,ord);let _:=st(sl,cA(bs,20),0);
+ let sb:=jOp(Store.lit("added"));let _:=jKU2(sb,Store.lit("id"),id,Store.lit("slot"),s);
+ let _:=jKU2(sb,Store.lit("prompt_tok"),nT,Store.lit("prefix_tok"),0);jEnd(sb)
+-- Pure-decode greedy DFlash2 tree tick
+partial def svTrOk(v:u64,s:u64,mb:u64,tb:u64,mc:u64):u64 uses[Store]:=
+ if s>=mb then 1 else let st0:=sG(v,s,0);
+ if st0=0 then svTrOk(v,i1(s),mb,tb,mc) else if st0!=2||sG(v,s,9)!=0||cA(sG(v,s,5),tb)>mc then 0 else svTrOk(v,i1(s),mb,tb,mc)
+partial def svPkTr(v:u64,s:u64,mb:u64,tb:u64,ac:u64):u64 uses[Metal,Store]:=
+ let e:=ld(v,0);let bs:=ld(v,7);let bd:=ld(e,219);if s>=mb then (let _:=st(bs,320,ac);ac) else
+ if sG(v,s,0)=2 then (
+  let p:=sG(v,s,5);let hp:=histIdxProbeAt(ld(e,0),ld(e,79),cM(s,64),sG(v,s,18),sG(v,s,17),ld(ld(v,1),24),7);
+  let _:=setBsTok(bs,s,sG(v,s,6));let _:=setBsPos(bs,s,p);let _:=setBsDCtx(bs,s,sG(v,s,16));
+  let _:=setBsHist(bs,s,hp);let _:=setBsAct(bs,ac,s);let _:=setBdLane(bd,s,tb,cM(ac,tb),p);svPkTr(v,i1(s),mb,tb,i1(ac))
+ ) else (let _:=setBdLane(bd,s,0,0,0);svPkTr(v,i1(s),mb,tb,ac))
+partial def svAcLn(v:u64,ln:u64,ks:u64,cn:u64,dp:u64,cp:u64,sb:u64,pk:u64):u64 uses[Metal,Store]:=
+ let e:=ld(v,0);let c:=ld(e,0);let lm:=pk/65536;let lH:=cM(lm,65536);let em:=pk%65536;let lO:=cM(ln,64);let sO:=cM(cM(ks,lm),4);
+ let _:=Metal.writeU32(c,ld(e,77),cA(lO,cM(dp,4)),cn);let nC:=if cn!=dp then 1 else cp;
+ let pr:=Metal.readU32(c,ld(e,69),cA(sO,cM(cn,4)));
+ let _:=sS(v,ln,5,i1(sG(v,ln,5)));let _:=sS(v,ln,13,i1(sG(v,ln,13)));
+ let ab:=sG(v,ln,17);let _:=if ab!=0 then outPushTok(ab,pr) else 0;
+ let dn:=svEm(v,ln,pr,sb,if em>0 then 1 else 0);let nE:=i1(em);let r3:=ld(v,11);
+ let ch:=if dn!=0||i1(dp)>=lm then lm else findTreeChildAt(c,ld(e,68),sO,ld(e,76),lO,cA(lH,i1(cn)),cn,pr);
+ if ch>=lm then (let _:=st(r3,0,pr);let _:=st(r3,1,dn);let _:=st(r3,2,nC);cA(cM(dp,65536),nE)) else svAcLn(v,ln,ks,ch,i1(dp),nC,sb,cA(lH,nE))
+partial def svAcLp(v:u64,k:u64,nS:u64,lm:u64,sb:u64,aT:u64,em:u64):u64 uses[Metal,Store]:=
+ if k>=nS then cA(cM(aT,65536),em) else
+ let e:=ld(v,0);let bs:=ld(v,7);let r3:=ld(v,11);let ln:=bsAct(bs,k);let oP:=sG(v,ln,5);
+ let ot:=svAcLn(v,ln,k,0,0,0,sb,cA(cM(lm,65536),em));let kA:=ot/65536;let nE:=ot%65536;let nC:=i1(kA);
+ if ld(r3,1)!=0 then svAcLp(v,i1(k),nS,lm,sb,aT,nE) else (
+  let _:=sS(v,ln,6,ld(r3,0));let _:=setBsNeed(bs,ln,ld(r3,2));let _:=setBsAcc(bs,ln,kA);let _:=setBsOld(bs,ln,oP);
+  let _:=writePathRowMapLoop(ld(e,0),ld(e,217),ld(e,77),cM(ln,64),aT,cM(k,lm),0,nC);
+  let _:=setBdLane(ld(v,8),ln,nC,aT,oP);let _:=sS(v,ln,16,cA(oP,nC));svAcLp(v,i1(k),nS,lm,sb,cA(aT,nC),nE))
+partial def svStepTr(v:u64,sb:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let e:=ld(v,0);let c:=ld(e,0);let o:=ld(v,1);let mb:=ld(v,3);let bs:=ld(v,7);let bd:=ld(e,219);
+ let tb:=u64Min(u64Max2(ld(o,22),2),16);let bR:=if ld(o,2)>0 then ld(o,2) else u64Min(8,tb);
+ let nS:=svPkTr(v,0,mb,tb,0);let _:=st(bd,321,1);let _:=st(bd,322,cM(nS,tb));let _:=st(bd,330,0);let _:=st(e,249,1);
+ let _:=tapeBegin(e);let _:=draftProposeTreeBatch(e,bs,bR,tb,ld(o,17),cA(chkMod(ld(o,26),256),cM(chkMod(ld(o,27),256),256)));let _:=targetForwardBatch(e,bd,1,1,1);let _:=tapeEnd(e);
+ let _:=mSync(c);let _:=zeroCommitArrsLoop(bs,ld(v,8),0,mb);let rs:=svAcLp(v,0,nS,tb,sb,0,0);let tT:=rs/65536;
+ let _:=if tT>0 then (let _:=tapeBegin(e);let _:=compactKvAndGatherTraceBatch(e,bs,tT);let _:=draftCommitContextBatch(e,ld(v,8),tT);let _:=tapeEnd(e);mSync(c)) else 0;rs%65536
+-- Unified ragged prefill + decode tick (Pass A + Pass B + Pass C)
+partial def svRegF(v:u64,i:u64,s:u64,rw:u64):u64 uses[Metal,Store]:=
+ let e:=ld(v,0);let tB:=sG(v,s,9);let _:=setBdFin(ld(e,219),i,rw);let _:=st(ld(v,9),i,s);
+ let _:=writeSampMetaRow(ld(e,0),ld(e,363),i,tB,sG(v,s,10),sG(v,s,11),sG(v,s,12),sG(v,s,13));if tB!=0 then 1 else 0
+partial def svPassA(v:u64,s:u64,mb:u64,sb:u64,em:u64):u64 uses[Store]:=
+ if s>=mb then em else if sG(v,s,0)=3 then (let dn:=svEm(v,s,sG(v,s,6),sb,if em>0 then 1 else 0);let _:=if dn=0 then sS(v,s,0,4) else 0;svPassA(v,i1(s),mb,sb,i1(em)))
+ else svPassA(v,i1(s),mb,sb,em)
+partial def svPkD(v:u64,s:u64,mb:u64,aM:u64,aS:u64):u64 uses[Metal,Store]:=
+ let e:=ld(v,0);let bd:=ld(e,219);if s>=mb then cA(cM(aM,2),aS) else let st0:=sG(v,s,0);
+ if st0=2 then (let _:=Metal.writeU32(ld(e,0),ld(e,68),cM(aM,4),sG(v,s,6));let _:=setBdLane(bd,s,1,aM,sG(v,s,5));let fS:=svRegF(v,aM,s,aM);svPkD(v,i1(s),mb,i1(aM),if fS!=0 then 1 else aS))
+ else (let _:=setBdLane(bd,s,0,0,0);let _:=if st0=4 then sS(v,s,0,2) else 0;svPkD(v,i1(s),mb,aM,aS))
+partial def svFndP(v:u64,bd:u64,s:u64,mb:u64,bS:u64,bO:u64):u64 uses[Store]:=
+ if s>=mb then bS else if sG(v,s,0)=1&&bdMb(bd,s)=0&&sG(v,s,19)<bO then svFndP(v,bd,i1(s),mb,s,sG(v,s,19)) else svFndP(v,bd,i1(s),mb,bS,bO)
+partial def svPkP(v:u64,mb:u64,rB:u64,aM:u64,aF:u64,aS:u64):u64 uses[Metal,Store]:=
+ let e:=ld(v,0);let bd:=ld(e,219);if rB=0 then cA(cM(aM,65536),cA(cM(aF,2),aS)) else
+ let bs:=svFndP(v,bd,0,mb,mb,uM());if bs>=mb then cA(cM(aM,65536),cA(cM(aF,2),aS)) else
+ let pL:=sG(v,bs,3);let pO:=sG(v,bs,4);let nB:=u64Min(u64Min(cS(pL,pO),rB),2048);
+ let _:=Metal.upload(ld(e,0),ld(e,68),cM(aM,4),sG(v,bs,2),cM(pO,4),cM(nB,4));let _:=setBdLane(bd,bs,nB,aM,sG(v,bs,5));
+ let isF:=if cA(pO,nB)>=pL then 1 else 0;let fS:=if isF=1 then svRegF(v,aF,bs,cS(cA(aM,nB),1)) else 0;
+ svPkP(v,mb,cS(rB,nB),cA(aM,nB),cA(aF,isF),if fS!=0 then 1 else aS)
+partial def svMixC(v:u64,cBd:u64,s:u64,mb:u64,aT:u64):u64 uses[Metal,Store]:=
+ if s>=mb then aT else let e:=ld(v,0);let bd:=ld(e,219);let nB:=bdMb(bd,s);let st0:=sG(v,s,0);
+ if nB=0||sG(v,s,9)!=0 then (let _:=setBdMb(cBd,s,0);svMixC(v,cBd,i1(s),mb,aT))
+ else if st0=2 then (let p:=sG(v,s,5);let _:=writeRowMapRange(ld(e,0),ld(e,217),aT,bdRow(bd,s),0,1);let _:=setBdLane(cBd,s,1,aT,p);let _:=sS(v,s,16,i1(p));svMixC(v,cBd,i1(s),mb,i1(aT)))
+ else (let pL:=sG(v,s,3);let stB:=sG(v,s,4);let p:=sG(v,s,5);let cut:=if pL>2048 then cS(pL,2048) else 0;let _:=sS(v,s,16,cA(p,nB));
+  if cA(stB,nB)<=cut then (let _:=setBdMb(cBd,s,0);svMixC(v,cBd,i1(s),mb,aT))
+  else (let sk:=if stB<cut then cS(cut,stB) else 0;let cn:=cS(nB,sk);let _:=writeRowMapRange(ld(e,0),ld(e,217),aT,cA(bdRow(bd,s),sk),0,cn);let _:=setBdLane(cBd,s,cn,aT,cA(p,sk));svMixC(v,cBd,i1(s),mb,cA(aT,cn))))
+partial def svAdvP(v:u64,bd:u64,s:u64,mb:u64):u64 uses[Store]:=
+ if s>=mb then 0 else let nB:=bdMb(bd,s);
+ let _:=if nB>0&&sG(v,s,0)=1 then (let eB:=cA(sG(v,s,4),nB);if eB<sG(v,s,3) then (let _:=sS(v,s,4,eB);sS(v,s,5,cA(sG(v,s,5),nB))) else 0) else 0;svAdvP(v,bd,i1(s),mb)
+partial def svFinE(v:u64,i:u64,nF:u64,sb:u64,em:u64):u64 uses[Metal,Store]:=
+ if i>=nF then em else let e:=ld(v,0);let bd:=ld(e,219);let s:=ld(ld(v,9),i);
+ let tk:=Metal.readU32(ld(e,0),ld(e,69),cM(i,4));let st0:=sG(v,s,0);
+ let _:=if st0=1 then (let _:=sF(sG(v,s,2));let _:=sS(v,s,2,0);let _:=sS(v,s,4,sG(v,s,3));sS(v,s,5,cA(sG(v,s,5),bdMb(bd,s)))) else sS(v,s,5,i1(sG(v,s,5)));
+ let _:=sS(v,s,6,tk);let _:=sS(v,s,13,i1(sG(v,s,13)));let ab:=sG(v,s,17);let _:=if ab!=0 then outPushTok(ab,tk) else 0;
+ let dn:=svEm(v,s,tk,sb,if em>0 then 1 else 0);let _:=if st0=1&&dn=0 then sS(v,s,0,2) else 0;svFinE(v,i1(i),nF,sb,i1(em))
+partial def svStepU(v:u64,sb:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let e:=ld(v,0);let c:=ld(e,0);let o:=ld(v,1);let mb:=ld(v,3);let bd:=ld(e,219);
+ let em0:=svPassA(v,0,mb,sb,0);let dPk:=svPkD(v,0,mb,0,0);let nD:=dPk/2;
+ let pPk:=svPkP(v,mb,cS(ld(v,4),nD),nD,nD,dPk%2);let tM:=pPk/65536;let nF:=(pPk/2)%32768;let preT:=cS(tM,nD);
+ let _:=st(bd,320,nF);let _:=st(bd,321,0);let _:=st(bd,322,tM);let _:=st(bd,330,pPk%2);
+ let _:=if tM>0 then (
+  let lM:=if preT=0&&nF=tM then 1 else if nF>0 then 4 else 2;
+  let tT:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1 then svMixC(v,ld(v,8),0,mb,0) else 0;let _:=st(e,249,if preT=0 then 1 else 0);
+  let _:=targetForwardBatch(e,bd,lM,if tT>0 then 1 else 0,0);
+  let _:=if tT>0 then (let _:=tapeBegin(e);let _:=dispGatherTraceRows(e,tT);let _:=eBarrier(e);let _:=draftCommitContextBatch(e,ld(v,8),tT);tapeEnd(e)) else 0;
+  let _:=mSync(c);let _:=svAdvP(v,bd,0,mb);svFinE(v,0,nF,sb,em0)
+ ) else em0;cA(cM(preT,65536),cA(nD,em0))
+partial def svStep(v:u64,rem:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ if rem=0 then 0 else let e:=ld(v,0);let o:=ld(v,1);let mb:=ld(v,3);
+ if svCnt(v,0,mb,99,0)=0 then jTy(Store.lit("idle")) else
+ let t0:=Clock.ns();let sb:=jOp(Store.lit("step"));let _:=jK(sb,1,Store.lit("tokens"));let _:=sbPushByte(sb,91);
+ let tb:=u64Min(u64Max2(ld(o,22),2),16);
+ let dOk:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&svTrOk(v,0,mb,tb,ld(e,13))=1 then 1 else 0;
+ let pk:=if dOk=1 then svStepTr(v,sb) else svStepU(v,sb);
+ let _:=sbPushByte(sb,93);let _:=jKU2(sb,Store.lit("prefill_tok"),if dOk=1 then 0 else pk/65536,Store.lit("decode_tok"),if dOk=1 then pk else pk%65536);
+ let _:=jK(sb,1,Store.lit("ms"));let _:=sbPushFixed2(sb,chkDiv(cS(Clock.ns(),t0),10000));let _:=jEnd(sb);svStep(v,cS(rem,1))
+partial def sEq(j:u64,l:u64):bool uses[Store]:=sliceEqLit(ld(j,0),ld(j,3),ld(j,4),l)=1
+partial def svCmd(v:u64,j:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let b:=ld(j,0);let vp:=jFk(j,Store.lit("cmd"));
+ let ok:=if vp!=0&&ld8(b,vp)=34 then (let sp:=zalloc(24);let r:=jsonReadStr(b,ld(j,1),vp,sp);let _:=st(j,3,ld(sp,0));let _:=st(j,4,ld(sp,1));let _:=Store.free(sp);r) else 0;
+ if ok=0 then (let _:=sEr(0,0,Store.lit("unknown cmd"));1)
+ else if sEq(j,Store.lit("add")) then (let _:=svAdd(v,j);1)
+ else if sEq(j,Store.lit("step")) then (let n:=j6(j,Store.lit("n"),1);let _:=if n=0||n=uM()||n>1024 then sEr(0,0,Store.lit("bad step n")) else svStep(v,n);1)
+ else if sEq(j,Store.lit("cancel")) then (
+  let id:=j6(j,Store.lit("id"),uM());let _:=if id=uM() then sEr(0,0,Store.lit("bad id")) else (
+   let s:=svFnd(v,id,0,ld(v,3),0);if s>=ld(v,3) then sEr(id,1,Store.lit("unknown id")) else (let _:=svRel(v,s);let sb:=jOp(Store.lit("cancelled"));let _:=jKU(sb,1,Store.lit("id"),id);jEnd(sb)));1)
+ else if sEq(j,Store.lit("status")) then (
+  let mb:=ld(v,3);let sb:=jOp(Store.lit("status"));let _:=jKU2(sb,Store.lit("active"),svCnt(v,0,mb,99,0),Store.lit("prefill"),svCnt(v,0,mb,1,0));
+  let _:=jKU2(sb,Store.lit("decode"),svCnt(v,0,mb,2,0),Store.lit("max_batch"),mb);
+  let _:=jKU2(sb,Store.lit("prefix_tok"),0,Store.lit("prefix_refs"),0);
+  let _:=jKU(sb,1,Store.lit("vram_mib"),chkDiv(Metal.stat(ld(ld(v,0),0),4),1048576));let _:=jEnd(sb);1)
+ else if sEq(j,Store.lit("quit"))||sEq(j,Store.lit("shutdown")) then (let _:=jTy(Store.lit("bye"));0)
+ else if sEq(j,Store.lit("set_prefix"))||sEq(j,Store.lit("clear_prefix")) then (let _:=sEr(0,0,Store.lit("cascade prefix not enabled"));1)
+ else (let _:=sEr(0,0,Store.lit("unknown cmd"));1)
+partial def svLoop(v:u64):u64 uses[Clock,Console.Read,Console.Write,Metal,Store]:=
+ let ln:=Console.readLineStore(268435456);if ln=0 then 0 else let ll:=Store.len(ln);let rt:=jsonSkipWs(ln,ll,0);
+ if rt>=ll then (let _:=Store.free(ln);svLoop(v)) else
+ let sk:=zalloc(64);let ep:=if ld8(ln,rt)=123 then jW(ln,ll,rt,sk,0,0) else uM();let _:=Store.free(sk);
+ if ep=uM()||jsonSkipWs(ln,ll,ep)!=ll then (let _:=sEr(0,0,Store.lit("malformed json"));let _:=Store.free(ln);svLoop(v)) else
+ let j:=ld(v,12);let _:=st(j,0,ln);let _:=st(j,1,ll);let _:=st(j,2,rt);
+ let kp:=svCmd(v,j);let _:=Store.free(ln);if kp!=0 then svLoop(v) else 0
+partial def svRelAll(v:u64,s:u64,mb:u64):u64 uses[Store]:=if s>=mb then 0 else let _:=if sG(v,s,0)!=0 then svRel(v,s) else 0;svRelAll(v,i1(s),mb)
+partial def runServeBatch(eng:u64,opts:u64,tok:u64):u64 uses[Clock,Console.Read,Console.Write,Metal,Store]:=
+ let mb:=ld(eng,215);let ch:=u64Min(u64Max2(ld(opts,8),mb),ld(eng,14));let v:=zalloc(128);
+ let _:=sW4(v,0,eng,opts,tok,mb);let _:=sW4(v,4,ch,ld(opts,49),0,zalloc(5120));
+ let _:=sW4(v,8,zalloc(4096),zalloc(512),zalloc(cM(mb,256)),zalloc(24));let _:=st(v,12,zalloc(40));
+ let sb:=jOp(Store.lit("ready"));let _:=jKU2(sb,Store.lit("max_batch"),mb,Store.lit("max_ctx"),ld(eng,13));
+ let _:=jKU2(sb,Store.lit("chunk"),ch,Store.lit("vocab"),ld(ld(eng,1),6));
+ let _:=jKU2(sb,Store.lit("m4"),if ld(eng,16)=0 then 1 else 0,Store.lit("nax"),ld(eng,320));
+ let _:=jKU2(sb,Store.lit("draft"),if ld(eng,18)=1&&ld(opts,19)=0&&ld(opts,21)=1 then 1 else 0,Store.lit("cascade"),0);let _:=jEnd(sb);
+ let _:=svLoop(v);let _:=svRelAll(v,0,mb);
+ let _:=sF(ld(v,7));let _:=sF(ld(v,8));let _:=sF(ld(v,9));let _:=sF(ld(v,10));let _:=sF(ld(v,11));let _:=sF(ld(v,12));Store.free(v)

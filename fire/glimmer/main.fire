@@ -14,7 +14,7 @@
 --  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0),
 --  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42),
 --  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0),
---  56=noM5Nax(0), 57=m5NaxM8(0), 58=aneExplicit(0), 59=aneFExplicit(0), 60=wantW8A8(0)
+--  56=noM5Nax(0), 57=m5NaxM8(0), 58=aneExplicit(0), 59=aneFExplicit(0), 60=wantW8A8(0), 61=serveBatch(0)
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -69,6 +69,9 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--w8a8")) = 1 then
     let w := st(opts, 60, 1);
     chkAdd(i, 1)
+  else if strEq(a, Store.lit("--serve-batch")) = 1 then
+    let w := st(opts, 61, 1);
+    chkAdd(i, 1)
   else
     chkAdd(i, 1)
 
@@ -76,7 +79,8 @@ partial def buildEngineFlags(opts: u64, wantDraft: u64, wantCls: u64) : u64 uses
   let b01 := chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2));
   let b23 := chkAdd(chkMul(wantDraft, 4), chkMul(wantCls, 8));
   let b45 := chkAdd(chkMul(ld(opts, 56), 16), chkMul(ld(opts, 57), 32));
-  chkAdd(chkAdd(b01, b23), chkAdd(b45, chkMul(ld(opts, 60), 64)))
+  let b67 := chkAdd(chkMul(ld(opts, 60), 64), chkMul(ld(opts, 61), 128));
+  chkAdd(chkAdd(b01, b23), chkAdd(b45, b67))
 
 -- F32.parseStoreBits accepts a prefix and returns 0 on a failed parse. Check
 -- the whole argument so an invalid temperature cannot silently enable greedy mode.
@@ -604,107 +608,6 @@ partial def decodeSpecSampleLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: 
           let uc := draftCommitContext(eng, nCommitted, curPos, 0);
           decodeSpecSampleLoop(eng, genBox, nextAnchor, blockR, maxTok, ignoreEos, statsBox, res2)
 
--- Full-context O(1) hash-chained 3-gram + 4-gram reverse lookup -> writes eng[79] (hist_buf)
--- hi struct (40 bytes): [0]=headBuf(65536 u32s), [1]=prevBuf(cap u32s), [2]=indexedEnd, [3]=prevCap, [4]=hSize
-def histHash3(a: u64, b: u64, c: u64) : u64 :=
-  let a1 := chkMod(a, 1048576);
-  let b1 := chkMod(b, 1048576);
-  let c1 := chkMod(c, 1048576);
-  let s1 := chkAdd(chkMul(a1, 1315423911), chkMul(b1, 2654435761));
-  let m1 := chkMod(s1, 4294967296);
-  let s2 := chkAdd(chkMul(m1, 2246822519), chkMul(c1, 3266489917));
-  let m2 := chkMod(chkDiv(s2, 65536), 4294967296);
-  chkMod(chkAdd(m2, chkDiv(m2, 65536)), 65536)
-
-partial def histIdxNew(cap: u64) : u64 uses [Store] :=
-  let hi := zalloc(40);
-  let w0 := st(hi, 0, Store.alloc(262144));
-  let w1 := st(hi, 1, Store.alloc(chkMul(cap, 4)));
-  let w2 := st(hi, 2, 0);
-  let w3 := st(hi, 3, cap);
-  let w4 := st(hi, 4, 65536);
-  hi
-
-partial def histIdxFree(hi: u64) : u64 uses [Store] :=
-  if hi = 0 then 0
-  else
-    let f0 := Store.free(ld(hi, 0));
-    let f1 := Store.free(ld(hi, 1));
-    Store.free(hi)
-
-partial def histIdxSyncLoop(headBuf: u64, prevBuf: u64, ids: u64, pos: u64, endExcl: u64) : u64 uses [Store] :=
-  if pos >= endExcl then pos
-  else
-    let h := histHash3(ld32(ids, pos), ld32(ids, chkAdd(pos, 1)), ld32(ids, chkAdd(pos, 2)));
-    let old := ld32(headBuf, h);
-    let w1 := st32(prevBuf, pos, old);
-    let w2 := st32(headBuf, h, chkAdd(pos, 1));
-    histIdxSyncLoop(headBuf, prevBuf, ids, chkAdd(pos, 1), endExcl)
-
-partial def histIdxSync(hi: u64, ids: u64, endExcl: u64) : u64 uses [Store] :=
-  let lim := u64Min(endExcl, ld(hi, 3));
-  let cur := ld(hi, 2);
-  if cur >= lim then cur
-  else
-    let nxt := histIdxSyncLoop(ld(hi, 0), ld(hi, 1), ids, cur, lim);
-    st(hi, 2, nxt)
-
-partial def writeHistSliceAt(ctx: u64, histGpu: u64, byteOff: u64, allIds: u64, startPos: u64, i: u64, cnt: u64) : u64 uses [Metal, Store] :=
-  if i >= cnt then cnt
-  else
-    let w := Metal.writeU32(ctx, histGpu, chkAdd(byteOff, chkMul(i, 4)), ld32(allIds, chkAdd(startPos, i)));
-    writeHistSliceAt(ctx, histGpu, byteOff, allIds, startPos, chkAdd(i, 1), cnt)
-
-partial def writeHistSlice(ctx: u64, histGpu: u64, allIds: u64, startPos: u64, i: u64, cnt: u64) : u64 uses [Metal, Store] :=
-  writeHistSliceAt(ctx, histGpu, 0, allIds, startPos, i, cnt)
-
-partial def histMatchLenLoop(ids: u64, pLeft: u64, qLeft: u64, len: u64) : u64 uses [Store] :=
-  if len >= 64 then len
-  else if ld32(ids, pLeft) != ld32(ids, qLeft) then len
-  else if pLeft = 0 || qLeft = 0 then chkAdd(len, 1)
-  else histMatchLenLoop(ids, chkSub(pLeft, 1), chkSub(qLeft, 1), chkAdd(len, 1))
-
-partial def histIdxProbeLoop(prevBuf: u64, ids: u64, curP1: u64, steps: u64, nAll: u64, bestPack: u64) : u64 uses [Store] :=
-  if curP1 = 0 || steps >= 128 || chkMod(bestPack, 128) >= 64 then bestPack
-  else
-    let pos := chkSub(curP1, 1);
-    let nxt := ld32(prevBuf, pos);
-    let t1 := ld32(ids, chkSub(nAll, 3));
-    let t2 := ld32(ids, chkSub(nAll, 2));
-    let t3 := ld32(ids, chkSub(nAll, 1));
-    if ld32(ids, pos) = t1 && ld32(ids, chkAdd(pos, 1)) = t2 && ld32(ids, chkAdd(pos, 2)) = t3 then
-      let mLen := if pos = 0 then 3 else histMatchLenLoop(ids, chkSub(pos, 1), chkSub(nAll, 4), 3);
-      let oldLen := chkMod(bestPack, 128);
-      let nextBest := if mLen > oldLen then chkAdd(chkMul(chkAdd(pos, 3), 128), mLen) else bestPack;
-      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, nextBest)
-    else
-      histIdxProbeLoop(prevBuf, ids, nxt, chkAdd(steps, 1), nAll, bestPack)
-
-partial def histIdxProbeAt(ctx: u64, histGpu: u64, byteOff: u64, hi: u64, allBox: u64, useHist: u64, maxHist: u64) : u64 uses [Metal, Store] :=
-  if useHist = 0 || maxHist = 0 || hi = 0 then 0
-  else
-    let nAll := ld(allBox, 1);
-    if nAll < 5 then 0
-    else
-      let ids := ld(allBox, 0);
-      let uSync := histIdxSync(hi, ids, chkSub(nAll, 3));
-      let h := histHash3(ld32(ids, chkSub(nAll, 3)), ld32(ids, chkSub(nAll, 2)), ld32(ids, chkSub(nAll, 1)));
-      let headP1 := ld32(ld(hi, 0), h);
-      let res := histIdxProbeLoop(ld(hi, 1), ids, headP1, 0, nAll, 0);
-      let mLen := chkMod(res, 128);
-      if mLen = 0 then 0
-      else
-        let mStart := chkDiv(res, 128);
-        let avail := chkSub(nAll, mStart);
-        let cnt := u64Min(avail, maxHist);
-        if cnt = 0 then 0
-        else
-          let uw := writeHistSliceAt(ctx, histGpu, byteOff, ids, mStart, 0, cnt);
-          chkAdd(cnt, chkMul(mLen, 16))
-
-partial def histIdxProbe(ctx: u64, histGpu: u64, hi: u64, allBox: u64, useHist: u64, maxHist: u64) : u64 uses [Metal, Store] :=
-  histIdxProbeAt(ctx, histGpu, 0, hi, allBox, useHist, maxHist)
-
 -- Exact Z3-verified greedy speculative tree acceptance (matches fire/mg_tree_accept.fire!)
 -- tState: [0]=genBox, [1]=allBox, [2]=opts, [3]=statsBox, [4]=res3, [5]=blockR, [6]=treeBudget, [7]=useHist, [8]=hi
 partial def findTreeChild(ctx: u64, propBuf: u64, parBuf: u64, limit: u64, curNode: u64, wantTok: u64, scan: u64) : u64 uses [Metal] :=
@@ -794,10 +697,6 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
           let cm2 := eCommit(eng, 1);
           let te2 := tapeEnd(eng);
           decodeSpecTreeLoop(eng, tState, nextAnchor)
-
-partial def copyPromptToAll(allBox: u64, promptIds: u64, nPrompt: u64) : u64 uses [Store] :=
-  let cp := copySlice(ld(allBox, 0), 0, promptIds, 0, chkMul(nPrompt, 4));
-  st(allBox, 1, nPrompt)
 
 partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, out2: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
@@ -2282,819 +2181,196 @@ partial def loadPromptAndBumpCtx(modelDir: u64, opts: u64, out3: u64) : u64 uses
     let w1 := st(out3, 1, pBox);
     st(out3, 2, tokNs)
 
--- ============================================================================
--- Batched B=N (B in {2, 4, 8}) Prompt Loader, Ragged Prefill, Decode & Stats
--- ============================================================================
-partial def findLineEnd(buf: u64, n: u64, pos: u64) : u64 uses [Store] :=
-  if pos >= n then n
-  else if ld8(buf, pos) = 10 then pos
-  else findLineEnd(buf, n, chkAdd(pos, 1))
-
-partial def parseBatchTokLinesLoop(buf: u64, n: u64, pos: u64, pBoxes: u64, cnt: u64, bSize: u64) : u64 uses [Store] :=
-  if pos >= n || cnt >= bSize then cnt
-  else
-    let eol := findLineEnd(buf, n, pos);
-    let len0 := chkSub(eol, pos);
-    let len1 := if len0 > 0 && ld8(buf, chkSub(eol, 1)) = 13 then chkSub(len0, 1) else len0;
-    let nxt := if eol < n then chkAdd(eol, 1) else n;
-    if len1 = 0 then parseBatchTokLinesLoop(buf, n, nxt, pBoxes, cnt, bSize)
-    else
-      let lineS := sliceDup(buf, pos, len1);
-      let box := parseCsvTokens(lineS);
-      let fL := Store.free(lineS);
-      let w := st(pBoxes, cnt, box);
-      parseBatchTokLinesLoop(buf, n, nxt, pBoxes, chkAdd(cnt, 1), bSize)
-
-partial def parseBatchJsonPromptsLoop(buf: u64, n: u64, pos0: u64, tok: u64, addBos: u64, pBoxes: u64, cnt: u64, bSize: u64) : u64 uses [Console.Write, Store] :=
-  let pos := jsonSkipWs(buf, n, pos0);
-  if pos >= n || cnt >= bSize then cnt
-  else
-    let c := ld8(buf, pos);
-    if c = 93 then cnt
-    else if c = 44 then parseBatchJsonPromptsLoop(buf, n, chkAdd(pos, 1), tok, addBos, pBoxes, cnt, bSize)
-    else if c != 34 then die(Store.lit("Invalid JSON string array in --batch-prompts"))
-    else
-      let span3 := zalloc(24);
-      let ok := jsonReadStr(buf, n, pos, span3);
-      let sOff := ld(span3, 0);
-      let sLen := ld(span3, 1);
-      let afterQ := ld(span3, 2);
-      let fSp := Store.free(span3);
-      let tmpBuf := Store.alloc(chkAdd(sLen, 16));
-      let decLen := jsonUnescape(buf, sOff, sLen, tmpBuf);
-      let strH := sliceDup(tmpBuf, 0, decLen);
-      let fTmp := Store.free(tmpBuf);
-      let box := tokEncode(tok, strH, addBos);
-      let fStr := Store.free(strH);
-      let w := st(pBoxes, cnt, box);
-      parseBatchJsonPromptsLoop(buf, n, afterQ, tok, addBos, pBoxes, chkAdd(cnt, 1), bSize)
-
-partial def parseBatchLinePromptsLoop(buf: u64, n: u64, pos: u64, tok: u64, addBos: u64, pBoxes: u64, cnt: u64, bSize: u64) : u64 uses [Console.Write, Store] :=
-  if pos >= n || cnt >= bSize then cnt
-  else
-    let eol := findLineEnd(buf, n, pos);
-    let len0 := chkSub(eol, pos);
-    let len1 := if len0 > 0 && ld8(buf, chkSub(eol, 1)) = 13 then chkSub(len0, 1) else len0;
-    let nxt := if eol < n then chkAdd(eol, 1) else n;
-    if len1 = 0 && nxt >= n then cnt
-    else
-      let lineS := sliceDup(buf, pos, len1);
-      let box := tokEncode(tok, lineS, addBos);
-      let fL := Store.free(lineS);
-      let w := st(pBoxes, cnt, box);
-      parseBatchLinePromptsLoop(buf, n, nxt, tok, addBos, pBoxes, chkAdd(cnt, 1), bSize)
-
-partial def dupBox(srcBox: u64) : u64 uses [Store] :=
-  let n := ld(srcBox, 1);
-  let nb := zalloc(24);
-  let cap := u64Max2(n, 16);
-  let buf := Store.alloc(chkMul(cap, 4));
-  let cp := copySlice(buf, 0, ld(srcBox, 0), 0, chkMul(n, 4));
-  let w0 := st(nb, 0, buf);
-  let w1 := st(nb, 1, n);
-  let w2 := st(nb, 2, cap);
-  nb
-
-partial def fillReplicateBoxes(pBoxes: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let w := st(pBoxes, b, dupBox(ld(pBoxes, 0)));
-    fillReplicateBoxes(pBoxes, chkAdd(b, 1), bSize)
-
-partial def validateBatchBoxesLoop(pBoxes: u64, b: u64, bSize: u64, maxLen: u64) : u64 uses [Console.Write, Store] :=
-  if b >= bSize then maxLen
-  else
-    let n := ld(ld(pBoxes, b), 1);
-    if n = 0 then die(Store.lit("Empty prompt in batch"))
-    else validateBatchBoxesLoop(pBoxes, chkAdd(b, 1), bSize, u64Max2(maxLen, n))
-
-partial def loadBatchPromptsAndBumpCtx(modelDir: u64, opts: u64, out3: u64) : u64 uses [Clock, Console.Write, Files.Read, Store] :=
-  let bSize := ld(opts, 32);
-  let t0 := Clock.ns();
-  let needTok := if ld(opts, 34) = 0 && (ld(opts, 5) = 0 || ld(opts, 33) != 0 || ld(opts, 10) = 0) then 1 else 0;
-  let tok := if needTok = 1 then
-    let tmpCfg := cfgLoadTarget(modelDir);
-    let tk := tokLoad(modelDir, tmpCfg);
-    let fc := Store.free(tmpCfg);
-    tk
-  else 0;
-  let tokNs := chkSub(Clock.ns(), t0);
-  let addBos := if ld(opts, 20) = 1 then 0 else 1;
-  let pBoxes := zalloc(512);
-  let loaded := if ld(opts, 34) != 0 then
-    let fPath := ld(opts, 34);
-    let fTxt := Files.readStore(fPath, 0, Store.len(fPath));
-    if fTxt = 0 then die2(Store.lit("Failed reading --batch-prompt-tokens file: "), fPath)
-    else
-      let c := parseBatchTokLinesLoop(fTxt, Store.len(fTxt), 0, pBoxes, 0, bSize);
-      let ff := Store.free(fTxt);
-      c
-  else if ld(opts, 33) != 0 then
-    let fPath := ld(opts, 33);
-    let fTxt := Files.readStore(fPath, 0, Store.len(fPath));
-    if fTxt = 0 then die2(Store.lit("Failed reading --batch-prompts file: "), fPath)
-    else
-      let n := Store.len(fTxt);
-      let p0 := jsonSkipWs(fTxt, n, 0);
-      let c := if p0 < n && ld8(fTxt, p0) = 91 then
-        parseBatchJsonPromptsLoop(fTxt, n, chkAdd(p0, 1), tok, addBos, pBoxes, 0, bSize)
-      else
-        parseBatchLinePromptsLoop(fTxt, n, 0, tok, addBos, pBoxes, 0, bSize);
-      let ff := Store.free(fTxt);
-      c
-  else
-    let pBox := if ld(opts, 5) != 0 then
-      parseCsvTokens(ld(opts, 5))
-    else if ld(opts, 4) != 0 then
-      let fPath := ld(opts, 4);
-      let fTxt := Files.readStore(fPath, 0, Store.len(fPath));
-      if fTxt = 0 then die2(Store.lit("Failed reading prompt-file: "), fPath)
-      else
-        let pb := tokEncode(tok, fTxt, addBos);
-        let ff := Store.free(fTxt);
-        pb
-    else
-      let pTxt := if ld(opts, 3) != 0 then ld(opts, 3) else Store.lit("Hello");
-      tokEncode(tok, pTxt, addBos);
-    let w0 := st(pBoxes, 0, pBox);
-    1;
-  let uRep := if loaded = 1 && bSize > 1 then fillReplicateBoxes(pBoxes, 1, bSize)
-              else if loaded < bSize then die(Store.lit("Batch prompt file has fewer prompts than --batch B"))
-              else 0;
-  let maxPrompt := validateBatchBoxesLoop(pBoxes, 0, bSize, 0);
-  let needCtx := chkAdd(chkAdd(maxPrompt, ld(opts, 6)), 64);
-  let effMaxCtx := u64Max2(ld(opts, 7), needCtx);
-  let wCtx := st(opts, 7, effMaxCtx);
-  let w0 := st(out3, 0, tok);
-  let w1 := st(out3, 1, pBoxes);
-  st(out3, 2, tokNs)
-
-partial def countRemLanes(pBoxes: u64, startArr: u64, b: u64, bSize: u64, acc: u64) : u64 uses [Store] :=
-  if b >= bSize then acc
-  else
-    let n := ld(ld(pBoxes, b), 1);
-    let s := ld(startArr, b);
-    countRemLanes(pBoxes, startArr, chkAdd(b, 1), bSize, if s < n then chkAdd(acc, 1) else acc)
-
-partial def prepPrefillChunkLoop(eng: u64, pBoxes: u64, startArr: u64, finLaneArr: u64, b: u64, laneChunk: u64, accM: u64, accFin: u64) : u64 uses [Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let bd := ld(eng, 219);
-  if b >= bSize then
-    let wF := st(bd, 320, accFin);
-    let wP := st(bd, 321, 0);
-    let wM := st(bd, 322, accM);
-    accM
-  else
-    let box := ld(pBoxes, b);
-    let nPrompt := ld(box, 1);
-    let stB := ld(startArr, b);
-    if stB >= nPrompt then
-      let wl := setBdLane(bd, b, 0, accM, stB);
-      prepPrefillChunkLoop(eng, pBoxes, startArr, finLaneArr, chkAdd(b, 1), laneChunk, accM, accFin)
-    else
-      let rem := chkSub(nPrompt, stB);
-      let nB := u64Min(rem, laneChunk);
-      let endB := chkAdd(stB, nB);
-      let up := Metal.upload(ld(eng, 0), ld(eng, 68), chkMul(accM, 4), ld(box, 0), chkMul(stB, 4), chkMul(nB, 4));
-      let wl := setBdLane(bd, b, nB, accM, stB);
-      let isFin := if endB >= nPrompt then 1 else 0;
-      let uFin := if isFin = 1 then
-        let wf1 := setBdFin(bd, accFin, chkSub(chkAdd(accM, nB), 1));
-        st(finLaneArr, accFin, b)
-      else 0;
-      prepPrefillChunkLoop(eng, pBoxes, startArr, finLaneArr, chkAdd(b, 1), laneChunk, chkAdd(accM, nB), chkAdd(accFin, isFin))
-
-partial def checkNeedTracePrefillLoop(pBoxes: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let nB := bdMb(bd, b);
-    if nB = 0 then checkNeedTracePrefillLoop(pBoxes, bd, chkAdd(b, 1), bSize)
-    else
-      let nPrompt := ld(ld(pBoxes, b), 1);
-      let cutB := if nPrompt > 2048 then chkSub(nPrompt, 2048) else 0;
-      let endB := chkAdd(bdPos(bd, b), nB);
-      if endB > cutB then 1 else checkNeedTracePrefillLoop(pBoxes, bd, chkAdd(b, 1), bSize)
-
-partial def writeRowMapRange(ctx: u64, rmBuf: u64, dstOff: u64, srcOff: u64, j: u64, cnt: u64) : u64 uses [Metal] :=
-  if j >= cnt then 0
-  else
-    let w := Metal.writeU32(ctx, rmBuf, chkMul(chkAdd(dstOff, j), 4), chkAdd(srcOff, j));
-    writeRowMapRange(ctx, rmBuf, dstOff, srcOff, chkAdd(j, 1), cnt)
-
-partial def buildPrefillDraftCommitLoop(eng: u64, pBoxes: u64, cBd: u64, dCtxArr: u64, b: u64, bSize: u64, accT: u64) : u64 uses [Metal, Store] :=
-  if b >= bSize then accT
-  else
-    let bd := ld(eng, 219);
-    let nB := bdMb(bd, b);
-    if nB = 0 then
-      let w0 := setBdMb(cBd, b, 0);
-      buildPrefillDraftCommitLoop(eng, pBoxes, cBd, dCtxArr, chkAdd(b, 1), bSize, accT)
-    else
-      let nPrompt := ld(ld(pBoxes, b), 1);
-      let stB := bdPos(bd, b);
-      let rowOff := bdRow(bd, b);
-      let endB := chkAdd(stB, nB);
-      let cutB := if nPrompt > 2048 then chkSub(nPrompt, 2048) else 0;
-      let wd := st(dCtxArr, b, endB);
-      if endB <= cutB then
-        let w0 := setBdMb(cBd, b, 0);
-        buildPrefillDraftCommitLoop(eng, pBoxes, cBd, dCtxArr, chkAdd(b, 1), bSize, accT)
-      else
-        let skip := if stB < cutB then chkSub(cutB, stB) else 0;
-        let cnt := chkSub(nB, skip);
-        let uw := writeRowMapRange(ld(eng, 0), ld(eng, 217), accT, chkAdd(rowOff, skip), 0, cnt);
-        let wl := setBdLane(cBd, b, cnt, accT, chkAdd(stB, skip));
-        buildPrefillDraftCommitLoop(eng, pBoxes, cBd, dCtxArr, chkAdd(b, 1), bSize, chkAdd(accT, cnt))
-
-partial def readFinToksLoop(ctx: u64, outTokBuf: u64, finLaneArr: u64, firstTokArr: u64, i: u64, nFin: u64) : u64 uses [Metal, Store] :=
-  if i >= nFin then 0
-  else
-    let lane := ld(finLaneArr, i);
-    let tokId := Metal.readU32(ctx, outTokBuf, chkMul(i, 4));
-    let w := st(firstTokArr, lane, tokId);
-    readFinToksLoop(ctx, outTokBuf, finLaneArr, firstTokArr, chkAdd(i, 1), nFin)
-
-partial def advancePrefillStartsLoop(bd: u64, startArr: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let w := st(startArr, b, chkAdd(ld(startArr, b), bdMb(bd, b)));
-    advancePrefillStartsLoop(bd, startArr, chkAdd(b, 1), bSize)
-
-partial def prefillBatchLoop(eng: u64, pBoxes: u64, startArr: u64, firstTokArr: u64, dCtxArr: u64, chunkSz: u64, cBd: u64, finLaneArr: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let nRem := countRemLanes(pBoxes, startArr, 0, bSize, 0);
-  if nRem = 0 then 0
-  else
-    let ctx := ld(eng, 0);
-    let bd := ld(eng, 219);
-    let laneChunk := u64Min(u64Max2(chkDiv(chunkSz, nRem), 1), 2048);
-    let totalM := prepPrefillChunkLoop(eng, pBoxes, startArr, finLaneArr, 0, laneChunk, 0, 0);
-    let nFin := ld(bd, 320);
-    let lMode := if nFin > 0 then 4 else 2;
-    let recTr := if ld(eng, 18) = 1 then checkNeedTracePrefillLoop(pBoxes, bd, 0, bSize) else 0;
-    let uf := targetForwardBatch(eng, bd, lMode, recTr, 0);
-    let ud := if ld(eng, 18) = 1 then
-      let totalT := buildPrefillDraftCommitLoop(eng, pBoxes, cBd, dCtxArr, 0, bSize, 0);
-      if totalT > 0 then
-        let tb := tapeBegin(eng);
-        let ug := dispGatherTraceRows(eng, totalT);
-        let br := eBarrier(eng);
-        let uc := draftCommitContextBatch(eng, cBd, totalT);
-        tapeEnd(eng)
-      else 0
-    else 0;
-    let sy := mSync(ctx);
-    let uaAne := aneCheckChunkJobs(eng);
-    let ur := if nFin > 0 then readFinToksLoop(ctx, ld(eng, 69), finLaneArr, firstTokArr, 0, nFin) else 0;
-    let ua := advancePrefillStartsLoop(bd, startArr, 0, bSize);
-    prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr)
-
--- Batched Autoregressive Decode Step (for --no-draft or maxCtx lane fallback)
-partial def prepAutoBatchStepLoop(eng: u64, bs: u64, genBoxes: u64, maxTok: u64, ignoreEos: u64, b: u64, accM: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let bd := ld(eng, 219);
-  if b >= bSize then
-    let wP := st(bd, 321, 1);
-    let wM := st(bd, 322, accM);
-    accM
-  else
-    let cfg := ld(eng, 1);
-    let maxCtx := ld(eng, 13);
-    let gBox := ld(genBoxes, b);
-    let curTok := bsTok(bs, b);
-    let curPos := bsPos(bs, b);
-    let active := if ld(gBox, 1) < maxTok && isEosTok(cfg, curTok, ignoreEos) = 0 && curPos < maxCtx then 1 else 0;
-    if active = 1 then
-      let ctx := ld(eng, 0);
-      let wt := Metal.writeU32(ctx, ld(eng, 68), chkMul(accM, 4), curTok);
-      let tagged := tagLanePos(b, curPos, bSize);
-      let wp := Metal.writeU32(ctx, ld(eng, 70), chkMul(b, 64), tagged);
-      let wl := setBdLane(bd, b, 1, accM, curPos);
-      prepAutoBatchStepLoop(eng, bs, genBoxes, maxTok, ignoreEos, chkAdd(b, 1), chkAdd(accM, 1))
-    else
-      let wl := setBdLane(bd, b, 0, accM, curPos);
-      prepAutoBatchStepLoop(eng, bs, genBoxes, maxTok, ignoreEos, chkAdd(b, 1), accM)
-
-partial def finishAutoBatchStepLoop(eng: u64, bs: u64, genBoxes: u64, b: u64, bSize: u64) : u64 uses [Metal, Store] :=
-  if b >= bSize then 0
-  else
-    let bd := ld(eng, 219);
-    let u := if bdMb(bd, b) = 1 then
-      let nxtTok := Metal.readU32(ld(eng, 0), ld(eng, 69), chkMul(bdRow(bd, b), 4));
-      let p := outPushTok(ld(genBoxes, b), nxtTok);
-      let wT := setBsTok(bs, b, nxtTok);
-      setBsPos(bs, b, chkAdd(bsPos(bs, b), 1))
-    else 0;
-    finishAutoBatchStepLoop(eng, bs, genBoxes, chkAdd(b, 1), bSize)
-
-partial def decodeAutoBatchLoop(eng: u64, bs: u64, genBoxes: u64, maxTok: u64, ignoreEos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let totalM := prepAutoBatchStepLoop(eng, bs, genBoxes, maxTok, ignoreEos, 0, 0);
-  if totalM = 0 then 0
-  else
-    let uf := targetForwardBatch(eng, ld(eng, 219), 1, 0, 0);
-    let sy := mSync(ld(eng, 0));
-    let ufin := finishAutoBatchStepLoop(eng, bs, genBoxes, 0, ld(eng, 215));
-    decodeAutoBatchLoop(eng, bs, genBoxes, maxTok, ignoreEos)
-
--- Batched DFlash2 Speculative Tree Decode Loop
--- btState (80 bytes): [0]=bs, [1]=genBoxes, [2]=allBoxes, [3]=hiArr, [4]=opts, [5]=statsBox, [6]=cBd, [7]=blockR, [8]=treeBudget, [9]=res3
-partial def findTreeChildAt(ctx: u64, propBuf: u64, propBaseOff: u64, parBuf: u64, parBaseOff: u64, pack: u64, curNode: u64, wantTok: u64) : u64 uses [Metal] :=
-  let limit := pack / 65536;
-  let scan := pack % 65536;
-  if scan >= limit then limit
-  else if Metal.readU32(ctx, parBuf, chkAdd(parBaseOff, chkMul(scan, 4))) = curNode &&
-          Metal.readU32(ctx, propBuf, chkAdd(propBaseOff, chkMul(scan, 4))) = wantTok then scan
-  else findTreeChildAt(ctx, propBuf, propBaseOff, parBuf, parBaseOff, chkAdd(pack, 1), curNode, wantTok)
-
-partial def acceptSpecTreeLane(eng: u64, btState: u64, lane: u64, kSlot: u64, curNode: u64, depth: u64, needCmp: u64) : u64 uses [Metal, Store] :=
-  let ctx := ld(eng, 0);
-  let cfg := ld(eng, 1);
-  let genBox := ld(ld(btState, 1), lane);
-  let allBox := ld(ld(btState, 2), lane);
-  let opts := ld(btState, 4);
-  let limit := ld(btState, 8);
-  let res3 := ld(btState, 9);
-  let maxTok := ld(opts, 6);
-  let ignoreEos := ld(opts, 17);
-  let laneOff := chkMul(lane, 64);
-  let slotOff := chkMul(chkMul(kSlot, limit), 4);
-  let wp := Metal.writeU32(ctx, ld(eng, 77), chkAdd(laneOff, chkMul(depth, 4)), curNode);
-  let cmp := if curNode != depth then 1 else needCmp;
-  let pred := Metal.readU32(ctx, ld(eng, 69), chkAdd(slotOff, chkMul(curNode, 4)));
-  let p1 := if ld(genBox, 1) < maxTok then outPushTok(genBox, pred) else 0;
-  let p2 := outPushTok(allBox, pred);
-  let hitEos := isEosTok(cfg, pred, ignoreEos);
-  if hitEos = 1 || ld(genBox, 1) >= maxTok || chkAdd(depth, 1) >= limit then
-    let w0 := st(res3, 0, pred);
-    let w1 := st(res3, 1, hitEos);
-    let w2 := st(res3, 2, cmp);
-    depth
-  else
-    let pack := chkAdd(chkMul(limit, 65536), chkAdd(curNode, 1));
-    let child := findTreeChildAt(ctx, ld(eng, 68), slotOff, ld(eng, 76), laneOff, pack, curNode, pred);
-    if child >= limit then
-      let w0 := st(res3, 0, pred);
-      let w1 := st(res3, 1, 0);
-      let w2 := st(res3, 2, cmp);
-      depth
-    else
-      acceptSpecTreeLane(eng, btState, lane, kSlot, child, chkAdd(depth, 1), cmp)
-
-partial def writePathRowMapLoop(ctx: u64, rmBuf: u64, pathBuf: u64, laneOff: u64, dstBase: u64, srcBase: u64, d: u64, nComm: u64) : u64 uses [Metal] :=
-  if d >= nComm then 0
-  else
-    let node := Metal.readU32(ctx, pathBuf, chkAdd(laneOff, chkMul(d, 4)));
-    let w := Metal.writeU32(ctx, rmBuf, chkMul(chkAdd(dstBase, d), 4), chkAdd(srcBase, node));
-    writePathRowMapLoop(ctx, rmBuf, pathBuf, laneOff, dstBase, srcBase, chkAdd(d, 1), nComm)
-
-partial def collectSpecLanesLoop(eng: u64, btState: u64, b: u64, bSize: u64, accSpec: u64, accAr: u64) : u64 uses [Metal, Store] :=
-  let bs := ld(btState, 0);
-  if b >= bSize then
-    let ws := st(bs, 320, accSpec);
-    chkAdd(chkMul(accSpec, 256), accAr)
-  else
-    let cfg := ld(eng, 1);
-    let maxCtx := ld(eng, 13);
-    let opts := ld(btState, 4);
-    let maxTok := ld(opts, 6);
-    let ignoreEos := ld(opts, 17);
-    let useHist := ld(opts, 24);
-    let treeBudget := ld(btState, 8);
-    let gBox := ld(ld(btState, 1), b);
-    let anchor := bsTok(bs, b);
-    let curPos := bsPos(bs, b);
-    let bd := ld(eng, 219);
-    let active := if ld(gBox, 1) < maxTok && isEosTok(cfg, anchor, ignoreEos) = 0 && curPos < maxCtx then 1 else 0;
-    if active = 1 && chkAdd(curPos, treeBudget) <= maxCtx then
-      let hp := histIdxProbeAt(ld(eng, 0), ld(eng, 79), chkMul(b, 64), ld(ld(btState, 3), b), ld(ld(btState, 2), b), useHist, 7);
-      let wh := setBsHist(bs, b, hp);
-      let wl := setBsAct(bs, accSpec, b);
-      let wb := setBdLane(bd, b, treeBudget, chkMul(accSpec, treeBudget), curPos);
-      collectSpecLanesLoop(eng, btState, chkAdd(b, 1), bSize, chkAdd(accSpec, 1), accAr)
-    else
-      let wb := setBdLane(bd, b, 0, 0, curPos);
-      let isAr := if active = 1 then 1 else 0;
-      collectSpecLanesLoop(eng, btState, chkAdd(b, 1), bSize, accSpec, chkAdd(accAr, isAr))
-
-partial def zeroCommitArrsLoop(bs: u64, cBd: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let w1 := setBsNeed(bs, b, 0);
-    let w2 := setBsAcc(bs, b, 0);
-    let w3 := setBdMb(cBd, b, 0);
-    zeroCommitArrsLoop(bs, cBd, chkAdd(b, 1), bSize)
-
-partial def acceptSpecTreeBatchLoop(eng: u64, btState: u64, k: u64, nSpec: u64, accT: u64) : u64 uses [Metal, Store] :=
-  if k >= nSpec then accT
-  else
-    let bs := ld(btState, 0);
-    let opts := ld(btState, 4);
-    let statsBox := ld(btState, 5);
-    let cBd := ld(btState, 6);
-    let limit := ld(btState, 8);
-    let res3 := ld(btState, 9);
-    let maxTok := ld(opts, 6);
-    let lane := bsAct(bs, k);
-    let oldPos := bsPos(bs, lane);
-    let kAcc := acceptSpecTreeLane(eng, btState, lane, k, 0, 0, 0);
-    let nextAnchor := ld(res3, 0);
-    let hitEos := ld(res3, 1);
-    let needCmp := ld(res3, 2);
-    let nComm := chkAdd(kAcc, 1);
-    let s0 := st(statsBox, 0, chkAdd(ld(statsBox, 0), 1));
-    let s1 := st(statsBox, 1, chkAdd(ld(statsBox, 1), kAcc));
-    let wA := setBsTok(bs, lane, nextAnchor);
-    let wP := setBsPos(bs, lane, chkAdd(oldPos, nComm));
-    let gBox := ld(ld(btState, 1), lane);
-    if hitEos = 1 || ld(gBox, 1) >= maxTok then
-      acceptSpecTreeBatchLoop(eng, btState, chkAdd(k, 1), nSpec, accT)
-    else
-      let w1 := setBsNeed(bs, lane, needCmp);
-      let w2 := setBsAcc(bs, lane, kAcc);
-      let w3 := setBsOld(bs, lane, oldPos);
-      let uw := writePathRowMapLoop(ld(eng, 0), ld(eng, 217), ld(eng, 77), chkMul(lane, 64), accT, chkMul(k, limit), 0, nComm);
-      let wc := setBdLane(cBd, lane, nComm, accT, oldPos);
-      let wd := setBsDCtx(bs, lane, chkAdd(oldPos, nComm));
-      acceptSpecTreeBatchLoop(eng, btState, chkAdd(k, 1), nSpec, chkAdd(accT, nComm))
-
-partial def decodeSpecTreeBatchLoop(eng: u64, btState: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let bs := ld(btState, 0);
-  let opts := ld(btState, 4);
-  let cBd := ld(btState, 6);
-  let blockR := ld(btState, 7);
-  let treeBudget := ld(btState, 8);
-  let ignoreEos := ld(opts, 17);
-  let pack := collectSpecLanesLoop(eng, btState, 0, bSize, 0, 0);
-  let nSpec := pack / 256;
-  let nAr := pack % 256;
-  if nSpec = 0 && nAr = 0 then mSync(ld(eng, 0))
-  else if nSpec = 0 then
-    decodeAutoBatchLoop(eng, bs, ld(btState, 1), ld(opts, 6), ignoreEos)
-  else
-    let ctx := ld(eng, 0);
-    let bd := ld(eng, 219);
-    let wP := st(bd, 321, 1);
-    let wM := st(bd, 322, chkMul(nSpec, treeBudget));
-    let calPack := chkAdd(chkMod(ld(opts, 26), 256), chkMul(chkMod(ld(opts, 27), 256), 256));
-    let tb := tapeBegin(eng);
-    let up := draftProposeTreeBatch(eng, bs, blockR, treeBudget, ignoreEos, calPack);
-    let uv := targetForwardBatch(eng, bd, 1, 1, 1);
-    let te := tapeEnd(eng);
-    let sy := mSync(ctx);
-
-    let uz := zeroCommitArrsLoop(bs, cBd, 0, bSize);
-    let totalT := acceptSpecTreeBatchLoop(eng, btState, 0, nSpec, 0);
-    let uComm := if totalT > 0 then
-      let tb2 := tapeBegin(eng);
-      let uCmp := compactKvAndGatherTraceBatch(eng, bs, totalT);
-      let uc := draftCommitContextBatch(eng, cBd, totalT);
-      let cm2 := eCommit(eng, 1);
-      tapeEnd(eng)
-    else 0;
-    decodeSpecTreeBatchLoop(eng, btState)
-
--- Batched DFlash2 Speculative Linear Chain Decode Loop
-partial def acceptSpecChainLane(eng: u64, genBox: u64, slotOff: u64, idx: u64, propP: u64, maxTok: u64, ignoreEos: u64, res2: u64) : u64 uses [Metal, Store] :=
-  let ctx := ld(eng, 0);
-  let cfg := ld(eng, 1);
-  let pred := Metal.readU32(ctx, ld(eng, 69), chkAdd(slotOff, chkMul(idx, 4)));
-  let p := if ld(genBox, 1) < maxTok then outPushTok(genBox, pred) else 0;
-  let hitEos := isEosTok(cfg, pred, ignoreEos);
-  if hitEos = 1 || ld(genBox, 1) >= maxTok || idx >= propP then
-    let w0 := st(res2, 0, pred);
-    let w1 := st(res2, 1, hitEos);
-    idx
-  else
-    let prop := Metal.readU32(ctx, ld(eng, 68), chkAdd(slotOff, chkMul(chkAdd(idx, 1), 4)));
-    if prop = pred then
-      acceptSpecChainLane(eng, genBox, slotOff, chkAdd(idx, 1), propP, maxTok, ignoreEos, res2)
-    else
-      let w0 := st(res2, 0, pred);
-      let w1 := st(res2, 1, 0);
-      idx
-
-partial def acceptSpecChainBatchLoop(eng: u64, btState: u64, k: u64, nSpec: u64, accT: u64) : u64 uses [Metal, Store] :=
-  if k >= nSpec then accT
-  else
-    let bs := ld(btState, 0);
-    let opts := ld(btState, 4);
-    let statsBox := ld(btState, 5);
-    let cBd := ld(btState, 6);
-    let blockR := ld(btState, 7);
-    let res3 := ld(btState, 9);
-    let maxTok := ld(opts, 6);
-    let ignoreEos := ld(opts, 17);
-    let lane := bsAct(bs, k);
-    let oldPos := bsPos(bs, lane);
-    let gBox := ld(ld(btState, 1), lane);
-    let slotOff := chkMul(chkMul(k, blockR), 4);
-    let kAcc := acceptSpecChainLane(eng, gBox, slotOff, 0, chkSub(blockR, 1), maxTok, ignoreEos, res3);
-    let nextAnchor := ld(res3, 0);
-    let hitEos := ld(res3, 1);
-    let nComm := chkAdd(kAcc, 1);
-    let s0 := st(statsBox, 0, chkAdd(ld(statsBox, 0), 1));
-    let s1 := st(statsBox, 1, chkAdd(ld(statsBox, 1), kAcc));
-    let wA := setBsTok(bs, lane, nextAnchor);
-    let wP := setBsPos(bs, lane, chkAdd(oldPos, nComm));
-    if hitEos = 1 || ld(gBox, 1) >= maxTok then
-      acceptSpecChainBatchLoop(eng, btState, chkAdd(k, 1), nSpec, accT)
-    else
-      let uw := writeRowMapRange(ld(eng, 0), ld(eng, 217), accT, chkMul(k, blockR), 0, nComm);
-      let wc := setBdLane(cBd, lane, nComm, accT, oldPos);
-      let wd := setBsDCtx(bs, lane, chkAdd(oldPos, nComm));
-      acceptSpecChainBatchLoop(eng, btState, chkAdd(k, 1), nSpec, chkAdd(accT, nComm))
-
-partial def decodeSpecChainBatchLoop(eng: u64, btState: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let bs := ld(btState, 0);
-  let opts := ld(btState, 4);
-  let cBd := ld(btState, 6);
-  let blockR := ld(btState, 7);
-  let pack := collectSpecLanesLoop(eng, btState, 0, bSize, 0, 0);
-  let nSpec := pack / 256;
-  let nAr := pack % 256;
-  if nSpec = 0 && nAr = 0 then mSync(ld(eng, 0))
-  else if nSpec = 0 then
-    decodeAutoBatchLoop(eng, bs, ld(btState, 1), ld(opts, 6), ld(opts, 17))
-  else
-    let ctx := ld(eng, 0);
-    let bd := ld(eng, 219);
-    let wP := st(bd, 321, 0);
-    let wM := st(bd, 322, chkMul(nSpec, blockR));
-    let tb := tapeBegin(eng);
-    let up := draftProposeChainBatch(eng, bs, blockR);
-    let uv := targetForwardBatch(eng, bd, 1, 1, 0);
-    let te := tapeEnd(eng);
-    let sy := mSync(ctx);
-
-    let uz := zeroCommitArrsLoop(bs, cBd, 0, bSize);
-    let totalT := acceptSpecChainBatchLoop(eng, btState, 0, nSpec, 0);
-    let uComm := if totalT > 0 then
-      let tb2 := tapeBegin(eng);
-      let ug := dispGatherTraceRows(eng, totalT);
-      let br := eBarrier(eng);
-      let uc := draftCommitContextBatch(eng, cBd, totalT);
-      tapeEnd(eng)
-    else 0;
-    decodeSpecChainBatchLoop(eng, btState)
-
-partial def initBatchGenLoop(pBoxes: u64, firstTokArr: u64, dCtxArr: u64, bs: u64, genBoxes: u64, b: u64, bSize: u64, maxTok: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let gBox := zalloc(24);
-    let cap := u64Max2(maxTok, 16);
-    let gw0 := st(gBox, 0, Store.alloc(chkMul(cap, 4)));
-    let gw1 := st(gBox, 1, 0);
-    let gw2 := st(gBox, 2, cap);
-    let fTok := ld(firstTokArr, b);
-    let pF := if maxTok > 0 then outPushTok(gBox, fTok) else 0;
-    let wG := st(genBoxes, b, gBox);
-    let wA := setBsTok(bs, b, fTok);
-    let wP := setBsPos(bs, b, ld(ld(pBoxes, b), 1));
-    let wD := setBsDCtx(bs, b, ld(dCtxArr, b));
-    initBatchGenLoop(pBoxes, firstTokArr, dCtxArr, bs, genBoxes, chkAdd(b, 1), bSize, maxTok)
-
-partial def initBatchTreeAllLoop(pBoxes: u64, firstTokArr: u64, allBoxes: u64, hiArr: u64, b: u64, bSize: u64, maxTok: u64, useHist: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let box := ld(pBoxes, b);
-    let nPrompt := ld(box, 1);
-    let allCap := chkAdd(chkAdd(nPrompt, maxTok), 32);
-    let allBox := zalloc(24);
-    let aw0 := st(allBox, 0, Store.alloc(chkMul(allCap, 4)));
-    let aw1 := st(allBox, 1, 0);
-    let aw2 := st(allBox, 2, allCap);
-    let ucp := copyPromptToAll(allBox, ld(box, 0), nPrompt);
-    let pf2 := outPushTok(allBox, ld(firstTokArr, b));
-    let wa := st(allBoxes, b, allBox);
-    let wh := st(hiArr, b, if useHist = 1 then histIdxNew(allCap) else 0);
-    initBatchTreeAllLoop(pBoxes, firstTokArr, allBoxes, hiArr, chkAdd(b, 1), bSize, maxTok, useHist)
-
-partial def freeBatchTreeAllLoop(allBoxes: u64, hiArr: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let fh := histIdxFree(ld(hiArr, b));
-    let ab := ld(allBoxes, b);
-    let fa1 := Store.free(ld(ab, 0));
-    let fa2 := Store.free(ab);
-    freeBatchTreeAllLoop(allBoxes, hiArr, chkAdd(b, 1), bSize)
-
-partial def freeGenBoxesLoop(genBoxes: u64, b: u64, bSize: u64) : u64 uses [Store] :=
-  if b >= bSize then 0
-  else
-    let gb := ld(genBoxes, b);
-    let f1 := Store.free(ld(gb, 0));
-    let f2 := Store.free(gb);
-    freeGenBoxesLoop(genBoxes, chkAdd(b, 1), bSize)
-
-partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
-  let ctx := ld(eng, 0);
-  let bSize := ld(eng, 215);
-  let uRst := resetActStats(eng);
-  let m3Start := Metal.stat(ctx, 0);
-  let m4Start := Metal.stat(ctx, 1);
-  let brStart := Metal.stat(ctx, 2);
-
-  let maxTok := ld(opts, 6);
-  let chunkSz := ld(opts, 8);
-  let ignoreEos := ld(opts, 17);
-  let draftTree := ld(opts, 21);
-  let optBlock := ld(opts, 2);
-  let treeBudget := u64Min(u64Max2(ld(opts, 22), 2), 16);
-  let blockR0 := if optBlock > 0 then optBlock else if draftTree = 1 then u64Min(8, treeBudget) else 8;
-  let blockR := if blockR0 < 2 || blockR0 > 16 then die(Store.lit("Invalid --draft-block (must be 2..16)")) else blockR0;
-  let useHist := ld(opts, 24);
-
-  let pr0 := profReset(eng);
-  let startArr := zalloc(512);
-  let firstTokArr := zalloc(512);
-  let dCtxArr := zalloc(512);
-  let cBd := zalloc(4096);
-  let finLaneArr := zalloc(512);
-
-  let sumPrompt := sumBoxLensLoop(pBoxes, 0, bSize, 0, 0);
-  let maxBatchM := chkMul(bSize, chkDiv(chunkSz, bSize));
-  let tPre0 := Clock.ns();
-  let aneInitNs := if maxBatchM >= ld(eng, 160) && sumPrompt >= ld(eng, 160) then aneEnsureInit(eng, sumPrompt) else 0;
-  let zFj := st(eng, 174, 0);
-  let zLj := st(eng, 173, 0);
-  let wPh0 := st(eng, 249, 0);
-  let uPre := prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr);
-  let tPre1 := Clock.ns();
-  let rawPreNs := chkSub(tPre1, tPre0);
-  let preNs := if rawPreNs > aneInitNs then chkSub(rawPreNs, aneInitNs) else 0;
-
-  let genBoxes := zalloc(512);
-  let bs := zalloc(5120);
-  let uInit := initBatchGenLoop(pBoxes, firstTokArr, dCtxArr, bs, genBoxes, 0, bSize, maxTok);
-
-  let statsBox := zalloc(16);
-  let res3 := zalloc(24);
-  let pr1 := if maxTok > 1 then profReset(eng) else 0;
-  let wPh1 := st(eng, 249, 1);
-  let tDec0 := Clock.ns();
-  let uDec := if maxTok > 1 then
-    if ld(eng, 18) = 1 && ld(opts, 19) = 0 then
-      let allBoxes := zalloc(512);
-      let hiArr := zalloc(512);
-      let uAll := if draftTree = 1 then initBatchTreeAllLoop(pBoxes, firstTokArr, allBoxes, hiArr, 0, bSize, maxTok, useHist) else 0;
-      let btState := zalloc(80);
-      let t0 := st(btState, 0, bs);
-      let t1 := st(btState, 1, genBoxes);
-      let t2 := st(btState, 2, allBoxes);
-      let t3 := st(btState, 3, hiArr);
-      let t4 := st(btState, 4, opts);
-      let t5 := st(btState, 5, statsBox);
-      let t6 := st(btState, 6, cBd);
-      let t7 := st(btState, 7, blockR);
-      let t8 := st(btState, 8, if draftTree = 1 then treeBudget else blockR);
-      let t9 := st(btState, 9, res3);
-      let ud := if draftTree = 1 then decodeSpecTreeBatchLoop(eng, btState) else decodeSpecChainBatchLoop(eng, btState);
-      let fAll := if draftTree = 1 then freeBatchTreeAllLoop(allBoxes, hiArr, 0, bSize) else 0;
-      let fBt := Store.free(btState);
-      let fAb := Store.free(allBoxes);
-      Store.free(hiArr)
-    else
-      decodeAutoBatchLoop(eng, bs, genBoxes, maxTok, ignoreEos)
-  else 0;
-  let tDec1 := Clock.ns();
-
-  let m3End := Metal.stat(ctx, 0);
-  let m4End := Metal.stat(ctx, 1);
-  let brEnd := Metal.stat(ctx, 2);
-
-  let wm0 := st(metrics, 0, preNs);
-  let wm1 := st(metrics, 1, chkSub(tDec1, tDec0));
-  let wm2 := st(metrics, 2, chkSub(m3End, m3Start));
-  let wm3 := st(metrics, 3, chkSub(m4End, m4Start));
-  let wm4 := st(metrics, 4, chkSub(brEnd, brStart));
-  let wm5 := st(metrics, 5, ld(statsBox, 0));
-  let wm6 := st(metrics, 6, ld(statsBox, 1));
-  let wm7 := st(metrics, 7, genBoxes);
-  let f0 := Store.free(startArr);
-  let f1 := Store.free(firstTokArr);
-  let f2 := Store.free(dCtxArr);
-  let f3 := Store.free(cBd);
-  let f4 := Store.free(finLaneArr);
-  let f5 := Store.free(bs);
-  let f6 := Store.free(statsBox);
-  let f7 := Store.free(res3);
-  genBoxes
-
-partial def sumBoxLensLoop(arr: u64, b: u64, bSize: u64, sub1: u64, acc: u64) : u64 uses [Store] :=
-  if b >= bSize then acc
-  else
-    let n := ld(ld(arr, b), 1);
-    let add := if sub1 = 1 then (if n > 1 then chkSub(n, 1) else 0) else n;
-    sumBoxLensLoop(arr, chkAdd(b, 1), bSize, sub1, chkAdd(acc, add))
-
-partial def printBatchGenLanesLoop(genBoxes: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Store] :=
-  if b >= bSize then 0
-  else
-    let gb := ld(genBoxes, b);
-    let sb := sbNew(512);
-    let g0 := sbPushStr(sb, Store.lit("GEN_TOKENS_LANE "));
-    let g1 := sbPushU64(sb, b);
-    let g2 := sbPushByte(sb, 32);
-    let g3 := printCsvIdsLoop(sb, ld(gb, 0), 0, ld(gb, 1));
-    let g4 := sbPushByte(sb, 10);
-    let fl := sbFlushFd(1, sb);
-    let fs := sbFree(sb);
-    printBatchGenLanesLoop(genBoxes, chkAdd(b, 1), bSize)
-
-partial def printBatchStatsPrefixed(eng: u64, prefixH: u64, runIdx: u64, loadNs: u64, sumPrompt: u64, sumGen: u64, sumDecToks: u64, metrics: u64) : u64 uses [Console.Write, Metal, Store] :=
-  printStatsCommon(eng, prefixH, runIdx, loadNs, sumPrompt, sumGen, sumDecToks, metrics)
-
-partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBoxes: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
-  let nReps := ld(repState, 7);
-  let bSize := ld(eng, 215);
-  if repIdx >= nReps then lastGenBoxes
-  else
-    let fPrev := if lastGenBoxes != 0 then
-      let f1 := freeGenBoxesLoop(lastGenBoxes, 0, bSize);
-      Store.free(lastGenBoxes)
-    else 0;
-    let pBoxes := ld(repState, 0);
-    let sumPrompt := ld(repState, 1);
-    let opts := ld(repState, 2);
-    let loadNs := ld(repState, 3);
-    let metrics := ld(repState, 4);
-    let preArr := ld(repState, 5);
-    let decArr := ld(repState, 6);
-    let gbs := runOnceBatch(eng, pBoxes, opts, metrics);
-    let sp := st(preArr, repIdx, ld(metrics, 0));
-    let sd := st(decArr, repIdx, ld(metrics, 1));
-    let sumGen := sumBoxLensLoop(gbs, 0, bSize, 0, 0);
-    let sumDec := sumBoxLensLoop(gbs, 0, bSize, 1, 0);
-    let effLoadNs := chkAdd(loadNs, ld(eng, 175));
-    let uLog := if nReps > 1 then
-      printBatchStatsPrefixed(eng, Store.lit("STATS_RUN "), chkAdd(repIdx, 1), effLoadNs, sumPrompt, sumGen, sumDec, metrics)
-    else 0;
-    runBatchRepeatsLoop(eng, repState, chkAdd(repIdx, 1), gbs)
-
-partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let bSize := ld(opts, 32);
-  let pOut3 := zalloc(24);
-  let uPrep := loadBatchPromptsAndBumpCtx(modelDir, opts, pOut3);
-  let tok := ld(pOut3, 0);
-  let pBoxes := ld(pOut3, 1);
-  let tokLoadNs := ld(pOut3, 2);
-  let fPout := Store.free(pOut3);
-  let sumPrompt := sumBoxLensLoop(pBoxes, 0, bSize, 0, 0);
-  let effChunk := ld(opts, 8);
-
-  let tLoad0 := Clock.ns();
-  let draftDir := ld(opts, 1);
-  let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-  let flagsPack := buildEngineFlags(opts, wantDraft, 0);
-  let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
-  let uTb := resolveDefaultTreeBudget(eng, opts);
-  let uAneCfg := aneConfigure(eng, opts, modelDir);
-  let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
-  let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
-  let uCal := applyAutoTreeCal(eng, opts);
-  let tLoad1 := Clock.ns();
-  let loadNs := chkAdd(chkSub(tLoad1, tLoad0), tokLoadNs);
-
-  let metrics := zalloc(64);
-  let uWarm := if ld(opts, 9) = 1 then
-    let gbW := runOnceBatch(eng, pBoxes, opts, metrics);
-    let f1 := freeGenBoxesLoop(gbW, 0, bSize);
-    Store.free(gbW)
-  else 0;
-
-  let nReps := u64Max2(ld(opts, 23), 1);
-  let preArr := zalloc(chkMul(nReps, 8));
-  let decArr := zalloc(chkMul(nReps, 8));
-  let repState := zalloc(64);
-  let rs0 := st(repState, 0, pBoxes);
-  let rs1 := st(repState, 1, sumPrompt);
-  let rs2 := st(repState, 2, opts);
-  let rs3 := st(repState, 3, loadNs);
-  let rs4 := st(repState, 4, metrics);
-  let rs5 := st(repState, 5, preArr);
-  let rs6 := st(repState, 6, decArr);
-  let rs7 := st(repState, 7, nReps);
-  let genBoxes := runBatchRepeatsLoop(eng, repState, 0, 0);
-  let sumGen := sumBoxLensLoop(genBoxes, 0, bSize, 0, 0);
-  let sumDec := sumBoxLensLoop(genBoxes, 0, bSize, 1, 0);
-
-  let uMed := if nReps > 1 then
-    let s1 := sortU64Loop(preArr, 1, nReps);
-    let s2 := sortU64Loop(decArr, 1, nReps);
-    let mid := chkDiv(nReps, 2);
-    let w0 := st(metrics, 0, ld(preArr, mid));
-    st(metrics, 1, ld(decArr, mid))
-  else 0;
-
-  let uOut := printBatchGenLanesLoop(genBoxes, 0, bSize);
-  let uSt := printBatchStatsPrefixed(eng, Store.lit("STATS "), 0, chkAdd(loadNs, ld(eng, 175)), sumPrompt, sumGen, sumDec, metrics);
-  let uPr := printProfile(eng);
-  let uDmp := dumpLayerStatsJson(eng, ld(opts, 38));
-  let uAneSd := aneShutdown(eng);
-  let cl := Metal.close(ld(eng, 0));
-  Console.exit(0)
+-- Batched B=N (B in 2..64) Prompt Loader, Ragged Prefill, Decode & Stats
+partial def findLineEnd(b:u64,n:u64,p:u64):u64 uses[Store]:=if p>=n||ld8(b,p)=10 then p else findLineEnd(b,n,i1(p))
+partial def parseBatchLines(b:u64,n:u64,p:u64,tk:u64,aB:u64,pB:u64,c:u64,bS:u64):u64 uses[Console.Write,Store]:=
+ if p>=n||c>=bS then c else let e:=findLineEnd(b,n,p);let l0:=cS(e,p);let l1:=if l0>0&&ld8(b,cS(e,1))=13 then cS(l0,1) else l0;
+ let nx:=if e<n then i1(e) else n;if l1=0&&(tk=0||nx>=n) then (if tk=0 then parseBatchLines(b,n,nx,0,aB,pB,c,bS) else c)
+ else let s:=sliceDup(b,p,l1);let bx:=if tk=0 then parseCsvTokens(s) else tokEncode(tk,s,aB);let _:=Store.free(s);let _:=st(pB,c,bx);parseBatchLines(b,n,nx,tk,aB,pB,i1(c),bS)
+partial def parseBatchJsonPromptsLoop(b:u64,n:u64,p0:u64,tk:u64,aB:u64,pB:u64,c:u64,bS:u64):u64 uses[Console.Write,Store]:=
+ let p:=jsonSkipWs(b,n,p0);if p>=n||c>=bS then c else let ch:=ld8(b,p);
+ if ch=93 then c else if ch=44 then parseBatchJsonPromptsLoop(b,n,i1(p),tk,aB,pB,c,bS)
+ else if ch!=34 then die(Store.lit("Invalid JSON string array in --batch-prompts"))
+ else let sp:=zalloc(24);let _:=jsonReadStr(b,n,p,sp);let sO:=ld(sp,0);let sL:=ld(sp,1);let aQ:=ld(sp,2);let _:=Store.free(sp);
+  let t:=Store.alloc(cA(sL,16));let dL:=jsonUnescape(b,sO,sL,t);let s:=sliceDup(t,0,dL);let _:=Store.free(t);
+  let bx:=tokEncode(tk,s,aB);let _:=Store.free(s);let _:=st(pB,c,bx);parseBatchJsonPromptsLoop(b,n,aQ,tk,aB,pB,i1(c),bS)
+partial def fillReplicateBoxes(pB:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let s:=ld(pB,0);let n:=ld(s,1);let nb:=zalloc(24);let cp:=u64Max2(n,16);let bf:=Store.alloc(cM(cp,4));
+ let _:=copySlice(bf,0,ld(s,0),0,cM(n,4));let _:=st(nb,0,bf);let _:=st(nb,1,n);let _:=st(nb,2,cp);let _:=st(pB,b,nb);fillReplicateBoxes(pB,i1(b),bS)
+partial def validateBatchBoxesLoop(pB:u64,b:u64,bS:u64,mL:u64):u64 uses[Console.Write,Store]:=
+ if b>=bS then mL else let n:=ld(ld(pB,b),1);if n=0 then die(Store.lit("Empty prompt in batch")) else validateBatchBoxesLoop(pB,i1(b),bS,u64Max2(mL,n))
+partial def loadBatchPromptsAndBumpCtx(mD:u64,o:u64,o3:u64):u64 uses[Clock,Console.Write,Files.Read,Store]:=
+ let bS:=ld(o,32);let t0:=Clock.ns();let nT:=if ld(o,34)=0&&(ld(o,5)=0||ld(o,33)!=0||ld(o,10)=0) then 1 else 0;
+ let tk:=if nT=1 then (let c:=cfgLoadTarget(mD);let x:=tokLoad(mD,c);let _:=Store.free(c);x) else 0;let tN:=cS(Clock.ns(),t0);
+ let aB:=if ld(o,20)=1 then 0 else 1;let pB:=zalloc(512);
+ let ld0:=if ld(o,34)!=0 then (let fp:=ld(o,34);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading --batch-prompt-tokens file: "),fp) else let c:=parseBatchLines(ft,Store.len(ft),0,0,0,pB,0,bS);let _:=Store.free(ft);c)
+  else if ld(o,33)!=0 then (let fp:=ld(o,33);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading --batch-prompts file: "),fp) else let n:=Store.len(ft);let p0:=jsonSkipWs(ft,n,0);
+   let c:=if p0<n&&ld8(ft,p0)=91 then parseBatchJsonPromptsLoop(ft,n,i1(p0),tk,aB,pB,0,bS) else parseBatchLines(ft,n,0,tk,aB,pB,0,bS);let _:=Store.free(ft);c)
+  else (let bx:=if ld(o,5)!=0 then parseCsvTokens(ld(o,5)) else if ld(o,4)!=0 then (let fp:=ld(o,4);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading prompt-file: "),fp) else let x:=tokEncode(tk,ft,aB);let _:=Store.free(ft);x)
+   else tokEncode(tk,if ld(o,3)!=0 then ld(o,3) else Store.lit("Hello"),aB);let _:=st(pB,0,bx);1);
+ let _:=if ld0=1&&bS>1 then fillReplicateBoxes(pB,1,bS) else if ld0<bS then die(Store.lit("Batch prompt file has fewer prompts than --batch B")) else 0;
+ let _:=st(o,7,u64Max2(ld(o,7),cA(cA(validateBatchBoxesLoop(pB,0,bS,0),ld(o,6)),64)));
+ let _:=st(o3,0,tk);let _:=st(o3,1,pB);st(o3,2,tN)
+partial def countRemLanes(pB:u64,sA:u64,b:u64,bS:u64,a:u64):u64 uses[Store]:=
+ if b>=bS then a else countRemLanes(pB,sA,i1(b),bS,if ld(sA,b)<ld(ld(pB,b),1) then i1(a) else a)
+partial def prepPrefillChunkLoop(e:u64,pB:u64,sA:u64,fA:u64,b:u64,lC:u64,aM:u64,aF:u64):u64 uses[Metal,Store]:=
+ let bS:=ld(e,215);let bd:=ld(e,219);if b>=bS then (let _:=st(bd,320,aF);let _:=st(bd,321,0);let _:=st(bd,322,aM);aM) else
+ let bx:=ld(pB,b);let nP:=ld(bx,1);let stB:=ld(sA,b);
+ if stB>=nP then (let _:=setBdLane(bd,b,0,aM,stB);prepPrefillChunkLoop(e,pB,sA,fA,i1(b),lC,aM,aF)) else
+ let nB:=u64Min(cS(nP,stB),lC);let _:=Metal.upload(ld(e,0),ld(e,68),cM(aM,4),ld(bx,0),cM(stB,4),cM(nB,4));let _:=setBdLane(bd,b,nB,aM,stB);
+ let isF:=if cA(stB,nB)>=nP then 1 else 0;
+ let _:=if isF=1 then (let _:=setBdFin(bd,aF,cS(cA(aM,nB),1));let _:=if ld(e,296)!=0 then writeSampMetaRow(ld(e,0),ld(e,363),aF,ld(e,296),ld(e,297),0,cA(ld(e,298),b),1) else 0;st(fA,aF,b)) else 0;
+ prepPrefillChunkLoop(e,pB,sA,fA,i1(b),lC,cA(aM,nB),cA(aF,isF))
+partial def checkNeedTracePrefillLoop(pB:u64,bd:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let nB:=bdMb(bd,b);if nB=0 then checkNeedTracePrefillLoop(pB,bd,i1(b),bS) else
+ let nP:=ld(ld(pB,b),1);if cA(bdPos(bd,b),nB)>(if nP>2048 then cS(nP,2048) else 0) then 1 else checkNeedTracePrefillLoop(pB,bd,i1(b),bS)
+partial def buildPrefillDraftCommitLoop(e:u64,pB:u64,cBd:u64,dC:u64,b:u64,bS:u64,aT:u64):u64 uses[Metal,Store]:=
+ if b>=bS then aT else let bd:=ld(e,219);let nB:=bdMb(bd,b);
+ if nB=0 then (let _:=setBdMb(cBd,b,0);buildPrefillDraftCommitLoop(e,pB,cBd,dC,i1(b),bS,aT)) else
+ let nP:=ld(ld(pB,b),1);let stB:=bdPos(bd,b);let eB:=cA(stB,nB);let cut:=if nP>2048 then cS(nP,2048) else 0;let _:=st(dC,b,eB);
+ if eB<=cut then (let _:=setBdMb(cBd,b,0);buildPrefillDraftCommitLoop(e,pB,cBd,dC,i1(b),bS,aT)) else
+ let sk:=if stB<cut then cS(cut,stB) else 0;let cn:=cS(nB,sk);
+ let _:=writeRowMapRange(ld(e,0),ld(e,217),aT,cA(bdRow(bd,b),sk),0,cn);let _:=setBdLane(cBd,b,cn,aT,cA(stB,sk));
+ buildPrefillDraftCommitLoop(e,pB,cBd,dC,i1(b),bS,cA(aT,cn))
+partial def readFinToksLoop(c:u64,oB:u64,fA:u64,fT:u64,i:u64,nF:u64):u64 uses[Metal,Store]:=
+ if i>=nF then 0 else let _:=st(fT,ld(fA,i),Metal.readU32(c,oB,cM(i,4)));readFinToksLoop(c,oB,fA,fT,i1(i),nF)
+partial def advancePrefillStartsLoop(bd:u64,sA:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let _:=st(sA,b,cA(ld(sA,b),bdMb(bd,b)));advancePrefillStartsLoop(bd,sA,i1(b),bS)
+partial def prefillBatchLoop(e:u64,pB:u64,sA:u64,fT:u64,dC:u64,cS0:u64,cBd:u64,fA:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let bS:=ld(e,215);let nR:=countRemLanes(pB,sA,0,bS,0);if nR=0 then 0 else
+ let c:=ld(e,0);let bd:=ld(e,219);let _:=prepPrefillChunkLoop(e,pB,sA,fA,0,u64Min(u64Max2(chkDiv(cS0,nR),1),2048),0,0);
+ let nF:=ld(bd,320);let _:=st(bd,330,if nF>0&&ld(e,296)!=0 then 1 else 0);
+ let _:=targetForwardBatch(e,bd,if nF>0 then 4 else 2,if ld(e,18)=1 then checkNeedTracePrefillLoop(pB,bd,0,bS) else 0,0);
+ let _:=if ld(e,18)=1 then (let tT:=buildPrefillDraftCommitLoop(e,pB,cBd,dC,0,bS,0);if tT>0 then (let _:=tapeBegin(e);let _:=dispGatherTraceRows(e,tT);let _:=eBarrier(e);let _:=draftCommitContextBatch(e,cBd,tT);tapeEnd(e)) else 0) else 0;
+ let _:=mSync(c);let _:=aneCheckChunkJobs(e);let _:=if nF>0 then readFinToksLoop(c,ld(e,69),fA,fT,0,nF) else 0;
+ let _:=advancePrefillStartsLoop(bd,sA,0,bS);prefillBatchLoop(e,pB,sA,fT,dC,cS0,cBd,fA)
+partial def prepAutoBatchStepLoop(e:u64,bs:u64,gB:u64,mT:u64,iE:u64,b:u64,aM:u64):u64 uses[Console.Write,Metal,Store]:=
+ let bS:=ld(e,215);let bd:=ld(e,219);if b>=bS then (let _:=st(bd,321,1);let _:=st(bd,322,aM);let _:=st(bd,330,if ld(e,296)!=0 then 1 else 0);aM) else
+ let g:=ld(gB,b);let cT:=bsTok(bs,b);let cP:=bsPos(bs,b);
+ if ld(g,1)<mT&&isEosTok(ld(e,1),cT,iE)=0&&cP<ld(e,13) then (
+  let c:=ld(e,0);let _:=Metal.writeU32(c,ld(e,68),cM(aM,4),cT);let _:=Metal.writeU32(c,ld(e,70),cM(b,64),tagLanePos(b,cP,bS));
+  let _:=setBdLane(bd,b,1,aM,cP);let _:=if ld(e,296)!=0 then writeSampMetaRow(c,ld(e,363),aM,ld(e,296),ld(e,297),0,cA(ld(e,298),b),i1(ld(g,1))) else 0;
+  prepAutoBatchStepLoop(e,bs,gB,mT,iE,i1(b),i1(aM))
+ ) else (let _:=setBdLane(bd,b,0,aM,cP);prepAutoBatchStepLoop(e,bs,gB,mT,iE,i1(b),aM))
+partial def finishAutoBatchStepLoop(e:u64,bs:u64,gB:u64,b:u64,bS:u64):u64 uses[Metal,Store]:=
+ if b>=bS then 0 else let bd:=ld(e,219);
+ let _:=if bdMb(bd,b)=1 then (let nt:=Metal.readU32(ld(e,0),ld(e,69),cM(bdRow(bd,b),4));let _:=outPushTok(ld(gB,b),nt);let _:=setBsTok(bs,b,nt);setBsPos(bs,b,i1(bsPos(bs,b)))) else 0;
+ finishAutoBatchStepLoop(e,bs,gB,i1(b),bS)
+partial def decodeAutoBatchLoop(e:u64,bs:u64,gB:u64,mT:u64,iE:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ if prepAutoBatchStepLoop(e,bs,gB,mT,iE,0,0)=0 then 0 else
+ let _:=targetForwardBatch(e,ld(e,219),1,0,0);let _:=mSync(ld(e,0));let _:=finishAutoBatchStepLoop(e,bs,gB,0,ld(e,215));decodeAutoBatchLoop(e,bs,gB,mT,iE)
+partial def acceptSpecTreeLane(e:u64,bt:u64,ln:u64,ks:u64,cn:u64,dp:u64,cp:u64):u64 uses[Metal,Store]:=
+ let c:=ld(e,0);let gB:=ld(ld(bt,1),ln);let o:=ld(bt,4);let lm:=ld(bt,8);let r3:=ld(bt,9);let mT:=ld(o,6);
+ let lO:=cM(ln,64);let sO:=cM(cM(ks,lm),4);let _:=Metal.writeU32(c,ld(e,77),cA(lO,cM(dp,4)),cn);
+ let nC:=if cn!=dp then 1 else cp;let pr:=Metal.readU32(c,ld(e,69),cA(sO,cM(cn,4)));
+ let _:=if ld(gB,1)<mT then outPushTok(gB,pr) else 0;let _:=outPushTok(ld(ld(bt,2),ln),pr);
+ let hE:=isEosTok(ld(e,1),pr,ld(o,17));
+ if hE=1||ld(gB,1)>=mT||i1(dp)>=lm then (let _:=st(r3,0,pr);let _:=st(r3,1,hE);let _:=st(r3,2,nC);dp) else
+ let ch:=findTreeChildAt(c,ld(e,68),sO,ld(e,76),lO,cA(cM(lm,65536),i1(cn)),cn,pr);
+ if ch>=lm then (let _:=st(r3,0,pr);let _:=st(r3,1,0);let _:=st(r3,2,nC);dp) else acceptSpecTreeLane(e,bt,ln,ks,ch,i1(dp),nC)
+partial def collectSpecLanesLoop(e:u64,bt:u64,b:u64,bS:u64,aS:u64,aA:u64):u64 uses[Metal,Store]:=
+ let bs:=ld(bt,0);if b>=bS then (let _:=st(bs,320,aS);cA(cM(aS,256),aA)) else
+ let o:=ld(bt,4);let tb:=ld(bt,8);let cP:=bsPos(bs,b);let bd:=ld(e,219);
+ let ac:=if ld(ld(ld(bt,1),b),1)<ld(o,6)&&isEosTok(ld(e,1),bsTok(bs,b),ld(o,17))=0&&cP<ld(e,13) then 1 else 0;
+ if ac=1&&cA(cP,tb)<=ld(e,13) then (
+  let _:=setBsHist(bs,b,histIdxProbeAt(ld(e,0),ld(e,79),cM(b,64),ld(ld(bt,3),b),ld(ld(bt,2),b),ld(o,24),7));
+  let _:=setBsAct(bs,aS,b);let _:=setBdLane(bd,b,tb,cM(aS,tb),cP);collectSpecLanesLoop(e,bt,i1(b),bS,i1(aS),aA)
+ ) else (let _:=setBdLane(bd,b,0,0,cP);collectSpecLanesLoop(e,bt,i1(b),bS,aS,cA(aA,ac)))
+partial def acceptSpecTreeBatchLoop(e:u64,bt:u64,k:u64,nS:u64,aT:u64):u64 uses[Metal,Store]:=
+ if k>=nS then aT else let bs:=ld(bt,0);let stB:=ld(bt,5);let lm:=ld(bt,8);let r3:=ld(bt,9);let ln:=bsAct(bs,k);let oP:=bsPos(bs,ln);
+ let kA:=acceptSpecTreeLane(e,bt,ln,k,0,0,0);let nC:=i1(kA);let _:=st(stB,0,i1(ld(stB,0)));let _:=st(stB,1,cA(ld(stB,1),kA));
+ let _:=setBsTok(bs,ln,ld(r3,0));let _:=setBsPos(bs,ln,cA(oP,nC));
+ if ld(r3,1)=1||ld(ld(ld(bt,1),ln),1)>=ld(ld(bt,4),6) then acceptSpecTreeBatchLoop(e,bt,i1(k),nS,aT) else
+ let _:=setBsNeed(bs,ln,ld(r3,2));let _:=setBsAcc(bs,ln,kA);let _:=setBsOld(bs,ln,oP);
+ let _:=writePathRowMapLoop(ld(e,0),ld(e,217),ld(e,77),cM(ln,64),aT,cM(k,lm),0,nC);
+ let _:=setBdLane(ld(bt,6),ln,nC,aT,oP);let _:=setBsDCtx(bs,ln,cA(oP,nC));acceptSpecTreeBatchLoop(e,bt,i1(k),nS,cA(aT,nC))
+partial def decodeSpecTreeBatchLoop(e:u64,bt:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let bS:=ld(e,215);let bs:=ld(bt,0);let o:=ld(bt,4);let pk:=collectSpecLanesLoop(e,bt,0,bS,0,0);let nS:=pk/256;
+ if pk=0 then mSync(ld(e,0)) else if nS=0 then decodeAutoBatchLoop(e,bs,ld(bt,1),ld(o,6),ld(o,17)) else
+ let c:=ld(e,0);let bd:=ld(e,219);let tb:=ld(bt,8);let _:=st(bd,321,1);let _:=st(bd,322,cM(nS,tb));let _:=st(bd,330,0);
+ let _:=tapeBegin(e);let _:=draftProposeTreeBatch(e,bs,ld(bt,7),tb,ld(o,17),cA(chkMod(ld(o,26),256),cM(chkMod(ld(o,27),256),256)));let _:=targetForwardBatch(e,bd,1,1,1);let _:=tapeEnd(e);
+ let _:=mSync(c);let _:=zeroCommitArrsLoop(bs,ld(bt,6),0,bS);let tT:=acceptSpecTreeBatchLoop(e,bt,0,nS,0);
+ let _:=if tT>0 then (let _:=tapeBegin(e);let _:=compactKvAndGatherTraceBatch(e,bs,tT);let _:=draftCommitContextBatch(e,ld(bt,6),tT);let _:=eCommit(e,1);tapeEnd(e)) else 0;
+ decodeSpecTreeBatchLoop(e,bt)
+partial def acceptSpecChainLane(e:u64,gB:u64,sO:u64,ix:u64,pP:u64,mT:u64,iE:u64,r2:u64):u64 uses[Metal,Store]:=
+ let c:=ld(e,0);let pr:=Metal.readU32(c,ld(e,69),cA(sO,cM(ix,4)));let _:=if ld(gB,1)<mT then outPushTok(gB,pr) else 0;
+ let hE:=isEosTok(ld(e,1),pr,iE);if hE=1||ld(gB,1)>=mT||ix>=pP then (let _:=st(r2,0,pr);let _:=st(r2,1,hE);ix) else
+ if Metal.readU32(c,ld(e,68),cA(sO,cM(i1(ix),4)))=pr then acceptSpecChainLane(e,gB,sO,i1(ix),pP,mT,iE,r2) else (let _:=st(r2,0,pr);let _:=st(r2,1,0);ix)
+partial def acceptSpecChainBatchLoop(e:u64,bt:u64,k:u64,nS:u64,aT:u64):u64 uses[Metal,Store]:=
+ if k>=nS then aT else let bs:=ld(bt,0);let o:=ld(bt,4);let stB:=ld(bt,5);let bR:=ld(bt,7);let r3:=ld(bt,9);let ln:=bsAct(bs,k);let oP:=bsPos(bs,ln);let gB:=ld(ld(bt,1),ln);
+ let kA:=acceptSpecChainLane(e,gB,cM(cM(k,bR),4),0,cS(bR,1),ld(o,6),ld(o,17),r3);let nC:=i1(kA);
+ let _:=st(stB,0,i1(ld(stB,0)));let _:=st(stB,1,cA(ld(stB,1),kA));let _:=setBsTok(bs,ln,ld(r3,0));let _:=setBsPos(bs,ln,cA(oP,nC));
+ if ld(r3,1)=1||ld(gB,1)>=ld(o,6) then acceptSpecChainBatchLoop(e,bt,i1(k),nS,aT) else
+ let _:=writeRowMapRange(ld(e,0),ld(e,217),aT,cM(k,bR),0,nC);let _:=setBdLane(ld(bt,6),ln,nC,aT,oP);let _:=setBsDCtx(bs,ln,cA(oP,nC));
+ acceptSpecChainBatchLoop(e,bt,i1(k),nS,cA(aT,nC))
+partial def decodeSpecChainBatchLoop(e:u64,bt:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let bS:=ld(e,215);let bs:=ld(bt,0);let o:=ld(bt,4);let bR:=ld(bt,7);let pk:=collectSpecLanesLoop(e,bt,0,bS,0,0);let nS:=pk/256;
+ if pk=0 then mSync(ld(e,0)) else if nS=0 then decodeAutoBatchLoop(e,bs,ld(bt,1),ld(o,6),ld(o,17)) else
+ let c:=ld(e,0);let bd:=ld(e,219);let _:=st(bd,321,0);let _:=st(bd,322,cM(nS,bR));let _:=st(bd,330,0);
+ let _:=tapeBegin(e);let _:=draftProposeChainBatch(e,bs,bR);let _:=targetForwardBatch(e,bd,1,1,0);let _:=tapeEnd(e);
+ let _:=mSync(c);let _:=zeroCommitArrsLoop(bs,ld(bt,6),0,bS);let tT:=acceptSpecChainBatchLoop(e,bt,0,nS,0);
+ let _:=if tT>0 then (let _:=tapeBegin(e);let _:=dispGatherTraceRows(e,tT);let _:=eBarrier(e);let _:=draftCommitContextBatch(e,ld(bt,6),tT);tapeEnd(e)) else 0;
+ decodeSpecChainBatchLoop(e,bt)
+partial def initBatchGenLoop(pB:u64,fT:u64,dC:u64,bs:u64,gB:u64,b:u64,bS:u64,mT:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let g:=zalloc(24);let cp:=u64Max2(mT,16);let _:=st(g,0,Store.alloc(cM(cp,4)));let _:=st(g,2,cp);
+ let ft:=ld(fT,b);let _:=if mT>0 then outPushTok(g,ft) else 0;let _:=st(gB,b,g);
+ let _:=setBsTok(bs,b,ft);let _:=setBsPos(bs,b,ld(ld(pB,b),1));let _:=setBsDCtx(bs,b,ld(dC,b));initBatchGenLoop(pB,fT,dC,bs,gB,i1(b),bS,mT)
+partial def initBatchTreeAllLoop(pB:u64,fT:u64,aB:u64,hA:u64,b:u64,bS:u64,mT:u64,uH:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let bx:=ld(pB,b);let nP:=ld(bx,1);let cp:=cA(cA(nP,mT),32);let a:=zalloc(24);
+ let _:=st(a,0,Store.alloc(cM(cp,4)));let _:=st(a,2,cp);let _:=copyPromptToAll(a,ld(bx,0),nP);let _:=outPushTok(a,ld(fT,b));
+ let _:=st(aB,b,a);let _:=st(hA,b,if uH=1 then histIdxNew(cp) else 0);initBatchTreeAllLoop(pB,fT,aB,hA,i1(b),bS,mT,uH)
+partial def freeBatchTreeAllLoop(aB:u64,hA:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let _:=histIdxFree(ld(hA,b));let a:=ld(aB,b);let _:=Store.free(ld(a,0));let _:=Store.free(a);freeBatchTreeAllLoop(aB,hA,i1(b),bS)
+partial def freeGenBoxesLoop(gB:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let g:=ld(gB,b);let _:=Store.free(ld(g,0));let _:=Store.free(g);freeGenBoxesLoop(gB,i1(b),bS)
+partial def sumBoxLensLoop(ar:u64,b:u64,bS:u64,s1:u64,ac:u64):u64 uses[Store]:=
+ if b>=bS then ac else let n:=ld(ld(ar,b),1);sumBoxLensLoop(ar,i1(b),bS,s1,cA(ac,if s1=1 then (if n>1 then cS(n,1) else 0) else n))
+partial def runOnceBatch(e:u64,pB:u64,o:u64,mt:u64):u64 uses[Clock,Console.Write,Files.Read,Metal,Store]:=
+ let c:=ld(e,0);let bS:=ld(e,215);let _:=resetActStats(e);let _:=st(e,296,ld(o,47));let _:=st(e,297,ld(o,48));let _:=st(e,298,ld(o,49));
+ let m3S:=Metal.stat(c,0);let m4S:=Metal.stat(c,1);let brS:=Metal.stat(c,2);
+ let mT:=ld(o,6);let cS0:=ld(o,8);let dT:=ld(o,21);let tb:=u64Min(u64Max2(ld(o,22),2),16);
+ let bR0:=if ld(o,2)>0 then ld(o,2) else if dT=1 then u64Min(8,tb) else 8;
+ let bR:=if bR0<2||bR0>16 then die(Store.lit("Invalid --draft-block (must be 2..16)")) else bR0;
+ let _:=profReset(e);let sA:=zalloc(512);let fT:=zalloc(512);let dC:=zalloc(512);let cBd:=zalloc(4096);let fA:=zalloc(512);
+ let sP:=sumBoxLensLoop(pB,0,bS,0,0);let tP0:=Clock.ns();
+ let aI:=if cM(bS,chkDiv(cS0,bS))>=ld(e,160)&&sP>=ld(e,160) then aneEnsureInit(e,sP) else 0;
+ let _:=st(e,174,0);let _:=st(e,173,0);let _:=st(e,249,0);let _:=prefillBatchLoop(e,pB,sA,fT,dC,cS0,cBd,fA);
+ let rP:=cS(Clock.ns(),tP0);let pN:=if rP>aI then cS(rP,aI) else 0;
+ let gB:=zalloc(512);let bs:=zalloc(5120);let _:=initBatchGenLoop(pB,fT,dC,bs,gB,0,bS,mT);
+ let stB:=zalloc(16);let r3:=zalloc(24);let _:=if mT>1 then profReset(e) else 0;let _:=st(e,249,1);let tD0:=Clock.ns();
+ let _:=if mT>1 then (if ld(e,18)=1&&ld(o,19)=0&&ld(o,47)=0 then (
+  let aB:=zalloc(512);let hA:=zalloc(512);let _:=if dT=1 then initBatchTreeAllLoop(pB,fT,aB,hA,0,bS,mT,ld(o,24)) else 0;
+  let bt:=zalloc(80);let _:=sW4(bt,0,bs,gB,aB,hA);let _:=sW4(bt,4,o,stB,cBd,bR);let _:=st(bt,8,if dT=1 then tb else bR);let _:=st(bt,9,r3);
+  let _:=if dT=1 then decodeSpecTreeBatchLoop(e,bt) else decodeSpecChainBatchLoop(e,bt);
+  let _:=if dT=1 then freeBatchTreeAllLoop(aB,hA,0,bS) else 0;let _:=Store.free(bt);let _:=Store.free(aB);Store.free(hA)
+ ) else decodeAutoBatchLoop(e,bs,gB,mT,ld(o,17))) else 0;
+ let tD1:=Clock.ns();
+ let _:=sW4(mt,0,pN,cS(tD1,tD0),cS(Metal.stat(c,0),m3S),cS(Metal.stat(c,1),m4S));
+ let _:=sW4(mt,4,cS(Metal.stat(c,2),brS),ld(stB,0),ld(stB,1),gB);
+ let _:=Store.free(sA);let _:=Store.free(fT);let _:=Store.free(dC);let _:=Store.free(cBd);let _:=Store.free(fA);let _:=Store.free(bs);let _:=Store.free(stB);let _:=Store.free(r3);gB
+partial def printBatchGenLanesLoop(gB:u64,b:u64,bS:u64):u64 uses[Console.Write,Store]:=
+ if b>=bS then 0 else let g:=ld(gB,b);let sb:=sbNew(512);let _:=sbPushStr(sb,Store.lit("GEN_TOKENS_LANE "));let _:=sbPushU64(sb,b);
+ let _:=sbPushByte(sb,32);let _:=printCsvIdsLoop(sb,ld(g,0),0,ld(g,1));let _:=sbPushByte(sb,10);let _:=sbFlushFd(1,sb);let _:=sbFree(sb);printBatchGenLanesLoop(gB,i1(b),bS)
+partial def runBatchRepeatsLoop(e:u64,rs:u64,ri:u64,lG:u64):u64 uses[Clock,Console.Write,Files.Read,Metal,Store]:=
+ let nR:=ld(rs,7);let bS:=ld(e,215);if ri>=nR then lG else
+ let _:=if lG!=0 then (let _:=freeGenBoxesLoop(lG,0,bS);Store.free(lG)) else 0;
+ let mt:=ld(rs,4);let g:=runOnceBatch(e,ld(rs,0),ld(rs,2),mt);let _:=st(ld(rs,5),ri,ld(mt,0));let _:=st(ld(rs,6),ri,ld(mt,1));
+ let _:=if nR>1 then printStatsCommon(e,Store.lit("STATS_RUN "),i1(ri),cA(ld(rs,3),ld(e,175)),ld(rs,1),sumBoxLensLoop(g,0,bS,0,0),sumBoxLensLoop(g,0,bS,1,0),mt) else 0;
+ runBatchRepeatsLoop(e,rs,i1(ri),g)
+partial def runBatchMain(mD:u64,o:u64,sC:u64):u64 uses[Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
+ let bS:=ld(o,32);let o3:=zalloc(24);let _:=loadBatchPromptsAndBumpCtx(mD,o,o3);let pB:=ld(o3,1);let tLN:=ld(o3,2);let _:=Store.free(o3);
+ let sP:=sumBoxLensLoop(pB,0,bS,0,0);let t0:=Clock.ns();let dD:=ld(o,1);let wD:=if dD!=0&&ld(o,19)=0 then 1 else 0;
+ let e:=engineLoad(mD,ld(o,18),ld(o,7),ld(o,8),buildEngineFlags(o,wD,0),bS,sC);
+ let _:=resolveDefaultTreeBudget(e,o);let _:=aneConfigure(e,o,mD);
+ let _:=if wD=1 then draftLoad(e,dD,ld(o,35),cA(ld(o,36),cM(ld(o,37),2))) else 0;let _:=applyAutoTreeCal(e,o);
+ let lN:=cA(cS(Clock.ns(),t0),tLN);let mt:=zalloc(64);
+ let _:=if ld(o,9)=1 then (let gW:=runOnceBatch(e,pB,o,mt);let _:=freeGenBoxesLoop(gW,0,bS);Store.free(gW)) else 0;
+ let nR:=u64Max2(ld(o,23),1);let pA:=zalloc(cM(nR,8));let dA:=zalloc(cM(nR,8));let rs:=zalloc(64);
+ let _:=sW4(rs,0,pB,sP,o,lN);let _:=sW4(rs,4,mt,pA,dA,nR);let gB:=runBatchRepeatsLoop(e,rs,0,0);
+ let _:=if nR>1 then (let _:=sortU64Loop(pA,1,nR);let _:=sortU64Loop(dA,1,nR);let m:=chkDiv(nR,2);let _:=st(mt,0,ld(pA,m));st(mt,1,ld(dA,m))) else 0;
+ let _:=printBatchGenLanesLoop(gB,0,bS);
+ let _:=printStatsCommon(e,Store.lit("STATS "),0,cA(lN,ld(e,175)),sP,sumBoxLensLoop(gB,0,bS,0,0),sumBoxLensLoop(gB,0,bS,1,0),mt);
+ let _:=printProfile(e);let _:=dumpLayerStatsJson(e,ld(o,38));let _:=aneShutdown(e);let _:=Metal.close(ld(e,0));Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let opts := zalloc(512);
@@ -3119,31 +2395,46 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let d47 := st(opts, 47, 0);
   let d48 := st(opts, 48, 1065353216);
   let d49 := st(opts, 49, 42);
-  let d32 := st(opts, 32, 1);
+  let d32 := st(opts, 32, u64Max());
   let d41 := st(opts, 41, 100);
   let up := parseCliArgs(Cli.argc(), 1, opts);
   let uv := validateSamplingOpts(opts);
-  let bSize := ld(opts, 32);
-  let uBatchMode := if bSize > 1 && (ld(opts, 46) != 0 || ld(opts, 47) != 0) then die(Store.lit("--image-feats and positive --temperature require --batch 1")) else 0;
+  let serveBatch := ld(opts, 61);
+  let bSizeRaw := ld(opts, 32);
+  let bSize := if bSizeRaw = u64Max() then (if serveBatch = 1 then 16 else 1) else bSizeRaw;
+  let wBsz := st(opts, 32, bSize);
   let uChkB := if validBatchSize(bSize) = 0 then die(Store.lit("Unsupported --batch value (must be 1..64)")) else 0;
+  let uChkSrv := if serveBatch = 1 && (ld(opts, 55) != 0 || ld(opts, 50) != 0) then die(Store.lit("--serve-batch cannot be combined with CLS modes"))
+    else if serveBatch = 1 && ld(opts, 46) != 0 then die(Store.lit("--serve-batch does not support --image-feats"))
+    else if serveBatch = 1 && (ld(opts, 13) != 0 || ld(opts, 54) != 0) then die(Store.lit("--serve-batch does not support --dump-logits or --raw-output"))
+    else 0;
+  let uBatchMode := if bSize > 1 && ld(opts, 46) != 0 then die(Store.lit("--image-feats requires --batch 1")) else 0;
   let optBlockChk := ld(opts, 2);
   let uChkBlk := if optBlockChk != 0 && (optBlockChk < 2 || optBlockChk > 16) then die(Store.lit("Invalid --draft-block (must be 2..16)")) else 0;
   let schedCfg := buildSchedCfg(opts);
-  -- Auto-disable ANE when schedule is not ANE-compatible (requires all pass=0, sLen>=2, no layer stats, no loop adapter)
-  let uNoAne := if ld(schedCfg, 14) = 0 then st(opts, 28, 1) else 0;
+  -- Auto-disable ANE when schedule is not ANE-compatible or in --serve-batch
+  let uNoAne := if ld(schedCfg, 14) = 0 || serveBatch = 1 then st(opts, 28, 1) else 0;
   let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;
   let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
   let wAneS := st(opts, 30, aneS0);
-  let defaultChunk := if bSize > 1 then 1024 else if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 2048 else chkMul(aneS0, 2);
-  let effChunk := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
+  let defaultChunk := if serveBatch = 1 then u64Max2(512, bSize) else if bSize > 1 then 1024 else if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 2048 else chkMul(aneS0, 2);
+  let effChunk0 := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
+  let effChunk := if serveBatch = 1 then u64Max2(effChunk0, bSize) else effChunk0;
   let wChunk := st(opts, 8, effChunk);
-  let maxChunkReq := if bSize = 1 && ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;
+  let maxChunkReq := if bSize = 1 && serveBatch = 0 && ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;
 
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("Usage: nano-glimmer --model DIR [--draft DIR] [--batch 1..64] [--prompt TEXT] ..."))
   else if (ld(opts, 55) != 0 || ld(opts, 50) != 0) && (bSize != 1 || ld(opts, 39) != 0 || ld(opts, 40) != 0 || ld(opts, 42) != 0 || ld(opts, 43) != 0 || ld(opts, 38) != 0 || ld(opts, 46) != 0 || ld(opts, 47) != 0 || ld(opts, 44) != 0) then die(Store.lit("CLS requires greedy text, a single lane and the full layer schedule"))
-  else if bSize != 1 && (ld(opts, 53) != 0 || ld(opts, 54) != 0) then die(Store.lit("Raw token I/O requires --batch 1"))
+  else if bSize != 1 && serveBatch = 0 && (ld(opts, 53) != 0 || ld(opts, 54) != 0) then die(Store.lit("Raw token I/O requires --batch 1"))
+  else if serveBatch != 0 then
+    let c0:=cfgLoadTarget(modelDir);let tk:=tokLoad(modelDir,c0);let _:=Store.free(c0);
+    let dD:=ld(opts,1);let wD:=if dD!=0&&ld(opts,19)=0&&ld(opts,21)=1 then 1 else 0;
+    let eng:=engineLoad(modelDir,ld(opts,18),if ld(opts,52)!=0 then ld(opts,52) else ld(opts,7),effChunk,buildEngineFlags(opts,wD,0),bSize,schedCfg);
+    let _:=resolveDefaultTreeBudget(eng,opts);let _:=aneConfigure(eng,opts,modelDir);
+    let _:=if wD=1 then draftLoad(eng,dD,ld(opts,35),chkAdd(ld(opts,36),chkMul(ld(opts,37),2))) else 0;
+    let _:=applyAutoTreeCal(eng,opts);let _:=runServeBatch(eng,opts,tk);let _:=aneShutdown(eng);let _:=Metal.close(ld(eng,0));Console.exit(0)
   else if ld(opts, 55) != 0 then
     runClsServe(modelDir, opts, maxChunkReq, schedCfg)
   else if ld(opts, 50) != 0 then

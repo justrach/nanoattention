@@ -1083,3 +1083,44 @@ partial def draftFreeSnap(eng: u64, snapBufs: u64) : u64 uses [Metal, Store] :=
   else
     let u := draftFreeSnapLoop(ld(eng, 0), snapBufs, 0);
     Store.free(snapBufs)
+
+-- Shared DFlash2 n-gram history index, tree-child lookup, and trace row-map helpers.
+def histHash3(a:u64,b:u64,c:u64):u64:=
+ let s1:=chkAdd(chkMul(chkMod(a,1048576),1315423911),chkMul(chkMod(b,1048576),2654435761));
+ let m2:=chkMod(chkDiv(chkAdd(chkMul(chkMod(s1,4294967296),2246822519),chkMul(chkMod(c,1048576),3266489917)),65536),4294967296);
+ chkMod(chkAdd(m2,chkDiv(m2,65536)),65536)
+partial def histIdxNew(cap:u64):u64 uses[Store]:=
+ let hi:=zalloc(40);let _:=st(hi,0,Store.alloc(262144));let _:=st(hi,1,Store.alloc(chkMul(cap,4)));let _:=st(hi,3,cap);let _:=st(hi,4,65536);hi
+partial def histIdxFree(hi:u64):u64 uses[Store]:=if hi=0 then 0 else (let _:=Store.free(ld(hi,0));let _:=Store.free(ld(hi,1));Store.free(hi))
+partial def histIdxSyncLoop(hb:u64,pb:u64,ids:u64,p:u64,e:u64):u64 uses[Store]:=
+ if p>=e then p else let h:=histHash3(ld32(ids,p),ld32(ids,chkAdd(p,1)),ld32(ids,chkAdd(p,2)));
+ let _:=st32(pb,p,ld32(hb,h));let _:=st32(hb,h,chkAdd(p,1));histIdxSyncLoop(hb,pb,ids,chkAdd(p,1),e)
+partial def writeHistSliceAt(ctx:u64,hg:u64,bo:u64,ids:u64,sp:u64,i:u64,n:u64):u64 uses[Metal,Store]:=
+ if i>=n then n else let _:=Metal.writeU32(ctx,hg,chkAdd(bo,chkMul(i,4)),ld32(ids,chkAdd(sp,i)));writeHistSliceAt(ctx,hg,bo,ids,sp,chkAdd(i,1),n)
+partial def histMatchLenLoop(ids:u64,p:u64,q:u64,l:u64):u64 uses[Store]:=
+ if l>=64||ld32(ids,p)!=ld32(ids,q) then l else if p=0||q=0 then chkAdd(l,1) else histMatchLenLoop(ids,chkSub(p,1),chkSub(q,1),chkAdd(l,1))
+partial def histIdxProbeLoop(pb:u64,ids:u64,c1:u64,st0:u64,nA:u64,bp:u64):u64 uses[Store]:=
+ if c1=0||st0>=128||chkMod(bp,128)>=64 then bp else let p:=chkSub(c1,1);let nx:=ld32(pb,p);
+ if ld32(ids,p)=ld32(ids,chkSub(nA,3))&&ld32(ids,chkAdd(p,1))=ld32(ids,chkSub(nA,2))&&ld32(ids,chkAdd(p,2))=ld32(ids,chkSub(nA,1)) then
+  let mL:=if p=0 then 3 else histMatchLenLoop(ids,chkSub(p,1),chkSub(nA,4),3);
+  histIdxProbeLoop(pb,ids,nx,chkAdd(st0,1),nA,if mL>chkMod(bp,128) then chkAdd(chkMul(chkAdd(p,3),128),mL) else bp)
+ else histIdxProbeLoop(pb,ids,nx,chkAdd(st0,1),nA,bp)
+partial def histIdxProbeAt(ctx:u64,hg:u64,bo:u64,hi:u64,ab:u64,uH:u64,mH:u64):u64 uses[Metal,Store]:=
+ if uH=0||mH=0||hi=0 then 0 else let nA:=ld(ab,1);if nA<5 then 0 else let ids:=ld(ab,0);
+ let lim:=u64Min(chkSub(nA,3),ld(hi,3));let _:=if ld(hi,2)<lim then st(hi,2,histIdxSyncLoop(ld(hi,0),ld(hi,1),ids,ld(hi,2),lim)) else 0;
+ let h:=histHash3(ld32(ids,chkSub(nA,3)),ld32(ids,chkSub(nA,2)),ld32(ids,chkSub(nA,1)));
+ let rs:=histIdxProbeLoop(ld(hi,1),ids,ld32(ld(hi,0),h),0,nA,0);let mL:=chkMod(rs,128);
+ if mL=0 then 0 else let mS:=chkDiv(rs,128);let cnt:=u64Min(chkSub(nA,mS),mH);
+ if cnt=0 then 0 else let _:=writeHistSliceAt(ctx,hg,bo,ids,mS,0,cnt);chkAdd(cnt,chkMul(mL,16))
+partial def histIdxProbe(ctx:u64,hg:u64,hi:u64,ab:u64,uH:u64,mH:u64):u64 uses[Metal,Store]:=histIdxProbeAt(ctx,hg,0,hi,ab,uH,mH)
+partial def copyPromptToAll(ab:u64,pIds:u64,nP:u64):u64 uses[Store]:=let _:=copySlice(ld(ab,0),0,pIds,0,chkMul(nP,4));st(ab,1,nP)
+partial def writeRowMapRange(ctx:u64,rm:u64,dO:u64,sO:u64,j:u64,n:u64):u64 uses[Metal]:=
+ if j>=n then 0 else let _:=Metal.writeU32(ctx,rm,chkMul(chkAdd(dO,j),4),chkAdd(sO,j));writeRowMapRange(ctx,rm,dO,sO,chkAdd(j,1),n)
+partial def findTreeChildAt(ctx:u64,pB:u64,pO:u64,rB:u64,rO:u64,pk:u64,cn:u64,wt:u64):u64 uses[Metal]:=
+ let lim:=pk/65536;let sc:=pk%65536;if sc>=lim then lim
+ else if Metal.readU32(ctx,rB,chkAdd(rO,chkMul(sc,4)))=cn&&Metal.readU32(ctx,pB,chkAdd(pO,chkMul(sc,4)))=wt then sc
+ else findTreeChildAt(ctx,pB,pO,rB,rO,chkAdd(pk,1),cn,wt)
+partial def writePathRowMapLoop(ctx:u64,rm:u64,pB:u64,lO:u64,dB:u64,sB:u64,d:u64,nC:u64):u64 uses[Metal]:=
+ if d>=nC then 0 else let _:=Metal.writeU32(ctx,rm,chkMul(chkAdd(dB,d),4),chkAdd(sB,Metal.readU32(ctx,pB,chkAdd(lO,chkMul(d,4)))));writePathRowMapLoop(ctx,rm,pB,lO,dB,sB,chkAdd(d,1),nC)
+partial def zeroCommitArrsLoop(bs:u64,cBd:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let _:=setBsNeed(bs,b,0);let _:=setBsAcc(bs,b,0);let _:=setBdMb(cBd,b,0);zeroCommitArrsLoop(bs,cBd,chkAdd(b,1),bS)

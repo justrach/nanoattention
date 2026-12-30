@@ -1132,6 +1132,19 @@ partial def dispArSample(eng: u64, m: u64) : u64 uses [Console.Write, Metal, Sto
   let p6 := ePar2(eng, 6, step % 4294967296, step / 4294967296);
   eDisp(eng, ld(eng, 291), m, 1, 1, 256)
 
+partial def writeSampMetaRow(ctx:u64,metaBuf:u64,r:u64,tB:u64,pB:u64,kMin:u64,seed:u64,step:u64):u64 uses[Metal]:=
+  let o:=chkAdd(10240,chkMul(r,32));
+  let u0:=Metal.writeU32(ctx,metaBuf,o,tB); let u1:=Metal.writeU32(ctx,metaBuf,chkAdd(o,4),pB);
+  let u2:=Metal.writeU32(ctx,metaBuf,chkAdd(o,8),unpackHi32(kMin));
+  let u3:=Metal.writeU32(ctx,metaBuf,chkAdd(o,12),seed%4294967296);
+  let u4:=Metal.writeU32(ctx,metaBuf,chkAdd(o,16),seed/4294967296);
+  let u5:=Metal.writeU32(ctx,metaBuf,chkAdd(o,20),step%4294967296);
+  let u6:=Metal.writeU32(ctx,metaBuf,chkAdd(o,24),step/4294967296);
+  Metal.writeU32(ctx,metaBuf,chkAdd(o,28),unpackLo32(kMin))
+
+partial def dispArSampleBatchedAt(eng:u64,m:u64,rowOff:u64):u64 uses[Console.Write,Metal,Store]:=
+  let b0:=eEng3(eng,0,63,69,363); let p0:=ePar3(eng,0,m,ld(ld(eng,1),6),rowOff); eDisp(eng,ld(eng,400),m,1,1,256)
+
 -- DFlash2 trace slot for target layer i in {1, 13, 25, 37, 49}
 def traceSlotForLayer(i: u64) : u64 :=
   if i = 1 then 0
@@ -1724,17 +1737,12 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
 -- bd stride-64 layout (zalloc(4096)):
 --   0..63=mB, 64..127=rowOff, 128..191=basePos, 192..255=nSp, 256..319=finRow,
 --   320=nFin, 321=usePosBuf, 322=totalM, 323=nAct, 324=maxMb, 325=maxNspSl,
---   326=maxNspGl, 327=modeMask, 328=useBatched
+--   326=maxNspGl, 327=modeMask, 328=useBatched(0/1/2), 329=nDecPacked, 330=useSample
 -- ============================================================================
-partial def scanBatchActLoop(bd: u64, b: u64, bSize: u64, nAct: u64, maxMb: u64) : u64 uses [Store] :=
-  if b >= bSize then
-    let w0 := st(bd, 323, nAct);
-    st(bd, 324, maxMb)
-  else
-    let mB := bdMb(bd, b);
-    let nxtAct := if mB > 0 then chkAdd(nAct, 1) else nAct;
-    let nxtMax := if mB > maxMb then mB else maxMb;
-    scanBatchActLoop(bd, chkAdd(b, 1), bSize, nxtAct, nxtMax)
+partial def scanBatchActLoop(bd:u64,b:u64,bSize:u64,nAct:u64,maxMb:u64,minR:u64):u64 uses[Store]:=
+  if b>=bSize then (let w0:=st(bd,323,nAct);let w1:=st(bd,324,maxMb);st(bd,329,minR)) else
+  let mB:=bdMb(bd,b);
+  scanBatchActLoop(bd,chkAdd(b,1),bSize,if mB>0 then chkAdd(nAct,1) else nAct,if mB>maxMb then mB else maxMb,if mB>1 then u64Min(minR,bdRow(bd,b)) else minR)
 
 partial def writeRowMapMetaLoop(ctx: u64, metaBuf: u64, slot: u64, rowOff: u64, j: u64, mB: u64) : u64 uses [Metal] :=
   if j >= mB then 0
@@ -1794,36 +1802,35 @@ partial def writeTargetMetaLane(eng: u64, bd: u64, b: u64, slot: u64, useTreeMas
   let wm1 := st(bd, 326, u64Max2(ld(bd, 326), nSpGl));
   st(bd, 327, maskSetBit(ld(bd, 327), attnMode))
 
-partial def writeTargetMetaLoop(eng: u64, bd: u64, b: u64, bSize: u64, slot: u64, useTreeMask: u64) : u64 uses [Metal, Store] :=
-  if b >= bSize then slot
-  else if bdMb(bd, b) = 0 then writeTargetMetaLoop(eng, bd, chkAdd(b, 1), bSize, slot, useTreeMask)
-  else
-    let u := writeTargetMetaLane(eng, bd, b, slot, useTreeMask);
-    writeTargetMetaLoop(eng, bd, chkAdd(b, 1), bSize, chkAdd(slot, 1), useTreeMask)
+partial def writeTargetMetaLoop(eng:u64,bd:u64,b:u64,bSize:u64,slot:u64,useTM:u64,rLim:u64):u64 uses[Metal,Store]:=
+  if b>=bSize then slot
+  else if bdMb(bd,b)=0||bdRow(bd,b)>=rLim then writeTargetMetaLoop(eng,bd,chkAdd(b,1),bSize,slot,useTM,rLim)
+  else (let u:=writeTargetMetaLane(eng,bd,b,slot,useTM);writeTargetMetaLoop(eng,bd,chkAdd(b,1),bSize,chkAdd(slot,1),useTM,rLim))
 
-partial def prepTargetBatchMeta(eng: u64, bd: u64, useTreeMask: u64) : u64 uses [Metal, Store] :=
-  let bSize := ld(eng, 215);
-  let totalM := ld(bd, 322);
-  let us := scanBatchActLoop(bd, 0, bSize, 0, 0);
-  let maxMb := ld(bd, 324);
-  let isDecode := ld(eng, 249);
-  let useBat := if totalM > 0 && totalM <= 256 && maxMb <= 16 && (useTreeMask = 1 || maxMb <= 8 || isDecode = 1) then 1 else 0;
-  let wUse := st(bd, 328, useBat);
-  if useBat = 0 then 0
-  else
-    let z0 := st(bd, 325, 0);
-    let z1 := st(bd, 326, 0);
-    let z2 := st(bd, 327, 0);
-    writeTargetMetaLoop(eng, bd, 0, bSize, 0, useTreeMask)
+partial def countContigM1Loop(bd:u64,b:u64,bSize:u64,lim:u64,cnt:u64):u64 uses[Store]:=
+  if b>=bSize then cnt else countContigM1Loop(bd,chkAdd(b,1),bSize,lim,chkAdd(cnt,if bdMb(bd,b)=1&&bdRow(bd,b)<lim then 1 else 0))
 
-partial def dispTargetQkRopeBatched(eng: u64, stepIdx: u64, bd: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let cfg := ld(eng, 1);
-  let totalM := ld(bd, 322);
-  let b0 := eEng6(eng, 0, 54, 55, 56, 78, 70, 187);
-  let b6 := eSetBuf(eng, 6, ld(eng, 363), 0);
-  let p0 := ePar6(eng, 0, totalM, stepIdx, ld(eng, 231), ld(bd, 321), ld(cfg, 12), ld(cfg, 14));
-  let p6 := eSetParam(eng, 6, ld(cfg, 15));
-  eDisp(eng, ld(eng, 366), 17, totalM, 1, 32)
+partial def prepTargetBatchMeta(eng:u64,bd:u64,useTM:u64):u64 uses[Metal,Store]:=
+  let bSize:=ld(eng,215); let totalM:=ld(bd,322); let us:=scanBatchActLoop(bd,0,bSize,0,0,totalM);
+  let maxMb:=ld(bd,324); let minR:=ld(bd,329);
+  let u1:=if totalM>0&&totalM<=256&&maxMb<=16&&(useTM=1||maxMb<=8||ld(eng,249)=1) then 1 else 0;
+  let nM1:=if u1=0&&totalM>0&&useTM=0&&minR>=2&&minR<=256 then countContigM1Loop(bd,0,bSize,minR,0) else 0;
+  let uB:=if u1=1 then 1 else if nM1=minR&&nM1>=2 then 2 else 0;
+  let wU:=st(bd,328,uB); let wN:=st(bd,329,if uB=2 then nM1 else 0);
+  if uB=0 then 0 else (let z0:=st(bd,325,0);let z1:=st(bd,326,0);let z2:=st(bd,327,0);writeTargetMetaLoop(eng,bd,0,bSize,0,if uB=1 then useTM else 0,if uB=2 then nM1 else u64Max()))
+
+partial def dispTargetQkRopeBatchedN(eng:u64,stepIdx:u64,bd:u64,mC:u64):u64 uses[Console.Write,Metal,Store]:=
+  let cfg:=ld(eng,1); let b0:=eEng6(eng,0,54,55,56,78,70,187); let b6:=eSetBuf(eng,6,ld(eng,363),0);
+  let p0:=ePar6(eng,0,mC,stepIdx,ld(eng,231),ld(bd,321),ld(cfg,12),ld(cfg,14)); let p6:=eSetParam(eng,6,ld(cfg,15));
+  eDisp(eng,ld(eng,366),17,mC,1,32)
+
+partial def dispTargetAttnM1Batched(eng:u64,stepIdx:u64,bd:u64,nAct:u64,lockOff:u64):u64 uses[Console.Write,Metal,Store]:=
+  let isSl:=ld(ld(eng,236),chkAdd(chkMul(stepIdx,4),2)); let totM:=ld(bd,322); let noT16O:=targetNoT16(eng,totM);
+  let eT16:=if ld(eng,16)=0&&noT16O=0&&totM>=2&&totM<=16 then totM else 0;
+  let q0:=eEng6(eng,0,54,78,57,59,74,66); let q6:=eSetBuf(eng,6,ld(eng,67),0); let q7:=eSetBuf(eng,7,ld(eng,108),lockOff); let q8:=eEng2(eng,8,58,363);
+  let p0:=ePar6(eng,0,nAct,stepIdx,ld(eng,231),eT16,if eT16!=0&&stepHasAdp(eng,stepIdx)=0 then 1 else 0,if noT16O=2 then 2 else ld(eng,284));
+  let p6:=ePar2(eng,6,chkDiv(ld(eng,364),4),chkDiv(ld(eng,365),4));
+  eDisp(eng,ld(eng,367),2,nAct,if isSl=1 then ld(bd,325) else ld(bd,326),128)
 
 partial def dispBatchedAttnSplit(eng: u64, qSlot: u64, stepIdx: u64, bd: u64, grpDiv: u64, useTreeMask: u64, psoSlot: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
   let isSl := ld(ld(eng, 236), chkAdd(chkMul(stepIdx, 4), 2));
@@ -1851,13 +1858,7 @@ partial def dispTargetAttnBatched(eng: u64, stepIdx: u64, bd: u64, useTreeMask: 
   let mlF32 := chkDiv(ld(eng, 365), 4);
 
   let uM0 := if maskHasBit(modeMask, 0) = 1 then
-    let emitT16 := if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
-    let skipOb := if emitT16 != 0 && hasAdp = 0 then 1 else 0;
-    let q0 := eEng6(eng, 0, 54, 78, 57, 59, 74, 66);
-    let q6 := eEng4(eng, 6, 67, 108, 58, 363);
-    let p0 := ePar6(eng, 0, nAct, stepIdx, nSteps, emitT16, skipOb, if noT16O = 2 then 2 else isGs64);
-    let p6 := ePar2(eng, 6, poF32, mlF32);
-    eDisp(eng, ld(eng, 367), 2, nAct, nSpMax, 128)
+    dispTargetAttnM1Batched(eng, stepIdx, bd, nAct, 0)
   else 0;
 
   let uM1 := if maskHasBit(modeMask, 1) = 1 then
@@ -1887,11 +1888,11 @@ partial def dispTargetAttnBatched(eng: u64, stepIdx: u64, bd: u64, useTreeMask: 
     eBarrier(eng)
   else 0
 
-partial def targetQkRopeBatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def targetQkRopeBatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize: u64, minRow: u64) : u64 uses [Console.Write, Metal, Store] :=
   if b >= bSize then 0
   else
     let mB := bdMb(bd, b);
-    let u := if mB > 0 then
+    let u := if mB > 0 && bdRow(bd, b) >= minRow then
       let cfg := ld(eng, 1);
       let kvArr := ld(eng, 236);
       let kvBase := chkMul(stepIdx, 4);
@@ -1916,7 +1917,7 @@ partial def targetQkRopeBatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize
       let qkPso := if ld(eng, 320) = 1 && usePosBuf = 0 && packQ = 0 && mB >= 16 then ld(eng, 193) else ld(eng, 34);
       eDisp(eng, qkPso, 17, mB, 1, 32)
     else 0;
-    targetQkRopeBatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize)
+    targetQkRopeBatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize, minRow)
 
 partial def bindLaneAttnSplit(eng: u64, qBuf: u64, qOff: u64, kc: u64, vc: u64, laneKvOff: u64, b: u64) : u64 uses [Metal, Store] :=
   let q0 := eSetBuf(eng, 0, qBuf, qOff);
@@ -2042,12 +2043,13 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
         let wm := setBdNsp(bd, b, 0);
         0
 
-partial def targetAttnPass1BatchLoop(eng: u64, layerIdx: u64, bd: u64, useTreeMask: u64, b: u64, bSize: u64, anyMerge: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def targetAttnPass1BatchLoop(eng: u64, layerIdx: u64, bd: u64, useTreeMask: u64, b: u64, bSize: u64, anyMerge: u64, minRow: u64) : u64 uses [Console.Write, Metal, Store] :=
   if b >= bSize then anyMerge
   else
-    let hm := targetAttnPass1Lane(eng, layerIdx, bd, b, useTreeMask);
+    let hm := if bdMb(bd, b) = 0 || bdRow(bd, b) < minRow then (let z := setBdNsp(bd, b, 0); 0)
+              else targetAttnPass1Lane(eng, layerIdx, bd, b, useTreeMask);
     let nxtAny := if hm != 0 then 1 else anyMerge;
-    targetAttnPass1BatchLoop(eng, layerIdx, bd, useTreeMask, chkAdd(b, 1), bSize, nxtAny)
+    targetAttnPass1BatchLoop(eng, layerIdx, bd, useTreeMask, chkAdd(b, 1), bSize, nxtAny, minRow)
 
 partial def targetAttnPass2BatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
   if b >= bSize then 0
@@ -2084,7 +2086,12 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let pe2 := profEnd(eng, 2, tp2);
 
   let tp3 := profBegin(eng);
-  let uqk := if useBat = 1 then dispTargetQkRopeBatched(eng, stepIdx, bd) else targetQkRopeBatchLoop(eng, stepIdx, bd, 0, bSize);
+  let uqk := if useBat = 1 then dispTargetQkRopeBatchedN(eng, stepIdx, bd, totalM)
+    else if useBat = 2 then
+      let nDec := ld(bd, 329);
+      let uq0 := dispTargetQkRopeBatchedN(eng, stepIdx, bd, nDec);
+      targetQkRopeBatchLoop(eng, stepIdx, bd, 0, bSize, nDec)
+    else targetQkRopeBatchLoop(eng, stepIdx, bd, 0, bSize, 0);
   let b3 := eBarrier(eng);
   let pe3 := profEnd(eng, 3, tp3);
 
@@ -2092,13 +2099,15 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let uAt := if useBat = 1 then
     dispTargetAttnBatched(eng, stepIdx, bd, useTreeMask)
   else
-    let anyMerge := targetAttnPass1BatchLoop(eng, stepIdx, bd, useTreeMask, 0, bSize, 0);
+    let minRow := if useBat = 2 then ld(bd, 329) else 0;
+    let uDecAt := if useBat = 2 then dispTargetAttnM1Batched(eng, stepIdx, bd, minRow, 4096) else 0;
+    let anyMerge := targetAttnPass1BatchLoop(eng, stepIdx, bd, useTreeMask, 0, bSize, 0, minRow);
     let b4 := eBarrier(eng);
     if anyMerge != 0 then
       let u2 := targetAttnPass2BatchLoop(eng, stepIdx, bd, 0, bSize);
       eBarrier(eng)
     else 0;
-  let uAxs := if useBat = 0 && totalM >= 128 && targetNeedsXsum(eng, totalM) = 1 then
+  let uAxs := if useBat != 1 && totalM >= 128 && targetNeedsXsum(eng, totalM) = 1 then
     dispBf16GroupSum(eng, ld(eng, 59), 0, totalM, 4096, 1)
   else 0;
   let pe4 := profEnd(eng, 4, tp4);
@@ -2142,12 +2151,14 @@ partial def targetLogitsTiledLoop(eng: u64, rowOff: u64, totalM: u64) : u64 uses
   else
     let cfg := ld(eng, 1);
     let hDim := ld(cfg, 0);
+    let bd := ld(eng, 219);
+    let useSample := if bd != 0 then ld(bd, 330) else 0;
     let tileM := u64Min(64, chkSub(totalM, rowOff));
     let uFn := dispRmsNormBf16(eng, chkMul(chkMul(rowOff, hDim), 4), ld(eng, 8), tileM, ld(cfg, 12), 0, 0, ld(eng, 284));
     let b2 := eBarrier(eng);
     let uLm := dispLmHead(eng, tileM, 1);
     let b3 := eBarrier(eng);
-    let uAg := dispArgmaxAt(eng, tileM, rowOff);
+    let uAg := if useSample != 0 then dispArSampleBatchedAt(eng, tileM, rowOff) else dispArgmaxAt(eng, tileM, rowOff);
     let nxt := chkAdd(rowOff, tileM);
     let b4 := if nxt < totalM then eBarrier(eng) else 0;
     targetLogitsTiledLoop(eng, nxt, totalM)

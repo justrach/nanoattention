@@ -21,6 +21,7 @@
 -- 348..356 M5 NAX gu     (3 qmodes x m16_sk/m32/m64),
 -- 357..362 M5 NAX up_swiglu (3 qmodes x m64/m128).
 -- 363..379 PR 2 batched B=1..64 metadata, PartO/PartML strides, and batched M3/M4 PSOs.
+-- 400 PR 6a batched T>=0 AR sampling PSO (eng zalloc(4096) = 512 slots).
 
 partial def initHwProfile(eng: u64, ctx: u64, forceM3: u64, noM5Nax: u64, m5NaxM8: u64) : u64 uses [Metal, Store] :=
   let hwGen := Metal.info(ctx, 0);
@@ -330,6 +331,7 @@ partial def loadPsosBatch(eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write,
   let u3 := setPso4(eng, l3, 372, Store.lit("mg_compact_kv_all_batched"), Store.lit("mg_draft_conv_dyn_batched"), Store.lit("mg_draft_qk_norm_rope_batched"), Store.lit("mg_draft_attn_gqa4_batched"));
   let u4 := setPso(eng, l4, 376, Store.lit("cand_m4_draft_attn_gqa4_batched"));
   let u5 := setPso3(eng, l3, 377, Store.lit("mg_draft_select_tree_batched"), Store.lit("mg_draft_select_chain_batched"), Store.lit("mg_draft_knorm_rope_kv_batched"));
+  let u6 := setPso(eng, l3, 400, Store.lit("mg_ar_sample_logits_batched"));
   1
 
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64, metaBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -381,17 +383,18 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let tokCap := if bSize = 1 then tokCap0 else u64Max2(tokCap0, chkMul(bSize, maxChunk));
   let s68 := st(eng, 68, mAlloc(ctx, chkMul(tokCap, 4)));
   let s69 := st(eng, 69, mAlloc(ctx, metaBytes));
-  let b70 := if bSize = 1 then mAllocPrivate(ctx, 64) else mAlloc(ctx, metaBytes);
+  let isBat := if bSize > 1 || ld(eng, 400) != 0 then 1 else 0;
+  let b70 := if isBat = 0 then mAllocPrivate(ctx, 64) else mAlloc(ctx, metaBytes);
   let b71 := mAllocPrivate(ctx, metaBytes);
   let s70 := st(eng, 70, b70);
   let s71 := st(eng, 71, b71);
   -- +64 rows pad keeps offset-sliced draftCut trace commits in-bounds for BM<=64 matmul2d
   let trBytes := if wantDraft = 1 then chkMul(chkMul(chkAdd(maxChunk, 64), chkMul(5, hDim)), 2) else 64;
   let s72 := st(eng, 72, mAllocPrivate(ctx, trBytes));
-  let s216 := st(eng, 216, if bSize > 1 && wantDraft = 1 then mAllocPrivate(ctx, trBytes) else 0);
-  let s217 := st(eng, 217, if bSize > 1 then mAlloc(ctx, chkMul(maxChunk, 4)) else 0);
-  let s219 := st(eng, 219, if bSize > 1 then zalloc(4096) else 0);
-  let s363 := st(eng, 363, if bSize > 1 then mAlloc(ctx, 65536) else 0);
+  let s216 := st(eng, 216, if isBat = 1 && wantDraft = 1 then mAllocPrivate(ctx, trBytes) else 0);
+  let s217 := st(eng, 217, if isBat = 1 then mAlloc(ctx, chkMul(maxChunk, 4)) else 0);
+  let s219 := st(eng, 219, if isBat = 1 then zalloc(4096) else 0);
+  let s363 := st(eng, 363, if isBat = 1 then mAlloc(ctx, 65536) else 0);
   -- Climb 5A/6B scratch: x_sum [maxChunk, 520] f32 + 32 MiB PartSal + GPU-zeroed Private SAL locks + 1 MiB execBatch tape!
   let s74 := st(eng, 74, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 520), 4)));
   let s75 := st(eng, 75, mAllocPrivate(ctx, 33554432));
@@ -589,6 +592,8 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let noM5Nax := chkMod(chkDiv(flagsPack, 16), 2);
   let m5NaxM8 := chkMod(chkDiv(flagsPack, 32), 2);
   let wantW8A8 := chkMod(chkDiv(flagsPack, 64), 2);
+  let wantServeBatch := chkMod(chkDiv(flagsPack, 128), 2);
+  let isBatchEng := if batchSize > 1 || wantServeBatch = 1 then 1 else 0;
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1..64)"))
   else
   let minChunk := if batchSize = 1 then 64 else if wantDraft = 1 then u64Max2(64, chkMul(batchSize, 16)) else u64Max2(64, batchSize);
@@ -627,7 +632,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
       let un := loadPsosM5Nax(eng, l4);
       loadPsosM5B1(eng, l3, l4)
     else 0;
-    let upBat := if batchSize > 1 then loadPsosBatch(eng, l3, l4) else 0;
+    let upBat := if isBatchEng = 1 then loadPsosBatch(eng, l3, l4) else 0;
 
     -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
     let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280), ld(eng, 304));

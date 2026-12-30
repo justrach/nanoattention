@@ -7006,6 +7006,175 @@ kernel void mg_ar_sample_logits(
     if (lid == 0u) out_tok[row_i] = tok;
 }
 
+inline uint mg_tg_reduce_sum_u32(uint v, uint simd, uint lane, threadgroup uint *tg_u) {
+    v = simd_sum(v);
+    if (lane == 0u) tg_u[simd] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        uint x = (lane < 8u) ? tg_u[lane] : 0u;
+        x = simd_sum(x);
+        if (lane == 0u) tg_u[0] = x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint result = tg_u[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
+// Batched per-row T>=0 AR sampler on softcapped logits[M, V] via batch_meta[2560 + r*8].
+// samp_meta[r] = {temp_bits, top_p_bits, top_k, seed_lo, seed_hi, step_lo, step_hi, min_p_bits}
+// Hardcodes stream = 1ull so every dynamic batch slot reproduces B=1 sampling bit-for-bit.
+// u0=M, u1=V, u2=meta_row_off
+// grid = (M, 1, 1), tpg = (256, 1, 1)
+kernel void mg_ar_sample_logits_batched(
+    device const float *logits     [[buffer(0)]],
+    device uint        *out_tok    [[buffer(1)]],
+    device const uint  *batch_meta [[buffer(2)]],
+    constant MGParams  &p          [[buffer(11)]],
+    uint row_i                     [[threadgroup_position_in_grid]],
+    uint lid                       [[thread_index_in_threadgroup]],
+    uint simd                      [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    const uint M = p.u[0];
+    const uint V = p.u[1];
+    const uint meta_row_off = p.u[2];
+    if (row_i >= M || V == 0u || (meta_row_off + row_i) >= 64u) return;
+
+    const uint meta_idx = meta_row_off + row_i;
+    const uint sb = 2560u + meta_idx * 8u;
+    const uint temp_bits = batch_meta[sb + 0u];
+    device const float *row = logits + uint64_t(row_i) * uint64_t(V);
+
+    threadgroup float sm[8];
+    threadgroup uint tg_tok[8];
+
+    if ((temp_bits & 0x7FFFFFFFu) == 0u) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu;
+        for (uint idx = lid; idx < V; idx += 256u) {
+            const float v = row[idx];
+            if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+        }
+        for (uint offset = 16u; offset > 0u; offset >>= 1) {
+            const float ov = simd_shuffle_down(bv, offset);
+            const uint oi = simd_shuffle_down(bi, offset);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { sm[simd] = bv; tg_tok[simd] = bi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid == 0u) {
+            float fv = sm[0];
+            uint fi = tg_tok[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                if (sm[s] > fv || (sm[s] == fv && tg_tok[s] < fi)) { fv = sm[s]; fi = tg_tok[s]; }
+            }
+            out_tok[meta_idx] = (fi == 0xFFFFFFFFu) ? 0u : fi;
+        }
+        return;
+    }
+
+    const float temp = as_type<float>(temp_bits);
+    const float top_p = as_type<float>(batch_meta[sb + 1u]);
+    const uint top_k = batch_meta[sb + 2u];
+    const uint64_t seed = uint64_t(batch_meta[sb + 3u]) | (uint64_t(batch_meta[sb + 4u]) << 32u);
+    const uint64_t step = uint64_t(batch_meta[sb + 5u]) | (uint64_t(batch_meta[sb + 6u]) << 32u);
+    const float min_p = as_type<float>(batch_meta[sb + 7u]);
+    const float inv_temp = 1.0f / max(temp, 1e-6f);
+
+    float mx, inv_se, tau, knorm;
+    const bool use_extra = ((top_k > 0u && top_k < V) || min_p > 0.0f);
+    if (!use_extra) {
+        mg_row_dist_stats(row, V, inv_temp, top_p, lid, simd, lane, sm, mx, inv_se, tau, knorm);
+    } else {
+        float lmx = -INFINITY;
+        float lneg_mn = -INFINITY;
+        for (uint i = lid; i < V; i += 256u) {
+            const float v = row[i] * inv_temp;
+            if (isfinite(v)) {
+                lmx = max(lmx, v);
+                lneg_mn = max(lneg_mn, -v);
+            }
+        }
+        mx = mg_tg_reduce_max(lmx, lid, simd, lane, sm);
+        const float mn = -mg_tg_reduce_max(lneg_mn, lid, simd, lane, sm);
+
+        float lse = 0.0f;
+        for (uint i = lid; i < V; i += 256u) {
+            const float v = row[i] * inv_temp;
+            if (isfinite(v)) lse += metal::precise::exp(v - mx);
+        }
+        const float se = mg_tg_reduce_sum(lse, lid, simd, lane, sm);
+        inv_se = (se > 0.0f) ? (1.0f / se) : 0.0f;
+
+        tau = 0.0f;
+        knorm = 1.0f;
+        if (inv_se > 0.0f) {
+            if (top_k == 1u) {
+                tau = max(tau, inv_se);
+            } else if (top_k > 1u && top_k < V) {
+                float lo = max(mn, mx - 104.0f), hi = mx;
+                for (uint it = 0u; it < 24u; ++it) {
+                    const float mid = 0.5f * lo + 0.5f * hi;
+                    uint lc = 0u;
+                    for (uint i = lid; i < V; i += 256u) {
+                        const float v = row[i] * inv_temp;
+                        if (isfinite(v) && v >= mid) lc += 1u;
+                    }
+                    const uint tot_c = mg_tg_reduce_sum_u32(lc, simd, lane, tg_tok);
+                    if (tot_c >= top_k) lo = mid; else hi = mid;
+                }
+                tau = max(tau, metal::precise::exp(lo - mx) * inv_se);
+            }
+            if (min_p > 0.0f) {
+                tau = max(tau, min(min_p, 1.0f) * inv_se);
+            }
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float mpre = 0.0f;
+                for (uint i = lid; i < V; i += 256u) {
+                    const float v = row[i] * inv_temp;
+                    if (isfinite(v)) {
+                        const float pr = metal::precise::exp(v - mx) * inv_se;
+                        if (pr >= tau) mpre += pr;
+                    }
+                }
+                const float mass_pre = mg_tg_reduce_sum(mpre, lid, simd, lane, sm);
+                const float target_mass = top_p * mass_pre;
+                float lo = tau, hi = inv_se;
+                for (uint it = 0u; it < 20u; ++it) {
+                    const float mid = 0.5f * (lo + hi);
+                    float ms = 0.0f;
+                    for (uint i = lid; i < V; i += 256u) {
+                        const float v = row[i] * inv_temp;
+                        if (isfinite(v)) {
+                            const float pr = metal::precise::exp(v - mx) * inv_se;
+                            if (pr >= mid) ms += pr;
+                        }
+                    }
+                    const float tot = mg_tg_reduce_sum(ms, lid, simd, lane, sm);
+                    if (tot >= target_mass) lo = mid; else hi = mid;
+                }
+                tau = max(tau, lo);
+            }
+            float ks = 0.0f;
+            for (uint i = lid; i < V; i += 256u) {
+                const float v = row[i] * inv_temp;
+                if (isfinite(v)) {
+                    const float pr = metal::precise::exp(v - mx) * inv_se;
+                    if (pr >= tau) ks += pr;
+                }
+            }
+            const float kt = mg_tg_reduce_sum(ks, lid, simd, lane, sm);
+            if (kt > 0.0f) knorm = 1.0f / kt; else tau = 0.0f;
+        }
+    }
+
+    const float u = mg_u01_splitmix(seed, step, 1ull);
+    const uint tok = mg_row_sample_cdf(row, V, inv_temp, mx, inv_se, tau, knorm,
+                                       nullptr, nullptr, 0u, false, u, lid, simd, lane, sm, tg_tok);
+    if (lid == 0u) out_tok[meta_idx] = tok;
+}
+
 // Conditional sampled draft chain selector for lossless T>0 DFlash2.
 // Computes exact candidate_selector scores in 16 SGs, applies softmax(score * scale / temp),
 // writes q_probs[P, K_top] and samples chain[1..P].
