@@ -26,10 +26,10 @@
 --   274 = ane_verify (0 default, 1 = --ane-verify -> OR 64 FIRE_FANE_FLAG_VERIFY_ANE into FANE flags)
 --   275 = ane_sched_ok (1 iff ANE-compatible target schedule)
 
-partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Store] :=
   let cfg := ld(eng, 1);
   let ffnDim := ld(cfg, 1);
-  let isM5Hw := if Metal.info(ld(eng, 0), 0) >= 10 then 1 else 0;
+  let isM5Hw := if ld(eng, 380) >= 10 then 1 else 0;
   let naxActive := ld(eng, 320);
   let disabled := if ld(opts, 28) = 1 then 1 else if isM5Hw = 1 && naxActive = 1 && ld(opts, 58) = 0 then 1 else 0;
   let aneF := if ld(opts, 59) = 1 then ld(opts, 29) else if isM5Hw = 0 then 7168 else if naxActive = 1 then 2048 else 3584;

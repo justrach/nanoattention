@@ -38,6 +38,9 @@ def u64Max2(a: u64, b: u64) : u64 := if a > b then a else b
 def trBuf(tr: u64) : u64 := tr / 1099511627776
 def trOff(tr: u64) : u64 := tr % 1099511627776
 def trMake(bh: u64, off: u64) : u64 := chkAdd(chkMul(bh, 1099511627776), off)
+def pack2x32(hi: u64, lo: u64) : u64 := chkAdd(chkMul(hi, 4294967296), lo)
+def unpackHi32(v: u64) : u64 := v / 4294967296
+def unpackLo32(v: u64) : u64 := v % 4294967296
 
 -- Verified Muse-Glimmer IEEE-754 FP32 bit constants
 def eps1e5Bits() : u64 := 925353388
@@ -433,6 +436,71 @@ partial def eSetParam(eng: u64, idx: u64, val: u64) : u64 uses [Metal, Store]
     let fl := Store.u32(tape, chkAdd(base, 4));
     let u0 := Store.setU32(tape, chkAdd(base, 4), bitOr(fl, 65536));
     Store.setU32(tape, chkAdd(base, chkAdd(192, chkMul(idx, 4))), val)
+
+-- Compact checked tape-binding helpers (consecutive zero-offset buffers, eng[] slots, and params)
+partial def eBuf2(eng: u64, s: u64, b0: u64, b1: u64) : u64 uses [Metal, Store]
+  requires s < 10
+:=
+  let u0 := eSetBuf(eng, s, b0, 0);
+  eSetBuf(eng, s + 1, b1, 0)
+
+partial def eBuf3(eng: u64, s: u64, b0: u64, b1: u64, b2: u64) : u64 uses [Metal, Store]
+  requires s < 9
+:=
+  let u0 := eBuf2(eng, s, b0, b1);
+  eSetBuf(eng, s + 2, b2, 0)
+
+partial def eBuf4(eng: u64, s: u64, b0: u64, b1: u64, b2: u64, b3: u64) : u64 uses [Metal, Store]
+  requires s < 8
+:=
+  let u0 := eBuf2(eng, s, b0, b1);
+  eBuf2(eng, s + 2, b2, b3)
+
+partial def eBuf6(eng: u64, s: u64, b0: u64, b1: u64, b2: u64, b3: u64, b4: u64, b5: u64) : u64 uses [Metal, Store]
+  requires s < 6
+:=
+  let u0 := eBuf3(eng, s, b0, b1, b2);
+  eBuf3(eng, s + 3, b3, b4, b5)
+
+partial def eEng2(eng: u64, s: u64, i0: u64, i1: u64) : u64 uses [Metal, Store]
+  requires s < 10
+:= eBuf2(eng, s, ld(eng, i0), ld(eng, i1))
+
+partial def eEng3(eng: u64, s: u64, i0: u64, i1: u64, i2: u64) : u64 uses [Metal, Store]
+  requires s < 9
+:= eBuf3(eng, s, ld(eng, i0), ld(eng, i1), ld(eng, i2))
+
+partial def eEng4(eng: u64, s: u64, i0: u64, i1: u64, i2: u64, i3: u64) : u64 uses [Metal, Store]
+  requires s < 8
+:= eBuf4(eng, s, ld(eng, i0), ld(eng, i1), ld(eng, i2), ld(eng, i3))
+
+partial def eEng6(eng: u64, s: u64, i0: u64, i1: u64, i2: u64, i3: u64, i4: u64, i5: u64) : u64 uses [Metal, Store]
+  requires s < 6
+:= eBuf6(eng, s, ld(eng, i0), ld(eng, i1), ld(eng, i2), ld(eng, i3), ld(eng, i4), ld(eng, i5))
+
+partial def ePar2(eng: u64, i: u64, p0: u64, p1: u64) : u64 uses [Metal, Store]
+  requires i < 15
+:=
+  let u0 := eSetParam(eng, i, p0);
+  eSetParam(eng, i + 1, p1)
+
+partial def ePar3(eng: u64, i: u64, p0: u64, p1: u64, p2: u64) : u64 uses [Metal, Store]
+  requires i < 14
+:=
+  let u0 := ePar2(eng, i, p0, p1);
+  eSetParam(eng, i + 2, p2)
+
+partial def ePar4(eng: u64, i: u64, p0: u64, p1: u64, p2: u64, p3: u64) : u64 uses [Metal, Store]
+  requires i < 13
+:=
+  let u0 := ePar2(eng, i, p0, p1);
+  ePar2(eng, i + 2, p2, p3)
+
+partial def ePar6(eng: u64, i: u64, p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64) : u64 uses [Metal, Store]
+  requires i < 11
+:=
+  let u0 := ePar3(eng, i, p0, p1, p2);
+  ePar3(eng, i + 3, p3, p4, p5)
 
 partial def tapeStep(eng: u64, cnt: u64) : u64 uses [Console.Write, Metal, Store] :=
   let nxt := chkAdd(cnt, 1);
