@@ -29,8 +29,10 @@
 partial def aneConfigure(eng: u64, opts: u64, modelDir: u64) : u64 uses [Console.Write, Store] :=
   let cfg := ld(eng, 1);
   let ffnDim := ld(cfg, 1);
-  let disabled := ld(opts, 28);
-  let aneF := ld(opts, 29);
+  let isM5Hw := if ld(eng, 380) >= 10 then 1 else 0;
+  let naxActive := ld(eng, 320);
+  let disabled := if ld(opts, 28) = 1 then 1 else if isM5Hw = 1 && naxActive = 1 && ld(opts, 58) = 0 then 1 else 0;
+  let aneF := if ld(opts, 59) = 1 then ld(opts, 29) else if isM5Hw = 0 then 7168 else if naxActive = 1 then 2048 else 3584;
   let aneS := ld(opts, 30);
   let cDir := ld(opts, 31);
   let wDis := st(eng, 169, disabled);
@@ -86,7 +88,9 @@ partial def aneLayerCacheKey(eng: u64, layerIdx: u64) : u64 uses [Store] :=
   let u8 := pcPushU64Le(sb, layerIdx);
   let u9 := pcPushU64Le(sb, 2);
   let u10 := pcPushU64Le(sb, aneMilFlags());
-  let u11 := if ld(stObj, 27) = 1 then pcPushU64Le(sb, 8) else 0;
+  let u11 := if ld(stObj, 27) = 1 then pcPushU64Le(sb, 8)
+             else if ld(stObj, 10) = 1 then pcPushU64Le(sb, 64)
+             else 0;
   let key := Store.fnv1a64(ld(sb, 0), 0, ld(sb, 1));
   let f := sbFree(sb);
   key
@@ -292,8 +296,7 @@ partial def aneWriteBindPair(binds: u64, off: u64, xBuf: u64, yBuf: u64) : u64 u
 -- Returns init duration in nanoseconds (0 when skipped or already loaded).
 partial def aneEnsureInit(eng: u64, nPrompt: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
   let aneS := ld(eng, 160);
-  let skipMlx4 := if ld(eng, 284) = 1 && ld(eng, 302) = 0 then 1 else 0;
-  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || ld(eng, 275) = 0 || skipMlx4 = 1 || nPrompt < aneS then 0
+  if ld(eng, 169) = 1 || ld(eng, 168) = 1 || ld(eng, 16) = 1 || ld(eng, 275) = 0 || nPrompt < aneS then 0
   else
     let t0 := Clock.ns();
     let ctx := ld(eng, 0);

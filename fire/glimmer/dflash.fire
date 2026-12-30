@@ -9,76 +9,25 @@ partial def loadDraftLayer(ctx: u64, cfg: u64, stD: u64, dArr: u64, dDescBuf: u6
   let ffnDim := ld(cfg, 1);
   let pfx := Store.lit("layers.");
 
-  let kIn := buildLayerKey(pfx, l, Store.lit(".input_layernorm.weight"));
-  let w0 := st(dArr, base, stRequire(stD, kIn));
-  let f0 := Store.free(kIn);
-
-  let kPa := buildLayerKey(pfx, l, Store.lit(".post_attention_layernorm.weight"));
-  let w1 := st(dArr, chkAdd(base, 1), stRequire(stD, kPa));
-  let f1 := Store.free(kPa);
-
-  let kQn := buildLayerKey(pfx, l, Store.lit(".self_attn.q_norm.weight"));
-  let w2 := st(dArr, chkAdd(base, 2), stRequire(stD, kQn));
-  let f2 := Store.free(kQn);
-
-  let kKn := buildLayerKey(pfx, l, Store.lit(".self_attn.k_norm.weight"));
-  let w3 := st(dArr, chkAdd(base, 3), stRequire(stD, kKn));
-  let f3 := Store.free(kKn);
-
-  let kAbk := buildLayerKey(pfx, l, Store.lit(".attention_conv.base_kernel"));
-  let w4 := st(dArr, chkAdd(base, 4), stRequire(stD, kAbk));
-  let f4 := Store.free(kAbk);
+  let w0 := loadLayerTensor(stD, dArr, base, pfx, l, Store.lit(".input_layernorm.weight"));
+  let w1 := loadLayerTensor(stD, dArr, chkAdd(base, 1), pfx, l, Store.lit(".post_attention_layernorm.weight"));
+  let w2 := loadLayerTensor(stD, dArr, chkAdd(base, 2), pfx, l, Store.lit(".self_attn.q_norm.weight"));
+  let w3 := loadLayerTensor(stD, dArr, chkAdd(base, 3), pfx, l, Store.lit(".self_attn.k_norm.weight"));
+  let w4 := loadLayerTensor(stD, dArr, chkAdd(base, 4), pfx, l, Store.lit(".attention_conv.base_kernel"));
 
   let tmp4 := zalloc(32);
-  let kAkp := buildLayerKey(pfx, l, Store.lit(".attention_conv.kernel_projection"));
-  let uakp := stLoadLinear(stD, kAkp, tmp4, 0);
-  let f5 := Store.free(kAkp);
-  let dakp := mWriteDesc(ctx, dDescBuf, chkAdd(41, chkMul(l, 2)), tmp4, 0, 1664, hDim);
-
-  let kMbk := buildLayerKey(pfx, l, Store.lit(".mlp_conv.base_kernel"));
-  let w6 := st(dArr, chkAdd(base, 6), stRequire(stD, kMbk));
-  let f6 := Store.free(kMbk);
-
-  let kMkp := buildLayerKey(pfx, l, Store.lit(".mlp_conv.kernel_projection"));
-  let umkp := stLoadLinear(stD, kMkp, tmp4, 0);
-  let f7 := Store.free(kMkp);
-  let dmkp := mWriteDesc(ctx, dDescBuf, chkAdd(42, chkMul(l, 2)), tmp4, 0, 1664, hDim);
+  let dakp := loadLayerLinear(ctx, stD, tmp4, dDescBuf, 0, chkAdd(41, chkMul(l, 2)), buildLayerKey(pfx, l, Store.lit(".attention_conv.kernel_projection")), pack2x32(1664, hDim));
+  let w6 := loadLayerTensor(stD, dArr, chkAdd(base, 6), pfx, l, Store.lit(".mlp_conv.base_kernel"));
+  let dmkp := loadLayerLinear(ctx, stD, tmp4, dDescBuf, 0, chkAdd(42, chkMul(l, 2)), buildLayerKey(pfx, l, Store.lit(".mlp_conv.kernel_projection")), pack2x32(1664, hDim));
   let fTmp := Store.free(tmp4);
 
-  let kQ := buildLayerKey(pfx, l, Store.lit(".self_attn.q_proj"));
-  let uq := stLoadLinear(stD, kQ, dArr, chkAdd(base, 8));
-  let fq := Store.free(kQ);
-  let dq := mWriteDesc(ctx, dDescBuf, dBase, dArr, chkAdd(base, 8), 4096, hDim);
-
-  let kK := buildLayerKey(pfx, l, Store.lit(".self_attn.k_proj"));
-  let uk := stLoadLinear(stD, kK, dArr, chkAdd(base, 12));
-  let fk := Store.free(kK);
-  let dk := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 1), dArr, chkAdd(base, 12), 1024, hDim);
-
-  let kV := buildLayerKey(pfx, l, Store.lit(".self_attn.v_proj"));
-  let uv := stLoadLinear(stD, kV, dArr, chkAdd(base, 16));
-  let fv := Store.free(kV);
-  let dv := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 2), dArr, chkAdd(base, 16), 1024, hDim);
-
-  let kO := buildLayerKey(pfx, l, Store.lit(".self_attn.o_proj"));
-  let uo := stLoadLinear(stD, kO, dArr, chkAdd(base, 20));
-  let fo := Store.free(kO);
-  let do0 := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 3), dArr, chkAdd(base, 20), hDim, 4096);
-
-  let kMg := buildLayerKey(pfx, l, Store.lit(".mlp.gate_proj"));
-  let umg := stLoadLinear(stD, kMg, dArr, chkAdd(base, 24));
-  let fmg := Store.free(kMg);
-  let dmg := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 4), dArr, chkAdd(base, 24), ffnDim, hDim);
-
-  let kMu := buildLayerKey(pfx, l, Store.lit(".mlp.up_proj"));
-  let umu := stLoadLinear(stD, kMu, dArr, chkAdd(base, 28));
-  let fmu := Store.free(kMu);
-  let dmu := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 5), dArr, chkAdd(base, 28), ffnDim, hDim);
-
-  let kMd := buildLayerKey(pfx, l, Store.lit(".mlp.down_proj"));
-  let umd := stLoadLinear(stD, kMd, dArr, chkAdd(base, 32));
-  let fmd := Store.free(kMd);
-  let dmd := mWriteDesc(ctx, dDescBuf, chkAdd(dBase, 6), dArr, chkAdd(base, 32), hDim, ffnDim);
+  let dq := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 8), dBase, buildLayerKey(pfx, l, Store.lit(".self_attn.q_proj")), pack2x32(4096, hDim));
+  let dk := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 12), chkAdd(dBase, 1), buildLayerKey(pfx, l, Store.lit(".self_attn.k_proj")), pack2x32(1024, hDim));
+  let dv := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 16), chkAdd(dBase, 2), buildLayerKey(pfx, l, Store.lit(".self_attn.v_proj")), pack2x32(1024, hDim));
+  let do0 := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 20), chkAdd(dBase, 3), buildLayerKey(pfx, l, Store.lit(".self_attn.o_proj")), pack2x32(hDim, 4096));
+  let dmg := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 24), chkAdd(dBase, 4), buildLayerKey(pfx, l, Store.lit(".mlp.gate_proj")), pack2x32(ffnDim, hDim));
+  let dmu := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 28), chkAdd(dBase, 5), buildLayerKey(pfx, l, Store.lit(".mlp.up_proj")), pack2x32(ffnDim, hDim));
+  let dmd := loadLayerLinear(ctx, stD, dArr, dDescBuf, chkAdd(base, 32), chkAdd(dBase, 6), buildLayerKey(pfx, l, Store.lit(".mlp.down_proj")), pack2x32(hDim, ffnDim));
 
   -- 2048-slot BF16 context ring per lane: [B, 2048, 8, 128] BF16 = B * 4 MiB each (exact 4 MiB for B=1!)
   let ringBytes := chkMul(bSize, 4194304);
@@ -236,8 +185,9 @@ partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) :
   let w81 := st(eng, 81, dArr);
   let ul := loadDraftLayersLoop(eng, cfg, stD, dArr, dDescBuf, 0, bSize);
 
-  let w91 := st(eng, 91, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 1024), 4)));
-  let w92 := st(eng, 92, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 1024), 4)));
+  let kvBufRows := u64Max2(maxChunk, 320);
+  let w91 := st(eng, 91, mAllocPrivate(ctx, chkMul(chkMul(kvBufRows, 1024), 4)));
+  let w92 := st(eng, 92, mAllocPrivate(ctx, chkMul(chkMul(kvBufRows, 1024), 4)));
   let w93 := st(eng, 93, mAllocPrivate(ctx, chkMul(chkMul(decCap, 1024), 2)));
   let w94 := st(eng, 94, mAllocPrivate(ctx, chkMul(chkMul(decCap, 1024), 2)));
   let w95 := st(eng, 95, mAllocPrivate(ctx, chkMul(chkMul(decCap, 1664), 4)));
@@ -252,89 +202,117 @@ partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) :
   1
 
 -- Commit tNew target trace rows (in trace_buf[0..tNew-1, 33280] BF16) at basePos into draft KV rings.
--- Climb 8B: for M4 decode (tNew in 2..8), launch all 5 layers' k_proj+v_proj concurrently (disjoint KV/PartSal/locks),
--- 1 barrier, then all 5 layers' knorm_rope_kv concurrently, 1 barrier (10 barriers -> 2 barriers + 5x L2 X_t16_A reuse!).
+-- Climb 8B+: for M4 decode (tNew in 2..16), launch all 5 layers' k_proj+v_proj concurrently (disjoint KV/PartSal/locks),
+-- 1 barrier, then all 5 layers' knorm_rope_kv concurrently, 1 barrier (10 barriers -> 2 barriers + 5x L2 reuse!).
 partial def draftCommitKvMatmulLoop(eng: u64, s: u64, tNew: u64) : u64 uses [Console.Write, Metal, Store] :=
   if s >= ld(eng, 239) then 0
   else
     let phys := ld(ld(eng, 241), s);
     let k := ld(ld(eng, 1), 0);
-    let isGs64 := ld(eng, 103);
-    let kvOff := chkMul(s, 32768);
-    let salOff := chkMul(s, 262144);
+    let qm := draftQMode(eng);
+    let kvOff := chkMul(s, if tNew <= 16 then 65536 else 262144);
+    let salOff := chkMul(s, 1048576);
     let lckOff := chkMul(s, 256);
-    let b0 := eSetBuf(eng, 0, ld(eng, 58), 0);
-    let b1 := eSetBuf(eng, 1, ld(eng, 102), 0);
+    let useNax := useM5NaxForM(eng, tNew);
+    let useH4f := useM5H4fForM(eng, tNew);
+    let useZtg := useM5Ztg2ForQM(eng, qm, tNew);
+    let isLin := if useNax = 1 || useH4f = 1 || useZtg = 1 then 1 else 0;
+    let b0 := eEng2(eng, 0, if isLin = 1 then 52 else 58, 102);
     let b2 := eSetBuf(eng, 2, ld(eng, 91), kvOff);
     let b3 := eSetBuf(eng, 3, ld(eng, 92), kvOff);
     let b4 := eSetBuf(eng, 4, ld(eng, 92), kvOff);
     let b5 := eSetBuf(eng, 5, ld(eng, 92), kvOff);
-    let b6 := eSetBuf(eng, 6, ld(eng, 74), 0);
-    let b7 := eSetBuf(eng, 7, ld(eng, 75), salOff);
-    let b8 := eSetBuf(eng, 8, ld(eng, 108), lckOff);
-    let p0 := eSetParam(eng, 0, tNew);
-    let p1 := eSetParam(eng, 1, k);
-    let p2 := eSetParam(eng, 2, 2);
-    let p3 := eSetParam(eng, 3, chkAdd(chkMul(phys, 8), 1));
-    let p4 := eSetParam(eng, 4, 4);
-    let pso := if ld(eng, 303) = 1 then ld(eng, 309) else if isGs64 = 1 then ld(eng, 150) else ld(eng, 147);
-    let ud := eDisp(eng, pso, 32, 1, 4, 128);
+    let p0 := ePar4(eng, 0, tNew, k, 2, chkAdd(chkMul(phys, 8), 1));
+    let ud := if useNax = 1 then
+      let mBase := chkAdd(336, chkMul(qm, 4));
+      if tNew <= 32 then
+        let b6 := eSetBuf(eng, 6, ld(eng, 75), salOff);
+        let b7 := eSetBuf(eng, 7, ld(eng, 108), lckOff);
+        let p4 := eSetParam(eng, 4, 4);
+        eDisp(eng, ld(eng, if tNew <= 16 then mBase else chkAdd(mBase, 1)), 128, 1, 1, 128)
+      else
+        eDisp(eng, ld(eng, chkAdd(mBase, 2)), 32, 1, 1, 128)
+    else if useH4f = 1 then
+      let b6 := eSetBuf(eng, 6, ld(eng, 75), salOff);
+      let b7 := eSetBuf(eng, 7, ld(eng, 108), lckOff);
+      let p4 := eSetParam(eng, 4, 1);
+      eDisp(eng, ld(eng, chkAdd(if tNew <= 2 then 423 else 432, qm)), 128, 1, 1, 128)
+    else if useZtg = 1 then
+      let b6 := eSetBuf(eng, 6, ld(eng, 74), 0);
+      let b7 := eSetBuf(eng, 7, ld(eng, 75), salOff);
+      let b8 := eSetBuf(eng, 8, ld(eng, 108), lckOff);
+      let p4 := eSetParam(eng, 4, 4);
+      eDisp(eng, ld(eng, 392), 64, 4, 1, 32)
+    else
+      let isA10 := ld(eng, 320);
+      let useNf1 := if isA10 = 1 && qm = 1 && tNew <= 8 then 1 else 0;
+      let sk := if isA10 = 1 && qm = 2 && tNew <= 8 then 1 else 4;
+      let b6 := eSetBuf(eng, 6, ld(eng, 74), 0);
+      let b7 := eSetBuf(eng, 7, ld(eng, 75), salOff);
+      let b8 := eSetBuf(eng, 8, ld(eng, 108), lckOff);
+      let p4 := eSetParam(eng, 4, sk);
+      let pso := if useNf1 = 1 then ld(eng, 395)
+                 else if tNew <= 8 then psoQ3(eng, qm, 147, 150, 309)
+                 else psoQ3(eng, qm, 227, 228, 310);
+      eDisp(eng, pso, if useNf1 = 1 || tNew > 8 then 64 else 32, 1, sk, 128);
     draftCommitKvMatmulLoop(eng, chkAdd(s, 1), tNew)
+
+partial def dispDraftKvRopeCommit(eng: u64, phys: u64, kvOff: u64, ringOff: u64, m: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let dArr := ld(eng, 81);
+  let base := chkMul(phys, 44);
+  let s0 := eSetBuf(eng, 0, ld(eng, 91), kvOff);
+  let s1 := eSetBuf(eng, 1, ld(eng, 92), kvOff);
+  let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
+  let s3 := eSetBuf(eng, 3, ld(dArr, chkAdd(base, 36)), ringOff);
+  let s4 := eSetBuf(eng, 4, ld(dArr, chkAdd(base, 37)), ringOff);
+  let p0 := ePar4(eng, 0, m, basePos, 1, ld(cfg, 12));
+  let p4 := eSetParam(eng, 4, ld(cfg, 15));
+  eDisp(eng, ld(eng, 44), 8, m, 1, 64)
 
 partial def draftCommitKvRopeLoop(eng: u64, s: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
   if s >= ld(eng, 239) then 0
   else
-    let phys := ld(ld(eng, 241), s);
-    let cfg := ld(eng, 1);
-    let dArr := ld(eng, 81);
-    let base := chkMul(phys, 44);
-    let kvOff := chkMul(s, 32768);
-    let s0 := eSetBuf(eng, 0, ld(eng, 91), kvOff);
-    let s1 := eSetBuf(eng, 1, ld(eng, 92), kvOff);
-    let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
-    let s3 := eSetBuf(eng, 3, ld(dArr, chkAdd(base, 36)), 0);
-    let s4 := eSetBuf(eng, 4, ld(dArr, chkAdd(base, 37)), 0);
-    let p0 := eSetParam(eng, 0, tNew);
-    let p1 := eSetParam(eng, 1, basePos);
-    let p2 := eSetParam(eng, 2, 1);
-    let p3 := eSetParam(eng, 3, ld(cfg, 12));
-    let p4 := eSetParam(eng, 4, ld(cfg, 15));
-    let ukv := eDisp(eng, ld(eng, 44), 8, tNew, 1, 64);
+    let ukv := dispDraftKvRopeCommit(eng, ld(ld(eng, 241), s), chkMul(s, 65536), 0, tNew, basePos);
     draftCommitKvRopeLoop(eng, chkAdd(s, 1), tNew, basePos)
 
 partial def draftCommitLayerLoopSeq(eng: u64, s: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
   if s >= ld(eng, 239) then 0
   else
     let phys := ld(ld(eng, 241), s);
-    let cfg := ld(eng, 1);
-    let dArr := ld(eng, 81);
-    let base := chkMul(phys, 44);
-
     let ukvP := dispDraftKvCommit(eng, phys, tNew);
     let b1 := eBarrier(eng);
-
-    let s0 := eSetBuf(eng, 0, ld(eng, 91), 0);
-    let s1 := eSetBuf(eng, 1, ld(eng, 92), 0);
-    let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
-    let s3 := eSetBuf(eng, 3, ld(dArr, chkAdd(base, 36)), 0);
-    let s4 := eSetBuf(eng, 4, ld(dArr, chkAdd(base, 37)), 0);
-    let p0 := eSetParam(eng, 0, tNew);
-    let p1 := eSetParam(eng, 1, basePos);
-    let p2 := eSetParam(eng, 2, 1);
-    let p3 := eSetParam(eng, 3, ld(cfg, 12));
-    let p4 := eSetParam(eng, 4, ld(cfg, 15));
-    let ukv := eDisp(eng, ld(eng, 44), 8, tNew, 1, 64);
+    let ukv := dispDraftKvRopeCommit(eng, phys, 0, 0, tNew, basePos);
     let b2 := eBarrier(eng);
     draftCommitLayerLoopSeq(eng, chkAdd(s, 1), tNew, basePos)
 
 partial def draftCommitLayerLoop(eng: u64, l: u64, tNew: u64, basePos: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if l = 0 && tNew >= 2 && tNew <= 8 && ld(eng, 16) = 0 then
+  if l = 0 && tNew >= 2 && tNew <= 16 && ld(eng, 16) = 0 then
     let u1 := draftCommitKvMatmulLoop(eng, 0, tNew);
     let b1 := eBarrier(eng);
     let u2 := draftCommitKvRopeLoop(eng, 0, tNew, basePos);
     eBarrier(eng)
   else
     draftCommitLayerLoopSeq(eng, l, tNew, basePos)
+
+-- Pack trace rows -> eng[53] (X_t16_fc) + x_sum -> CandC draft fc matmul (shared by B=1 and batched commit!)
+partial def dispDraftFcCandC(eng: u64, xBuf: u64, xOff: u64, m: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(ld(eng, 1), 0);
+  let inK := chkMul(5, hDim);
+  let upk := dispPackT16At(eng, xBuf, xOff, ld(eng, 53), m, inK, ld(eng, 103));
+  let qm := draftQMode(eng);
+  let isA10 := ld(eng, 320);
+  let useNf1 := if isA10 = 1 && qm = 1 && m <= 8 then 1 else 0;
+  let sk := if useNf1 = 1 || (isA10 = 1 && qm = 2 && m <= 8) then 4 else 8;
+  let pso := if useNf1 = 1 then ld(eng, 394)
+             else if m <= 8 then psoQ3(eng, qm, 146, 149, 307)
+             else psoQ3(eng, qm, 225, 226, 308);
+  let gx := if useNf1 = 1 || m > 8 then ceilDiv(hDim, 32) else ceilDiv(hDim, 64);
+  let c0 := eEng6(eng, 0, 53, 102, 50, 74, 75, 108);
+  let p0 := ePar4(eng, 0, m, hDim, inK, 40);
+  let p4 := eSetParam(eng, 4, 0);
+  let p7 := ePar2(eng, 7, 0, sk);
+  eDisp(eng, pso, gx, 1, sk, 128)
 
 partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if ld(eng, 18) = 0 || tNew = 0 then 0
@@ -347,37 +325,8 @@ partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64)
 
     let tb := tapeBegin(eng);
     let trOff := chkMul(chkMul(skipRows, inK), 2);
-    let ufc := if tNew >= 2 && tNew <= 8 && ld(eng, 16) = 0 then
-      -- Climb 8B: Pack trace_buf[0..tNew-1, 33280] -> eng[53] (X_t16, 532 KB <= 639 KB) + x_sum -> CandC!
-      let s0 := eSetBuf(eng, 0, ld(eng, 51), 0);
-      let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
-      let s2 := eSetBuf(eng, 2, ld(eng, 51), 0);
-      let s3 := eSetBuf(eng, 3, ld(eng, 50), 0);
-      let s4 := eSetBuf(eng, 4, ld(eng, 72), trOff);
-      let s5 := eSetBuf(eng, 5, ld(eng, 74), 0);
-      let s6 := eSetBuf(eng, 6, ld(eng, 53), 0);
-      let p0 := eSetParam(eng, 0, tNew);
-      let p1 := eSetParam(eng, 1, inK);
-      let p2 := eSetParam(eng, 2, 2);
-      let p3 := eSetParam(eng, 3, isGs64);
-      let p4 := eSetParam(eng, 4, 0);
-      let upk := eDisp(eng, ld(eng, 42), chkDiv(inK, 256), tNew, 1, 256);
-      let bp := eBarrier(eng);
-      let pso := if ld(eng, 303) = 1 then ld(eng, 307) else if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
-      let c0 := eSetBuf(eng, 0, ld(eng, 53), 0);
-      let c1 := eSetBuf(eng, 1, ld(eng, 102), 0);
-      let c2 := eSetBuf(eng, 2, ld(eng, 50), 0);
-      let c3 := eSetBuf(eng, 3, ld(eng, 74), 0);
-      let c4 := eSetBuf(eng, 4, ld(eng, 75), 0);
-      let c5 := eSetBuf(eng, 5, ld(eng, 108), 0);
-      let cp0 := eSetParam(eng, 0, tNew);
-      let cp1 := eSetParam(eng, 1, hDim);
-      let cp2 := eSetParam(eng, 2, inK);
-      let cp3 := eSetParam(eng, 3, 40);
-      let cp4 := eSetParam(eng, 4, 0);
-      let cp7 := eSetParam(eng, 7, 0);
-      let cp8 := eSetParam(eng, 8, 8);
-      eDisp(eng, pso, ceilDiv(hDim, 64), 1, 8, 128)
+    let ufc := if tNew >= 2 && tNew <= 16 && ld(eng, 16) = 0 && linearNoT16ForQM(eng, draftQMode(eng), tNew) = 0 then
+      dispDraftFcCandC(eng, ld(eng, 72), trOff, tNew)
     else
       let wOff := st(eng, 111, trOff);
       let d0 := dispQ4Desc(eng, ld(eng, 102), 40, 4, ld(eng, 50), tNew, hDim, inK);
@@ -396,79 +345,43 @@ partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64)
 -- Dynamic conv dispatch helper (emits inline x_sum/x_sum64 + X_t16_A on stage=0; skips dead out_bf16 when M<=8 M4!)
 partial def dispDraftConv(eng: u64, inpBuf: u64, baseKTR: u64, streamBuf: u64, blockR: u64, stage: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(ld(eng, 1), 0);
-  let skipOb := if stage = 0 && ld(eng, 16) = 0 && blockR >= 2 && blockR <= 8 then 1 else 0;
-  let s0 := eSetBuf(eng, 0, inpBuf, 0);
-  let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
-  let s2 := eSetTR(eng, 2, baseKTR);
-  let s3 := eSetBuf(eng, 3, streamBuf, 0);
-  let s4 := eSetBuf(eng, 4, ld(eng, 97), 0);
-  let s5 := eSetBuf(eng, 5, ld(eng, 74), 0);
-  let s6 := eSetBuf(eng, 6, ld(eng, 58), 0);
-  let p0 := eSetParam(eng, 0, blockR);
-  let p1 := eSetParam(eng, 1, hDim);
-  let p2 := eSetParam(eng, 2, stage);
-  let p3 := eSetParam(eng, 3, ld(eng, 103));
-  let p4 := eSetParam(eng, 4, skipOb);
+  let noT16 := if stage = 0 then linearNoT16ForQM(eng, draftQMode(eng), blockR) else 0;
+  let skipOb := if stage = 0 && ld(eng, 16) = 0 && blockR >= 2 && blockR <= 8 && noT16 = 0 then 1 else 0;
+  let b0 := eBuf2(eng, 0, inpBuf, ld(eng, 95));
+  let b2 := eSetTR(eng, 2, baseKTR);
+  let b3 := eBuf4(eng, 3, streamBuf, ld(eng, 97), ld(eng, 74), ld(eng, 58));
+  let p0 := ePar6(eng, 0, blockR, hDim, stage, ld(eng, 103), skipOb, noT16);
   eDisp(eng, ld(eng, 42), chkDiv(hDim, 256), blockR, 1, 256)
 
 -- Climb 16 Step 3: Fused conv_stage1 (from eng[214]) + residual (eng[50]) + next RMSNorm (gs=64 or gs=256 final)
 partial def dispDraftConv1ResNorm(eng: u64, baseKTR: u64, wNormTR: u64, totalRows: u64, blockR: u64, rowShift: u64) : u64 uses [Console.Write, Metal, Store] :=
   let gs64Mode := if rowShift = 0 then 1 else ld(eng, 284);
   let writeF32 := if rowShift = 0 then 1 else 0;
-  let skipOb := if rowShift = 0 && ld(eng, 16) = 0 && totalRows >= 2 && totalRows <= 16 then 1 else 0;
-  let s0 := eSetBuf(eng, 0, ld(eng, 214), 0);
-  let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
+  let normM := if rowShift = 0 then totalRows else chkMul(chkDiv(totalRows, blockR), chkSub(blockR, 1));
+  let noT16 := linearNoT16ForQM(eng, gs64Mode, normM);
+  let skipOb := if rowShift = 0 && ld(eng, 16) = 0 && totalRows >= 2 && totalRows <= 16 && noT16 = 0 then 1 else 0;
+  let s0 := eEng2(eng, 0, 214, 95);
   let s2 := eSetTR(eng, 2, baseKTR);
   let s3 := eSetBuf(eng, 3, ld(eng, 50), 0);
   let s4 := eSetTR(eng, 4, wNormTR);
-  let s5 := eSetBuf(eng, 5, ld(eng, 52), 0);
-  let s6 := eSetBuf(eng, 6, ld(eng, 51), 0);
-  let s7 := eSetBuf(eng, 7, ld(eng, 74), 0);
-  let s8 := eSetBuf(eng, 8, ld(eng, 58), 0);
-  let p0 := eSetParam(eng, 0, totalRows);
-  let p1 := eSetParam(eng, 1, blockR);
-  let p2 := eSetParam(eng, 2, ld(ld(eng, 1), 12));
-  let p3 := eSetParam(eng, 3, gs64Mode);
-  let p4 := eSetParam(eng, 4, writeF32);
-  let p5 := eSetParam(eng, 5, skipOb);
-  let p6 := eSetParam(eng, 6, rowShift);
+  let s5 := eEng4(eng, 5, 52, 51, 74, 58);
+  let p0 := ePar6(eng, 0, totalRows, blockR, ld(ld(eng, 1), 12), gs64Mode, writeF32, skipOb);
+  let p6 := ePar2(eng, 6, rowShift, noT16);
   eDisp(eng, ld(eng, 273), totalRows, 1, 1, 256)
 
 partial def dispDraftAttnCore(eng: u64, kr: u64, vr: u64, blockR: u64, anchorPos: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let a0 := eBuf3(eng, 0, ld(eng, 54), kr, vr);
+  let a3 := eEng4(eng, 3, 93, 94, 59, 74);
+  let ctxLen := ld(eng, 19);
+  let p0 := ePar4(eng, 0, blockR, anchorPos, ctxLen, ld(eng, 103));
   if ld(eng, 16) = 0 && blockR <= 8 then
-    let ctxLen := ld(eng, 19);
     let ringLen := if ctxLen > 2048 then 2048 else ctxLen;
     let kvLen := chkAdd(ringLen, blockR);
     let nSp := if kvLen <= 512 then 1 else if kvLen <= 1024 then 2 else if kvLen <= 1536 then 4 else 8;
-    let a0 := eSetBuf(eng, 0, ld(eng, 54), 0);
-    let a1 := eSetBuf(eng, 1, kr, 0);
-    let a2 := eSetBuf(eng, 2, vr, 0);
-    let a3 := eSetBuf(eng, 3, ld(eng, 93), 0);
-    let a4 := eSetBuf(eng, 4, ld(eng, 94), 0);
-    let a5 := eSetBuf(eng, 5, ld(eng, 59), 0);
-    let a6 := eSetBuf(eng, 6, ld(eng, 74), 0);
-    let a7 := eSetBuf(eng, 7, ld(eng, 66), 0);
-    let a8 := eSetBuf(eng, 8, ld(eng, 67), 0);
-    let a9 := eSetBuf(eng, 9, ld(eng, 108), 0);
-    let a10 := eSetBuf(eng, 10, ld(eng, 58), 0);
-    let ap0 := eSetParam(eng, 0, blockR);
-    let ap1 := eSetParam(eng, 1, anchorPos);
-    let ap2 := eSetParam(eng, 2, ctxLen);
-    let ap3 := eSetParam(eng, 3, ld(eng, 103));
-    let ap4 := eSetParam(eng, 4, nSp);
+    let a7 := eEng4(eng, 7, 66, 67, 108, 58);
+    let p4 := ePar2(eng, 4, nSp, linearNoT16ForQM(eng, draftQMode(eng), blockR));
     eDisp(eng, ld(eng, 155), 8, 1, nSp, 128)
   else
-    let a0 := eSetBuf(eng, 0, ld(eng, 54), 0);
-    let a1 := eSetBuf(eng, 1, kr, 0);
-    let a2 := eSetBuf(eng, 2, vr, 0);
-    let a3 := eSetBuf(eng, 3, ld(eng, 93), 0);
-    let a4 := eSetBuf(eng, 4, ld(eng, 94), 0);
-    let a5 := eSetBuf(eng, 5, ld(eng, 59), 0);
-    let a6 := eSetBuf(eng, 6, ld(eng, 74), 0);
-    let ap0 := eSetParam(eng, 0, blockR);
-    let ap1 := eSetParam(eng, 1, anchorPos);
-    let ap2 := eSetParam(eng, 2, ld(eng, 19));
-    let ap3 := eSetParam(eng, 3, ld(eng, 103));
     eDisp(eng, ld(eng, 45), 8, blockR, 1, 128)
 
 partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64, skipInNorm: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -501,21 +414,13 @@ partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64, skipIn
   -- 5. Q norm + RoPE & K norm + RoPE -> d_k_blk, d_v_blk (concurrent, 1 barrier after!)
   let q0 := eSetBuf(eng, 0, ld(eng, 54), 0);
   let q1 := eSetTR(eng, 1, ld(dArr, chkAdd(base, 2)));
-  let qp0 := eSetParam(eng, 0, blockR);
-  let qp1 := eSetParam(eng, 1, anchorPos);
-  let qp2 := eSetParam(eng, 2, ld(cfg, 12));
-  let qp3 := eSetParam(eng, 3, ld(cfg, 15));
+  let qp0 := ePar4(eng, 0, blockR, anchorPos, ld(cfg, 12), ld(cfg, 15));
   let uqn := eDisp(eng, ld(eng, 43), 32, blockR, 1, 64);
 
-  let k0 := eSetBuf(eng, 0, ld(eng, 91), 0);
-  let k1 := eSetBuf(eng, 1, ld(eng, 92), 0);
+  let k0 := eEng2(eng, 0, 91, 92);
   let k2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
-  let k3 := eSetBuf(eng, 3, ld(eng, 93), 0);
-  let k4 := eSetBuf(eng, 4, ld(eng, 94), 0);
-  let kp0 := eSetParam(eng, 0, blockR);
-  let kp1 := eSetParam(eng, 1, anchorPos);
-  let kp2 := eSetParam(eng, 2, 0);
-  let kp3 := eSetParam(eng, 3, ld(cfg, 12));
+  let k3 := eEng2(eng, 3, 93, 94);
+  let kp0 := ePar4(eng, 0, blockR, anchorPos, 0, ld(cfg, 12));
   let kp4 := eSetParam(eng, 4, ld(cfg, 15));
   let ukn := eDisp(eng, ld(eng, 44), 8, blockR, 1, 64);
   let b5 := eBarrier(eng);
@@ -523,7 +428,7 @@ partial def draftLayerAttn(eng: u64, l: u64, blockR: u64, anchorPos: u64, skipIn
   -- 6. Non-causal sliding attention (GQA 4:1 MPP SAL + inline x_sum + X_t16_A!)
   let uAt := dispDraftAttnCore(eng, ld(dArr, chkAdd(base, 36)), ld(dArr, chkAdd(base, 37)), blockR, anchorPos);
   let b6 := eBarrier(eng);
-  let uPk1 := if ld(eng, 16) = 0 && blockR > 8 && blockR <= 16 then dispPackT16(eng, ld(eng, 59), blockR, 4096, ld(eng, 103)) else 0;
+  let uPk1 := if ld(eng, 16) = 0 && useM5NaxForM(eng, blockR) = 0 && blockR > 8 && blockR <= 16 then dispPackT16(eng, ld(eng, 59), blockR, 4096, ld(eng, 103)) else 0;
 
   -- 7. o_proj -> conv stage 1 + residual onto h_buf (+ fused post_attention_layernorm!)
   let yBuf := if fuse = 1 then ld(eng, 214) else ld(eng, 51);
@@ -593,12 +498,24 @@ partial def writeMaskToks(ctx: u64, buf: u64, i: u64, blockR: u64, maskId: u64) 
     let w := Metal.writeU32(ctx, buf, chkMul(i, 4), maskId);
     writeMaskToks(ctx, buf, chkAdd(i, 1), blockR, maskId)
 
+-- Shared two-stage exact Top-16 over eng[63] -> eng[99]/eng[100] at outRowOff
+partial def dispDraftTop16(eng: u64, m: u64, outRowOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let t0 := eEng3(eng, 0, 63, 64, 65);
+  let tp0 := ePar2(eng, 0, m, ld(ld(eng, 1), 6));
+  let d1 := eDisp(eng, ld(eng, 40), 256, m, 1, 256);
+  let b3 := eBarrier(eng);
+  let t3 := eEng2(eng, 0, 64, 65);
+  let t5 := eSetBuf(eng, 2, ld(eng, 99), chkMul(outRowOff, 64));
+  let t6 := eSetBuf(eng, 3, ld(eng, 100), chkMul(outRowOff, 64));
+  let tp2 := eSetParam(eng, 0, m);
+  let d2 := eDisp(eng, ld(eng, 41), m, 1, 1, 256);
+  eBarrier(eng)
+
 -- Run 5 draft layers + draft lm_head + hidden_projection + Top-16 (inside active execBatch tape!).
 partial def draftForwardTop16(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
-  let vSize := ld(cfg, 6);
   let maskId := ld(cfg, 11);
   let propP := chkSub(blockR, 1);
 
@@ -626,40 +543,18 @@ partial def draftForwardTop16(eng: u64, anchorTok: u64, anchorPos: u64, blockR: 
   let uhp := dispBf16TR(eng, ld(eng, 88), 0, ld(eng, 98), propP, ld(eng, 223), hDim, 0);
   let b2 := eBarrier(eng);
 
-  -- Two-stage exact Top-16 per proposal row
-  let t0 := eSetBuf(eng, 0, ld(eng, 63), 0);
-  let t1 := eSetBuf(eng, 1, ld(eng, 64), 0);
-  let t2 := eSetBuf(eng, 2, ld(eng, 65), 0);
-  let tp0 := eSetParam(eng, 0, propP);
-  let tp1 := eSetParam(eng, 1, vSize);
-  let d1 := eDisp(eng, ld(eng, 40), 256, propP, 1, 256);
-  let b3 := eBarrier(eng);
-
-  let t3 := eSetBuf(eng, 0, ld(eng, 64), 0);
-  let t4 := eSetBuf(eng, 1, ld(eng, 65), 0);
-  let t5 := eSetBuf(eng, 2, ld(eng, 99), 0);
-  let t6 := eSetBuf(eng, 3, ld(eng, 100), 0);
-  let tp2 := eSetParam(eng, 0, propP);
-  let d2 := eDisp(eng, ld(eng, 41), propP, 1, 1, 256);
-  let b4 := eBarrier(eng);
+  let uT16 := dispDraftTop16(eng, propP, 0);
   tp13
 
 partial def draftPropose(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let propP := chkSub(blockR, 1);
   let tp13 := draftForwardTop16(eng, anchorTok, anchorPos, blockR);
 
-  let c0 := eSetBuf(eng, 0, ld(eng, 99), 0);
-  let c1 := eSetBuf(eng, 1, ld(eng, 100), 0);
-  let c2 := eSetBuf(eng, 2, ld(eng, 98), 0);
+  let c0 := eEng3(eng, 0, 99, 100, 98);
   let c3 := eSetTR(eng, 3, ld(eng, 89));
   let c4 := eSetTR(eng, 4, ld(eng, 90));
   let c5 := eSetBuf(eng, 5, ld(eng, 68), 0);
-  let cp0 := eSetParam(eng, 0, propP);
-  let cp1 := eSetParam(eng, 1, anchorTok);
-  let cp2 := eSetParam(eng, 2, 16);
-  let cp3 := eSetParam(eng, 3, ld(eng, 223));
-  let cp4 := eSetParam(eng, 4, ld(eng, 224));
-  let cp5 := eSetParam(eng, 5, ld(ld(eng, 1), 6));
+  let p0 := ePar6(eng, 0, propP, anchorTok, 16, ld(eng, 223), ld(eng, 224), ld(ld(eng, 1), 6));
   let d3 := eDisp(eng, ld(eng, 46), 1, 1, 1, 512);
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
@@ -673,25 +568,13 @@ partial def draftProposeChainSample(eng: u64, anchorTok: u64, anchorPos: u64, bl
   let step := ld(eng, 299);
   let wStep := st(eng, 299, chkAdd(step, 1));
 
-  let c0 := eSetBuf(eng, 0, ld(eng, 99), 0);
-  let c1 := eSetBuf(eng, 1, ld(eng, 100), 0);
-  let c2 := eSetBuf(eng, 2, ld(eng, 98), 0);
+  let c0 := eEng3(eng, 0, 99, 100, 98);
   let c3 := eSetTR(eng, 3, ld(eng, 89));
   let c4 := eSetTR(eng, 4, ld(eng, 90));
-  let c5 := eSetBuf(eng, 5, ld(eng, 68), 0);
-  let c6 := eSetBuf(eng, 6, ld(eng, 294), 0);
-  let cp0 := eSetParam(eng, 0, propP);
-  let cp1 := eSetParam(eng, 1, anchorTok);
-  let cp2 := eSetParam(eng, 2, 16);
-  let cp3 := eSetParam(eng, 3, ld(eng, 223));
-  let cp4 := eSetParam(eng, 4, ld(eng, 296));
-  let cp5 := eSetParam(eng, 5, 1065353216); -- 1.0f (matches draft selector scale; lossless for any >0 scale)
-  let cp6 := eSetParam(eng, 6, seed % 4294967296);
-  let cp7 := eSetParam(eng, 7, seed / 4294967296);
-  let cp8 := eSetParam(eng, 8, step % 4294967296);
-  let cp9 := eSetParam(eng, 9, step / 4294967296);
-  let cp11 := eSetParam(eng, 11, ld(eng, 224));
-  let cp12 := eSetParam(eng, 12, ld(cfg, 6));
+  let c5 := eEng2(eng, 5, 68, 294);
+  let p0 := ePar6(eng, 0, propP, anchorTok, 16, ld(eng, 223), ld(eng, 296), 1065353216);
+  let p6 := ePar4(eng, 6, seed % 4294967296, seed / 4294967296, step % 4294967296, step / 4294967296);
+  let p11 := ePar2(eng, 11, ld(eng, 224), ld(cfg, 6));
   let d3 := eDisp(eng, ld(eng, 292), 1, 1, 1, 512);
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
@@ -703,21 +586,10 @@ partial def dispSpecVerifySample(eng: u64, blockR: u64) : u64 uses [Console.Writ
   let seed := ld(eng, 298);
   let step := ld(eng, 299);
   let wStep := st(eng, 299, chkAdd(step, 1));
-  let v0 := eSetBuf(eng, 0, ld(eng, 63), 0);
-  let v1 := eSetBuf(eng, 1, ld(eng, 68), 0);
-  let v2 := eSetBuf(eng, 2, ld(eng, 100), 0);
-  let v3 := eSetBuf(eng, 3, ld(eng, 294), 0);
+  let v0 := eEng4(eng, 0, 63, 68, 100, 294);
   let v4 := eSetBuf(eng, 4, ld(eng, 295), 0);
-  let p0 := eSetParam(eng, 0, blockR);
-  let p1 := eSetParam(eng, 1, vSize);
-  let p2 := eSetParam(eng, 2, ld(eng, 296));
-  let p3 := eSetParam(eng, 3, ld(eng, 297));
-  let p4 := eSetParam(eng, 4, 16);
-  let p5 := eSetParam(eng, 5, propP);
-  let p6 := eSetParam(eng, 6, seed % 4294967296);
-  let p7 := eSetParam(eng, 7, seed / 4294967296);
-  let p8 := eSetParam(eng, 8, step % 4294967296);
-  let p9 := eSetParam(eng, 9, step / 4294967296);
+  let p0 := ePar6(eng, 0, blockR, vSize, ld(eng, 296), ld(eng, 297), 16, propP);
+  let p6 := ePar4(eng, 6, seed % 4294967296, seed / 4294967296, step % 4294967296, step / 4294967296);
   let dv := eDisp(eng, ld(eng, 293), 1, 1, 1, 256);
   eBarrier(eng)
 
@@ -728,29 +600,14 @@ partial def draftProposeTree(eng: u64, anchorTok: u64, anchorPos: u64, blockR: u
   let eos1 := if ignoreEos = 1 then 4294967295 else ld(cfg, 9);
   let eos2 := if ignoreEos = 1 then 4294967295 else ld(cfg, 10);
 
-  let c0 := eSetBuf(eng, 0, ld(eng, 99), 0);
-  let c1 := eSetBuf(eng, 1, ld(eng, 100), 0);
-  let c2 := eSetBuf(eng, 2, ld(eng, 98), 0);
+  let c0 := eEng3(eng, 0, 99, 100, 98);
   let c3 := eSetTR(eng, 3, ld(eng, 89));
   let c4 := eSetTR(eng, 4, ld(eng, 90));
-  let c5 := eSetBuf(eng, 5, ld(eng, 79), 0);
-  let c6 := eSetBuf(eng, 6, ld(eng, 68), 0);
-  let c7 := eSetBuf(eng, 7, ld(eng, 70), 0);
-  let c8 := eSetBuf(eng, 8, ld(eng, 71), 0);
+  let c5 := eEng4(eng, 5, 79, 68, 70, 71);
   let c9 := eSetBuf(eng, 9, ld(eng, 76), 0);
-  let cp0 := eSetParam(eng, 0, propP);
-  let cp1 := eSetParam(eng, 1, anchorTok);
-  let cp2 := eSetParam(eng, 2, anchorPos);
-  let cp3 := eSetParam(eng, 3, treeBudget);
-  let cp4 := eSetParam(eng, 4, histPack);
-  let cp5 := eSetParam(eng, 5, ld(eng, 223));
-  let cp6 := eSetParam(eng, 6, 70);
-  let cp7 := eSetParam(eng, 7, eos1);
-  let cp8 := eSetParam(eng, 8, eos2);
-  let cp9 := eSetParam(eng, 9, calPack);
-  let cp10 := eSetParam(eng, 10, 0);
-  let cp11 := eSetParam(eng, 11, ld(eng, 224));
-  let cp12 := eSetParam(eng, 12, ld(cfg, 6));
+  let p0 := ePar6(eng, 0, propP, anchorTok, anchorPos, treeBudget, histPack, ld(eng, 223));
+  let p6 := ePar6(eng, 6, 70, eos1, eos2, calPack, 0, ld(eng, 224));
+  let p12 := eSetParam(eng, 12, ld(cfg, 6));
   let d3 := eDisp(eng, ld(eng, 132), 1, 1, 1, 512);
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
@@ -763,55 +620,66 @@ partial def compactKvAndTrace(eng: u64, basePos: u64, depth: u64) : u64 uses [Co
     let nSteps := ld(eng, 231);
     let rowElems := chkMul(5, ld(cfg, 0));
     let tb := tapeBegin(eng);
-    let k0 := eSetBuf(eng, 0, ld(eng, 78), 0);
-    let k1 := eSetBuf(eng, 1, ld(eng, 77), 0);
-    let kp0 := eSetParam(eng, 0, nSteps);
-    let kp1 := eSetParam(eng, 1, basePos);
-    let kp2 := eSetParam(eng, 2, depth);
+    let k0 := eEng2(eng, 0, 78, 77);
+    let kp0 := ePar3(eng, 0, nSteps, basePos, depth);
     let dk := eDisp(eng, ld(eng, 133), nSteps, 1, 1, 256);
-    let t0 := eSetBuf(eng, 0, ld(eng, 72), 0);
-    let t1 := eSetBuf(eng, 1, ld(eng, 77), 0);
-    let tp0 := eSetParam(eng, 0, rowElems);
-    let tp1 := eSetParam(eng, 1, depth);
+    let t0 := eEng2(eng, 0, 72, 77);
+    let tp0 := ePar2(eng, 0, rowElems, depth);
     let dt := eDisp(eng, ld(eng, 134), ceilDiv(rowElems, 256), 1, 1, 256);
     let b := eBarrier(eng);
     tapeEnd(eng)
 
 -- ============================================================================
--- Batched B=N DFlash2 Draft Operations (Context Commit, Propose, Tree/Chain, Compaction)
+-- Batched B=1..64 DFlash2 Draft Operations (O(1) Dispatches via batch_meta eng[363])
+-- bs stride-64 layout (zalloc(5120)):
+--   0..63=anchorTok, 64..127=curPos, 128..191=dCtx, 192..255=histPack,
+--   256..319=actLanes, 320=nAct, 321=draftMaxNsp,
+--   384..447=needCmp, 448..511=kAcc, 512..575=oldPos
 -- ============================================================================
-partial def draftCommitRopeLanesLoop(eng: u64, l: u64, bd: u64, b: u64, bSize: u64, kvLayerOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def writeCommitRowMetaLoop(ctx: u64, metaBuf: u64, b: u64, cOff: u64, cPos: u64, j: u64, cLen: u64) : u64 uses [Metal] :=
+  if j >= cLen then 0
+  else
+    let r := chkAdd(cOff, j);
+    let w0 := Metal.writeU32(ctx, metaBuf, chkAdd(8192, chkMul(r, 4)), b);
+    let w1 := Metal.writeU32(ctx, metaBuf, chkAdd(9216, chkMul(r, 4)), chkAdd(cPos, j));
+    writeCommitRowMetaLoop(ctx, metaBuf, b, cOff, cPos, chkAdd(j, 1), cLen)
+
+partial def prepCommitBatchMetaLoop(eng: u64, bd: u64, b: u64, bSize: u64) : u64 uses [Metal, Store] :=
   if b >= bSize then 0
   else
-    let cLen := ld(bd, b);
+    let cLen := bdMb(bd, b);
     let u := if cLen > 0 then
-      let cfg := ld(eng, 1);
-      let dArr := ld(eng, 81);
-      let base := chkMul(l, 44);
-      let cOff := ld(bd, chkAdd(8, b));
-      let cPos := ld(bd, chkAdd(16, b));
-      let kvOff := chkAdd(kvLayerOff, chkMul(cOff, 4096));
-      let ringOff := chkMul(b, 4194304);
-      let s0 := eSetBuf(eng, 0, ld(eng, 91), kvOff);
-      let s1 := eSetBuf(eng, 1, ld(eng, 92), kvOff);
-      let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
-      let s3 := eSetBuf(eng, 3, ld(dArr, chkAdd(base, 36)), ringOff);
-      let s4 := eSetBuf(eng, 4, ld(dArr, chkAdd(base, 37)), ringOff);
-      let p0 := eSetParam(eng, 0, cLen);
-      let p1 := eSetParam(eng, 1, cPos);
-      let p2 := eSetParam(eng, 2, 1);
-      let p3 := eSetParam(eng, 3, ld(cfg, 12));
-      let p4 := eSetParam(eng, 4, ld(cfg, 15));
-      eDisp(eng, ld(eng, 44), 8, cLen, 1, 64)
+      writeCommitRowMetaLoop(ld(eng, 0), ld(eng, 363), b, bdRow(bd, b), bdPos(bd, b), 0, cLen)
     else 0;
-    draftCommitRopeLanesLoop(eng, l, bd, chkAdd(b, 1), bSize, kvLayerOff)
+    prepCommitBatchMetaLoop(eng, bd, chkAdd(b, 1), bSize)
 
-partial def draftCommitKvRopeBatchParLoop(eng: u64, s: u64, bd: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def dispDraftCommitRopeBatched(eng: u64, phys: u64, totalT: u64, kvLayerOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let dArr := ld(eng, 81);
+  let base := chkMul(phys, 44);
+  let s0 := eSetBuf(eng, 0, ld(eng, 91), kvLayerOff);
+  let s1 := eSetBuf(eng, 1, ld(eng, 92), kvLayerOff);
+  let s2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
+  let s3 := eBuf3(eng, 3, ld(dArr, chkAdd(base, 36)), ld(dArr, chkAdd(base, 37)), ld(eng, 363));
+  let p0 := ePar3(eng, 0, totalT, ld(cfg, 12), ld(cfg, 15));
+  eDisp(eng, ld(eng, 379), 8, totalT, 1, 64)
+
+partial def draftCommitKvRopeBatchedParLoop(eng: u64, s: u64, totalT: u64, kvStride: u64) : u64 uses [Console.Write, Metal, Store] :=
   if s >= ld(eng, 239) then 0
   else
     let phys := ld(ld(eng, 241), s);
-    let u := draftCommitRopeLanesLoop(eng, phys, bd, 0, bSize, chkMul(s, 32768));
-    draftCommitKvRopeBatchParLoop(eng, chkAdd(s, 1), bd, bSize)
+    let u := dispDraftCommitRopeBatched(eng, phys, totalT, chkMul(s, kvStride));
+    draftCommitKvRopeBatchedParLoop(eng, chkAdd(s, 1), totalT, kvStride)
+
+partial def draftCommitRopeLanesLoop(eng: u64, l: u64, bd: u64, b: u64, bSize: u64, kvLayerOff: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if b >= bSize then 0
+  else
+    let cLen := bdMb(bd, b);
+    let u := if cLen > 0 then
+      let kvOff := chkAdd(kvLayerOff, chkMul(bdRow(bd, b), 4096));
+      dispDraftKvRopeCommit(eng, l, kvOff, chkMul(b, 4194304), cLen, bdPos(bd, b))
+    else 0;
+    draftCommitRopeLanesLoop(eng, l, bd, chkAdd(b, 1), bSize, kvLayerOff)
 
 partial def draftCommitLayerBatchSeq(eng: u64, s: u64, bd: u64, totalT: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
   if s >= ld(eng, 239) then 0
@@ -819,7 +687,7 @@ partial def draftCommitLayerBatchSeq(eng: u64, s: u64, bd: u64, totalT: u64, bSi
     let phys := ld(ld(eng, 241), s);
     let ukvP := dispDraftKvCommit(eng, phys, totalT);
     let b1 := eBarrier(eng);
-    let ur := draftCommitRopeLanesLoop(eng, phys, bd, 0, bSize, 0);
+    let ur := if totalT <= 256 then dispDraftCommitRopeBatched(eng, phys, totalT, 0) else draftCommitRopeLanesLoop(eng, phys, bd, 0, bSize, 0);
     let b2 := eBarrier(eng);
     draftCommitLayerBatchSeq(eng, chkAdd(s, 1), bd, totalT, bSize)
 
@@ -832,39 +700,11 @@ partial def draftCommitContextBatch(eng: u64, bd: u64, totalT: u64) : u64 uses [
     let inK := chkMul(5, hDim);
     let isGs64 := ld(eng, 103);
     let bSize := ld(eng, 215);
+    let uCm := if totalT <= 256 then prepCommitBatchMetaLoop(eng, bd, 0, bSize) else 0;
 
     let tb := tapeBegin(eng);
-    let ufc := if totalT >= 2 && totalT <= 8 && ld(eng, 16) = 0 then
-      let s0 := eSetBuf(eng, 0, ld(eng, 51), 0);
-      let s1 := eSetBuf(eng, 1, ld(eng, 95), 0);
-      let s2 := eSetBuf(eng, 2, ld(eng, 51), 0);
-      let s3 := eSetBuf(eng, 3, ld(eng, 50), 0);
-      let s4 := eSetBuf(eng, 4, ld(eng, 216), 0);
-      let s5 := eSetBuf(eng, 5, ld(eng, 74), 0);
-      let s6 := eSetBuf(eng, 6, ld(eng, 53), 0);
-      let p0 := eSetParam(eng, 0, totalT);
-      let p1 := eSetParam(eng, 1, inK);
-      let p2 := eSetParam(eng, 2, 2);
-      let p3 := eSetParam(eng, 3, isGs64);
-      let p4 := eSetParam(eng, 4, 0);
-      let p5 := eSetParam(eng, 5, 0);
-      let upk := eDisp(eng, ld(eng, 42), chkDiv(inK, 256), totalT, 1, 256);
-      let bp := eBarrier(eng);
-      let pso := if ld(eng, 303) = 1 then ld(eng, 307) else if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
-      let c0 := eSetBuf(eng, 0, ld(eng, 53), 0);
-      let c1 := eSetBuf(eng, 1, ld(eng, 102), 0);
-      let c2 := eSetBuf(eng, 2, ld(eng, 50), 0);
-      let c3 := eSetBuf(eng, 3, ld(eng, 74), 0);
-      let c4 := eSetBuf(eng, 4, ld(eng, 75), 0);
-      let c5 := eSetBuf(eng, 5, ld(eng, 108), 0);
-      let cp0 := eSetParam(eng, 0, totalT);
-      let cp1 := eSetParam(eng, 1, hDim);
-      let cp2 := eSetParam(eng, 2, inK);
-      let cp3 := eSetParam(eng, 3, 40);
-      let cp4 := eSetParam(eng, 4, 0);
-      let cp7 := eSetParam(eng, 7, 0);
-      let cp8 := eSetParam(eng, 8, 8);
-      eDisp(eng, pso, ceilDiv(hDim, 64), 1, 8, 128)
+    let ufc := if totalT >= 2 && totalT <= 16 && ld(eng, 16) = 0 && linearNoT16ForQM(eng, draftQMode(eng), totalT) = 0 then
+      dispDraftFcCandC(eng, ld(eng, 216), 0, totalT)
     else
       dispQ4Desc(eng, ld(eng, 102), 40, 5, ld(eng, 50), totalT, hDim, inK);
     let b1 := eBarrier(eng);
@@ -872,10 +712,12 @@ partial def draftCommitContextBatch(eng: u64, bd: u64, totalT: u64) : u64 uses [
     let uhn := dispRmsNormBf16(eng, 0, ld(eng, 86), totalT, ld(cfg, 12), 0, 0, isGs64);
     let b2 := eBarrier(eng);
 
-    let ul := if totalT >= 2 && totalT <= 8 && ld(eng, 16) = 0 then
+    let usePar := if totalT >= 2 && ld(eng, 16) = 0 && (totalT <= 16 || (useM5NaxForM(eng, totalT) = 1 && totalT <= 64)) then 1 else 0;
+    let ul := if usePar = 1 then
+      let kvStride := if totalT <= 16 then 65536 else 262144;
       let u1 := draftCommitKvMatmulLoop(eng, 0, totalT);
       let bm := eBarrier(eng);
-      let u2 := draftCommitKvRopeBatchParLoop(eng, 0, bd, bSize);
+      let u2 := draftCommitKvRopeBatchedParLoop(eng, 0, totalT, kvStride);
       eBarrier(eng)
     else
       draftCommitLayerBatchSeq(eng, 0, bd, totalT, bSize);
@@ -883,110 +725,65 @@ partial def draftCommitContextBatch(eng: u64, bd: u64, totalT: u64) : u64 uses [
     let te := tapeEnd(eng);
     profEnd(eng, 11, tp)
 
-partial def dispDraftConvBatchLoop(eng: u64, baseKTR: u64, k: u64, nAct: u64, blockR: u64, stage: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if k >= nAct then 0
+partial def prepDraftBatchMetaLoop(eng: u64, bs: u64, k: u64, nAct: u64, blockR: u64, maxNsp: u64) : u64 uses [Metal, Store] :=
+  if k >= nAct then st(bs, 321, maxNsp)
   else
-    let hDim := ld(ld(eng, 1), 0);
-    let isGs64 := ld(eng, 103);
-    let rowOff := chkMul(k, blockR);
-    let xsStride := if isGs64 = 1 then chkMul(104, 4) else chkMul(26, 4);
-    let s0 := eSetBuf(eng, 0, ld(eng, 51), chkMul(rowOff, chkMul(hDim, 4)));
-    let s1 := eSetBuf(eng, 1, ld(eng, 95), chkMul(rowOff, chkMul(1664, 4)));
-    let s2 := eSetTR(eng, 2, baseKTR);
-    let s3 := eSetBuf(eng, 3, ld(eng, 50), chkMul(rowOff, chkMul(hDim, 4)));
-    let s4 := eSetBuf(eng, 4, ld(eng, 97), chkMul(rowOff, chkMul(hDim, 2)));
-    let s5 := eSetBuf(eng, 5, ld(eng, 74), chkMul(rowOff, xsStride));
-    let s6 := eSetBuf(eng, 6, ld(eng, 58), 0);
-    let p0 := eSetParam(eng, 0, blockR);
-    let p1 := eSetParam(eng, 1, hDim);
-    let p2 := eSetParam(eng, 2, stage);
-    let p3 := eSetParam(eng, 3, isGs64);
-    let p4 := eSetParam(eng, 4, 0);
-    let p5 := eSetParam(eng, 5, 1);
-    let ud := eDisp(eng, ld(eng, 42), chkDiv(hDim, 256), blockR, 1, 256);
-    dispDraftConvBatchLoop(eng, baseKTR, chkAdd(k, 1), nAct, blockR, stage)
+    let ctx := ld(eng, 0);
+    let metaBuf := ld(eng, 363);
+    let lane := bsAct(bs, k);
+    let ctxLen := bsDCtx(bs, lane);
+    let ringLen := if ctxLen > 2048 then 2048 else ctxLen;
+    let kvLen := chkAdd(ringLen, blockR);
+    let nSp := if kvLen <= 512 then 1 else if kvLen <= 1024 then 2 else if kvLen <= 1536 then 4 else 8;
+    let base := chkAdd(4096, chkMul(k, 32));
+    let u0 := Metal.writeU32(ctx, metaBuf, base, lane);
+    let u1 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 4), bsTok(bs, lane));
+    let u2 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 8), bsPos(bs, lane));
+    let u3 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 12), ctxLen);
+    let u4 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 16), bsHist(bs, lane));
+    let u5 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 20), nSp);
+    prepDraftBatchMetaLoop(eng, bs, chkAdd(k, 1), nAct, blockR, u64Max2(maxNsp, nSp))
 
-partial def draftQkRopeBatchLoop(eng: u64, l: u64, bs: u64, k: u64, nAct: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if k >= nAct then 0
+partial def dispDraftConvBatched(eng: u64, baseKTR: u64, mD: u64, blockR: u64, stage: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(ld(eng, 1), 0);
+  let dNoT16 := linearNoT16ForQM(eng, draftQMode(eng), mD);
+  let noT16 := if dNoT16 != 0 then dNoT16 else if stage = 0 && ld(eng, 16) = 0 && mD >= 2 && mD <= 16 then 0 else 1;
+  let skipOb := if stage = 0 && noT16 = 0 then 1 else 0;
+  let s0 := eEng2(eng, 0, 51, 95);
+  let s2 := eSetTR(eng, 2, baseKTR);
+  let s3 := eEng4(eng, 3, 50, 97, 74, 58);
+  let p0 := ePar6(eng, 0, mD, hDim, stage, ld(eng, 103), skipOb, noT16);
+  let p6 := eSetParam(eng, 6, blockR);
+  eDisp(eng, ld(eng, 373), chkDiv(hDim, 256), mD, 1, 256)
+
+partial def dispDraftQkRopeBatched(eng: u64, l: u64, mD: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let dArr := ld(eng, 81);
+  let base := chkMul(l, 44);
+  let s0 := eEng3(eng, 0, 54, 91, 92);
+  let s3 := eSetTR(eng, 3, ld(dArr, chkAdd(base, 2)));
+  let s4 := eSetTR(eng, 4, ld(dArr, chkAdd(base, 3)));
+  let s5 := eEng3(eng, 5, 93, 94, 363);
+  let p0 := ePar4(eng, 0, mD, blockR, ld(cfg, 12), ld(cfg, 15));
+  eDisp(eng, ld(eng, 374), 40, mD, 1, 64)
+
+partial def dispDraftAttnBatched(eng: u64, l: u64, bs: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let dArr := ld(eng, 81);
+  let base := chkMul(l, 44);
+  let nAct := ld(bs, 320);
+  let mD := chkMul(nAct, blockR);
+  let isGs64 := ld(eng, 103);
+  let skipXs := if linearNoT16ForQM(eng, draftQMode(eng), mD) = 2 then 1 else 0;
+  let a0 := eBuf3(eng, 0, ld(eng, 54), ld(dArr, chkAdd(base, 36)), ld(dArr, chkAdd(base, 37)));
+  let a3 := eEng4(eng, 3, 93, 94, 59, 74);
+  if ld(eng, 16) = 0 && blockR <= 8 then
+    let a7 := eEng4(eng, 7, 66, 67, 108, 363);
+    let p0 := ePar6(eng, 0, blockR, nAct, isGs64, skipXs, chkDiv(ld(eng, 364), 4), chkDiv(ld(eng, 365), 4));
+    eDisp(eng, ld(eng, 376), 8, nAct, ld(bs, 321), 128)
   else
-    let cfg := ld(eng, 1);
-    let dArr := ld(eng, 81);
-    let base := chkMul(l, 44);
-    let lane := ld(bs, chkAdd(32, k));
-    let anchorPos := ld(bs, chkAdd(8, lane));
-    let rowOff := chkMul(k, blockR);
-
-    let q0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
-    let q1 := eSetTR(eng, 1, ld(dArr, chkAdd(base, 2)));
-    let qp0 := eSetParam(eng, 0, blockR);
-    let qp1 := eSetParam(eng, 1, anchorPos);
-    let qp2 := eSetParam(eng, 2, ld(cfg, 12));
-    let qp3 := eSetParam(eng, 3, ld(cfg, 15));
-    let uqn := eDisp(eng, ld(eng, 43), 32, blockR, 1, 64);
-
-    let k0 := eSetBuf(eng, 0, ld(eng, 91), chkMul(rowOff, 4096));
-    let k1 := eSetBuf(eng, 1, ld(eng, 92), chkMul(rowOff, 4096));
-    let k2 := eSetTR(eng, 2, ld(dArr, chkAdd(base, 3)));
-    let k3 := eSetBuf(eng, 3, ld(eng, 93), chkMul(rowOff, 2048));
-    let k4 := eSetBuf(eng, 4, ld(eng, 94), chkMul(rowOff, 2048));
-    let kp0 := eSetParam(eng, 0, blockR);
-    let kp1 := eSetParam(eng, 1, anchorPos);
-    let kp2 := eSetParam(eng, 2, 0);
-    let kp3 := eSetParam(eng, 3, ld(cfg, 12));
-    let kp4 := eSetParam(eng, 4, ld(cfg, 15));
-    let ukn := eDisp(eng, ld(eng, 44), 8, blockR, 1, 64);
-    draftQkRopeBatchLoop(eng, l, bs, chkAdd(k, 1), nAct, blockR)
-
-partial def draftAttnBatchLoop(eng: u64, l: u64, bs: u64, k: u64, nAct: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if k >= nAct then 0
-  else
-    let dArr := ld(eng, 81);
-    let base := chkMul(l, 44);
-    let kr := ld(dArr, chkAdd(base, 36));
-    let vr := ld(dArr, chkAdd(base, 37));
-    let lane := ld(bs, chkAdd(32, k));
-    let anchorPos := ld(bs, chkAdd(8, lane));
-    let ctxLen := ld(bs, chkAdd(16, lane));
-    let rowOff := chkMul(k, blockR);
-    let ringOff := chkMul(lane, 4194304);
-    let isGs64 := ld(eng, 103);
-    let xsStride := if isGs64 = 1 then 256 else 64;
-    let ud := if ld(eng, 16) = 0 && blockR <= 8 then
-      let ringLen := if ctxLen > 2048 then 2048 else ctxLen;
-      let kvLen := chkAdd(ringLen, blockR);
-      let nSp := if kvLen <= 512 then 1 else if kvLen <= 1024 then 2 else if kvLen <= 1536 then 4 else 8;
-      let a0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
-      let a1 := eSetBuf(eng, 1, kr, ringOff);
-      let a2 := eSetBuf(eng, 2, vr, ringOff);
-      let a3 := eSetBuf(eng, 3, ld(eng, 93), chkMul(rowOff, 2048));
-      let a4 := eSetBuf(eng, 4, ld(eng, 94), chkMul(rowOff, 2048));
-      let a5 := eSetBuf(eng, 5, ld(eng, 59), chkMul(rowOff, 8192));
-      let a6 := eSetBuf(eng, 6, ld(eng, 74), chkMul(rowOff, xsStride));
-      let a7 := eSetBuf(eng, 7, ld(eng, 66), chkMul(k, 16777216));
-      let a8 := eSetBuf(eng, 8, ld(eng, 67), chkMul(k, 262144));
-      let a9 := eSetBuf(eng, 9, ld(eng, 108), chkMul(k, 64));
-      let a10 := eSetBuf(eng, 10, ld(eng, 58), 0);
-      let ap0 := eSetParam(eng, 0, blockR);
-      let ap1 := eSetParam(eng, 1, anchorPos);
-      let ap2 := eSetParam(eng, 2, ctxLen);
-      let ap3 := eSetParam(eng, 3, isGs64);
-      let ap4 := eSetParam(eng, 4, nSp);
-      let ap5 := eSetParam(eng, 5, 1);
-      eDisp(eng, ld(eng, 155), 8, 1, nSp, 128)
-    else
-      let a0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
-      let a1 := eSetBuf(eng, 1, kr, ringOff);
-      let a2 := eSetBuf(eng, 2, vr, ringOff);
-      let a3 := eSetBuf(eng, 3, ld(eng, 93), chkMul(rowOff, 2048));
-      let a4 := eSetBuf(eng, 4, ld(eng, 94), chkMul(rowOff, 2048));
-      let a5 := eSetBuf(eng, 5, ld(eng, 59), chkMul(rowOff, 8192));
-      let a6 := eSetBuf(eng, 6, ld(eng, 74), chkMul(rowOff, xsStride));
-      let ap0 := eSetParam(eng, 0, blockR);
-      let ap1 := eSetParam(eng, 1, anchorPos);
-      let ap2 := eSetParam(eng, 2, ctxLen);
-      let ap3 := eSetParam(eng, 3, isGs64);
-      eDisp(eng, ld(eng, 45), 8, blockR, 1, 128);
-    draftAttnBatchLoop(eng, l, bs, chkAdd(k, 1), nAct, blockR)
+    let a7 := eSetBuf(eng, 7, ld(eng, 363), 0);
+    let p0 := ePar4(eng, 0, mD, blockR, isGs64, skipXs);
+    eDisp(eng, ld(eng, 375), 8, mD, 1, 128)
 
 partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64, skipInNorm: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
@@ -995,7 +792,7 @@ partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64, skipInNo
   let hDim := ld(cfg, 0);
   let base := chkMul(l, 44);
   let dBase := chkMul(l, 8);
-  let nAct := ld(bs, 40);
+  let nAct := ld(bs, 320);
   let mD := chkMul(nAct, blockR);
   let isGs64 := ld(eng, 103);
   let fuse := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
@@ -1008,19 +805,18 @@ partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64, skipInNo
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(41, chkMul(l, 2)), 0, ld(eng, 95), mD, 1664, hDim);
   let b2 := eBarrier(eng);
 
-  let uC0 := dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 4)), 0, nAct, blockR, 0);
+  let uC0 := dispDraftConvBatched(eng, ld(dArr, chkAdd(base, 4)), mD, blockR, 0);
   let b3 := eBarrier(eng);
-  let uPk0 := if ld(eng, 16) = 0 && mD >= 2 && mD <= 16 then dispPackT16(eng, ld(eng, 97), mD, hDim, isGs64) else 0;
 
   let uqkv := dispDraftQkv(eng, l, mD);
   let b4 := eBarrier(eng);
 
-  let uqr := draftQkRopeBatchLoop(eng, l, bs, 0, nAct, blockR);
+  let uqr := dispDraftQkRopeBatched(eng, l, mD, blockR);
   let b5 := eBarrier(eng);
 
-  let uAt := draftAttnBatchLoop(eng, l, bs, 0, nAct, blockR);
+  let uAt := dispDraftAttnBatched(eng, l, bs, blockR);
   let b6 := eBarrier(eng);
-  let uPk1 := if ld(eng, 16) = 0 && mD >= 2 && mD <= 16 then dispPackT16(eng, ld(eng, 59), mD, 4096, isGs64) else 0;
+  let uPk1 := if ld(eng, 16) = 0 && linearNoT16ForQM(eng, draftQMode(eng), mD) = 0 && mD >= 2 && mD <= 16 then dispPackT16(eng, ld(eng, 59), mD, 4096, isGs64) else 0;
 
   let yBuf := if fuse = 1 then ld(eng, 214) else ld(eng, 51);
   let uo := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 3), 1, yBuf, mD, hDim, 4096);
@@ -1028,10 +824,10 @@ partial def draftLayerAttnBatch(eng: u64, l: u64, bs: u64, blockR: u64, skipInNo
   let uC1 := if fuse = 1 then
     dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 4)), ld(dArr, chkAdd(base, 1)), mD, blockR, 0)
   else
-    dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 4)), 0, nAct, blockR, 1);
+    dispDraftConvBatched(eng, ld(dArr, chkAdd(base, 4)), mD, blockR, 1);
   eBarrier(eng)
 
-partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormTR: u64) : u64 uses [Console.Write, Metal, Store] :=
+partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormTR: u64, rowShift: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let dArr := ld(eng, 81);
   let dDescBuf := ld(eng, 102);
@@ -1039,9 +835,8 @@ partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormT
   let ffnDim := ld(cfg, 1);
   let base := chkMul(l, 44);
   let dBase := chkMul(l, 8);
-  let nAct := ld(bs, 40);
+  let nAct := ld(bs, 320);
   let mD := chkMul(nAct, blockR);
-  let isGs64 := ld(eng, 103);
   let fuseIn := if ld(eng, 243) = 0 && hDim = 6656 then 1 else 0;
   let fuseOut := if fuseIn = 1 && nextNormTR != 0 then 1 else 0;
 
@@ -1053,9 +848,8 @@ partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormT
   let uKp := dispQ4Desc(eng, dDescBuf, chkAdd(42, chkMul(l, 2)), 0, ld(eng, 95), mD, 1664, hDim);
   let b2 := eBarrier(eng);
 
-  let uC0 := dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 6)), 0, nAct, blockR, 0);
+  let uC0 := dispDraftConvBatched(eng, ld(dArr, chkAdd(base, 6)), mD, blockR, 0);
   let b3 := eBarrier(eng);
-  let uPk0 := if ld(eng, 16) = 0 && mD >= 2 && mD <= 16 then dispPackT16(eng, ld(eng, 97), mD, hDim, isGs64) else 0;
 
   let ugu := dispGateUpSwiglu(eng, dDescBuf, chkAdd(dBase, 4), 3, ld(eng, 62), mD, ffnDim, hDim);
   let b4 := eBarrier(eng);
@@ -1064,9 +858,9 @@ partial def draftLayerMlpBatch(eng: u64, l: u64, bs: u64, blockR: u64, nextNormT
   let ud := dispQ4Desc(eng, dDescBuf, chkAdd(dBase, 6), 2, yBuf, mD, hDim, ffnDim);
   let b6 := eBarrier(eng);
   let uC1 := if fuseOut = 1 then
-    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 6)), nextNormTR, mD, blockR, 0)
+    dispDraftConv1ResNorm(eng, ld(dArr, chkAdd(base, 6)), nextNormTR, mD, blockR, rowShift)
   else
-    dispDraftConvBatchLoop(eng, ld(dArr, chkAdd(base, 6)), 0, nAct, blockR, 1);
+    dispDraftConvBatched(eng, ld(dArr, chkAdd(base, 6)), mD, blockR, 1);
   eBarrier(eng)
 
 partial def draftLayersLoopBatch(eng: u64, s: u64, bs: u64, blockR: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -1074,23 +868,23 @@ partial def draftLayersLoopBatch(eng: u64, s: u64, bs: u64, blockR: u64) : u64 u
   if s >= dLen then 0
   else
     let phys := ld(ld(eng, 241), s);
-    let mD := chkMul(ld(bs, 40), blockR);
+    let mD := chkMul(ld(bs, 320), blockR);
     let skipIn := if s > 0 then 1 else 0;
-    let nextNormTR := if chkAdd(s, 1) < dLen then ld(ld(eng, 81), chkMul(ld(ld(eng, 241), chkAdd(s, 1)), 44)) else 0;
+    let isLast := if chkAdd(s, 1) >= dLen then 1 else 0;
+    let nextNormTR := if isLast = 1 then ld(eng, 87) else ld(ld(eng, 81), chkMul(ld(ld(eng, 241), chkAdd(s, 1)), 44));
     let uSn0 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 246), mD) else 0;
     let ua := draftLayerAttnBatch(eng, phys, bs, blockR, skipIn);
     let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), mD) else 0;
-    let um := draftLayerMlpBatch(eng, phys, bs, blockR, nextNormTR);
+    let um := draftLayerMlpBatch(eng, phys, bs, blockR, nextNormTR, isLast);
     let uSt := if ld(eng, 243) = 1 then dispLayerActStats(eng, mD, chkAdd(chkMul(ld(eng, 231), 2), s)) else 0;
     draftLayersLoopBatch(eng, chkAdd(s, 1), bs, blockR)
 
 partial def writeDraftBatchToksLoop(ctx: u64, buf: u64, bs: u64, k: u64, nAct: u64, blockR: u64, maskId: u64) : u64 uses [Metal, Store] :=
   if k >= nAct then 0
   else
-    let lane := ld(bs, chkAdd(32, k));
-    let anchorTok := ld(bs, lane);
+    let lane := bsAct(bs, k);
     let baseIdx := chkMul(k, blockR);
-    let w0 := Metal.writeU32(ctx, buf, chkMul(baseIdx, 4), anchorTok);
+    let w0 := Metal.writeU32(ctx, buf, chkMul(baseIdx, 4), bsTok(bs, lane));
     let wm := writeMaskToks(ctx, buf, chkAdd(baseIdx, 1), chkAdd(baseIdx, blockR), maskId);
     writeDraftBatchToksLoop(ctx, buf, bs, chkAdd(k, 1), nAct, blockR, maskId)
 
@@ -1102,18 +896,29 @@ partial def copyDraftPropRowsLoop(eng: u64, k: u64, nAct: u64, blockR: u64, prop
     let uc := eCopyBuf(eng, ld(eng, 51), dstOff, ld(eng, 50), srcOff, chkMul(propP, rowBytes));
     copyDraftPropRowsLoop(eng, chkAdd(k, 1), nAct, blockR, propP, rowBytes)
 
+partial def draftTop16TiledLoop(eng: u64, rowOff: u64, pTot: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if rowOff >= pTot then 0
+  else
+    let hDim := ld(ld(eng, 1), 0);
+    let tileM := u64Min(64, chkSub(pTot, rowOff));
+    let ulm := dispLmHeadAt(eng, rowOff, tileM, 0);
+    let uhp := if rowOff = 0 then dispBf16TR(eng, ld(eng, 88), 0, ld(eng, 98), pTot, ld(eng, 223), hDim, 0) else 0;
+    let b2 := eBarrier(eng);
+    let uT16 := dispDraftTop16(eng, tileM, rowOff);
+    draftTop16TiledLoop(eng, chkAdd(rowOff, tileM), pTot)
+
 partial def draftForwardTop16Batch(eng: u64, bs: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
-  let vSize := ld(cfg, 6);
   let maskId := ld(cfg, 11);
-  let nAct := ld(bs, 40);
+  let nAct := ld(bs, 320);
   let mD := chkMul(nAct, blockR);
   let propP := chkSub(blockR, 1);
   let pTot := chkMul(nAct, propP);
 
   let tp12 := profBegin(eng);
+  let uMeta := prepDraftBatchMetaLoop(eng, bs, 0, nAct, blockR, 1);
   let wt := writeDraftBatchToksLoop(ctx, ld(eng, 101), bs, 0, nAct, blockR, maskId);
 
   let tb := tapeBegin(eng);
@@ -1124,146 +929,90 @@ partial def draftForwardTop16Batch(eng: u64, bs: u64, blockR: u64) : u64 uses [C
   let pe12 := profEnd(eng, 12, tp12);
 
   let tp13 := profBegin(eng);
-  let rowBytes := chkMul(hDim, 4);
-  let cp1 := copyDraftPropRowsLoop(eng, 0, nAct, blockR, propP, rowBytes);
-  let bc1 := eBarrier(eng);
+  let fusedFinal := if ld(eng, 243) = 0 && hDim = 6656 && ld(eng, 239) > 0 then 1 else 0;
+  let ufn := if fusedFinal = 0 then
+    let rowBytes := chkMul(hDim, 4);
+    let cp1 := copyDraftPropRowsLoop(eng, 0, nAct, blockR, propP, rowBytes);
+    let bc1 := eBarrier(eng);
+    let un := dispRmsNormBf16From(eng, ld(eng, 51), 0, ld(eng, 87), pTot, ld(cfg, 12), 0, chkMul(ld(eng, 284), 2));
+    eBarrier(eng)
+  else 0;
 
-  let ufn := dispRmsNormBf16From(eng, ld(eng, 51), 0, ld(eng, 87), pTot, ld(cfg, 12), 0, chkMul(ld(eng, 284), 2));
-  let b1 := eBarrier(eng);
-
-  let ulm := dispLmHead(eng, pTot, 0);
-  let uhp := dispBf16TR(eng, ld(eng, 88), 0, ld(eng, 98), pTot, ld(eng, 223), hDim, 0);
-  let b2 := eBarrier(eng);
-
-  let t0 := eSetBuf(eng, 0, ld(eng, 63), 0);
-  let t1 := eSetBuf(eng, 1, ld(eng, 64), 0);
-  let t2 := eSetBuf(eng, 2, ld(eng, 65), 0);
-  let tp0 := eSetParam(eng, 0, pTot);
-  let tp1 := eSetParam(eng, 1, vSize);
-  let d1 := eDisp(eng, ld(eng, 40), 256, pTot, 1, 256);
-  let b3 := eBarrier(eng);
-
-  let t3 := eSetBuf(eng, 0, ld(eng, 64), 0);
-  let t4 := eSetBuf(eng, 1, ld(eng, 65), 0);
-  let t5 := eSetBuf(eng, 2, ld(eng, 99), 0);
-  let t6 := eSetBuf(eng, 3, ld(eng, 100), 0);
-  let tp2 := eSetParam(eng, 0, pTot);
-  let d2 := eDisp(eng, ld(eng, 41), pTot, 1, 1, 256);
-  let b4 := eBarrier(eng);
+  let uT16 := draftTop16TiledLoop(eng, 0, pTot);
   tp13
 
-partial def draftSelectTreeBatchLoop(eng: u64, bs: u64, k: u64, propP: u64, treeBudget: u64, ignoreEos: u64, calPack: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let nAct := ld(bs, 40);
-  if k >= nAct then 0
-  else
-    let cfg := ld(eng, 1);
-    let lane := ld(bs, chkAdd(32, k));
-    let anchorTok := ld(bs, lane);
-    let anchorPos := ld(bs, chkAdd(8, lane));
-    let histPack := ld(bs, chkAdd(24, lane));
-    let eos1 := if ignoreEos = 1 then 4294967295 else ld(cfg, 9);
-    let eos2 := if ignoreEos = 1 then 4294967295 else ld(cfg, 10);
-    let pOff := chkMul(k, propP);
-    let selRank := ld(eng, 223);
-    let c0 := eSetBuf(eng, 0, ld(eng, 99), chkMul(pOff, 64));
-    let c1 := eSetBuf(eng, 1, ld(eng, 100), chkMul(pOff, 64));
-    let c2 := eSetBuf(eng, 2, ld(eng, 98), chkMul(pOff, chkMul(selRank, 4)));
-    let c3 := eSetTR(eng, 3, ld(eng, 89));
-    let c4 := eSetTR(eng, 4, ld(eng, 90));
-    let c5 := eSetBuf(eng, 5, ld(eng, 79), chkMul(lane, 64));
-    let c6 := eSetBuf(eng, 6, ld(eng, 68), chkMul(chkMul(k, treeBudget), 4));
-    let c7 := eSetBuf(eng, 7, ld(eng, 70), chkMul(lane, 64));
-    let c8 := eSetBuf(eng, 8, ld(eng, 71), chkMul(lane, 64));
-    let c9 := eSetBuf(eng, 9, ld(eng, 76), chkMul(lane, 64));
-    let cp0 := eSetParam(eng, 0, propP);
-    let cp1 := eSetParam(eng, 1, anchorTok);
-    let cp2 := eSetParam(eng, 2, anchorPos);
-    let cp3 := eSetParam(eng, 3, treeBudget);
-    let cp4 := eSetParam(eng, 4, histPack);
-    let cp5 := eSetParam(eng, 5, selRank);
-    let cp6 := eSetParam(eng, 6, 70);
-    let cp7 := eSetParam(eng, 7, eos1);
-    let cp8 := eSetParam(eng, 8, eos2);
-    let cp9 := eSetParam(eng, 9, calPack);
-    let cp10 := eSetParam(eng, 10, lane);
-    let cp11 := eSetParam(eng, 11, ld(eng, 224));
-    let cp12 := eSetParam(eng, 12, ld(cfg, 6));
-    let d3 := eDisp(eng, ld(eng, 132), 1, 1, 1, 512);
-    draftSelectTreeBatchLoop(eng, bs, chkAdd(k, 1), propP, treeBudget, ignoreEos, calPack)
-
 partial def draftProposeTreeBatch(eng: u64, bs: u64, blockR: u64, treeBudget: u64, ignoreEos: u64, calPack: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let nAct := ld(bs, 320);
   let propP := chkSub(blockR, 1);
   let tp13 := draftForwardTop16Batch(eng, bs, blockR);
-  let us := draftSelectTreeBatchLoop(eng, bs, 0, propP, treeBudget, ignoreEos, calPack);
+  let eos1 := if ignoreEos = 1 then 4294967295 else ld(cfg, 9);
+  let eos2 := if ignoreEos = 1 then 4294967295 else ld(cfg, 10);
+  let c0 := eEng3(eng, 0, 99, 100, 98);
+  let c3 := eSetTR(eng, 3, ld(eng, 89));
+  let c4 := eSetTR(eng, 4, ld(eng, 90));
+  let c5 := eEng6(eng, 5, 79, 68, 70, 71, 76, 363);
+  let p0 := ePar2(eng, 0, propP, nAct);
+  let p3 := eSetParam(eng, 3, treeBudget);
+  let p5 := ePar4(eng, 5, ld(eng, 223), 70, eos1, eos2);
+  let p9 := eSetParam(eng, 9, calPack);
+  let p11 := ePar2(eng, 11, ld(eng, 224), ld(cfg, 6));
+  let d3 := eDisp(eng, ld(eng, 377), nAct, 1, 1, 512);
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
   profEnd(eng, 13, tp13)
-
-partial def draftSelectChainBatchLoop(eng: u64, bs: u64, k: u64, blockR: u64, propP: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let nAct := ld(bs, 40);
-  if k >= nAct then 0
-  else
-    let lane := ld(bs, chkAdd(32, k));
-    let anchorTok := ld(bs, lane);
-    let pOff := chkMul(k, propP);
-    let selRank := ld(eng, 223);
-    let c0 := eSetBuf(eng, 0, ld(eng, 99), chkMul(pOff, 64));
-    let c1 := eSetBuf(eng, 1, ld(eng, 100), chkMul(pOff, 64));
-    let c2 := eSetBuf(eng, 2, ld(eng, 98), chkMul(pOff, chkMul(selRank, 4)));
-    let c3 := eSetTR(eng, 3, ld(eng, 89));
-    let c4 := eSetTR(eng, 4, ld(eng, 90));
-    let c5 := eSetBuf(eng, 5, ld(eng, 68), chkMul(chkMul(k, blockR), 4));
-    let cp0 := eSetParam(eng, 0, propP);
-    let cp1 := eSetParam(eng, 1, anchorTok);
-    let cp2 := eSetParam(eng, 2, 16);
-    let cp3 := eSetParam(eng, 3, selRank);
-    let cp4 := eSetParam(eng, 4, ld(eng, 224));
-    let cp5 := eSetParam(eng, 5, ld(ld(eng, 1), 6));
-    let d3 := eDisp(eng, ld(eng, 46), 1, 1, 1, 512);
-    draftSelectChainBatchLoop(eng, bs, chkAdd(k, 1), blockR, propP)
 
 partial def draftProposeChainBatch(eng: u64, bs: u64, blockR: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let nAct := ld(bs, 320);
   let propP := chkSub(blockR, 1);
   let tp13 := draftForwardTop16Batch(eng, bs, blockR);
-  let us := draftSelectChainBatchLoop(eng, bs, 0, blockR, propP);
+  let c0 := eEng3(eng, 0, 99, 100, 98);
+  let c3 := eSetTR(eng, 3, ld(eng, 89));
+  let c4 := eSetTR(eng, 4, ld(eng, 90));
+  let c5 := eEng2(eng, 5, 68, 363);
+  let p0 := ePar6(eng, 0, propP, nAct, 16, ld(eng, 223), ld(eng, 224), ld(ld(eng, 1), 6));
+  let d3 := eDisp(eng, ld(eng, 378), nAct, 1, 1, 512);
   let b5 := eBarrier(eng);
   let te := tapeEnd(eng);
   profEnd(eng, 13, tp13)
 
-partial def compactKvBatchLoop(eng: u64, bs: u64, b: u64, bSize: u64) : u64 uses [Console.Write, Metal, Store] :=
-  if b >= bSize then 0
+partial def prepCompactBatchMetaLoop(eng: u64, bs: u64, b: u64, bSize: u64, accC: u64) : u64 uses [Metal, Store] :=
+  if b >= bSize then accC
   else
-    let needCmp := ld(bs, chkAdd(41, b));
-    let kAcc := ld(bs, chkAdd(49, b));
-    let u := if needCmp = 1 && kAcc > 0 then
-      let nSteps := ld(eng, 231);
-      let basePos := ld(bs, chkAdd(57, b));
-      let k0 := eSetBuf(eng, 0, ld(eng, 78), chkMul(chkMul(b, nSteps), 24));
-      let k1 := eSetBuf(eng, 1, ld(eng, 77), chkMul(b, 64));
-      let kp0 := eSetParam(eng, 0, nSteps);
-      let kp1 := eSetParam(eng, 1, basePos);
-      let kp2 := eSetParam(eng, 2, kAcc);
-      eDisp(eng, ld(eng, 133), nSteps, 1, 1, 256)
-    else 0;
-    compactKvBatchLoop(eng, bs, chkAdd(b, 1), bSize)
+    let needCmp := bsNeed(bs, b);
+    let kAcc := bsAcc(bs, b);
+    if needCmp = 1 && kAcc > 0 then
+      let ctx := ld(eng, 0);
+      let metaBuf := ld(eng, 363);
+      let off := chkAdd(6144, chkMul(accC, 16));
+      let u0 := Metal.writeU32(ctx, metaBuf, off, b);
+      let u1 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 4), bsOld(bs, b));
+      let u2 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 8), kAcc);
+      let u3 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 12), 0);
+      prepCompactBatchMetaLoop(eng, bs, chkAdd(b, 1), bSize, chkAdd(accC, 1))
+    else
+      prepCompactBatchMetaLoop(eng, bs, chkAdd(b, 1), bSize, accC)
 
 partial def dispGatherTraceRows(eng: u64, totalT: u64) : u64 uses [Console.Write, Metal, Store] :=
   if totalT = 0 then 0
   else
     let rowElems := chkMul(5, ld(ld(eng, 1), 0));
-    let t0 := eSetBuf(eng, 0, ld(eng, 72), 0);
-    let t1 := eSetBuf(eng, 1, ld(eng, 216), 0);
-    let t2 := eSetBuf(eng, 2, ld(eng, 217), 0);
-    let tp0 := eSetParam(eng, 0, rowElems);
-    let tp1 := eSetParam(eng, 1, totalT);
+    let t0 := eEng3(eng, 0, 72, 216, 217);
+    let tp0 := ePar2(eng, 0, rowElems, totalT);
     eDisp(eng, ld(eng, 218), ceilDiv(chkDiv(rowElems, 4), 256), totalT, 1, 256)
 
 partial def compactKvAndGatherTraceBatch(eng: u64, bs: u64, totalT: u64) : u64 uses [Console.Write, Metal, Store] :=
   if totalT = 0 then 0
   else
     let bSize := ld(eng, 215);
+    let nCompact := prepCompactBatchMetaLoop(eng, bs, 0, bSize, 0);
     let tb := tapeBegin(eng);
-    let uk := compactKvBatchLoop(eng, bs, 0, bSize);
+    let uk := if nCompact > 0 then
+      let nSteps := ld(eng, 231);
+      let k0 := eEng3(eng, 0, 78, 77, 363);
+      let kp0 := ePar3(eng, 0, nSteps, nCompact, ld(eng, 404));
+      eDisp(eng, ld(eng, 372), nSteps, nCompact, 1, 256)
+    else 0;
     let ug := dispGatherTraceRows(eng, totalT);
     let br := eBarrier(eng);
     tapeEnd(eng)
@@ -1335,3 +1084,44 @@ partial def draftFreeSnap(eng: u64, snapBufs: u64) : u64 uses [Metal, Store] :=
   else
     let u := draftFreeSnapLoop(ld(eng, 0), snapBufs, 0);
     Store.free(snapBufs)
+
+-- Shared DFlash2 n-gram history index, tree-child lookup, and trace row-map helpers.
+def histHash3(a:u64,b:u64,c:u64):u64:=
+ let s1:=chkAdd(chkMul(chkMod(a,1048576),1315423911),chkMul(chkMod(b,1048576),2654435761));
+ let m2:=chkMod(chkDiv(chkAdd(chkMul(chkMod(s1,4294967296),2246822519),chkMul(chkMod(c,1048576),3266489917)),65536),4294967296);
+ chkMod(chkAdd(m2,chkDiv(m2,65536)),65536)
+partial def histIdxNew(cap:u64):u64 uses[Store]:=
+ let hi:=zalloc(40);let _:=st(hi,0,Store.alloc(262144));let _:=st(hi,1,Store.alloc(chkMul(cap,4)));let _:=st(hi,3,cap);let _:=st(hi,4,65536);hi
+partial def histIdxFree(hi:u64):u64 uses[Store]:=if hi=0 then 0 else (let _:=Store.free(ld(hi,0));let _:=Store.free(ld(hi,1));Store.free(hi))
+partial def histIdxSyncLoop(hb:u64,pb:u64,ids:u64,p:u64,e:u64):u64 uses[Store]:=
+ if p>=e then p else let h:=histHash3(ld32(ids,p),ld32(ids,chkAdd(p,1)),ld32(ids,chkAdd(p,2)));
+ let _:=st32(pb,p,ld32(hb,h));let _:=st32(hb,h,chkAdd(p,1));histIdxSyncLoop(hb,pb,ids,chkAdd(p,1),e)
+partial def writeHistSliceAt(ctx:u64,hg:u64,bo:u64,ids:u64,sp:u64,i:u64,n:u64):u64 uses[Metal,Store]:=
+ if i>=n then n else let _:=Metal.writeU32(ctx,hg,chkAdd(bo,chkMul(i,4)),ld32(ids,chkAdd(sp,i)));writeHistSliceAt(ctx,hg,bo,ids,sp,chkAdd(i,1),n)
+partial def histMatchLenLoop(ids:u64,p:u64,q:u64,l:u64):u64 uses[Store]:=
+ if l>=64||ld32(ids,p)!=ld32(ids,q) then l else if p=0||q=0 then chkAdd(l,1) else histMatchLenLoop(ids,chkSub(p,1),chkSub(q,1),chkAdd(l,1))
+partial def histIdxProbeLoop(pb:u64,ids:u64,c1:u64,st0:u64,nA:u64,bp:u64):u64 uses[Store]:=
+ if c1=0||st0>=128||chkMod(bp,128)>=64 then bp else let p:=chkSub(c1,1);let nx:=ld32(pb,p);
+ if ld32(ids,p)=ld32(ids,chkSub(nA,3))&&ld32(ids,chkAdd(p,1))=ld32(ids,chkSub(nA,2))&&ld32(ids,chkAdd(p,2))=ld32(ids,chkSub(nA,1)) then
+  let mL:=if p=0 then 3 else histMatchLenLoop(ids,chkSub(p,1),chkSub(nA,4),3);
+  histIdxProbeLoop(pb,ids,nx,chkAdd(st0,1),nA,if mL>chkMod(bp,128) then chkAdd(chkMul(chkAdd(p,3),128),mL) else bp)
+ else histIdxProbeLoop(pb,ids,nx,chkAdd(st0,1),nA,bp)
+partial def histIdxProbeAt(ctx:u64,hg:u64,bo:u64,hi:u64,ab:u64,uH:u64,mH:u64):u64 uses[Metal,Store]:=
+ if uH=0||mH=0||hi=0 then 0 else let nA:=ld(ab,1);if nA<5 then 0 else let ids:=ld(ab,0);
+ let lim:=u64Min(chkSub(nA,3),ld(hi,3));let _:=if ld(hi,2)<lim then st(hi,2,histIdxSyncLoop(ld(hi,0),ld(hi,1),ids,ld(hi,2),lim)) else 0;
+ let h:=histHash3(ld32(ids,chkSub(nA,3)),ld32(ids,chkSub(nA,2)),ld32(ids,chkSub(nA,1)));
+ let rs:=histIdxProbeLoop(ld(hi,1),ids,ld32(ld(hi,0),h),0,nA,0);let mL:=chkMod(rs,128);
+ if mL=0 then 0 else let mS:=chkDiv(rs,128);let cnt:=u64Min(chkSub(nA,mS),mH);
+ if cnt=0 then 0 else let _:=writeHistSliceAt(ctx,hg,bo,ids,mS,0,cnt);chkAdd(cnt,chkMul(mL,16))
+partial def histIdxProbe(ctx:u64,hg:u64,hi:u64,ab:u64,uH:u64,mH:u64):u64 uses[Metal,Store]:=histIdxProbeAt(ctx,hg,0,hi,ab,uH,mH)
+partial def copyPromptToAll(ab:u64,pIds:u64,nP:u64):u64 uses[Store]:=let _:=copySlice(ld(ab,0),0,pIds,0,chkMul(nP,4));st(ab,1,nP)
+partial def writeRowMapRange(ctx:u64,rm:u64,dO:u64,sO:u64,j:u64,n:u64):u64 uses[Metal]:=
+ if j>=n then 0 else let _:=Metal.writeU32(ctx,rm,chkMul(chkAdd(dO,j),4),chkAdd(sO,j));writeRowMapRange(ctx,rm,dO,sO,chkAdd(j,1),n)
+partial def findTreeChildAt(ctx:u64,pB:u64,pO:u64,rB:u64,rO:u64,pk:u64,cn:u64,wt:u64):u64 uses[Metal]:=
+ let lim:=pk/65536;let sc:=pk%65536;if sc>=lim then lim
+ else if Metal.readU32(ctx,rB,chkAdd(rO,chkMul(sc,4)))=cn&&Metal.readU32(ctx,pB,chkAdd(pO,chkMul(sc,4)))=wt then sc
+ else findTreeChildAt(ctx,pB,pO,rB,rO,chkAdd(pk,1),cn,wt)
+partial def writePathRowMapLoop(ctx:u64,rm:u64,pB:u64,lO:u64,dB:u64,sB:u64,d:u64,nC:u64):u64 uses[Metal]:=
+ if d>=nC then 0 else let _:=Metal.writeU32(ctx,rm,chkMul(chkAdd(dB,d),4),chkAdd(sB,Metal.readU32(ctx,pB,chkAdd(lO,chkMul(d,4)))));writePathRowMapLoop(ctx,rm,pB,lO,dB,sB,chkAdd(d,1),nC)
+partial def zeroCommitArrsLoop(bs:u64,cBd:u64,b:u64,bS:u64):u64 uses[Store]:=
+ if b>=bS then 0 else let _:=setBsNeed(bs,b,0);let _:=setBsAcc(bs,b,0);let _:=setBdMb(cBd,b,0);zeroCommitArrsLoop(bs,cBd,chkAdd(b,1),bS)
