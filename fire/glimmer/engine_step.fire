@@ -29,6 +29,25 @@ partial def useM5NaxForM(eng: u64, m: u64) : u64 uses [Store] :=
   else if m >= 2 && ld(eng, 322) = 1 then 1
   else 0
 
+partial def useM5H4fForM(eng: u64, m: u64) : u64 uses [Store] :=
+  if ld(eng, 320) = 1 && ld(eng, 322) = 0 && m >= 2 && m <= 4 then 1 else 0
+
+partial def useM5Ztg2ForQM(eng: u64, qm: u64, m: u64) : u64 uses [Store] :=
+  if ld(eng, 320) = 1 && ld(eng, 321) = 1 && ld(eng, 322) = 0 && qm = 0 && m >= 5 && m <= 8 then 1 else 0
+
+-- Activation-producer mode for (qm, m): 2=linear only (no X_t16/x_sum), 1=linear+x_sum (ztg2), 0=X_t16+x_sum.
+partial def linearNoT16ForQM(eng: u64, qm: u64, m: u64) : u64 uses [Store] :=
+  if useM5NaxForM(eng, m) = 1 || useM5H4fForM(eng, m) = 1 then 2
+  else if useM5Ztg2ForQM(eng, qm, m) = 1 then 1
+  else 0
+
+partial def targetNoT16(eng: u64, m: u64) : u64 uses [Store] :=
+  linearNoT16ForQM(eng, targetQMode(eng), m)
+
+partial def useW8A8ForDesc(eng: u64, descBuf: u64, m: u64, k: u64) : u64 uses [Store] :=
+  let ffnDim := ld(ld(eng, 1), 1);
+  if ld(eng, 323) = 1 && descBuf = ld(eng, 73) && m >= 33 && k <= ffnDim && chkMod(k, 256) = 0 then 1 else 0
+
 def m4BmForM(m: u64) : u64 :=
   if m <= 8 then 8 else if m <= 16 then 16 else 32
 
@@ -66,13 +85,12 @@ partial def pfActFmt(eng: u64, m: u64) : u64 uses [Store] :=
 
 -- Whether an M4 GEMM for (descBuf, descIdx, m) requires x_sum in eng[74].
 partial def needsXsum(eng: u64, descBuf: u64, descIdx: u64, m: u64) : u64 uses [Store] :=
-  if ld(eng, 16) = 1 || m < 2 || useM5NaxForM(eng, m) = 1 then 0
-  else
-    let qm := descQMode(eng, descBuf, descIdx);
-    if qm = 2 then 0
-    else if qm = 1 then 1
-    else if m <= 64 then 1
-    else 0
+  let qm := descQMode(eng, descBuf, descIdx);
+  if ld(eng, 16) = 1 || m < 2 || linearNoT16ForQM(eng, qm, m) = 2 then 0
+  else if qm = 2 then 0
+  else if qm = 1 then 1
+  else if m <= 64 then 1
+  else 0
 
 partial def targetNeedsXsum(eng: u64, m: u64) : u64 uses [Store] :=
   needsXsum(eng, ld(eng, 73), 0, m)
@@ -156,48 +174,113 @@ partial def dispNaxSingle64(eng: u64, qm: u64, m: u64, n: u64) : u64 uses [Conso
   else
     eDisp(eng, ld(eng, chkAdd(sBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
 
--- Apple10 M5 NAX double-buffered TG-staged BN=64 single GEMM (0 x_sum, 0 X_t16, all 3 quant modes!)
-partial def dispQ4M5Nax(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
+-- Track D (--w8a8): Dynamic per-group-64 symmetric INT8 activation quantizer + single GEMM
+partial def dispA8QuantG64(eng: u64, xBuf: u64, xOff: u64, m: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let saStride := chkMul(ceilDiv(m, 32), 32);
+  let b0 := eSetBuf(eng, 0, xBuf, xOff);
+  let b5 := eEng3(eng, 5, 445, 446, 447);
+  let p0 := ePar3(eng, 0, m, k, saStride);
+  let d := eDisp(eng, ld(eng, 438), ceilDiv(chkMul(m, chkDiv(k, 64)), 8), 1, 1, 256);
+  let br := eBarrier(eng);
+  saStride
+
+partial def dispW8A8Single(eng: u64, descBuf: u64, descIdx: u64, yBuf: u64, yOff: u64, mnPack: u64, k: u64, gFull: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let m := unpackHi32(mnPack);
+  let n := unpackLo32(mnPack);
+  let saStride := chkMul(ceilDiv(m, 32), 32);
+  let use64 := if m >= 49 then 1 else 0;
+  let b0 := eBuf2(eng, 0, ld(eng, 445), descBuf);
+  let b2 := eSetBuf(eng, 2, yBuf, yOff);
+  let b3 := eEng2(eng, 3, 446, 447);
+  let p0 := ePar4(eng, 0, m, n, k, descIdx);
+  let p4 := eSetParam(eng, 4, saStride);
+  let p7 := eSetParam(eng, 7, gFull);
+  let gx := chkMul(ceilDiv(m, if use64 = 1 then 64 else 32), ceilDiv(n, 64));
+  eDisp(eng, ld(eng, if use64 = 1 then 440 else 439), gx, 1, 1, if use64 = 1 then 256 else 128)
+
+-- Track B: Apple10 M=2..4 multi-row h4f single GEMM (0 X_t16, 0 x_sum!)
+partial def dispQ4M5H4f(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
   let qm := descQMode(eng, descBuf, descIdx);
-  let sBase := chkAdd(324, chkMul(qm, 4));
   let xBuf := xBf16ForMode(eng, xMode);
   let xOff := if xMode = 4 then ld(eng, 111) else 0;
-  let nTiles := ceilDiv(n, 64);
+  let sk := if k <= 8192 then (if qm = 2 || m <= 2 then 1 else 2) else if qm = 2 && m <= 2 then 1 else 2;
+  let pso := ld(eng, chkAdd(if m <= 2 then 420 else 429, qm));
   let b0 := eSetBuf(eng, 0, xBuf, xOff);
   let b1 := eBuf2(eng, 1, descBuf, yBuf);
+  let b3 := eEng2(eng, 3, 75, 108);
   let p0 := ePar4(eng, 0, m, n, k, descIdx);
   let p4 := eSetParam(eng, 4, 0);
-  let p7 := eSetParam(eng, 7, 0);
-  if m <= 16 then
-    let sk := if k >= 16384 || n <= 2048 then 8 else 4;
-    let b3 := eEng2(eng, 3, 75, 108);
-    let p8 := eSetParam(eng, 8, sk);
-    eDisp(eng, ld(eng, sBase), chkMul(nTiles, sk), 1, 1, 128)
-  else if m <= 32 then
-    let sk := if k >= 16384 || n <= 2048 then 4 else 2;
-    let b3 := eEng2(eng, 3, 75, 108);
-    let p8 := eSetParam(eng, 8, sk);
-    eDisp(eng, ld(eng, chkAdd(sBase, 1)), chkMul(nTiles, sk), 1, 1, 128)
-  else if m <= 64 && n <= 8192 && (k >= 16384 || n <= 2048) then
-    let b3 := eEng2(eng, 3, 75, 108);
-    let p8 := eSetParam(eng, 8, 2);
-    eDisp(eng, ld(eng, chkAdd(sBase, 1)), chkMul(chkMul(ceilDiv(m, 32), nTiles), 2), 1, 1, 128)
+  let p8 := eSetParam(eng, 8, sk);
+  eDisp(eng, pso, ceilDiv(n, 16), sk, 1, 128)
+
+-- Track C: Apple10 M=5..8 hoisted zero-TG uint4b_format NAX (gs=256 Q4, 0 X_t16!)
+partial def dispQ4M5Ztg2(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let xBuf := xBf16ForMode(eng, xMode);
+  let xOff := if xMode = 4 then ld(eng, 111) else 0;
+  let isTrace := if xMode = 4 || xMode = 5 then 1 else 0;
+  let us := if isTrace = 1 then dispBf16GroupSum(eng, xBuf, xOff, m, k, 0) else 0;
+  let xsOff := if xMode = 2 then 16384 else 0;
+  let b0 := eSetBuf(eng, 0, xBuf, xOff);
+  let b1 := eBuf2(eng, 1, descBuf, yBuf);
+  let b3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
+  let b4 := eEng2(eng, 4, 75, 108);
+  let p0 := ePar4(eng, 0, m, n, k, descIdx);
+  let p4 := eSetParam(eng, 4, 0);
+  let p7 := ePar2(eng, 7, if xMode = 2 then 2 else 0, 4);
+  eDisp(eng, ld(eng, 390), ceilDiv(n, 32), 4, 1, 32)
+
+-- Apple10 M5 NAX double-buffered TG-staged BN=64 single GEMM (0 x_sum, 0 X_t16, all 3 quant modes!)
+partial def dispQ4M5Nax(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let xBuf := xBf16ForMode(eng, xMode);
+  let xOff := if xMode = 4 then ld(eng, 111) else 0;
+  if useW8A8ForDesc(eng, descBuf, m, k) = 1 && chkMod(n, 64) = 0 then
+    let uq := dispA8QuantG64(eng, xBuf, xOff, m, k);
+    dispW8A8Single(eng, descBuf, descIdx, yBuf, 0, pack2x32(m, n), k, 0)
   else
-    dispNaxSingle64(eng, qm, m, n)
+    let qm := descQMode(eng, descBuf, descIdx);
+    let sBase := chkAdd(324, chkMul(qm, 4));
+    let nTiles := ceilDiv(n, 64);
+    let b0 := eSetBuf(eng, 0, xBuf, xOff);
+    let b1 := eBuf2(eng, 1, descBuf, yBuf);
+    let p0 := ePar4(eng, 0, m, n, k, descIdx);
+    let p4 := eSetParam(eng, 4, 0);
+    let p7 := eSetParam(eng, 7, 0);
+    if m <= 16 then
+      let sk := if k >= 16384 || n <= 2048 then 8 else 4;
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p8 := eSetParam(eng, 8, sk);
+      eDisp(eng, ld(eng, sBase), chkMul(nTiles, sk), 1, 1, 128)
+    else if m <= 32 then
+      let sk := if k >= 16384 || n <= 2048 then 4 else 2;
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p8 := eSetParam(eng, 8, sk);
+      eDisp(eng, ld(eng, chkAdd(sBase, 1)), chkMul(nTiles, sk), 1, 1, 128)
+    else if m <= 64 && n <= 8192 && (k >= 16384 || n <= 2048) then
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p8 := eSetParam(eng, 8, 2);
+      eDisp(eng, ld(eng, chkAdd(sBase, 1)), chkMul(chkMul(ceilDiv(m, 32), nTiles), 2), 1, 1, 128)
+    else
+      dispNaxSingle64(eng, qm, m, n)
 
 partial def dispQ4CandC(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
   let qm := descQMode(eng, descBuf, descIdx);
+  let isA10 := ld(eng, 320);
+  let useNf1 := if isA10 = 1 && qm = 1 && m <= 8 then 1 else 0;
   let t16Buf := if xMode = 2 then ld(eng, 96) else ld(eng, 58);
   let xsOff := if xMode = 2 then 16384 else 0;
-  let sk := if k >= 16384 || n <= 2048 then 8 else 4;
-  let pso := if m <= 8 then psoQ3(eng, qm, 146, 149, 307) else psoQ3(eng, qm, 225, 226, 308);
+  let sk := if useNf1 = 1 then 4
+            else if isA10 = 1 && qm = 2 && m <= 8 then (if k >= 16384 then 4 else 2)
+            else if k >= 16384 || n <= 2048 then 8 else 4;
+  let pso := if useNf1 = 1 then ld(eng, 394)
+             else if m <= 8 then psoQ3(eng, qm, 146, 149, 307)
+             else psoQ3(eng, qm, 225, 226, 308);
   let b0 := eBuf3(eng, 0, t16Buf, descBuf, yBuf);
   let b3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
   let b4 := eEng2(eng, 4, 75, 108);
   let p0 := ePar4(eng, 0, m, n, k, descIdx);
   let p4 := eSetParam(eng, 4, 0);
   let p7 := ePar2(eng, 7, if xMode = 2 then 2 else 0, sk);
-  let gx := if m <= 8 then ceilDiv(n, 64) else ceilDiv(n, 32);
+  let gx := if useNf1 = 1 || m > 8 then ceilDiv(n, 32) else ceilDiv(n, 64);
   eDisp(eng, pso, gx, 1, sk, 128)
 
 partial def dispQ4PrefillSlice(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, rmPack: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -257,14 +340,18 @@ partial def dispQ4Prefill(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf
       dispQ4PrefillSlice(eng, descBuf, descIdx, xMode, yBuf, pack2x32(chkAdd(m64, 32), chkSub(rem, 32)), n, k)
 
 partial def dispQ4M4(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let qm := descQMode(eng, descBuf, descIdx);
   if useM5NaxForM(eng, m) = 1 then
     dispQ4M5Nax(eng, descBuf, descIdx, xMode, yBuf, m, n, k)
+  else if useM5H4fForM(eng, m) = 1 then
+    dispQ4M5H4f(eng, descBuf, descIdx, xMode, yBuf, m, n, k)
+  else if useM5Ztg2ForQM(eng, qm, m) = 1 then
+    dispQ4M5Ztg2(eng, descBuf, descIdx, xMode, yBuf, m, n, k)
   else
   let isTrace := if xMode = 4 || xMode = 5 then 1 else 0;
   if m <= 16 && isTrace = 0 then
     dispQ4CandC(eng, descBuf, descIdx, xMode, yBuf, m, n, k)
   else
-    let qm := descQMode(eng, descBuf, descIdx);
     let isGs64 := isDescGs64(eng, descBuf, descIdx);
     let xBuf := xBf16ForMode(eng, xMode);
     let xOff := if xMode = 4 then ld(eng, 111) else 0;
@@ -290,14 +377,25 @@ partial def dispQ4Desc(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u
   let xBuf := xBf16ForMode(eng, xMode);
   let xOff := if xMode = 4 then ld(eng, 111) else 0;
   if m = 1 then
-    let sk := if k >= 16384 then 4 else 2;
     let b0 := eSetBuf(eng, 0, xBuf, xOff);
     let b1 := eBuf2(eng, 1, descBuf, yBuf);
-    let b3 := eEng2(eng, 3, 75, 108);
     let p0 := ePar4(eng, 0, 1, n, k, descIdx);
     let p4 := eSetParam(eng, 4, 0);
-    let p8 := eSetParam(eng, 8, sk);
-    eDisp(eng, ld(eng, 24), chkDiv(n, 32), sk, 1, 128)
+    if ld(eng, 320) = 1 then
+      let qm := descQMode(eng, descBuf, descIdx);
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p8 := eSetParam(eng, 8, 1);
+      if qm = 2 then
+        eDisp(eng, ld(eng, if k <= 8192 then 383 else 384), ceilDiv(n, 16), 1, 1, 128)
+      else if qm = 1 && k <= 8192 then
+        eDisp(eng, ld(eng, 382), ceilDiv(n, 32), 1, 1, 128)
+      else
+        eDisp(eng, ld(eng, 24), ceilDiv(n, 32), 1, 1, 128)
+    else
+      let sk := if k >= 16384 then 4 else 2;
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p8 := eSetParam(eng, 8, sk);
+      eDisp(eng, ld(eng, 24), chkDiv(n, 32), sk, 1, 128)
   else if useM4Q4ForM(forceM3, m) = 1 then
     dispQ4M4(eng, descBuf, descIdx, xMode, yBuf, m, n, k)
   else
@@ -385,30 +483,42 @@ partial def dispMultiPrefill(eng: u64, kind: u64, layerIdx: u64, m: u64) : u64 u
 partial def dispMultiM5Nax(eng: u64, kind: u64, layerIdx: u64, m: u64, xBaseOff: u64) : u64 uses [Console.Write, Metal, Store] :=
   let k := ld(ld(eng, 1), 0);
   let xMode := if kind = 1 then 3 else 0;
+  let xBuf := xBf16ForMode(eng, xMode);
   let descBuf := if kind = 0 then ld(eng, 73) else ld(eng, 102);
-  let mBase := chkAdd(336, chkMul(kindQMode(eng, kind), 4));
   let descBase := if kind = 2 then chkAdd(chkMul(layerIdx, 8), 1) else chkMul(layerIdx, 8);
   let nProjs := if kind = 0 then 4 else if kind = 1 then 3 else 2;
   let nTiles := if kind = 0 then 136 else if kind = 1 then 96 else 32;
-  let b0 := eSetBuf(eng, 0, xBf16ForMode(eng, xMode), xBaseOff);
-  let b1 := eSetBuf(eng, 1, descBuf, 0);
-  let bo := bindMultiOuts(eng, kind, 0);
-  let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
-  if m <= 16 then
-    let b6 := eEng2(eng, 6, 75, 108);
-    let p4 := eSetParam(eng, 4, 4);
-    eDisp(eng, ld(eng, mBase), chkMul(nTiles, 4), 1, 1, 128)
-  else if m <= 32 then
-    let sk := if kind = 2 then 4 else 2;
-    let b6 := eEng2(eng, 6, 75, 108);
-    let p4 := eSetParam(eng, 4, sk);
-    eDisp(eng, ld(eng, chkAdd(mBase, 1)), chkMul(nTiles, sk), 1, 1, 128)
-  else if m < 128 then
-    eDisp(eng, ld(eng, chkAdd(mBase, 2)), chkMul(ceilDiv(m, 64), nTiles), 1, 1, 128)
+  if useW8A8ForDesc(eng, descBuf, m, k) = 1 then
+    let saStride := dispA8QuantG64(eng, xBuf, xBaseOff, m, k);
+    let use64 := if m >= 49 then 1 else 0;
+    let b0 := eBuf2(eng, 0, ld(eng, 445), descBuf);
+    let bo := bindMultiOuts(eng, kind, 0);
+    let b6 := eEng2(eng, 6, 446, 447);
+    let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
+    let p4 := eSetParam(eng, 4, saStride);
+    let gx := chkMul(ceilDiv(m, if use64 = 1 then 64 else 32), nTiles);
+    eDisp(eng, ld(eng, if use64 = 1 then 442 else 441), gx, 1, 1, if use64 = 1 then 256 else 128)
   else
-    eDisp(eng, ld(eng, chkAdd(mBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
+    let mBase := chkAdd(336, chkMul(kindQMode(eng, kind), 4));
+    let b0 := eSetBuf(eng, 0, xBuf, xBaseOff);
+    let b1 := eSetBuf(eng, 1, descBuf, 0);
+    let bo := bindMultiOuts(eng, kind, 0);
+    let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
+    if m <= 16 then
+      let b6 := eEng2(eng, 6, 75, 108);
+      let p4 := eSetParam(eng, 4, 4);
+      eDisp(eng, ld(eng, mBase), chkMul(nTiles, 4), 1, 1, 128)
+    else if m <= 32 then
+      let sk := if kind = 2 then 4 else 2;
+      let b6 := eEng2(eng, 6, 75, 108);
+      let p4 := eSetParam(eng, 4, sk);
+      eDisp(eng, ld(eng, chkAdd(mBase, 1)), chkMul(nTiles, sk), 1, 1, 128)
+    else if m < 128 then
+      eDisp(eng, ld(eng, chkAdd(mBase, 2)), chkMul(ceilDiv(m, 64), nTiles), 1, 1, 128)
+    else
+      eDisp(eng, ld(eng, chkAdd(mBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
 
--- Dispatch multi-projection kernel (M=1 h4f SAL SK=4, M=2..8 CandC, M=9..16 MPP SAL, M>16 bulk+tail; Apple10 NAX!)
+-- Dispatch multi-projection kernel (M=1 Apple10 roofline / h4f SAL, M=2..4 h4f, M=5..8 ztg2/CandC, M>=9 NAX!)
 partial def dispMultiKind(eng: u64, kind: u64, layerIdx: u64, m: u64) : u64 uses [Console.Write, Metal, Store] :=
   let forceM3 := ld(eng, 16);
   let k := ld(ld(eng, 1), 0);
@@ -419,26 +529,50 @@ partial def dispMultiKind(eng: u64, kind: u64, layerIdx: u64, m: u64) : u64 uses
   let nProjs := if kind = 0 then 4 else if kind = 1 then 3 else 2;
   let gx8 := if kind = 0 then 1088 else if kind = 1 then 768 else 256;
   let gx32 := if kind = 0 then 272 else if kind = 1 then 192 else 64;
+  let qm := kindQMode(eng, kind);
   if m = 1 then
     let b0 := eBuf2(eng, 0, xBuf, descBuf);
     let bo := bindMultiOuts(eng, kind, 0);
-    let b6 := eEng2(eng, 6, 75, 108);
     let p0 := ePar4(eng, 0, 1, k, nProjs, descBase);
-    let p4 := eSetParam(eng, 4, 4);
-    eDisp(eng, ld(eng, 25), gx32, 4, 1, 128)
+    if ld(eng, 320) = 1 && qm != 0 then
+      eDisp(eng, ld(eng, if qm = 2 then 386 else 385), chkMul(gx32, 2), 1, 1, if qm = 2 then 256 else 128)
+    else
+      let sk := if ld(eng, 320) = 1 then 6 else 4;
+      let b6 := eEng2(eng, 6, 75, 108);
+      let p4 := eSetParam(eng, 4, sk);
+      eDisp(eng, ld(eng, 25), gx32, sk, 1, 128)
   else if useM5NaxForM(eng, m) = 1 then
     dispMultiM5Nax(eng, kind, layerIdx, m, 0)
+  else if useM5H4fForM(eng, m) = 1 then
+    let sk := if qm = 2 then 4 else if qm = 1 && m <= 2 then 1 else 2;
+    let b0 := eBuf2(eng, 0, xBuf, descBuf);
+    let bo := bindMultiOuts(eng, kind, 0);
+    let b6 := eEng2(eng, 6, 75, 108);
+    let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
+    let p4 := eSetParam(eng, 4, sk);
+    eDisp(eng, ld(eng, chkAdd(if m <= 2 then 423 else 432, qm)), chkMul(gx32, 2), sk, 1, 128)
+  else if useM5Ztg2ForQM(eng, qm, m) = 1 then
+    let b0 := eBuf2(eng, 0, xBuf, descBuf);
+    let bo := bindMultiOuts(eng, kind, 0);
+    let b6 := eEng3(eng, 6, 74, 75, 108);
+    let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
+    let p4 := eSetParam(eng, 4, 4);
+    eDisp(eng, ld(eng, 392), gx32, 4, 1, 32)
   else if useM4Q4ForM(forceM3, m) = 1 then
     if m <= 16 then
+      let isA10 := ld(eng, 320);
+      let useNf1 := if isA10 = 1 && qm = 1 && m <= 8 then 1 else 0;
+      let sk := if isA10 = 1 && qm = 2 && m <= 8 then 1 else 4;
       let b0 := eBuf2(eng, 0, ld(eng, 58), descBuf);
       let bo := bindMultiOuts(eng, kind, 0);
       let b6 := eEng3(eng, 6, 74, 75, 108);
       let p0 := ePar4(eng, 0, m, k, nProjs, descBase);
-      let p4 := eSetParam(eng, 4, 4);
-      let qm := kindQMode(eng, kind);
-      let pso := if m <= 8 then psoQ3(eng, qm, 147, 150, 309) else psoQ3(eng, qm, 227, 228, 310);
-      let gx := if m <= 8 then chkDiv(gx32, 2) else gx32;
-      eDisp(eng, pso, gx, 1, 4, 128)
+      let p4 := eSetParam(eng, 4, sk);
+      let pso := if useNf1 = 1 then ld(eng, 395)
+                 else if m <= 8 then psoQ3(eng, qm, 147, 150, 309)
+                 else psoQ3(eng, qm, 227, 228, 310);
+      let gx := if useNf1 = 1 || m > 8 then gx32 else chkDiv(gx32, 2);
+      eDisp(eng, pso, gx, 1, sk, 128)
     else
       dispMultiPrefill(eng, kind, layerIdx, m)
   else
@@ -459,31 +593,43 @@ partial def dispDraftQkv(eng: u64, l: u64, m: u64) : u64 uses [Console.Write, Me
 partial def dispDraftKvCommit(eng: u64, l: u64, m: u64) : u64 uses [Console.Write, Metal, Store] :=
   dispMultiKind(eng, 2, l, m)
 
--- Shared 2-pass Gate+Up+SwiGLU (M5 NAX m>64 or M4 staged-half FP16*0.125; k = hDim)
+-- Shared 2-pass Gate+Up+SwiGLU (W8A8 / M5 NAX m>32 / M4 staged-half FP16*0.125; k = hDim)
 partial def dispGu2Pass(eng: u64, descBuf: u64, descBase: u64, xBuf: u64, xOff: u64, outBf16: u64, m: u64, n: u64) : u64 uses [Console.Write, Metal, Store] :=
   let k := ld(ld(eng, 1), 0);
   let gBuf := ld(eng, 214);
-  let isNax := ld(eng, 320);
-  let qm := descQMode(eng, descBuf, descBase);
-  let g0 := eSetBuf(eng, 0, xBuf, xOff);
-  let g1 := eBuf2(eng, 1, descBuf, gBuf);
-  let gp0 := ePar4(eng, 0, m, n, k, descBase);
-  let d1 := if isNax = 1 then
-    let gp4 := eSetParam(eng, 4, 0);
-    let gp7 := eSetParam(eng, 7, 0);
-    dispNaxSingle64(eng, qm, m, n)
+  if useW8A8ForDesc(eng, descBuf, m, k) = 1 && chkMod(n, 64) = 0 then
+    let saStride := dispA8QuantG64(eng, xBuf, xOff, m, k);
+    let d1 := dispW8A8Single(eng, descBuf, descBase, gBuf, 0, pack2x32(m, n), k, 0);
+    let br := eBarrier(eng);
+    let use64 := if m >= 49 then 1 else 0;
+    let u0 := eBuf4(eng, 0, ld(eng, 445), descBuf, gBuf, outBf16);
+    let u4 := eEng2(eng, 4, 446, 447);
+    let up0 := ePar4(eng, 0, m, n, k, chkAdd(descBase, 1));
+    let up4 := eSetParam(eng, 4, saStride);
+    let gx := chkMul(ceilDiv(m, if use64 = 1 then 64 else 32), ceilDiv(n, 64));
+    eDisp(eng, ld(eng, if use64 = 1 then 444 else 443), gx, 1, 1, if use64 = 1 then 256 else 128)
   else
-    eDisp(eng, ld(eng, 207), chkDiv(n, 32), ceilDiv(m, 64), 1, 64);
-  let br := eBarrier(eng);
-  let u0 := eSetBuf(eng, 0, xBuf, xOff);
-  let u1 := eBuf3(eng, 1, descBuf, gBuf, outBf16);
-  let up0 := ePar4(eng, 0, m, n, k, chkAdd(descBase, 1));
-  if isNax = 1 then
-    let use128 := if m >= 128 then 1 else 0;
-    let gx := chkMul(if use128 = 1 then ceilDiv(m, 128) else ceilDiv(m, 64), ceilDiv(n, 64));
-    eDisp(eng, ld(eng, chkAdd(chkAdd(357, chkMul(qm, 2)), use128)), gx, 1, 1, if use128 = 1 then 256 else 128)
-  else
-    eDisp(eng, ld(eng, 208), chkDiv(n, 32), ceilDiv(m, 64), 1, 64)
+    let isNax := ld(eng, 320);
+    let qm := descQMode(eng, descBuf, descBase);
+    let g0 := eSetBuf(eng, 0, xBuf, xOff);
+    let g1 := eBuf2(eng, 1, descBuf, gBuf);
+    let gp0 := ePar4(eng, 0, m, n, k, descBase);
+    let d1 := if isNax = 1 then
+      let gp4 := eSetParam(eng, 4, 0);
+      let gp7 := eSetParam(eng, 7, 0);
+      dispNaxSingle64(eng, qm, m, n)
+    else
+      eDisp(eng, ld(eng, 207), chkDiv(n, 32), ceilDiv(m, 64), 1, 64);
+    let br := eBarrier(eng);
+    let u0 := eSetBuf(eng, 0, xBuf, xOff);
+    let u1 := eBuf3(eng, 1, descBuf, gBuf, outBf16);
+    let up0 := ePar4(eng, 0, m, n, k, chkAdd(descBase, 1));
+    if isNax = 1 then
+      let use128 := if m >= 128 then 1 else 0;
+      let gx := chkMul(if use128 = 1 then ceilDiv(m, 128) else ceilDiv(m, 64), ceilDiv(n, 64));
+      eDisp(eng, ld(eng, chkAdd(chkAdd(357, chkMul(qm, 2)), use128)), gx, 1, 1, if use128 = 1 then 256 else 128)
+    else
+      eDisp(eng, ld(eng, 208), chkDiv(n, 32), ceilDiv(m, 64), 1, 64)
 
 -- Single-pass fused CandC gate + up + SwiGLU (NF=1, COLS_TG=32, SK=1 -> 624 TGs, 0 PartSal, 0 GateIn, 0 barriers!)
 partial def dispGuCandC(eng: u64, descBuf: u64, descBase: u64, outBf16: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -558,18 +704,37 @@ partial def dispGuM5Nax(eng: u64, descBuf: u64, descBase: u64, xMode: u64, outBf
   else
     dispGu2Pass(eng, descBuf, descBase, xBuf, 0, outBf16, m, n)
 
--- Fused MLP gate + up + SwiGLU -> outBf16 (+ inline x_sum / x_sum64 + X_t16_B when M <= 8!)
+-- Fused MLP gate + up + SwiGLU -> outBf16 (+ inline x_sum / X_t16_B when needed!)
 partial def dispGateUpSwiglu(eng: u64, descBuf: u64, descBase: u64, xMode: u64, outBf16: u64, m: u64, n: u64, k: u64) : u64 uses [Console.Write, Metal, Store] :=
   let forceM3 := ld(eng, 16);
   let xBuf := xBf16ForMode(eng, xMode);
+  let qm := descQMode(eng, descBuf, descBase);
   if m = 1 then
     let b0 := eBuf3(eng, 0, xBuf, descBuf, outBf16);
-    let b3 := eEng2(eng, 3, 75, 108);
     let p0 := ePar4(eng, 0, 1, n, k, descBase);
-    let p4 := eSetParam(eng, 4, 1);
-    eDisp(eng, ld(eng, 26), chkDiv(n, 32), 1, 1, 128)
+    if ld(eng, 320) = 1 then
+      let gx := if qm = 2 then ceilDiv(n, 32) else ceilDiv(n, 16);
+      let tx := if qm = 2 then 512 else 256;
+      eDisp(eng, psoQ3(eng, qm, 387, 388, 389), gx, 1, 1, tx)
+    else
+      let b3 := eEng2(eng, 3, 75, 108);
+      let p4 := eSetParam(eng, 4, 1);
+      eDisp(eng, ld(eng, 26), chkDiv(n, 32), 1, 1, 128)
   else if useM5NaxForM(eng, m) = 1 then
     dispGuM5Nax(eng, descBuf, descBase, xMode, outBf16, m, n, k)
+  else if useM5H4fForM(eng, m) = 1 then
+    let b0 := eBuf3(eng, 0, xBuf, descBuf, outBf16);
+    let b3 := eEng2(eng, 3, 75, 108);
+    let p0 := ePar4(eng, 0, m, n, k, descBase);
+    let p4 := eSetParam(eng, 4, 2);
+    eDisp(eng, ld(eng, chkAdd(if m <= 2 then 426 else 435, qm)), ceilDiv(n, 16), 2, 1, 128)
+  else if useM5Ztg2ForQM(eng, qm, m) = 1 then
+    let b0 := eBuf3(eng, 0, xBuf, descBuf, outBf16);
+    let b3 := eEng3(eng, 3, 74, 75, 108);
+    let b6 := eSetBuf(eng, 6, ld(eng, 74), 16384);
+    let p0 := ePar4(eng, 0, m, n, k, descBase);
+    let p4 := eSetParam(eng, 4, 4);
+    eDisp(eng, ld(eng, 393), ceilDiv(n, 32), 4, 1, 32)
   else if useM4Q4ForM(forceM3, m) = 1 then
     if m <= 16 then
       dispGuCandC(eng, descBuf, descBase, outBf16, m, n, k)
@@ -640,42 +805,47 @@ partial def dispRmsNormBf16At(eng: u64, hByteOff: u64, xnByteOff: u64, xsByteOff
   let b5 := eSetBuf(eng, 5, ld(eng, 58), 0);
   let p0 := ePar4(eng, 0, m, hDim, epsBits, centered);
   let p4 := eSetParam(eng, 4, 0);
-  let p6 := ePar2(eng, 6, ld(eng, 284), if useM5NaxForM(eng, m) = 1 then 2 else 0);
+  let p6 := ePar2(eng, 6, ld(eng, 284), targetNoT16(eng, m));
   eDisp(eng, ld(eng, 22), m, 1, 1, 1024)
 
 partial def dispRmsNormBf16From(eng: u64, srcBuf: u64, hByteOff: u64, wTR: u64, m: u64, epsBits: u64, centered: u64, flags: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(ld(eng, 1), 0);
+  let gs64Mode := chkDiv(flags, 2);
   let b0 := eSetBuf(eng, 0, srcBuf, hByteOff);
   let b1 := eSetTR(eng, 1, wTR);
   let b2 := eEng4(eng, 2, 52, 51, 74, 58);
   let p0 := ePar4(eng, 0, m, hDim, epsBits, centered);
   let p4 := eSetParam(eng, 4, chkMod(flags, 2));
-  let p6 := ePar2(eng, 6, chkDiv(flags, 2), if useM5NaxForM(eng, m) = 1 then 2 else 0);
+  let p6 := ePar2(eng, 6, gs64Mode, linearNoT16ForQM(eng, gs64Mode, m));
   eDisp(eng, ld(eng, 22), m, 1, 1, 1024)
 
 -- Standalone single-pass RMSNorm: h[hByteOff..] -> xn_bf16 + x_sum_buf + inline X_t16_A!
 partial def dispRmsNormBf16(eng: u64, hByteOff: u64, wTR: u64, m: u64, epsBits: u64, centered: u64, writeF32: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
   dispRmsNormBf16From(eng, ld(eng, 50), hByteOff, wTR, m, epsBits, centered, chkAdd(writeF32, chkMul(gs64Mode, 2)))
 
--- Shared target prefill single-GEMM (M5 NAX / INT8 / gs64 / M4 staged; n = hDim, dst = eng[51]@yOff)
+-- Shared target prefill single-GEMM (W8A8 / M5 NAX / INT8 / gs64 / M4 staged; n = hDim, dst = eng[51]@yOff)
 partial def dispTargetPfSingle(eng: u64, xBuf: u64, descIdx: u64, yOff: u64, xsOff: u64, m: u64, k: u64, gFull: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(ld(eng, 1), 0);
-  let needGs64Xs := targetPfNeedsXsum(eng);
-  let b0 := eBuf2(eng, 0, xBuf, ld(eng, 73));
-  let b2 := eSetBuf(eng, 2, ld(eng, 51), yOff);
-  let p0 := ePar4(eng, 0, m, hDim, k, descIdx);
-  let p4 := eSetParam(eng, 4, 0);
-  let p7 := ePar2(eng, 7, gFull, needGs64Xs);
-  if ld(eng, 320) = 1 then
-    dispNaxSingle64(eng, targetQMode(eng), m, hDim)
-  else if ld(eng, 302) = 1 then
-    eDisp(eng, ld(eng, 314), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
-  else if needGs64Xs = 1 then
-    let b3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
-    let b4 := eEng2(eng, 4, 75, 108);
-    eDisp(eng, ld(eng, 156), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 128)
+  if useW8A8ForDesc(eng, ld(eng, 73), m, k) = 1 then
+    let uq := dispA8QuantG64(eng, xBuf, 0, m, k);
+    dispW8A8Single(eng, ld(eng, 73), descIdx, ld(eng, 51), yOff, pack2x32(m, hDim), k, gFull)
   else
-    eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
+    let needGs64Xs := targetPfNeedsXsum(eng);
+    let b0 := eBuf2(eng, 0, xBuf, ld(eng, 73));
+    let b2 := eSetBuf(eng, 2, ld(eng, 51), yOff);
+    let p0 := ePar4(eng, 0, m, hDim, k, descIdx);
+    let p4 := eSetParam(eng, 4, 0);
+    let p7 := ePar2(eng, 7, gFull, needGs64Xs);
+    if ld(eng, 320) = 1 then
+      dispNaxSingle64(eng, targetQMode(eng), m, hDim)
+    else if ld(eng, 302) = 1 then
+      eDisp(eng, ld(eng, 314), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
+    else if needGs64Xs = 1 then
+      let b3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
+      let b4 := eEng2(eng, 4, 75, 108);
+      eDisp(eng, ld(eng, 156), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 128)
+    else
+      eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
 
 partial def dispQ4DownProjPartial(eng: u64, descIdx: u64, m: u64, kGpu: u64, gFull: u64) : u64 uses [Console.Write, Metal, Store] :=
   let uXs := if targetPfNeedsXsum(eng) = 1 then dispBf16GroupSum(eng, ld(eng, 62), 0, m, kGpu, 1) else 0;
@@ -716,16 +886,17 @@ partial def dispPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doN
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let useNax := useM5NaxForM(eng, m);
+  let noT16 := targetNoT16(eng, m);
   let b0 := eEng2(eng, 0, 50, 51);
   let b2 := eSetTR(eng, 2, wPostTR);
   let b3 := eSetTR(eng, 3, wNextTR);
   let b4 := eEng4(eng, 4, 52, 72, 74, 58);
-  let usePf := if ld(eng, 16) = 0 && m > 16 && hDim = 6656 then 1 else 0;
-  let useV4 := if usePf = 0 && ld(eng, 16) = 0 && m >= 2 && hDim = 6656 then 1 else 0;
-  let skipOb := if useV4 = 1 && useNax = 0 && needOb = 0 && m <= 16 then 1 else 0;
+  let usePf := if ld(eng, 320) = 1 && m > 16 && hDim = 6656 then 1 else 0;
+  let useV4 := if usePf = 0 && ld(eng, 16) = 0 && m >= 2 && m <= 16 && hDim = 6656 then 1 else 0;
+  let skipOb := if useV4 = 1 && noT16 = 0 && needOb = 0 && m <= 16 then 1 else 0;
   let p0 := ePar6(eng, 0, m, hDim, ld(cfg, 13), ld(cfg, 12), 1, 1);
   let p6 := ePar4(eng, 6, doNext, traceSlot, 0, 1);
-  let p10 := ePar4(eng, 10, skipOb, resScaleBits, ld(eng, 284), if usePf = 1 then useNax else if useNax = 1 then 2 else if m > 16 then 1 else 0);
+  let p10 := ePar4(eng, 10, skipOb, resScaleBits, ld(eng, 284), if usePf = 1 then useNax else if noT16 != 0 then noT16 else if m > 16 then 1 else 0);
   if usePf = 1 then
     eDisp(eng, ld(eng, 194), m, 1, 1, 256)
   else if useV4 = 1 then
@@ -863,10 +1034,14 @@ partial def dispLmHeadAt(eng: u64, rowOff: u64, m: u64, applySoftcap: u64) : u64
   let vSize := ld(cfg, 6);
   let nLayers := ld(cfg, 2);
   let forceM3 := ld(eng, 16);
+  let qm := targetQMode(eng);
   let xByteOff := chkMul(chkMul(rowOff, hDim), 2);
   let useNax := useM5NaxForM(eng, m);
-  let uPk := if rowOff > 0 && m >= 2 && m <= 16 && useNax = 0 && forceM3 = 0 then
-    dispPackT16At(eng, ld(eng, 52), xByteOff, ld(eng, 58), m, hDim, ld(eng, 284))
+  let noT16 := targetNoT16(eng, m);
+  let uPk := if rowOff > 0 && m >= 2 && m <= 16 && forceM3 = 0 then
+    if noT16 = 0 then dispPackT16At(eng, ld(eng, 52), xByteOff, ld(eng, 58), m, hDim, ld(eng, 284))
+    else if noT16 = 1 then dispBf16GroupSum(eng, ld(eng, 52), xByteOff, m, hDim, 0)
+    else 0
   else 0;
   let b1 := eEng2(eng, 1, 73, 63);
   let p0 := ePar6(eng, 0, m, vSize, hDim, chkMul(nLayers, 8), applySoftcap, ld(cfg, 16));
@@ -875,9 +1050,12 @@ partial def dispLmHeadAt(eng: u64, rowOff: u64, m: u64, applySoftcap: u64) : u64
     let b0 := eSetBuf(eng, 0, ld(eng, 52), xByteOff);
     let b3 := eEng2(eng, 3, 75, 108);
     let p8 := eSetParam(eng, 8, 1);
-    eDisp(eng, ld(eng, 24), chkDiv(vSize, 32), 1, 1, 128)
+    if ld(eng, 320) = 1 then
+      let gx := if qm = 2 then ceilDiv(vSize, 16) else ceilDiv(vSize, 32);
+      eDisp(eng, psoQ3(eng, qm, 381, 382, 384), gx, 1, 1, 128)
+    else
+      eDisp(eng, ld(eng, 24), chkDiv(vSize, 32), 1, 1, 128)
   else if useNax = 1 then
-    let qm := targetQMode(eng);
     let sBase := chkAdd(324, chkMul(qm, 4));
     let nTiles := ceilDiv(vSize, 64);
     let b0 := eSetBuf(eng, 0, ld(eng, 52), xByteOff);
@@ -887,15 +1065,26 @@ partial def dispLmHeadAt(eng: u64, rowOff: u64, m: u64, applySoftcap: u64) : u64
       eDisp(eng, ld(eng, if m <= 16 then sBase else chkAdd(sBase, 1)), nTiles, 1, 1, 128)
     else
       dispNaxSingle64(eng, qm, m, vSize)
+  else if useM5H4fForM(eng, m) = 1 then
+    let b0 := eSetBuf(eng, 0, ld(eng, 52), xByteOff);
+    let b3 := eEng2(eng, 3, 75, 108);
+    let p8 := eSetParam(eng, 8, 1);
+    eDisp(eng, ld(eng, chkAdd(if m <= 2 then 420 else 429, qm)), ceilDiv(vSize, 16), 1, 1, 128)
+  else if useM5Ztg2ForQM(eng, qm, m) = 1 then
+    let sk := if vSize <= 262144 then 2 else 1;
+    let b0 := eSetBuf(eng, 0, ld(eng, 52), xByteOff);
+    let b3 := eEng3(eng, 3, 74, 75, 108);
+    let p8 := eSetParam(eng, 8, sk);
+    eDisp(eng, ld(eng, 391), ceilDiv(vSize, 32), sk, 1, 64)
   else if useM4Q4ForM(forceM3, m) = 1 then
-    let qm := targetQMode(eng);
     if m <= 16 then
+      let sk := if ld(eng, 320) = 1 && m <= 8 then 2 else 1;
       let b0 := eSetBuf(eng, 0, ld(eng, 58), 0);
       let b3 := eEng3(eng, 3, 74, 75, 108);
-      let p8 := eSetParam(eng, 8, 1);
+      let p8 := eSetParam(eng, 8, sk);
       let pso := if m <= 8 then psoQ3(eng, qm, 146, 149, 307) else psoQ3(eng, qm, 225, 226, 308);
       let gx := if m <= 8 then ceilDiv(vSize, 64) else ceilDiv(vSize, 32);
-      eDisp(eng, pso, gx, 1, 1, 128)
+      eDisp(eng, pso, gx, 1, sk, 128)
     else
       let xsStride := if qm != 0 then chkDiv(hDim, 16) else chkDiv(hDim, 64);
       let b0 := eSetBuf(eng, 0, ld(eng, 52), xByteOff);
@@ -969,17 +1158,17 @@ partial def dispTargetQkRope(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64, 
   let packQ := if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 8 && chkAdd(basePos, nTok) >= 1024 then 1 else 0;
   let p0 := ePar6(eng, 0, nTok, basePos, isSl, kvCap, ld(cfg, 12), ld(cfg, 14));
   let p6 := ePar3(eng, 6, ld(cfg, 15), useTreeMask, packQ);
-  let qkPso := if ld(eng, 16) = 0 && useTreeMask = 0 && packQ = 0 && nTok >= 16 then ld(eng, 193) else ld(eng, 34);
+  let qkPso := if ld(eng, 320) = 1 && useTreeMask = 0 && packQ = 0 && nTok >= 16 then ld(eng, 193) else ld(eng, 34);
   eDisp(eng, qkPso, 17, nTok, 1, 32)
 
 partial def dispTargetAttnM8SalTail(eng: u64, mB: u64, nSp: u64, rowOff: u64, b: u64, totalM: u64) : u64 uses [Console.Write, Metal, Store] :=
   let isGs64 := ld(eng, 284);
-  let outLinear := useM5NaxForM(eng, totalM);
+  let outLinear := targetNoT16(eng, totalM);
   let xsStride := if isGs64 = 1 then 256 else 64;
   let q7 := eSetBuf(eng, 7, ld(eng, 57), chkMul(rowOff, 16384));
   let q8 := eSetBuf(eng, 8, ld(eng, 108), chkMul(b, 64));
   let q9 := eSetBuf(eng, 9, ld(eng, 74), chkMul(rowOff, xsStride));
-  let q10 := if outLinear = 1 then eSetBuf(eng, 10, ld(eng, 59), chkMul(rowOff, 8192)) else eSetBuf(eng, 10, ld(eng, 58), 0);
+  let q10 := if outLinear != 0 then eSetBuf(eng, 10, ld(eng, 59), chkMul(rowOff, 8192)) else eSetBuf(eng, 10, ld(eng, 58), 0);
   let p7 := ePar4(eng, 7, totalM, rowOff, isGs64, outLinear);
   eDisp(eng, ld(eng, 271), 2, ceilDiv(mB, 2), nSp, 128)
 
@@ -996,15 +1185,17 @@ partial def dispTargetAttnMergeAt(eng: u64, m: u64, nSp: u64, rowOff: u64, b: u6
   eDisp(eng, ld(eng, 37), 16, m, 1, 64)
 
 partial def dispTargetAttnMerge(eng: u64, nTok: u64, nSplits: u64, needOb: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let useNax := useM5NaxForM(eng, nTok);
-  let skipOb := if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 16 && needOb = 0 && useNax = 0 then 1 else 0;
-  dispTargetAttnMergeAt(eng, nTok, nSplits, 0, 0, skipOb, useNax)
+  let noT16 := targetNoT16(eng, nTok);
+  let skipOb := if ld(eng, 16) = 0 && nTok >= 2 && nTok <= 16 && needOb = 0 && noT16 = 0 then 1 else 0;
+  let t16Mode := if noT16 = 2 then 255 else noT16;
+  dispTargetAttnMergeAt(eng, nTok, nSplits, 0, 0, skipOb, t16Mode)
 
 partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64, nTok: u64, basePos: u64, tmFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
   let useTreeMask := chkMod(tmFlags, 2);
   let needOb := chkDiv(tmFlags, 2);
   let forceM3 := ld(eng, 16);
   let useNax := useM5NaxForM(eng, nTok);
+  let noT16 := targetNoT16(eng, nTok);
   let isGs64 := ld(eng, 284);
   let kvLen := if isSl = 1 && basePos >= 2048 then 2048 else chkAdd(basePos, nTok);
   if (nTok >= 17 || (nTok = 16 && kvLen < 256 && useNax = 1)) && useTreeMask = 0 then
@@ -1027,7 +1218,7 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
     eDisp(eng, ld(eng, 152), 2, 1, nSp, 128)
   else if nTok >= 2 && nTok <= 8 then
     let useM4Mpp := if forceM3 = 0 && kvLen >= 1024 then 1 else 0;
-    let useSal := if forceM3 = 0 && (useNax = 1 || needOb = 0) && useM4Mpp = 0 then 1 else 0;
+    let useSal := if forceM3 = 0 && (noT16 != 0 || needOb = 0) && useM4Mpp = 0 then 1 else 0;
     let nSp := if useSal = 1 then (if kvLen >= 256 then 16 else 8)
                else if useM4Mpp = 1 then attnMppSplits(isSl, kvLen)
                else attn2pSplits(isSl, kvLen);
@@ -1064,7 +1255,7 @@ partial def dispTargetAttnCore(eng: u64, kc: u64, vc: u64, isSl: u64, kvCap: u64
       let b4 := eEng4(eng, 4, 59, 70, 71, 74);
       let b8 := eSetBuf(eng, 8, ld(eng, 58), 0);
       let p0 := ePar6(eng, 0, nTok, basePos, isSl, kvCap, useTreeMask, useTreeMask);
-      let p6 := ePar4(eng, 6, 0, useNax, 0, isGs64);
+      let p6 := ePar4(eng, 6, 0, if noT16 = 2 then 255 else noT16, 0, isGs64);
       eDisp(eng, ld(eng, 35), 8, nTok, 1, 128)
 
 partial def targetLayerAttn(eng: u64, stepIdx: u64, nTok: u64, basePos: u64, useTreeMask: u64, aneWriteX: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -1268,7 +1459,7 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
     let skipXs := if targetPfNeedsXsum(eng) = 0 then 1 else 0;
     let p9 := ePar4(eng, 9, 1, 0, 0, ld(eng, 284));
     let p13 := eSetParam(eng, 13, skipXs);
-    if ld(eng, 16) = 0 && hDim = 6656 then
+    if ld(eng, 320) = 1 && hDim = 6656 then
       eDisp(eng, ld(eng, 194), m, 1, 1, 256)
     else
       eDisp(eng, ld(eng, 23), m, 1, 1, 1024)
@@ -1478,7 +1669,7 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
   let nSteps := ld(eng, 231);
   let aneS := ld(eng, 160);
   let aneReady := aneReadyForM(eng, nTok, useTreeMask, 0);
-  let useAne2 := if aneReady = 1 && nTok >= chkAdd(aneS, chkDiv(aneS, 2)) && nTok <= chkMul(aneS, 2) then 1 else 0;
+  let useAne2 := if aneReady = 1 && ld(eng, 323) = 0 && nTok >= chkAdd(aneS, chkDiv(aneS, 2)) && nTok <= chkMul(aneS, 2) then 1 else 0;
   let useAne1 := if aneReady = 1 && useAne2 = 0 && nTok = aneS then 1 else 0;
 
   let tb := tapeBegin(eng);
@@ -1574,7 +1765,7 @@ partial def writeTargetMetaLane(eng: u64, bd: u64, b: u64, slot: u64, useTreeMas
   let rowOff := bdRow(bd, b);
   let basePos := bdPos(bd, b);
   let forceM3 := ld(eng, 16);
-  let useNaxO := useM5NaxForM(eng, totalM);
+  let noT16O := targetNoT16(eng, totalM);
   let kvLenSl := if basePos >= 2048 then 2048 else chkAdd(basePos, mB);
   let kvLenGl := chkAdd(basePos, mB);
   let maxSp := u64Max2(1, chkDiv(ld(eng, 364), chkMul(mB, 16384)));
@@ -1582,7 +1773,7 @@ partial def writeTargetMetaLane(eng: u64, bd: u64, b: u64, slot: u64, useTreeMas
   let attnMode := if mB = 1 && useTreeMask = 0 then 0
     else if mB >= 2 && mB <= 8 then
       let useM4Mpp := if forceM3 = 0 && kvLenGl >= 1024 then 1 else 0;
-      let useSal := if forceM3 = 0 && (useNaxO = 1 || (totalM >= 2 && totalM <= 16)) && ld(eng, 259) = 0 && useM4Mpp = 0 then 1 else 0;
+      let useSal := if forceM3 = 0 && (noT16O != 0 || (totalM >= 2 && totalM <= 16)) && ld(eng, 259) = 0 && useM4Mpp = 0 then 1 else 0;
       if useSal = 1 then 1 else if useM4Mpp = 1 then 2 else 3
     else 3;
   let packQ := if attnMode = 2 then 1 else 0;
@@ -1653,30 +1844,30 @@ partial def dispTargetAttnBatched(eng: u64, stepIdx: u64, bd: u64, useTreeMask: 
   let nSpMax := if isSl = 1 then ld(bd, 325) else ld(bd, 326);
   let modeMask := ld(bd, 327);
   let forceM3 := ld(eng, 16);
-  let useNaxO := useM5NaxForM(eng, totalM);
+  let noT16O := targetNoT16(eng, totalM);
   let hasAdp := stepHasAdp(eng, stepIdx);
   let isGs64 := ld(eng, 284);
   let poF32 := chkDiv(ld(eng, 364), 4);
   let mlF32 := chkDiv(ld(eng, 365), 4);
 
   let uM0 := if maskHasBit(modeMask, 0) = 1 then
-    let emitT16 := if forceM3 = 0 && useNaxO = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
+    let emitT16 := if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
     let skipOb := if emitT16 != 0 && hasAdp = 0 then 1 else 0;
     let q0 := eEng6(eng, 0, 54, 78, 57, 59, 74, 66);
     let q6 := eEng4(eng, 6, 67, 108, 58, 363);
-    let p0 := ePar6(eng, 0, nAct, stepIdx, nSteps, emitT16, skipOb, if useNaxO = 1 then 2 else isGs64);
+    let p0 := ePar6(eng, 0, nAct, stepIdx, nSteps, emitT16, skipOb, if noT16O = 2 then 2 else isGs64);
     let p6 := ePar2(eng, 6, poF32, mlF32);
     eDisp(eng, ld(eng, 367), 2, nAct, nSpMax, 128)
   else 0;
 
   let uM1 := if maskHasBit(modeMask, 1) = 1 then
     let maxPairs := ceilDiv(ld(bd, 324), 2);
-    let t16Tot := if useNaxO = 1 then 0 else totalM;
+    let t16Tot := if noT16O != 0 then 0 else totalM;
     let q0 := eEng6(eng, 0, 54, 78, 66, 67, 70, 71);
     let q6 := eEng3(eng, 6, 57, 108, 74);
-    let q9 := eEng2(eng, 9, if useNaxO = 1 then 59 else 58, 363);
+    let q9 := eEng2(eng, 9, if noT16O != 0 then 59 else 58, 363);
     let p0 := ePar6(eng, 0, nAct, stepIdx, nSteps, maxPairs, useTreeMask, ld(bd, 321));
-    let p6 := ePar4(eng, 6, t16Tot, isGs64, useNaxO, poF32);
+    let p6 := ePar4(eng, 6, t16Tot, isGs64, noT16O, poF32);
     let p10 := eSetParam(eng, 10, mlF32);
     eDisp(eng, ld(eng, 368), 2, chkMul(nAct, maxPairs), nSpMax, 128)
   else 0;
@@ -1686,7 +1877,7 @@ partial def dispTargetAttnBatched(eng: u64, stepIdx: u64, bd: u64, useTreeMask: 
 
   let b1 := eBarrier(eng);
   if maskHasBit(modeMask, 2) = 1 || maskHasBit(modeMask, 3) = 1 then
-    let t16Mode := if useNaxO = 1 then 255 else if forceM3 = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
+    let t16Mode := if noT16O = 2 then 255 else if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
     let skipOb := if t16Mode >= 2 && t16Mode <= 16 && hasAdp = 0 then 1 else 0;
     let m0 := eEng6(eng, 0, 66, 67, 57, 59, 74, 58);
     let m6 := eSetBuf(eng, 6, ld(eng, 363), 0);
@@ -1722,7 +1913,7 @@ partial def targetQkRopeBatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bSize
       let s6 := eSetBuf(eng, 6, ld(eng, 187), chkMul(b, 131072));
       let p0 := ePar6(eng, 0, mB, basePos, isSl, kvCap, ld(cfg, 12), ld(cfg, 14));
       let p6 := ePar3(eng, 6, ld(cfg, 15), usePosBuf, packQ);
-      let qkPso := if ld(eng, 16) = 0 && usePosBuf = 0 && packQ = 0 && mB >= 16 then ld(eng, 193) else ld(eng, 34);
+      let qkPso := if ld(eng, 320) = 1 && usePosBuf = 0 && packQ = 0 && mB >= 16 then ld(eng, 193) else ld(eng, 34);
       eDisp(eng, qkPso, 17, mB, 1, 32)
     else 0;
     targetQkRopeBatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize)
@@ -1758,6 +1949,7 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
     let isGs64 := ld(eng, 284);
     let totalM := ld(bd, 322);
     let useNaxO := useM5NaxForM(eng, totalM);
+    let noT16O := targetNoT16(eng, totalM);
     let xsStride := if isGs64 = 1 then 256 else 64;
     if (mB >= 17 || (mB = 16 && kvLen < 256 && (totalM > 16 || useNaxO = 1))) && useTreeMask = 0 then
       let q0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
@@ -1766,7 +1958,7 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
       let q3 := eSetBuf(eng, 3, ld(eng, 57), chkMul(rowOff, 16384));
       let q4 := eSetBuf(eng, 4, ld(eng, 59), chkMul(rowOff, 8192));
       let q5 := eSetBuf(eng, 5, ld(eng, 74), chkMul(rowOff, xsStride));
-      let p0 := ePar4(eng, 0, mB, basePos, isSl, if useNaxO = 1 then 2 else isGs64);
+      let p0 := ePar4(eng, 0, mB, basePos, isSl, if noT16O = 2 then 2 else isGs64);
       let ud := if mB >= 128 && forceM3 = 0 then
         let pso := if isSl = 0 && kvLen >= 8192 && kvLen < 24576 then ld(eng, 210) else ld(eng, 209);
         eDisp(eng, pso, mB, 2, 1, 128)
@@ -1776,7 +1968,7 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
       0
     else if mB = 1 && useTreeMask = 0 && kvLen >= 1024 then
       let nSp := attnM1Splits(isSl, kvLen);
-      let emitT16 := if forceM3 = 0 && useNaxO = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
+      let emitT16 := if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
       let skipOb := if emitT16 != 0 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
       let q0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
       let q1 := eSetBuf(eng, 1, kc, laneKvOff);
@@ -1790,13 +1982,13 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
       let q9 := eSetBuf(eng, 9, ld(eng, 58), 0);
       let p1 := ePar2(eng, 1, basePos, isSl);
       let p4 := ePar4(eng, 4, nSp, emitT16, rowOff, skipOb);
-      let p8 := eSetParam(eng, 8, if useNaxO = 1 then 2 else isGs64);
+      let p8 := eSetParam(eng, 8, if noT16O = 2 then 2 else isGs64);
       let ud := eDisp(eng, ld(eng, 152), 2, 1, nSp, 128);
       let wm := setBdNsp(bd, b, 0);
       0
     else if mB >= 2 && mB <= 8 then
       let useM4Mpp := if forceM3 = 0 && chkAdd(basePos, mB) >= 1024 then 1 else 0;
-      let useSal := if forceM3 = 0 && (useNaxO = 1 || (totalM >= 2 && totalM <= 16)) && stepHasAdp(eng, stepIdx) = 0 && useM4Mpp = 0 then 1 else 0;
+      let useSal := if forceM3 = 0 && (noT16O != 0 || (totalM >= 2 && totalM <= 16)) && stepHasAdp(eng, stepIdx) = 0 && useM4Mpp = 0 then 1 else 0;
       let maxSp := u64Max2(1, chkDiv(partOBytes, chkMul(mB, 16384)));
       let nSp0 := if useSal = 1 then (if kvLen >= 256 then 16 else 8)
                   else if useM4Mpp = 1 then attnMppSplits(isSl, kvLen)
@@ -1833,8 +2025,8 @@ partial def targetAttnPass1Lane(eng: u64, stepIdx: u64, bd: u64, b: u64, useTree
         let wm := setBdNsp(bd, b, nSp);
         1
       else
-        let t16Mode := if forceM3 = 0 && useNaxO = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
-        let skipOb := if t16Mode >= 2 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
+        let t16Mode := if noT16O = 2 then 255 else if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
+        let skipOb := if t16Mode >= 2 && t16Mode <= 16 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
         let q0 := eSetBuf(eng, 0, ld(eng, 54), chkMul(rowOff, 16384));
         let q1 := eSetBuf(eng, 1, kc, laneKvOff);
         let q2 := eSetBuf(eng, 2, vc, laneKvOff);
@@ -1863,9 +2055,9 @@ partial def targetAttnPass2BatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bS
     let nSp := bdNsp(bd, b);
     let u := if nSp > 0 then
       let totalM := ld(bd, 322);
-      let useNaxO := useM5NaxForM(eng, totalM);
-      let t16Mode := if ld(eng, 16) = 0 && useNaxO = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
-      let skipOb := if t16Mode >= 2 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
+      let noT16O := targetNoT16(eng, totalM);
+      let t16Mode := if noT16O = 2 then 255 else if ld(eng, 16) = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 1;
+      let skipOb := if t16Mode >= 2 && t16Mode <= 16 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
       dispTargetAttnMergeAt(eng, bdMb(bd, b), nSp, bdRow(bd, b), b, skipOb, t16Mode)
     else 0;
     targetAttnPass2BatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize)

@@ -8,11 +8,14 @@
 -- 296..299 temperature, top-p, seed and RNG step.
 -- 302..318 INT8 (MLX-8bit gs=64, flags=2): 302 targetIsInt8, 303 draftIsInt8, 304 psoRepackMlxQ8,
 -- 305 psoEmbedMlxQ8, 306 draftKpIsBf16Q4, 307..318 M4 INT8 candC/multi/gu/prefill PSOs.
--- 320..362 Apple10/M5 NAX & Hardware Profile (eng zalloc(3584) = 448 slots):
+-- 320..362 Apple10/M5 NAX & Hardware Profile (eng zalloc(4096) = 512 slots):
 --   320 = isApple10 (M5 NAX active: hwGen >= 10 && forceM3 = 0 && noM5Nax = 0)
 --   321 = hasMsl41  (Metal 4.1 lib supported: forceM3 = 0 && Metal.info(ctx, 7) != 0)
 --   322 = useM5NaxM8 (M5 NAX enabled for M<=8: isApple10 = 1 && m5NaxM8 = 1)
+--   323 = useW8A8   (opt-in Apple10 INT8 NAX for MLX-8bit: --w8a8 && isApple10 && hasMsl41 && targetIsInt8)
 --   380 = hwGen     (raw Apple GPU family generation from Metal.info(ctx, 0); >= 10 on M5)
+--   381..389 M5 M=1 roofline PSOs, 390..395 M5 M=5..8 PSOs (ztg2_g256 + candC_gs64_nf1),
+--   400..419 RESERVED (PR 6a/6b), 420..437 M5 M=2..4 h4f PSOs, 438..447 --w8a8 PSOs & scratch.
 -- 324..335 M5 NAX single (3 qmodes x m16_sk/m32_sk/m64/m128),
 -- 336..347 M5 NAX multi  (3 qmodes x m16_sk/m32_sk/m64/m128),
 -- 348..356 M5 NAX gu     (3 qmodes x m16_sk/m32/m64),
@@ -283,6 +286,43 @@ partial def loadPsosM5Nax(eng: u64, l4: u64) : u64 uses [Console.Write, Metal, S
   let u1 := loadPsosM5NaxQ(eng, l4, 1, Store.lit("q4_g64"));
   loadPsosM5NaxQ(eng, l4, 2, Store.lit("q8_g64"))
 
+partial def loadPsosM5H4fQ(eng: u64, l3: u64, qm: u64, tag: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let pfx := strCat2(Store.lit("mg_m5_h4f_"), tag);
+  let u0 := setPsoCat(eng, l3, chkAdd(420, qm), pfx, Store.lit("_m2"));
+  let u1 := setPsoCat(eng, l3, chkAdd(423, qm), pfx, Store.lit("_m2_multi"));
+  let u2 := setPsoCat(eng, l3, chkAdd(426, qm), pfx, Store.lit("_m2_gu"));
+  let u3 := setPsoCat(eng, l3, chkAdd(429, qm), pfx, Store.lit("_m4"));
+  let u4 := setPsoCat(eng, l3, chkAdd(432, qm), pfx, Store.lit("_m4_multi"));
+  let u5 := setPsoCat(eng, l3, chkAdd(435, qm), pfx, Store.lit("_m4_gu"));
+  let fp := Store.free(pfx);
+  1
+
+partial def loadPsosM5B1(eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let u0 := setPso4(eng, l3, 381, Store.lit("mg_m5_m1_g256_u4_n32"), Store.lit("mg_m5_m1_g64_u4_n32"), Store.lit("mg_m5_m1_q8_u4_n16"), Store.lit("mg_m5_m1_q8_presc_r4"));
+  let u1 := setPso4(eng, l3, 385, Store.lit("mg_m5_m1_g64_multi_ks1"), Store.lit("mg_m5_m1_q8_multi_ks2"), Store.lit("mg_m5_gu_m1_g256_r4_ks2"), Store.lit("mg_m5_gu_m1_g64_r4_ks2"));
+  let u2 := setPso(eng, l3, 389, Store.lit("mg_m5_gu_m1_q8_r8_ks4"));
+  let u3 := if ld(eng, 321) = 1 then
+    setPso4(eng, l4, 390, Store.lit("mg_m5_ztg2_g256_sg1"), Store.lit("mg_m5_ztg2_g256_sg2"), Store.lit("mg_m5_ztg2_g256_multi_sg1"), Store.lit("mg_m5_ztg2_g256_gu_sg1"))
+  else 0;
+  let u4 := setPso2(eng, l4, 394, Store.lit("candC_bf_gs64_u2_n32"), Store.lit("candC_bf_gs64_multi_u2_n32"));
+  let h0 := loadPsosM5H4fQ(eng, l3, 0, Store.lit("g256"));
+  let h1 := loadPsosM5H4fQ(eng, l3, 1, Store.lit("g64"));
+  loadPsosM5H4fQ(eng, l3, 2, Store.lit("q8"))
+
+partial def loadW8A8Resources(eng: u64, l3: u64, l4: u64, maxChunk: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let cfg := ld(eng, 1);
+  let kMax := u64Max2(ld(cfg, 1), ld(cfg, 0));
+  let saStride := chkMul(ceilDiv(maxChunk, 32), 32);
+  let nGrp := chkDiv(kMax, 64);
+  let p0 := setPso(eng, l3, 438, Store.lit("mg_a8_quant_g64"));
+  let p1 := setPso4(eng, l4, 439, Store.lit("mg_m5_w8a8_32x64"), Store.lit("mg_m5_w8a8_64x64"), Store.lit("mg_m5_w8a8_multi_32x64"), Store.lit("mg_m5_w8a8_multi_64x64"));
+  let p2 := setPso2(eng, l4, 443, Store.lit("mg_m5_w8a8_up_swiglu_32x64"), Store.lit("mg_m5_w8a8_up_swiglu_64x64"));
+  let b0 := st(eng, 445, mAllocPrivate(ctx, chkMul(maxChunk, kMax)));
+  let b1 := st(eng, 446, mAllocPrivate(ctx, chkMul(chkMul(nGrp, saStride), 4)));
+  let b2 := st(eng, 447, mAllocPrivate(ctx, chkMul(chkMul(nGrp, saStride), 2)));
+  1
+
 partial def loadPsosBatch(eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
   let u0 := setPso4(eng, l3, 366, Store.lit("mg_qk_norm_rope_kv_batched"), Store.lit("cand_attn_m1_16q_4sg_sal_batched"), Store.lit("cand_attn_m8_16q_4sg_sal_batched"), Store.lit("cand_attn_m8_16q_4sg_2p_batched"));
   let u1 := setPso(eng, l3, 370, Store.lit("mg_attn_gqa16_merge_gate_batched"));
@@ -548,6 +588,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let wantCls := chkMod(chkDiv(flagsPack, 8), 2);
   let noM5Nax := chkMod(chkDiv(flagsPack, 16), 2);
   let m5NaxM8 := chkMod(chkDiv(flagsPack, 32), 2);
+  let wantW8A8 := chkMod(chkDiv(flagsPack, 64), 2);
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1..64)"))
   else
   let minChunk := if batchSize = 1 then 64 else if wantDraft = 1 then u64Max2(64, chkMul(batchSize, 16)) else u64Max2(64, batchSize);
@@ -555,7 +596,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
   else
-    let eng := zalloc(3584);
+    let eng := zalloc(4096);
     let w0 := st(eng, 0, ctx);
     let cfg := cfgLoadTarget(modelDir);
     let w1 := st(eng, 1, cfg);
@@ -582,7 +623,10 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up6 := loadPsosClimb6(eng, l3, l4);
     let up12d := loadPsosDecodeC12(eng, l3, l4);
     let up12p := loadPsosClimb12Prefill(eng, l4);
-    let upM5 := if isApple10 = 1 then loadPsosM5Nax(eng, l4) else 0;
+    let upM5 := if isApple10 = 1 then
+      let un := loadPsosM5Nax(eng, l4);
+      loadPsosM5B1(eng, l3, l4)
+    else 0;
     let upBat := if batchSize > 1 then loadPsosBatch(eng, l3, l4) else 0;
 
     -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
@@ -590,6 +634,9 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let w2 := st(eng, 2, stObj);
     let w284 := st(eng, 284, ld(stObj, 10));
     let w302 := st(eng, 302, ld(stObj, 27));
+    let useW8A8 := if wantW8A8 = 1 && isApple10 = 1 && hasMsl41 = 1 && ld(stObj, 27) = 1 then 1 else 0;
+    let w323 := st(eng, 323, useW8A8);
+    let uW8 := if useW8A8 = 1 then loadW8A8Resources(eng, l3, l4, maxChunk) else 0;
     let isMlxPfx := if htGet(ld(stObj, 0), Store.lit("language_model.model.norm.weight")) != 0 then 1 else 0;
     let w285 := st(eng, 285, isMlxPfx);
 

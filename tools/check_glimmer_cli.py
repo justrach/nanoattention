@@ -20,6 +20,7 @@ def main():
         (["--batch", "4", "--selector-int8", "--selector-rank", "64"], usage),
         (["--m5-nax-m8"], usage),
         (["--no-m5-nax"], usage),
+        (["--w8a8"], usage),
         (["--ane-verify", "--ane-f", "2048", "--ane-s", "1024"], usage),
         (["--batch", "4", "--ane-verify", "--ane-f", "2048"], usage),
         (["--temperature", "-1"], "--temperature must"),

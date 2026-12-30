@@ -14,7 +14,7 @@
 --  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0),
 --  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42),
 --  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0),
---  56=noM5Nax(0), 57=m5NaxM8(0)
+--  56=noM5Nax(0), 57=m5NaxM8(0), 58=aneExplicit(0), 59=aneFExplicit(0), 60=wantW8A8(0)
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -66,6 +66,9 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--m5-nax-m8")) = 1 then
     let w := st(opts, 57, 1);
     chkAdd(i, 1)
+  else if strEq(a, Store.lit("--w8a8")) = 1 then
+    let w := st(opts, 60, 1);
+    chkAdd(i, 1)
   else
     chkAdd(i, 1)
 
@@ -73,7 +76,7 @@ partial def buildEngineFlags(opts: u64, wantDraft: u64, wantCls: u64) : u64 uses
   let b01 := chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2));
   let b23 := chkAdd(chkMul(wantDraft, 4), chkMul(wantCls, 8));
   let b45 := chkAdd(chkMul(ld(opts, 56), 16), chkMul(ld(opts, 57), 32));
-  chkAdd(chkAdd(b01, b23), b45)
+  chkAdd(chkAdd(b01, b23), chkAdd(b45, chkMul(ld(opts, 60), 64)))
 
 -- F32.parseStoreBits accepts a prefix and returns 0 on a failed parse. Check
 -- the whole argument so an invalid temperature cannot silently enable greedy mode.
