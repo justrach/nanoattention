@@ -437,7 +437,7 @@ partial def eSetParam(eng: u64, idx: u64, val: u64) : u64 uses [Metal, Store]
 partial def tapeStep(eng: u64, cnt: u64) : u64 uses [Console.Write, Metal, Store] :=
   let nxt := chkAdd(cnt, 1);
   let u1 := st(eng, 106, nxt);
-  if nxt >= 1022 then tapeFlush(eng) else tapeZeroCmd(ld(eng, 105), chkMul(nxt, 256))
+  if nxt >= 4094 then tapeFlush(eng) else tapeZeroCmd(ld(eng, 105), chkMul(nxt, 256))
 
 partial def eDisp(eng: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64) : u64 uses [Console.Write, Metal, Store] :=
   if ld(eng, 107) = 0 then mDispatch(ld(eng, 0), pso, gx, gy, gz, tx, 1, 1)
@@ -567,9 +567,9 @@ partial def buildLayerKey(prefH: u64, idx: u64, sufH: u64) : u64 uses [Store] :=
   let f := sbFree(sb);
   out
 
--- Batched KV-lane ABI (B in {1, 2, 4, 8}): tagged = (lane << 24) | (pos & 0x00FFFFFFu)
+-- Batched KV-lane ABI (B in 1..64): tagged = (lane << 24) | (pos & 0x00FFFFFFu)
 def validBatchSize(b: u64) : u64 :=
-  if b = 1 || b = 2 || b = 4 || b = 8 then 1 else 0
+  if b >= 1 && b <= 64 then 1 else 0
 
 partial def tagLanePos(lane: u64, pos: u64, bSize: u64) : u64 uses [Console.Write, Store] :=
   if lane >= bSize then die(Store.lit("KV lane index out of bounds"))
