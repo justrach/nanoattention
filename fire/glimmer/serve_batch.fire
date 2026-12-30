@@ -71,16 +71,17 @@ partial def j3(j:u64,k:u64):u64 uses[Store]:=
 partial def jFl(j:u64,k:u64,db:u64):u64 uses[Store]:=
  let b:=ld(j,0);let e:=ld(j,1);let vp:=jFk(j,k);if vp=0 then db else
  let c:=ld8(b,vp);if c!=45&&(c<48||c>57) then uM() else F32.parseStoreBits(b,vp,cS(jsonSkipPrim(b,e,vp),vp))
-partial def jPT(v:u64,j:u64):u64 uses[Store]:=
+partial def jPT(v:u64,j:u64,isSuf:u64):u64 uses[Store]:=
  let b:=ld(j,0);let e:=ld(j,1);let vp:=jFk(j,Store.lit("prompt"));if vp=0 then 0 else if ld8(b,vp)!=34 then uM() else
- let aB:=if ld(ld(v,1),20)=1 then 0 else 1;let sp:=zalloc(24);let ok:=jsonReadStr(b,e,vp,sp);let sO:=ld(sp,0);let sL:=ld(sp,1);let _:=Store.free(sp);
+ let aB:=if isSuf!=0||ld(ld(v,1),20)=1 then 0 else 1;let sp:=zalloc(24);let ok:=jsonReadStr(b,e,vp,sp);let sO:=ld(sp,0);let sL:=ld(sp,1);let _:=Store.free(sp);
  if ok=0 then uM() else let t:=Store.alloc(cA(sL,16));let dL:=jsonUnescape(b,sO,sL,t);
- if dL=0 then (let _:=Store.free(t);if aB=1 then (let a:=zalloc(4);let _:=st32(a,0,ld(ld(ld(v,0),1),8));let p:=zalloc(16);let _:=st(p,0,a);let _:=st(p,1,1);p) else uM())
+ if dL=0 then (let _:=Store.free(t);if isSuf!=0 then zalloc(16) else if aB=1 then (let a:=zalloc(4);let _:=st32(a,0,ld(ld(ld(v,0),1),8));let p:=zalloc(16);let _:=st(p,0,a);let _:=st(p,1,1);p) else uM())
  else (let sh:=sliceDup(t,0,dL);let _:=Store.free(t);let bx:=tokEncode(ld(v,2),sh,aB);let _:=Store.free(sh);
   let a:=ld(bx,0);let n:=ld(bx,1);let _:=Store.free(bx);let p:=zalloc(16);let _:=st(p,0,a);let _:=st(p,1,n);p)
 partial def svVOk(a:u64,n:u64,vb:u64,i:u64):bool uses[Store]:=if i>=n then true else if ld32(a,i)>=vb then false else svVOk(a,n,vb,i1(i))
 -- 4-state slot pool management
 partial def svRel(v:u64,s:u64):u64 uses[Store]:=
+ let e:=ld(v,0);let _:=if sG(v,s,20)!=0 then (let rc:=ld(e,407);let _:=if rc>0 then st(e,407,cS(rc,1)) else 0;sS(v,s,20,0)) else 0;
  let _:=sF(sG(v,s,2));let _:=sF(sG(v,s,14));let ab:=sG(v,s,17);let _:=if ab!=0 then (let _:=Store.free(ld(ab,0));Store.free(ab)) else 0;
  let _:=histIdxFree(sG(v,s,18));let _:=sS(v,s,14,0);let _:=sS(v,s,17,0);let _:=sS(v,s,18,0);sW4(ld(v,10),cM(s,32),0,0,0,0)
 partial def svFnd(v:u64,id:u64,s:u64,mb:u64,wf:u64):u64 uses[Store]:=
@@ -99,40 +100,60 @@ partial def svEm(v:u64,s:u64,tk:u64,sb:u64,cm:u64):u64 uses[Store]:=
  let _:=if dn!=0 then svRel(v,s) else 0;dn
 def svBF(b:u64,az:u64,mn:u64,mx:u64):bool:=if b=uM() then true else if b=0 then az=0 else b>=2147483648||((b/8388608)%256)=255||b<mn||b>mx
 partial def svAdd(v:u64,j:u64):u64 uses[Console.Write,Store]:=
- let e:=ld(v,0);let o:=ld(v,1);let cfg:=ld(e,1);let mb:=ld(v,3);let mc:=ld(e,13);
+ let e:=ld(v,0);let o:=ld(v,1);let cfg:=ld(e,1);let mb:=ld(v,3);let mc:=ld(e,13);let tc:=ld(e,413);
  let id:=j6(j,Store.lit("id"),uM());if id=uM() then sEr(0,0,Store.lit("bad id")) else
  if svFnd(v,id,0,mb,0)<mb then sEr(id,1,Store.lit("duplicate id")) else
  let s:=svFnd(v,0,0,mb,1);if s>=mb then sEr(id,1,Store.lit("batch full")) else
- if j6(j,Store.lit("prefix_id"),0)!=0 then sEr(id,1,Store.lit("prefix not set")) else
- let tp0:=j3(j,Store.lit("tokens"));let tp:=if tp0!=0 then tp0 else jPT(v,j);
- if tp=0||tp=uM()||ld(tp,1)=0 then (let _:=if tp!=0&&tp!=uM() then (let _:=Store.free(ld(tp,0));Store.free(tp)) else 0;sEr(id,1,Store.lit("bad tokens"))) else
+ let pId:=j6(j,Store.lit("prefix_id"),0);if pId=uM() then sEr(id,1,Store.lit("bad prefix_id")) else
+ if pId!=0&&(ld(e,409)=0||pId!=ld(e,409)) then sEr(id,1,Store.lit("prefix not set")) else
+ let pL0:=if pId!=0 then ld(e,402) else 0;
+ let tp0:=j3(j,Store.lit("tokens"));let tp:=if tp0!=0 then tp0 else jPT(v,j,if pId!=0 then 1 else 0);
+ if tp=0||tp=uM()||(pId=0&&ld(tp,1)=0) then (let _:=if tp!=0&&tp!=uM() then (let _:=sF(ld(tp,0));Store.free(tp)) else 0;sEr(id,1,Store.lit("bad tokens"))) else
  let tA:=ld(tp,0);let nT:=ld(tp,1);let _:=Store.free(tp);
- if !svVOk(tA,nT,ld(cfg,6),0) then sFEr(tA,id,Store.lit("vocab oob")) else
- let mT:=j6(j,Store.lit("max_tokens"),64);if mT=0||mT=uM() then sFEr(tA,id,Store.lit("bad max_tokens")) else if nT>=mc||mT>cS(mc,nT) then sFEr(tA,id,Store.lit("context overflow")) else
+ if nT>0&&!svVOk(tA,nT,ld(cfg,6),0) then sFEr(tA,id,Store.lit("vocab oob")) else
+ let mT:=j6(j,Store.lit("max_tokens"),64);let totP:=cA(pL0,nT);
+ if mT=0||mT=uM() then sFEr(tA,id,Store.lit("bad max_tokens")) else if totP>=mc||mT>cS(mc,totP)||nT>=tc||mT>cS(tc,nT) then sFEr(tA,id,Store.lit("context overflow")) else
  let tr:=jFl(j,Store.lit("temp"),jFl(j,Store.lit("temperature"),ld(o,47)));
  let tB:=if tr=2147483648 then 0 else tr;let pB:=jFl(j,Store.lit("top_p"),ld(o,48));
  let tK:=j6(j,Store.lit("top_k"),0);let mr:=jFl(j,Store.lit("min_p"),0);let mB:=if mr=2147483648 then 0 else mr;
  if svBF(tB,1,897988541,2139095039)||svBF(pB,0,1,1065353216)||svBF(mB,1,1,1065353216)||tK=uM()||tK>4294967295 then sFEr(tA,id,Store.lit("bad sampling")) else
+ if nT=0&&tB!=0 then sFEr(tA,id,Store.lit("empty suffix requires temp=0")) else
  let s0:=ld(v,5);let sd0:=j6(j,Store.lit("seed"),18446744073709551614);if sd0=uM() then sFEr(tA,id,Store.lit("bad seed")) else
  let sd:=if sd0=18446744073709551614 then (let _:=st(v,5,i1(s0));s0) else sd0;
  let sp:=j3(j,Store.lit("stop_ids"));if sp=uM() then sFEr(tA,id,Store.lit("bad stop_ids")) else
  let stL:=if sp!=0 then ld(sp,1) else if ld(o,17)=1 then 0 else 2;
  let stA:=if sp!=0 then (let a:=ld(sp,0);let _:=Store.free(sp);if stL>0 then a else (let _:=Store.free(a);0))
   else if stL=0 then 0 else (let d:=zalloc(8);let _:=st32(d,0,ld(cfg,9));let _:=st32(d,1,ld(cfg,10));d);
- let wT:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&tB=0 then 1 else 0;
+ let wT:=if pId=0&&ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&tB=0 then 1 else 0;
  let ab:=if wT=1 then (let cp:=cA(cA(nT,mT),32);let x:=zalloc(24);let _:=st(x,0,Store.alloc(cM(cp,4)));let _:=st(x,2,cp);let _:=copyPromptToAll(x,tA,nT);x) else 0;
  let hi:=if wT=1&&ld(o,24)=1 then histIdxNew(ld(ab,2)) else 0;
+ let _:=if pId!=0 then st(e,407,i1(ld(e,407))) else 0;
+ let stInit:=if nT=0 then 3 else 1;let tKeep:=if nT=0 then (let _:=sF(tA);0) else tA;let cTok0:=if nT=0 then ld(e,408) else 0;
  let ord:=ld(v,6);let _:=st(v,6,i1(ord));let sl:=ld(v,10);let bs:=cM(s,32);
- let _:=sW4(sl,bs,1,id,tA,nT);let _:=sW4(sl,cA(bs,4),0,0,0,0);let _:=sW4(sl,cA(bs,8),mT,tB,pB,pack2x32(tK,mB));
- let _:=sW4(sl,cA(bs,12),sd,1,stA,stL);let _:=sW4(sl,cA(bs,16),0,ab,hi,ord);let _:=st(sl,cA(bs,20),0);
+ let _:=sW4(sl,bs,stInit,id,tKeep,nT);let _:=sW4(sl,cA(bs,4),0,pL0,cTok0,0);let _:=sW4(sl,cA(bs,8),mT,tB,pB,pack2x32(tK,mB));
+ let _:=sW4(sl,cA(bs,12),sd,1,stA,stL);let _:=sW4(sl,cA(bs,16),0,ab,hi,ord);let _:=st(sl,cA(bs,20),if pId!=0 then 1 else 0);
  let sb:=jOp(Store.lit("added"));let _:=jKU2(sb,Store.lit("id"),id,Store.lit("slot"),s);
- let _:=jKU2(sb,Store.lit("prompt_tok"),nT,Store.lit("prefix_tok"),0);jEnd(sb)
+ let _:=jKU2(sb,Store.lit("prompt_tok"),nT,Store.lit("prefix_tok"),pL0);jEnd(sb)
+partial def svSetPfx(v:u64,j:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
+ let e:=ld(v,0);let o:=ld(v,1);let cfg:=ld(e,1);let mc:=ld(e,13);
+ if ld(e,401)=0 then sEr(0,0,Store.lit("cascade prefix not enabled")) else
+ if ld(e,407)>0 then sEr(0,0,Store.lit("prefix in use")) else
+ let tp0:=j3(j,Store.lit("tokens"));let tp:=if tp0!=0 then tp0 else jPT(v,j,0);
+ if tp=0||tp=uM()||ld(tp,1)=0 then (let _:=if tp!=0&&tp!=uM() then (let _:=sF(ld(tp,0));Store.free(tp)) else 0;sEr(0,0,Store.lit("bad tokens"))) else
+ let tA:=ld(tp,0);let nT:=ld(tp,1);let _:=Store.free(tp);
+ if !svVOk(tA,nT,ld(cfg,6),0) then (let _:=sF(tA);sEr(0,0,Store.lit("vocab oob"))) else
+ if nT>=mc||(ld(o,65)>0&&nT>ld(o,65)) then (let _:=sF(tA);sEr(0,0,Store.lit("context overflow"))) else
+ let t0:=Clock.ns();let _:=ensureCascadePrefixKv(e,nT);let _:=prefillCascadePrefixOnce(e,tA,nT);
+ let dt:=chkDiv(cS(Clock.ns(),t0),10000);let _:=sF(tA);
+ let sb:=jOp(Store.lit("prefix_set"));let _:=jKU2(sb,Store.lit("prefix_id"),1,Store.lit("prefix_tok"),nT);
+ let _:=jK(sb,1,Store.lit("ms"));let _:=sbPushFixed2(sb,dt);jEnd(sb)
 -- Pure-decode greedy DFlash2 tree tick
 partial def svTrOk(v:u64,s:u64,mb:u64,tb:u64,mc:u64):u64 uses[Store]:=
  if s>=mb then 1 else let st0:=sG(v,s,0);
- if st0=0 then svTrOk(v,i1(s),mb,tb,mc) else if st0!=2||sG(v,s,9)!=0||cA(sG(v,s,5),tb)>mc then 0 else svTrOk(v,i1(s),mb,tb,mc)
+ if st0=0 then svTrOk(v,i1(s),mb,tb,mc) else if st0!=2||sG(v,s,9)!=0||sG(v,s,20)!=0||cA(sG(v,s,5),tb)>mc then 0 else svTrOk(v,i1(s),mb,tb,mc)
 partial def svPkTr(v:u64,s:u64,mb:u64,tb:u64,ac:u64):u64 uses[Metal,Store]:=
  let e:=ld(v,0);let bs:=ld(v,7);let bd:=ld(e,219);if s>=mb then (let _:=st(bs,320,ac);ac) else
+ let _:=setBdPfx(bd,s,0);
  if sG(v,s,0)=2 then (
   let p:=sG(v,s,5);let hp:=histIdxProbeAt(ld(e,0),ld(e,79),cM(s,64),sG(v,s,18),sG(v,s,17),ld(ld(v,1),24),7);
   let _:=setBsTok(bs,s,sG(v,s,6));let _:=setBsPos(bs,s,p);let _:=setBsDCtx(bs,s,sG(v,s,16));
@@ -171,8 +192,8 @@ partial def svPassA(v:u64,s:u64,mb:u64,sb:u64,em:u64):u64 uses[Store]:=
  else svPassA(v,i1(s),mb,sb,em)
 partial def svPkD(v:u64,s:u64,mb:u64,aM:u64,aS:u64):u64 uses[Metal,Store]:=
  let e:=ld(v,0);let bd:=ld(e,219);if s>=mb then cA(cM(aM,2),aS) else let st0:=sG(v,s,0);
- if st0=2 then (let _:=Metal.writeU32(ld(e,0),ld(e,68),cM(aM,4),sG(v,s,6));let _:=setBdLane(bd,s,1,aM,sG(v,s,5));let fS:=svRegF(v,aM,s,aM);svPkD(v,i1(s),mb,i1(aM),if fS!=0 then 1 else aS))
- else (let _:=setBdLane(bd,s,0,0,0);let _:=if st0=4 then sS(v,s,0,2) else 0;svPkD(v,i1(s),mb,aM,aS))
+ if st0=2 then (let _:=Metal.writeU32(ld(e,0),ld(e,68),cM(aM,4),sG(v,s,6));let _:=setBdLane(bd,s,1,aM,sG(v,s,5));let _:=setBdPfx(bd,s,if sG(v,s,20)!=0 then ld(e,402) else 0);let fS:=svRegF(v,aM,s,aM);svPkD(v,i1(s),mb,i1(aM),if fS!=0 then 1 else aS))
+ else (let _:=setBdLane(bd,s,0,0,0);let _:=setBdPfx(bd,s,0);let _:=if st0=4 then sS(v,s,0,2) else 0;svPkD(v,i1(s),mb,aM,aS))
 partial def svFndP(v:u64,bd:u64,s:u64,mb:u64,bS:u64,bO:u64):u64 uses[Store]:=
  if s>=mb then bS else if sG(v,s,0)=1&&bdMb(bd,s)=0&&sG(v,s,19)<bO then svFndP(v,bd,i1(s),mb,s,sG(v,s,19)) else svFndP(v,bd,i1(s),mb,bS,bO)
 partial def svPkP(v:u64,mb:u64,rB:u64,aM:u64,aF:u64,aS:u64):u64 uses[Metal,Store]:=
@@ -180,11 +201,12 @@ partial def svPkP(v:u64,mb:u64,rB:u64,aM:u64,aF:u64,aS:u64):u64 uses[Metal,Store
  let bs:=svFndP(v,bd,0,mb,mb,uM());if bs>=mb then cA(cM(aM,65536),cA(cM(aF,2),aS)) else
  let pL:=sG(v,bs,3);let pO:=sG(v,bs,4);let nB:=u64Min(u64Min(cS(pL,pO),rB),2048);
  let _:=Metal.upload(ld(e,0),ld(e,68),cM(aM,4),sG(v,bs,2),cM(pO,4),cM(nB,4));let _:=setBdLane(bd,bs,nB,aM,sG(v,bs,5));
+ let _:=setBdPfx(bd,bs,if sG(v,bs,20)!=0 then ld(e,402) else 0);
  let isF:=if cA(pO,nB)>=pL then 1 else 0;let fS:=if isF=1 then svRegF(v,aF,bs,cS(cA(aM,nB),1)) else 0;
  svPkP(v,mb,cS(rB,nB),cA(aM,nB),cA(aF,isF),if fS!=0 then 1 else aS)
 partial def svMixC(v:u64,cBd:u64,s:u64,mb:u64,aT:u64):u64 uses[Metal,Store]:=
  if s>=mb then aT else let e:=ld(v,0);let bd:=ld(e,219);let nB:=bdMb(bd,s);let st0:=sG(v,s,0);
- if nB=0||sG(v,s,9)!=0 then (let _:=setBdMb(cBd,s,0);svMixC(v,cBd,i1(s),mb,aT))
+ if nB=0||sG(v,s,9)!=0||sG(v,s,20)!=0 then (let _:=setBdMb(cBd,s,0);svMixC(v,cBd,i1(s),mb,aT))
  else if st0=2 then (let p:=sG(v,s,5);let _:=writeRowMapRange(ld(e,0),ld(e,217),aT,bdRow(bd,s),0,1);let _:=setBdLane(cBd,s,1,aT,p);let _:=sS(v,s,16,i1(p));svMixC(v,cBd,i1(s),mb,i1(aT)))
  else (let pL:=sG(v,s,3);let stB:=sG(v,s,4);let p:=sG(v,s,5);let cut:=if pL>2048 then cS(pL,2048) else 0;let _:=sS(v,s,16,cA(p,nB));
   if cA(stB,nB)<=cut then (let _:=setBdMb(cBd,s,0);svMixC(v,cBd,i1(s),mb,aT))
@@ -215,7 +237,7 @@ partial def svStep(v:u64,rem:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
  if svCnt(v,0,mb,99,0)=0 then jTy(Store.lit("idle")) else
  let t0:=Clock.ns();let sb:=jOp(Store.lit("step"));let _:=jK(sb,1,Store.lit("tokens"));let _:=sbPushByte(sb,91);
  let tb:=u64Min(u64Max2(ld(o,22),2),16);
- let dOk:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&svTrOk(v,0,mb,tb,ld(e,13))=1 then 1 else 0;
+ let dOk:=if ld(e,18)=1&&ld(o,19)=0&&ld(o,21)=1&&svTrOk(v,0,mb,tb,ld(e,413))=1 then 1 else 0;
  let pk:=if dOk=1 then svStepTr(v,sb) else svStepU(v,sb);
  let _:=sbPushByte(sb,93);let _:=jKU2(sb,Store.lit("prefill_tok"),if dOk=1 then 0 else pk/65536,Store.lit("decode_tok"),if dOk=1 then pk else pk%65536);
  let _:=jK(sb,1,Store.lit("ms"));let _:=sbPushFixed2(sb,chkDiv(cS(Clock.ns(),t0),10000));let _:=jEnd(sb);svStep(v,cS(rem,1))
@@ -230,12 +252,14 @@ partial def svCmd(v:u64,j:u64):u64 uses[Clock,Console.Write,Metal,Store]:=
   let id:=j6(j,Store.lit("id"),uM());let _:=if id=uM() then sEr(0,0,Store.lit("bad id")) else (
    let s:=svFnd(v,id,0,ld(v,3),0);if s>=ld(v,3) then sEr(id,1,Store.lit("unknown id")) else (let _:=svRel(v,s);let sb:=jOp(Store.lit("cancelled"));let _:=jKU(sb,1,Store.lit("id"),id);jEnd(sb)));1)
  else if sEq(j,Store.lit("status")) then (
-  let mb:=ld(v,3);let sb:=jOp(Store.lit("status"));let _:=jKU2(sb,Store.lit("active"),svCnt(v,0,mb,99,0),Store.lit("prefill"),svCnt(v,0,mb,1,0));
+  let e:=ld(v,0);let mb:=ld(v,3);let sb:=jOp(Store.lit("status"));let _:=jKU2(sb,Store.lit("active"),svCnt(v,0,mb,99,0),Store.lit("prefill"),svCnt(v,0,mb,1,0));
   let _:=jKU2(sb,Store.lit("decode"),svCnt(v,0,mb,2,0),Store.lit("max_batch"),mb);
-  let _:=jKU2(sb,Store.lit("prefix_tok"),0,Store.lit("prefix_refs"),0);
-  let _:=jKU(sb,1,Store.lit("vram_mib"),chkDiv(Metal.stat(ld(ld(v,0),0),4),1048576));let _:=jEnd(sb);1)
+  let _:=jKU2(sb,Store.lit("prefix_tok"),ld(e,402),Store.lit("prefix_refs"),ld(e,407));
+  let _:=jKU(sb,1,Store.lit("vram_mib"),chkDiv(Metal.stat(ld(e,0),4),1048576));let _:=jEnd(sb);1)
  else if sEq(j,Store.lit("quit"))||sEq(j,Store.lit("shutdown")) then (let _:=jTy(Store.lit("bye"));0)
- else if sEq(j,Store.lit("set_prefix"))||sEq(j,Store.lit("clear_prefix")) then (let _:=sEr(0,0,Store.lit("cascade prefix not enabled"));1)
+ else if sEq(j,Store.lit("set_prefix")) then (let _:=svSetPfx(v,j);1)
+ else if sEq(j,Store.lit("clear_prefix")) then (
+  let e:=ld(v,0);let _:=if ld(e,407)>0 then sEr(0,0,Store.lit("prefix in use")) else (let _:=freeCascadePrefixKv(e);jTy(Store.lit("prefix_cleared")));1)
  else (let _:=sEr(0,0,Store.lit("unknown cmd"));1)
 partial def svLoop(v:u64):u64 uses[Clock,Console.Read,Console.Write,Metal,Store]:=
  let ln:=Console.readLineStore(268435456);if ln=0 then 0 else let ll:=Store.len(ln);let rt:=jsonSkipWs(ln,ll,0);
@@ -252,6 +276,6 @@ partial def runServeBatch(eng:u64,opts:u64,tok:u64):u64 uses[Clock,Console.Read,
  let sb:=jOp(Store.lit("ready"));let _:=jKU2(sb,Store.lit("max_batch"),mb,Store.lit("max_ctx"),ld(eng,13));
  let _:=jKU2(sb,Store.lit("chunk"),ch,Store.lit("vocab"),ld(ld(eng,1),6));
  let _:=jKU2(sb,Store.lit("m4"),if ld(eng,16)=0 then 1 else 0,Store.lit("nax"),ld(eng,320));
- let _:=jKU2(sb,Store.lit("draft"),if ld(eng,18)=1&&ld(opts,19)=0&&ld(opts,21)=1 then 1 else 0,Store.lit("cascade"),0);let _:=jEnd(sb);
- let _:=svLoop(v);let _:=svRelAll(v,0,mb);
+ let _:=jKU2(sb,Store.lit("draft"),if ld(eng,18)=1&&ld(opts,19)=0&&ld(opts,21)=1 then 1 else 0,Store.lit("cascade"),ld(eng,401));let _:=jEnd(sb);
+ let _:=svLoop(v);let _:=svRelAll(v,0,mb);let _:=freeCascadePrefixKv(eng);
  let _:=sF(ld(v,7));let _:=sF(ld(v,8));let _:=sF(ld(v,9));let _:=sF(ld(v,10));let _:=sF(ld(v,11));let _:=sF(ld(v,12));Store.free(v)

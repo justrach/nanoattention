@@ -988,6 +988,7 @@ partial def prepCompactBatchMetaLoop(eng: u64, bs: u64, b: u64, bSize: u64, accC
       let u0 := Metal.writeU32(ctx, metaBuf, off, b);
       let u1 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 4), bsOld(bs, b));
       let u2 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 8), kAcc);
+      let u3 := Metal.writeU32(ctx, metaBuf, chkAdd(off, 12), 0);
       prepCompactBatchMetaLoop(eng, bs, chkAdd(b, 1), bSize, chkAdd(accC, 1))
     else
       prepCompactBatchMetaLoop(eng, bs, chkAdd(b, 1), bSize, accC)
@@ -1009,7 +1010,7 @@ partial def compactKvAndGatherTraceBatch(eng: u64, bs: u64, totalT: u64) : u64 u
     let uk := if nCompact > 0 then
       let nSteps := ld(eng, 231);
       let k0 := eEng3(eng, 0, 78, 77, 363);
-      let kp0 := ePar2(eng, 0, nSteps, nCompact);
+      let kp0 := ePar3(eng, 0, nSteps, nCompact, ld(eng, 404));
       eDisp(eng, ld(eng, 372), nSteps, nCompact, 1, 256)
     else 0;
     let ug := dispGatherTraceRows(eng, totalT);

@@ -109,9 +109,11 @@ partial def bdRow(bd: u64, b: u64) : u64 uses [Store] := ld(bd, chkAdd(64, b))
 partial def bdPos(bd: u64, b: u64) : u64 uses [Store] := ld(bd, chkAdd(128, b))
 partial def bdNsp(bd: u64, b: u64) : u64 uses [Store] := ld(bd, chkAdd(192, b))
 partial def bdFin(bd: u64, i: u64) : u64 uses [Store] := ld(bd, chkAdd(256, i))
+partial def bdPfx(bd: u64, b: u64) : u64 uses [Store] := ld(bd, chkAdd(332, b))
 partial def setBdMb(bd: u64, b: u64, v: u64) : u64 uses [Store] := st(bd, b, v)
 partial def setBdNsp(bd: u64, b: u64, v: u64) : u64 uses [Store] := st(bd, chkAdd(192, b), v)
 partial def setBdFin(bd: u64, i: u64, v: u64) : u64 uses [Store] := st(bd, chkAdd(256, i), v)
+partial def setBdPfx(bd: u64, b: u64, v: u64) : u64 uses [Store] := st(bd, chkAdd(332, b), v)
 partial def setBdLane(bd: u64, b: u64, mB: u64, row: u64, pos: u64) : u64 uses [Store] :=
   let u0 := st(bd, b, mB);
   let u1 := st(bd, chkAdd(64, b), row);
@@ -1810,19 +1812,105 @@ partial def writeTargetMetaLoop(eng:u64,bd:u64,b:u64,bSize:u64,slot:u64,useTM:u6
 partial def countContigM1Loop(bd:u64,b:u64,bSize:u64,lim:u64,cnt:u64):u64 uses[Store]:=
   if b>=bSize then cnt else countContigM1Loop(bd,chkAdd(b,1),bSize,lim,chkAdd(cnt,if bdMb(bd,b)=1&&bdRow(bd,b)<lim then 1 else 0))
 
+partial def scanCascadeActLoop(bd: u64, b: u64, bSize: u64) : u64 uses [Store] :=
+  if b >= bSize then 0
+  else if bdMb(bd, b) > 0 && bdPfx(bd, b) > 0 then 1
+  else scanCascadeActLoop(bd, chkAdd(b, 1), bSize)
+
+partial def writeCasRowPackLoop(ctx: u64, metaBuf: u64, slot: u64, rowOff: u64, j: u64, mB: u64) : u64 uses [Metal] :=
+  if j >= mB then 0
+  else
+    let r := chkAdd(rowOff, j);
+    let w := Metal.writeU32(ctx, metaBuf, chkAdd(16384, chkMul(r, 4)), chkAdd(chkMul(slot, 65536), j));
+    writeCasRowPackLoop(ctx, metaBuf, slot, rowOff, chkAdd(j, 1), mB)
+
+partial def writeCascadeMetaLoop(ctx: u64, metaBuf: u64, bd: u64, b: u64, bSize: u64, slot: u64) : u64 uses [Metal, Store] :=
+  if b >= bSize then slot
+  else
+    let mB := bdMb(bd, b);
+    if mB = 0 then writeCascadeMetaLoop(ctx, metaBuf, bd, chkAdd(b, 1), bSize, slot)
+    else
+      let rowOff := bdRow(bd, b);
+      let basePos := bdPos(bd, b);
+      let base := chkMul(slot, 32);
+      let u0 := Metal.writeU32(ctx, metaBuf, base, rowOff);
+      let u1 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 4), mB);
+      let u2 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 8), basePos);
+      let u3 := Metal.writeU32(ctx, metaBuf, chkAdd(base, 12), b);
+      let uPfx := Metal.writeU32(ctx, metaBuf, chkAdd(12288, chkMul(b, 4)), bdPfx(bd, b));
+      let uRp := writeCasRowPackLoop(ctx, metaBuf, slot, rowOff, 0, mB);
+      writeCascadeMetaLoop(ctx, metaBuf, bd, chkAdd(b, 1), bSize, chkAdd(slot, 1))
+
 partial def prepTargetBatchMeta(eng:u64,bd:u64,useTM:u64):u64 uses[Metal,Store]:=
   let bSize:=ld(eng,215); let totalM:=ld(bd,322); let us:=scanBatchActLoop(bd,0,bSize,0,0,totalM);
-  let maxMb:=ld(bd,324); let minR:=ld(bd,329);
-  let u1:=if totalM>0&&totalM<=256&&maxMb<=16&&(useTM=1||maxMb<=8||ld(eng,249)=1) then 1 else 0;
-  let nM1:=if u1=0&&totalM>0&&useTM=0&&minR>=2&&minR<=256 then countContigM1Loop(bd,0,bSize,minR,0) else 0;
-  let uB:=if u1=1 then 1 else if nM1=minR&&nM1>=2 then 2 else 0;
-  let wU:=st(bd,328,uB); let wN:=st(bd,329,if uB=2 then nM1 else 0);
-  if uB=0 then 0 else (let z0:=st(bd,325,0);let z1:=st(bd,326,0);let z2:=st(bd,327,0);writeTargetMetaLoop(eng,bd,0,bSize,0,if uB=1 then useTM else 0,if uB=2 then nM1 else u64Max()))
+  let anyCas:=if ld(eng,401)=1&&ld(eng,402)>0&&totalM>0 then scanCascadeActLoop(bd,0,bSize) else 0;
+  let wCas:=st(bd,331,anyCas);
+  if anyCas=1 then (
+    let wU:=st(bd,328,3); let wN:=st(bd,329,0);
+    writeCascadeMetaLoop(ld(eng,0),ld(eng,363),bd,0,bSize,0)
+  ) else (
+    let maxMb:=ld(bd,324); let minR:=ld(bd,329);
+    let u1:=if totalM>0&&totalM<=256&&maxMb<=16&&(useTM=1||maxMb<=8||ld(eng,249)=1) then 1 else 0;
+    let nM1:=if u1=0&&totalM>0&&useTM=0&&minR>=2&&minR<=256 then countContigM1Loop(bd,0,bSize,minR,0) else 0;
+    let uB:=if u1=1 then 1 else if nM1=minR&&nM1>=2 then 2 else 0;
+    let wU:=st(bd,328,uB); let wN:=st(bd,329,if uB=2 then nM1 else 0);
+    if uB=0 then 0 else (let z0:=st(bd,325,0);let z1:=st(bd,326,0);let z2:=st(bd,327,0);writeTargetMetaLoop(eng,bd,0,bSize,0,if uB=1 then useTM else 0,if uB=2 then nM1 else u64Max()))
+  )
 
 partial def dispTargetQkRopeBatchedN(eng:u64,stepIdx:u64,bd:u64,mC:u64):u64 uses[Console.Write,Metal,Store]:=
   let cfg:=ld(eng,1); let b0:=eEng6(eng,0,54,55,56,78,70,187); let b6:=eSetBuf(eng,6,ld(eng,363),0);
   let p0:=ePar6(eng,0,mC,stepIdx,ld(eng,231),ld(bd,321),ld(cfg,12),ld(cfg,14)); let p6:=eSetParam(eng,6,ld(cfg,15));
   eDisp(eng,ld(eng,366),17,mC,1,32)
+
+partial def dispTargetQkRopeCascade(eng: u64, stepIdx: u64, bd: u64, totalM: u64, casMode: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let cfg := ld(eng, 1);
+  let b0 := eEng6(eng, 0, 54, 55, 56, 78, 70, 187);
+  let b6 := eSetBuf(eng, 6, ld(eng, 363), 0);
+  let p0 := ePar6(eng, 0, totalM, stepIdx, ld(eng, 231), ld(bd, 321), ld(cfg, 12), ld(cfg, 14));
+  let p6 := ePar3(eng, 6, ld(cfg, 15), casMode, ld(eng, 404));
+  eDisp(eng, ld(eng, 366), 17, totalM, 1, 32)
+
+partial def dispTargetAttnCascadeTile(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64, rowStart: u64, tileM: u64, capRowSp: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let totalM := ld(bd, 322);
+  let nSteps := ld(eng, 231);
+  let forceM3 := ld(eng, 16);
+  let isSl := ld(ld(eng, 236), chkAdd(chkMul(stepIdx, 4), 2));
+  let pfxLen := ld(eng, 402);
+  let effPfx := if isSl = 1 then u64Min(pfxLen, 2048) else pfxLen;
+  let nPfxBlks := u64Max2(1, ceilDiv(effPfx, 64));
+  let nTiles := chkMul(2, ceilDiv(tileM, 4));
+  let wantS := if nPfxBlks <= 2 then 1 else u64Min(u64Min(nPfxBlks, 16), u64Max2(1, ceilDiv(128, nTiles)));
+  let sPfx := u64Max2(1, u64Min(wantS, chkDiv(capRowSp, tileM)));
+  let usePos := ld(bd, 321);
+  let s1b := eEng6(eng, 0, if forceM3 = 0 then 187 else 54, 406, 66, 67, 70, 363);
+  let s1p := ePar6(eng, 0, totalM, rowStart, tileM, stepIdx, sPfx, usePos);
+  let d1 := if forceM3 = 0 then
+    eDisp(eng, ld(eng, 410), 2, ceilDiv(tileM, 4), sPfx, 256)
+  else
+    eDisp(eng, ld(eng, 412), 2, tileM, sPfx, 128);
+  let b1 := eBarrier(eng);
+  let noT16O := targetNoT16(eng, totalM);
+  let eT16 := if forceM3 = 0 && noT16O = 0 && totalM >= 2 && totalM <= 16 then totalM else 0;
+  let skipOb := if eT16 != 0 && stepHasAdp(eng, stepIdx) = 0 then 1 else 0;
+  let gs64Mode := if forceM3 = 1 || noT16O = 2 then 2 else ld(eng, 284);
+  let s2a := eEng6(eng, 0, 54, 78, 66, 67, 57, 59);
+  let s2b := eEng4(eng, 6, 74, 58, 70, 71);
+  let s2c := eSetBuf(eng, 10, ld(eng, 363), 0);
+  let p0 := ePar6(eng, 0, totalM, rowStart, tileM, stepIdx, nSteps, sPfx);
+  let p6 := ePar6(eng, 6, ld(eng, 404), useTreeMask, usePos, eT16, skipOb, gs64Mode);
+  let d2 := eDisp(eng, ld(eng, 411), 2, tileM, 1, 128);
+  eBarrier(eng)
+
+partial def dispTargetAttnCascadeLoop(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64, rowStart: u64, totalM: u64, capRowSp: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if rowStart >= totalM then 0
+  else
+    let tileM := u64Min(chkSub(totalM, rowStart), capRowSp);
+    let u := dispTargetAttnCascadeTile(eng, stepIdx, bd, useTreeMask, rowStart, tileM, capRowSp);
+    dispTargetAttnCascadeLoop(eng, stepIdx, bd, useTreeMask, chkAdd(rowStart, tileM), totalM, capRowSp)
+
+partial def dispTargetAttnCascade(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let capRowSp := chkDiv(chkMul(ld(eng, 215), ld(eng, 364)), 16384);
+  dispTargetAttnCascadeLoop(eng, stepIdx, bd, useTreeMask, 0, ld(bd, 322), capRowSp)
 
 partial def dispTargetAttnM1Batched(eng:u64,stepIdx:u64,bd:u64,nAct:u64,lockOff:u64):u64 uses[Console.Write,Metal,Store]:=
   let isSl:=ld(ld(eng,236),chkAdd(chkMul(stepIdx,4),2)); let totM:=ld(bd,322); let noT16O:=targetNoT16(eng,totM);
@@ -2086,7 +2174,8 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let pe2 := profEnd(eng, 2, tp2);
 
   let tp3 := profBegin(eng);
-  let uqk := if useBat = 1 then dispTargetQkRopeBatchedN(eng, stepIdx, bd, totalM)
+  let uqk := if useBat = 3 then dispTargetQkRopeCascade(eng, stepIdx, bd, totalM, if ld(eng, 16) = 0 then 2 else 1)
+    else if useBat = 1 then dispTargetQkRopeBatchedN(eng, stepIdx, bd, totalM)
     else if useBat = 2 then
       let nDec := ld(bd, 329);
       let uq0 := dispTargetQkRopeBatchedN(eng, stepIdx, bd, nDec);
@@ -2096,7 +2185,9 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let pe3 := profEnd(eng, 3, tp3);
 
   let tp4 := profBegin(eng);
-  let uAt := if useBat = 1 then
+  let uAt := if useBat = 3 then
+    dispTargetAttnCascade(eng, stepIdx, bd, useTreeMask)
+  else if useBat = 1 then
     dispTargetAttnBatched(eng, stepIdx, bd, useTreeMask)
   else
     let minRow := if useBat = 2 then ld(bd, 329) else 0;
@@ -2107,7 +2198,7 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
       let u2 := targetAttnPass2BatchLoop(eng, stepIdx, bd, 0, bSize);
       eBarrier(eng)
     else 0;
-  let uAxs := if useBat != 1 && totalM >= 128 && targetNeedsXsum(eng, totalM) = 1 then
+  let uAxs := if useBat != 1 && useBat != 3 && totalM >= 128 && targetNeedsXsum(eng, totalM) = 1 then
     dispBf16GroupSum(eng, ld(eng, 59), 0, totalM, 4096, 1)
   else 0;
   let pe4 := profEnd(eng, 4, tp4);
@@ -2208,6 +2299,41 @@ partial def targetForwardBatch(eng: u64, bd: u64, logitsMode: u64, recordTrace: 
         profEnd(eng, 10, tp10);
 
     tapeEnd(eng)
+
+-- Prefill shared prefix ONCE into Prefix Slot 0 (eng[405]) using existing targetForward path.
+partial def prefillCascadePrefixLoop(eng: u64, off: u64, pLen: u64, chunkSz: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  if off >= pLen then 0
+  else
+    let nThis := u64Min(chkSub(pLen, off), chunkSz);
+    let endOff := chkAdd(off, nThis);
+    let isLast := if endOff >= pLen then 1 else 0;
+    let uf := targetForward(eng, nThis, off, if isLast = 1 then 0 else 2, chkSub(nThis, 1), 0, 0, chkMul(off, 4));
+    let br := if isLast = 0 then mBarrier(ld(eng, 0)) else 0;
+    prefillCascadePrefixLoop(eng, endOff, pLen, chunkSz)
+
+partial def prefillCascadePrefixOnce(eng: u64, tokIds: u64, pLen: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let up := Metal.upload(ctx, ld(eng, 68), 0, tokIds, 0, chkMul(pLen, 4));
+  let oldKv := ld(eng, 236);
+  let oldTemp := ld(eng, 296);
+  let oldDec := ld(eng, 249);
+  let oldAne := ld(eng, 168);
+  let wKv := st(eng, 236, ld(eng, 405));
+  let wTemp := st(eng, 296, 0);
+  let wDec := st(eng, 249, 0);
+  let wAne := st(eng, 168, 0);
+  let chunkSz := u64Min(ld(eng, 14), 2048);
+  let ul := prefillCascadePrefixLoop(eng, 0, pLen, chunkSz);
+  let sy := mSync(ctx);
+  let firstTok := Metal.readU32(ctx, ld(eng, 69), 0);
+  let rKv := st(eng, 236, oldKv);
+  let rTemp := st(eng, 296, oldTemp);
+  let rDec := st(eng, 249, oldDec);
+  let rAne := st(eng, 168, oldAne);
+  let wLen := st(eng, 402, pLen);
+  let wFt := st(eng, 408, firstTok);
+  let wId := st(eng, 409, 1);
+  firstTok
 
 -- Zero all target KV caches cleanly and reset target/draft positions to 0 (O(1) bounded-KV window reset).
 partial def resetTargetKvLoop(ctx: u64, layers: u64, i: u64, nLayers: u64) : u64 uses [Console.Write, Metal, Store] :=

@@ -1,6 +1,6 @@
 -- Nano-Glimmer CLI entry point: prefill, autoregressive & DFlash2 speculative chain/tree decode,
 -- 3/4-gram history lookup, resident --repeats N, logit dump, tokenize/detok, and STATS reporting.
--- opts struct (64 u64 words = 512 bytes):
+-- opts struct (72 u64 words = 576 bytes):
 --  0=modelDir, 1=draftDir, 2=draftBlock(0=auto), 3=prompt, 4=promptFile, 5=promptCsv,
 --  6=maxTok(64), 7=maxCtx(8192), 8=chunk(0=auto->aneS or 512 if ANE off), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
@@ -14,7 +14,8 @@
 --  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0),
 --  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42),
 --  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0),
---  56=noM5Nax(0), 57=m5NaxM8(0), 58=aneExplicit(0), 59=aneFExplicit(0), 60=wantW8A8(0), 61=serveBatch(0)
+--  56=noM5Nax(0), 57=m5NaxM8(0), 58=aneExplicit(0), 59=aneFExplicit(0), 60=wantW8A8(0), 61=serveBatch(0),
+--  62=sharedPrefix(0), 63=sharedPrefixFile(0), 64=sharedPrefixToksFile(0), 65=maxPrefix(0), 66=casTailCap(0)
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -72,15 +73,45 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--serve-batch")) = 1 then
     let w := st(opts, 61, 1);
     chkAdd(i, 1)
+  else if strEq(a, Store.lit("--shared-prefix")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing value for --shared-prefix"))
+    else
+      let w := st(opts, 62, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--shared-prefix-file")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing value for --shared-prefix-file"))
+    else
+      let w := st(opts, 63, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--shared-prefix-tokens-file")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing value for --shared-prefix-tokens-file"))
+    else
+      let w := st(opts, 64, Cli.argStore(chkAdd(i, 1)));
+      chkAdd(i, 2)
+  else if strEq(a, Store.lit("--max-prefix")) = 1 then
+    if hasNext = 0 then die(Store.lit("Missing value for --max-prefix"))
+    else
+      let argS := Cli.argStore(chkAdd(i, 1));
+      let v := parseU64Strict(argS, 0, Store.len(argS));
+      if v = u64Max() || v = 0 then die(Store.lit("Invalid --max-prefix (must be positive integer)"))
+      else
+        let w := st(opts, 65, v);
+        chkAdd(i, 2)
   else
     chkAdd(i, 1)
+
+partial def hasSharedPrefixOpt(opts: u64) : u64 uses [Store] :=
+  if ld(opts, 62) != 0 || ld(opts, 63) != 0 || ld(opts, 64) != 0 then 1 else 0
 
 partial def buildEngineFlags(opts: u64, wantDraft: u64, wantCls: u64) : u64 uses [Store] :=
   let b01 := chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2));
   let b23 := chkAdd(chkMul(wantDraft, 4), chkMul(wantCls, 8));
   let b45 := chkAdd(chkMul(ld(opts, 56), 16), chkMul(ld(opts, 57), 32));
   let b67 := chkAdd(chkMul(ld(opts, 60), 64), chkMul(ld(opts, 61), 128));
-  chkAdd(chkAdd(b01, b23), chkAdd(b45, b67))
+  let wantCas := if ld(opts, 61) = 1 || hasSharedPrefixOpt(opts) = 1 then 1 else 0;
+  let b8 := chkMul(wantCas, 256);
+  let bTail := if wantCas = 1 then chkMul(ld(opts, 66), 512) else 0;
+  chkAdd(chkAdd(chkAdd(b01, b23), chkAdd(b45, b67)), chkAdd(b8, bTail))
 
 -- F32.parseStoreBits accepts a prefix and returns 0 on a failed parse. Check
 -- the whole argument so an invalid temperature cannot silently enable greedy mode.
@@ -1267,6 +1298,10 @@ partial def printStatsCommon(eng: u64, prefixH: u64, runIdx: u64, loadNs: u64, n
   let a1 := sbPushU64(sb, loadMs);
   let a2 := sbPushStr(sb, Store.lit(" prompt_tok="));
   let a3 := sbPushU64(sb, nPrompt);
+  let aPfx := if ld(eng, 402) > 0 then
+    let p0 := sbPushStr(sb, Store.lit(" prefix_tok="));
+    sbPushU64(sb, ld(eng, 402))
+  else 0;
   let a4 := sbPushStr(sb, Store.lit(" gen_tok="));
   let a5 := sbPushU64(sb, nGen);
   let a6 := sbPushStr(sb, Store.lit(" prefill_ms="));
@@ -2200,24 +2235,35 @@ partial def fillReplicateBoxes(pB:u64,b:u64,bS:u64):u64 uses[Store]:=
 partial def validateBatchBoxesLoop(pB:u64,b:u64,bS:u64,mL:u64):u64 uses[Console.Write,Store]:=
  if b>=bS then mL else let n:=ld(ld(pB,b),1);if n=0 then die(Store.lit("Empty prompt in batch")) else validateBatchBoxesLoop(pB,i1(b),bS,u64Max2(mL,n))
 partial def loadBatchPromptsAndBumpCtx(mD:u64,o:u64,o3:u64):u64 uses[Clock,Console.Write,Files.Read,Store]:=
- let bS:=ld(o,32);let t0:=Clock.ns();let nT:=if ld(o,34)=0&&(ld(o,5)=0||ld(o,33)!=0||ld(o,10)=0) then 1 else 0;
+ let bS:=ld(o,32);let hasPfx:=hasSharedPrefixOpt(o);let t0:=Clock.ns();
+ let nT:=if ld(o,62)!=0||ld(o,63)!=0||ld(o,33)!=0||ld(o,10)=0||(ld(o,34)=0&&ld(o,5)=0&&ld(o,53)=0) then 1 else 0;
  let tk:=if nT=1 then (let c:=cfgLoadTarget(mD);let x:=tokLoad(mD,c);let _:=Store.free(c);x) else 0;let tN:=cS(Clock.ns(),t0);
- let aB:=if ld(o,20)=1 then 0 else 1;let pB:=zalloc(512);
+ let pfxAB:=if ld(o,20)=1 then 0 else 1;
+ let pfxBox:=if ld(o,64)!=0 then readTokensFileU32Le(ld(o,64),0)
+  else if ld(o,63)!=0 then (let fp:=ld(o,63);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading --shared-prefix-file: "),fp) else let x:=tokEncode(tk,ft,pfxAB);let _:=Store.free(ft);x)
+  else if ld(o,62)!=0 then tokEncode(tk,ld(o,62),pfxAB) else 0;
+ let nPfx:=if pfxBox!=0 then ld(pfxBox,1) else 0;
+ let _:=if hasPfx=1&&nPfx=0 then die(Store.lit("Empty shared prefix")) else if hasPfx=1&&ld(o,65)>0&&nPfx>ld(o,65) then die(Store.lit("Shared prefix exceeds --max-prefix")) else 0;
+ let aB:=if hasPfx=1||ld(o,20)=1 then 0 else 1;let pB:=zalloc(528);
+ let _:=st(pB,64,pfxBox);
  let ld0:=if ld(o,34)!=0 then (let fp:=ld(o,34);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading --batch-prompt-tokens file: "),fp) else let c:=parseBatchLines(ft,Store.len(ft),0,0,0,pB,0,bS);let _:=Store.free(ft);c)
   else if ld(o,33)!=0 then (let fp:=ld(o,33);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading --batch-prompts file: "),fp) else let n:=Store.len(ft);let p0:=jsonSkipWs(ft,n,0);
    let c:=if p0<n&&ld8(ft,p0)=91 then parseBatchJsonPromptsLoop(ft,n,i1(p0),tk,aB,pB,0,bS) else parseBatchLines(ft,n,0,tk,aB,pB,0,bS);let _:=Store.free(ft);c)
-  else (let bx:=if ld(o,5)!=0 then parseCsvTokens(ld(o,5)) else if ld(o,4)!=0 then (let fp:=ld(o,4);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading prompt-file: "),fp) else let x:=tokEncode(tk,ft,aB);let _:=Store.free(ft);x)
+  else (let bx:=if ld(o,53)!=0 then readTokensFileU32Le(ld(o,53),0) else if ld(o,5)!=0 then parseCsvTokens(ld(o,5)) else if ld(o,4)!=0 then (let fp:=ld(o,4);let ft:=Files.readStore(fp,0,Store.len(fp));if ft=0 then die2(Store.lit("Failed reading prompt-file: "),fp) else let x:=tokEncode(tk,ft,aB);let _:=Store.free(ft);x)
    else tokEncode(tk,if ld(o,3)!=0 then ld(o,3) else Store.lit("Hello"),aB);let _:=st(pB,0,bx);1);
  let _:=if ld0=1&&bS>1 then fillReplicateBoxes(pB,1,bS) else if ld0<bS then die(Store.lit("Batch prompt file has fewer prompts than --batch B")) else 0;
- let _:=st(o,7,u64Max2(ld(o,7),cA(cA(validateBatchBoxesLoop(pB,0,bS,0),ld(o,6)),64)));
+ let maxSuf:=validateBatchBoxesLoop(pB,0,bS,0);
+ let tailNeed:=cA(cA(maxSuf,ld(o,6)),64);
+ let _:=if hasPfx=1 then st(o,66,tailNeed) else 0;
+ let _:=st(o,7,u64Max2(ld(o,7),cA(nPfx,tailNeed)));
  let _:=st(o3,0,tk);let _:=st(o3,1,pB);st(o3,2,tN)
 partial def countRemLanes(pB:u64,sA:u64,b:u64,bS:u64,a:u64):u64 uses[Store]:=
  if b>=bS then a else countRemLanes(pB,sA,i1(b),bS,if ld(sA,b)<ld(ld(pB,b),1) then i1(a) else a)
 partial def prepPrefillChunkLoop(e:u64,pB:u64,sA:u64,fA:u64,b:u64,lC:u64,aM:u64,aF:u64):u64 uses[Metal,Store]:=
- let bS:=ld(e,215);let bd:=ld(e,219);if b>=bS then (let _:=st(bd,320,aF);let _:=st(bd,321,0);let _:=st(bd,322,aM);aM) else
+ let bS:=ld(e,215);let bd:=ld(e,219);let pfxL:=ld(e,402);if b>=bS then (let _:=st(bd,320,aF);let _:=st(bd,321,0);let _:=st(bd,322,aM);aM) else
  let bx:=ld(pB,b);let nP:=ld(bx,1);let stB:=ld(sA,b);
- if stB>=nP then (let _:=setBdLane(bd,b,0,aM,stB);prepPrefillChunkLoop(e,pB,sA,fA,i1(b),lC,aM,aF)) else
- let nB:=u64Min(cS(nP,stB),lC);let _:=Metal.upload(ld(e,0),ld(e,68),cM(aM,4),ld(bx,0),cM(stB,4),cM(nB,4));let _:=setBdLane(bd,b,nB,aM,stB);
+ if stB>=nP then (let _:=setBdLane(bd,b,0,aM,cA(pfxL,stB));let _:=setBdPfx(bd,b,0);prepPrefillChunkLoop(e,pB,sA,fA,i1(b),lC,aM,aF)) else
+ let nB:=u64Min(cS(nP,stB),lC);let _:=Metal.upload(ld(e,0),ld(e,68),cM(aM,4),ld(bx,0),cM(stB,4),cM(nB,4));let _:=setBdLane(bd,b,nB,aM,cA(pfxL,stB));let _:=setBdPfx(bd,b,pfxL);
  let isF:=if cA(stB,nB)>=nP then 1 else 0;
  let _:=if isF=1 then (let _:=setBdFin(bd,aF,cS(cA(aM,nB),1));let _:=if ld(e,296)!=0 then writeSampMetaRow(ld(e,0),ld(e,363),aF,ld(e,296),ld(e,297),0,cA(ld(e,298),b),1) else 0;st(fA,aF,b)) else 0;
  prepPrefillChunkLoop(e,pB,sA,fA,i1(b),lC,cA(aM,nB),cA(aF,isF))
@@ -2245,13 +2291,13 @@ partial def prefillBatchLoop(e:u64,pB:u64,sA:u64,fT:u64,dC:u64,cS0:u64,cBd:u64,f
  let _:=mSync(c);let _:=aneCheckChunkJobs(e);let _:=if nF>0 then readFinToksLoop(c,ld(e,69),fA,fT,0,nF) else 0;
  let _:=advancePrefillStartsLoop(bd,sA,0,bS);prefillBatchLoop(e,pB,sA,fT,dC,cS0,cBd,fA)
 partial def prepAutoBatchStepLoop(e:u64,bs:u64,gB:u64,mT:u64,iE:u64,b:u64,aM:u64):u64 uses[Console.Write,Metal,Store]:=
- let bS:=ld(e,215);let bd:=ld(e,219);if b>=bS then (let _:=st(bd,321,1);let _:=st(bd,322,aM);let _:=st(bd,330,if ld(e,296)!=0 then 1 else 0);aM) else
+ let bS:=ld(e,215);let bd:=ld(e,219);let pfxL:=ld(e,402);if b>=bS then (let _:=st(bd,321,1);let _:=st(bd,322,aM);let _:=st(bd,330,if ld(e,296)!=0 then 1 else 0);aM) else
  let g:=ld(gB,b);let cT:=bsTok(bs,b);let cP:=bsPos(bs,b);
  if ld(g,1)<mT&&isEosTok(ld(e,1),cT,iE)=0&&cP<ld(e,13) then (
   let c:=ld(e,0);let _:=Metal.writeU32(c,ld(e,68),cM(aM,4),cT);let _:=Metal.writeU32(c,ld(e,70),cM(b,64),tagLanePos(b,cP,bS));
-  let _:=setBdLane(bd,b,1,aM,cP);let _:=if ld(e,296)!=0 then writeSampMetaRow(c,ld(e,363),aM,ld(e,296),ld(e,297),0,cA(ld(e,298),b),i1(ld(g,1))) else 0;
+  let _:=setBdLane(bd,b,1,aM,cP);let _:=setBdPfx(bd,b,pfxL);let _:=if ld(e,296)!=0 then writeSampMetaRow(c,ld(e,363),aM,ld(e,296),ld(e,297),0,cA(ld(e,298),b),i1(ld(g,1))) else 0;
   prepAutoBatchStepLoop(e,bs,gB,mT,iE,i1(b),i1(aM))
- ) else (let _:=setBdLane(bd,b,0,aM,cP);prepAutoBatchStepLoop(e,bs,gB,mT,iE,i1(b),aM))
+ ) else (let _:=setBdLane(bd,b,0,aM,cP);let _:=setBdPfx(bd,b,0);prepAutoBatchStepLoop(e,bs,gB,mT,iE,i1(b),aM))
 partial def finishAutoBatchStepLoop(e:u64,bs:u64,gB:u64,b:u64,bS:u64):u64 uses[Metal,Store]:=
  if b>=bS then 0 else let bd:=ld(e,219);
  let _:=if bdMb(bd,b)=1 then (let nt:=Metal.readU32(ld(e,0),ld(e,69),cM(bdRow(bd,b),4));let _:=outPushTok(ld(gB,b),nt);let _:=setBsTok(bs,b,nt);setBsPos(bs,b,i1(bsPos(bs,b)))) else 0;
@@ -2314,7 +2360,8 @@ partial def decodeSpecChainBatchLoop(e:u64,bt:u64):u64 uses[Clock,Console.Write,
 partial def initBatchGenLoop(pB:u64,fT:u64,dC:u64,bs:u64,gB:u64,b:u64,bS:u64,mT:u64):u64 uses[Store]:=
  if b>=bS then 0 else let g:=zalloc(24);let cp:=u64Max2(mT,16);let _:=st(g,0,Store.alloc(cM(cp,4)));let _:=st(g,2,cp);
  let ft:=ld(fT,b);let _:=if mT>0 then outPushTok(g,ft) else 0;let _:=st(gB,b,g);
- let _:=setBsTok(bs,b,ft);let _:=setBsPos(bs,b,ld(ld(pB,b),1));let _:=setBsDCtx(bs,b,ld(dC,b));initBatchGenLoop(pB,fT,dC,bs,gB,i1(b),bS,mT)
+ let pfxL:=if ld(pB,64)!=0 then ld(ld(pB,64),1) else 0;
+ let _:=setBsTok(bs,b,ft);let _:=setBsPos(bs,b,cA(pfxL,ld(ld(pB,b),1)));let _:=setBsDCtx(bs,b,ld(dC,b));initBatchGenLoop(pB,fT,dC,bs,gB,i1(b),bS,mT)
 partial def initBatchTreeAllLoop(pB:u64,fT:u64,aB:u64,hA:u64,b:u64,bS:u64,mT:u64,uH:u64):u64 uses[Store]:=
  if b>=bS then 0 else let bx:=ld(pB,b);let nP:=ld(bx,1);let cp:=cA(cA(nP,mT),32);let a:=zalloc(24);
  let _:=st(a,0,Store.alloc(cM(cp,4)));let _:=st(a,2,cp);let _:=copyPromptToAll(a,ld(bx,0),nP);let _:=outPushTok(a,ld(fT,b));
@@ -2332,13 +2379,15 @@ partial def runOnceBatch(e:u64,pB:u64,o:u64,mt:u64):u64 uses[Clock,Console.Write
  let bR0:=if ld(o,2)>0 then ld(o,2) else if dT=1 then u64Min(8,tb) else 8;
  let bR:=if bR0<2||bR0>16 then die(Store.lit("Invalid --draft-block (must be 2..16)")) else bR0;
  let _:=profReset(e);let sA:=zalloc(512);let fT:=zalloc(512);let dC:=zalloc(512);let cBd:=zalloc(4096);let fA:=zalloc(512);
+ let pfxB:=ld(pB,64);let nPfx:=if pfxB!=0 then ld(pfxB,1) else 0;
  let sP:=sumBoxLensLoop(pB,0,bS,0,0);let tP0:=Clock.ns();
- let aI:=if cM(bS,chkDiv(cS0,bS))>=ld(e,160)&&sP>=ld(e,160) then aneEnsureInit(e,sP) else 0;
+ let _:=if nPfx>0 then (let _:=ensureCascadePrefixKv(e,nPfx);prefillCascadePrefixOnce(e,ld(pfxB,0),nPfx)) else 0;
+ let aI:=if nPfx=0&&cM(bS,chkDiv(cS0,bS))>=ld(e,160)&&sP>=ld(e,160) then aneEnsureInit(e,sP) else 0;
  let _:=st(e,174,0);let _:=st(e,173,0);let _:=st(e,249,0);let _:=prefillBatchLoop(e,pB,sA,fT,dC,cS0,cBd,fA);
  let rP:=cS(Clock.ns(),tP0);let pN:=if rP>aI then cS(rP,aI) else 0;
  let gB:=zalloc(512);let bs:=zalloc(5120);let _:=initBatchGenLoop(pB,fT,dC,bs,gB,0,bS,mT);
  let stB:=zalloc(16);let r3:=zalloc(24);let _:=if mT>1 then profReset(e) else 0;let _:=st(e,249,1);let tD0:=Clock.ns();
- let _:=if mT>1 then (if ld(e,18)=1&&ld(o,19)=0&&ld(o,47)=0 then (
+ let _:=if mT>1 then (if nPfx=0&&ld(e,18)=1&&ld(o,19)=0&&ld(o,47)=0 then (
   let aB:=zalloc(512);let hA:=zalloc(512);let _:=if dT=1 then initBatchTreeAllLoop(pB,fT,aB,hA,0,bS,mT,ld(o,24)) else 0;
   let bt:=zalloc(80);let _:=sW4(bt,0,bs,gB,aB,hA);let _:=sW4(bt,4,o,stB,cBd,bR);let _:=st(bt,8,if dT=1 then tb else bR);let _:=st(bt,9,r3);
   let _:=if dT=1 then decodeSpecTreeBatchLoop(e,bt) else decodeSpecChainBatchLoop(e,bt);
@@ -2358,8 +2407,9 @@ partial def runBatchRepeatsLoop(e:u64,rs:u64,ri:u64,lG:u64):u64 uses[Clock,Conso
  let _:=if nR>1 then printStatsCommon(e,Store.lit("STATS_RUN "),i1(ri),cA(ld(rs,3),ld(e,175)),ld(rs,1),sumBoxLensLoop(g,0,bS,0,0),sumBoxLensLoop(g,0,bS,1,0),mt) else 0;
  runBatchRepeatsLoop(e,rs,i1(ri),g)
 partial def runBatchMain(mD:u64,o:u64,sC:u64):u64 uses[Clock,Console.Write,Disk.Write,Files.Read,Metal,Store]:=
- let bS:=ld(o,32);let o3:=zalloc(24);let _:=loadBatchPromptsAndBumpCtx(mD,o,o3);let pB:=ld(o3,1);let tLN:=ld(o3,2);let _:=Store.free(o3);
- let sP:=sumBoxLensLoop(pB,0,bS,0,0);let t0:=Clock.ns();let dD:=ld(o,1);let wD:=if dD!=0&&ld(o,19)=0 then 1 else 0;
+ let bS:=ld(o,32);let o3:=zalloc(24);let _:=loadBatchPromptsAndBumpCtx(mD,o,o3);let tk:=ld(o3,0);let pB:=ld(o3,1);let tLN:=ld(o3,2);let _:=Store.free(o3);
+ let nPfx:=if ld(pB,64)!=0 then ld(ld(pB,64),1) else 0;
+ let sP:=cA(nPfx,sumBoxLensLoop(pB,0,bS,0,0));let t0:=Clock.ns();let dD:=ld(o,1);let wD:=if nPfx=0&&dD!=0&&ld(o,19)=0 then 1 else 0;
  let e:=engineLoad(mD,ld(o,18),ld(o,7),ld(o,8),buildEngineFlags(o,wD,0),bS,sC);
  let _:=resolveDefaultTreeBudget(e,o);let _:=aneConfigure(e,o,mD);
  let _:=if wD=1 then draftLoad(e,dD,ld(o,35),cA(ld(o,36),cM(ld(o,37),2))) else 0;let _:=applyAutoTreeCal(e,o);
@@ -2368,12 +2418,12 @@ partial def runBatchMain(mD:u64,o:u64,sC:u64):u64 uses[Clock,Console.Write,Disk.
  let nR:=u64Max2(ld(o,23),1);let pA:=zalloc(cM(nR,8));let dA:=zalloc(cM(nR,8));let rs:=zalloc(64);
  let _:=sW4(rs,0,pB,sP,o,lN);let _:=sW4(rs,4,mt,pA,dA,nR);let gB:=runBatchRepeatsLoop(e,rs,0,0);
  let _:=if nR>1 then (let _:=sortU64Loop(pA,1,nR);let _:=sortU64Loop(dA,1,nR);let m:=chkDiv(nR,2);let _:=st(mt,0,ld(pA,m));st(mt,1,ld(dA,m))) else 0;
- let _:=printBatchGenLanesLoop(gB,0,bS);
+ let _:=if bS=1 then (let g:=ld(gB,0);let sb:=sbNew(512);let _:=sbPushStr(sb,Store.lit("GEN_TOKENS "));let _:=printCsvIdsLoop(sb,ld(g,0),0,ld(g,1));let _:=sbPushByte(sb,10);let _:=sbFlushFd(1,sb);let _:=sbFree(sb);if tk!=0&&ld(o,10)=0 then (let ds:=tokDecode(tk,ld(g,0),ld(g,1));let _:=sbPushByte(ds,10);let _:=sbFlushFd(1,ds);sbFree(ds)) else 0) else printBatchGenLanesLoop(gB,0,bS);
  let _:=printStatsCommon(e,Store.lit("STATS "),0,cA(lN,ld(e,175)),sP,sumBoxLensLoop(gB,0,bS,0,0),sumBoxLensLoop(gB,0,bS,1,0),mt);
- let _:=printProfile(e);let _:=dumpLayerStatsJson(e,ld(o,38));let _:=aneShutdown(e);let _:=Metal.close(ld(e,0));Console.exit(0)
+ let _:=printProfile(e);let _:=dumpLayerStatsJson(e,ld(o,38));let _:=freeCascadePrefixKv(e);let _:=aneShutdown(e);let _:=Metal.close(ld(e,0));Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(512);
+  let opts := zalloc(576);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
@@ -2400,10 +2450,22 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let up := parseCliArgs(Cli.argc(), 1, opts);
   let uv := validateSamplingOpts(opts);
   let serveBatch := ld(opts, 61);
+  let nPfxSrc := chkAdd(chkAdd(if ld(opts, 62) != 0 then 1 else 0, if ld(opts, 63) != 0 then 1 else 0), if ld(opts, 64) != 0 then 1 else 0);
+  let hasSharedPfx := if nPfxSrc > 0 then 1 else 0;
   let bSizeRaw := ld(opts, 32);
   let bSize := if bSizeRaw = u64Max() then (if serveBatch = 1 then 16 else 1) else bSizeRaw;
   let wBsz := st(opts, 32, bSize);
   let uChkB := if validBatchSize(bSize) = 0 then die(Store.lit("Unsupported --batch value (must be 1..64)")) else 0;
+  let uChkPfx := if nPfxSrc > 1 then die(Store.lit("Specify only one of --shared-prefix, --shared-prefix-file, --shared-prefix-tokens-file"))
+    else if hasSharedPfx = 1 && serveBatch = 1 then die(Store.lit("--shared-prefix cannot be combined with --serve-batch"))
+    else if hasSharedPfx = 1 && (ld(opts, 55) != 0 || ld(opts, 50) != 0) then die(Store.lit("--shared-prefix cannot be combined with CLS modes"))
+    else if hasSharedPfx = 1 && ld(opts, 46) != 0 then die(Store.lit("--shared-prefix does not support --image-feats"))
+    else if hasSharedPfx = 1 && (ld(opts, 13) != 0 || ld(opts, 54) != 0) then die(Store.lit("--shared-prefix does not support --dump-logits or --raw-output"))
+    else if hasSharedPfx = 1 && ld(opts, 25) != 0 then die(Store.lit("--shared-prefix cannot be combined with --prefix-cache"))
+    else if hasSharedPfx = 1 && ld(opts, 1) != 0 && ld(opts, 19) = 0 then die(Store.lit("--shared-prefix does not support --draft (pass --no-draft)"))
+    else if ld(opts, 65) != 0 && serveBatch = 0 && hasSharedPfx = 0 then die(Store.lit("--max-prefix requires --serve-batch or --shared-prefix"))
+    else if ld(opts, 65) != 0 && serveBatch = 1 && ld(opts, 65) >= (if ld(opts, 52) != 0 then ld(opts, 52) else ld(opts, 7)) then die(Store.lit("--max-prefix must be less than --max-ctx"))
+    else 0;
   let uChkSrv := if serveBatch = 1 && (ld(opts, 55) != 0 || ld(opts, 50) != 0) then die(Store.lit("--serve-batch cannot be combined with CLS modes"))
     else if serveBatch = 1 && ld(opts, 46) != 0 then die(Store.lit("--serve-batch does not support --image-feats"))
     else if serveBatch = 1 && (ld(opts, 13) != 0 || ld(opts, 54) != 0) then die(Store.lit("--serve-batch does not support --dump-logits or --raw-output"))
@@ -2418,11 +2480,11 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
   let aneS0 := if ld(opts, 30) = 0 then 1024 else ld(opts, 30);
   let wAneS := st(opts, 30, aneS0);
-  let defaultChunk := if serveBatch = 1 then u64Max2(512, bSize) else if bSize > 1 then 1024 else if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 then 2048 else chkMul(aneS0, 2);
+  let defaultChunk := if serveBatch = 1 then u64Max2(512, bSize) else if bSize > 1 then 1024 else if ld(opts, 12) = 1 then 512 else if ld(opts, 28) = 1 || hasSharedPfx = 1 then 2048 else chkMul(aneS0, 2);
   let effChunk0 := if ld(opts, 8) = 0 then defaultChunk else ld(opts, 8);
   let effChunk := if serveBatch = 1 then u64Max2(effChunk0, bSize) else effChunk0;
   let wChunk := st(opts, 8, effChunk);
-  let maxChunkReq := if bSize = 1 && serveBatch = 0 && ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;
+  let maxChunkReq := if bSize = 1 && serveBatch = 0 && hasSharedPfx = 0 && ld(opts, 28) = 0 && ld(opts, 12) = 0 then u64Max2(effChunk, chkMul(aneS0, 2)) else effChunk;
 
   let modelDir := ld(opts, 0);
   if modelDir = 0 then die(Store.lit("Usage: nano-glimmer --model DIR [--draft DIR] [--batch 1..64] [--prompt TEXT] ..."))
@@ -2431,7 +2493,9 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   else if serveBatch != 0 then
     let c0:=cfgLoadTarget(modelDir);let tk:=tokLoad(modelDir,c0);let _:=Store.free(c0);
     let dD:=ld(opts,1);let wD:=if dD!=0&&ld(opts,19)=0&&ld(opts,21)=1 then 1 else 0;
-    let eng:=engineLoad(modelDir,ld(opts,18),if ld(opts,52)!=0 then ld(opts,52) else ld(opts,7),effChunk,buildEngineFlags(opts,wD,0),bSize,schedCfg);
+    let srvMaxCtx:=if ld(opts,52)!=0 then ld(opts,52) else ld(opts,7);
+    let _:=if ld(opts,65)>0 then st(opts,66,chkSub(srvMaxCtx,ld(opts,65))) else 0;
+    let eng:=engineLoad(modelDir,ld(opts,18),srvMaxCtx,effChunk,buildEngineFlags(opts,wD,0),bSize,schedCfg);
     let _:=resolveDefaultTreeBudget(eng,opts);let _:=aneConfigure(eng,opts,modelDir);
     let _:=if wD=1 then draftLoad(eng,dD,ld(opts,35),chkAdd(ld(opts,36),chkMul(ld(opts,37),2))) else 0;
     let _:=applyAutoTreeCal(eng,opts);let _:=runServeBatch(eng,opts,tk);let _:=aneShutdown(eng);let _:=Metal.close(ld(eng,0));Console.exit(0)
@@ -2458,7 +2522,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
     let u1 := sbPushByte(sb, 10);
     let fl := sbFlushFd(1, sb);
     Console.exit(0)
-  else if bSize > 1 then
+  else if bSize > 1 || hasSharedPfx = 1 then
     runBatchMain(modelDir, opts, schedCfg)
   else
     let pOut3 := zalloc(24);

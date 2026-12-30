@@ -15,7 +15,8 @@
 --   323 = useW8A8   (opt-in Apple10 INT8 NAX for MLX-8bit: --w8a8 && isApple10 && hasMsl41 && targetIsInt8)
 --   380 = hwGen     (raw Apple GPU family generation from Metal.info(ctx, 0); >= 10 on M5)
 --   381..389 M5 M=1 roofline PSOs, 390..395 M5 M=5..8 PSOs (ztg2_g256 + candC_gs64_nf1),
---   400..419 RESERVED (PR 6a/6b), 420..437 M5 M=2..4 h4f PSOs, 438..447 --w8a8 PSOs & scratch.
+--   400..419 PR 6a/6b: 400 psoArSampleBatched, 401..413 PR 6b Cascade KV/PSOs/refcount.
+--   420..437 M5 M=2..4 h4f PSOs, 438..447 --w8a8 PSOs & scratch.
 -- 324..335 M5 NAX single (3 qmodes x m16_sk/m32_sk/m64/m128),
 -- 336..347 M5 NAX multi  (3 qmodes x m16_sk/m32_sk/m64/m128),
 -- 348..356 M5 NAX gu     (3 qmodes x m16_sk/m32/m64),
@@ -130,17 +131,24 @@ partial def loadTargetLayersLoop(eng: u64, i: u64, nLayers: u64) : u64 uses [Con
     let u := if mask = u64Max() || maskHasBit(mask, i) = 1 then loadTargetLayer(eng, i) else 0;
     loadTargetLayersLoop(eng, chkAdd(i, 1), nLayers)
 
+def pow2TailRing(n: u64) : u64 :=
+  if n <= 256 then 256
+  else if n <= 512 then 512
+  else if n <= 1024 then 1024
+  else if n <= 2048 then 2048
+  else 4096
+
 partial def allocSchedKvStep(eng: u64, s: u64, schedLen: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
   let layersArr := ld(eng, 3);
   let kvDescBuf := ld(eng, 78);
-  let maxCtx := ld(eng, 13);
+  let tailCap := ld(eng, 413);
   let bSize := ld(eng, 215);
   let schedKvArr := ld(eng, 236);
   let phys := ld(ld(eng, 233), s);
   let isSl := if chkMod(phys, 4) != 3 then 1 else 0;
-  -- Sliding layers use 4096-slot ring (& 4095u); global layers pad +256 slots for 256-wide page-parallel & direct device-tensor FlashAttn!
-  let kvCap := if isSl = 1 then 4096 else chkAdd(maxCtx, 256);
+  -- Sliding layers use 4096-slot ring (or adaptive power-of-2 tail ring in Cascade); global layers pad +256 slots!
+  let kvCap := if isSl = 1 then chkAdd(ld(eng, 404), 1) else chkAdd(tailCap, 256);
   let laneKvBytes := chkMul(kvCap, 512);
   let kvBytes := chkMul(bSize, laneKvBytes);
   let kc := mAllocPrivate(ctx, kvBytes);
@@ -334,6 +342,77 @@ partial def loadPsosBatch(eng: u64, l3: u64, l4: u64) : u64 uses [Console.Write,
   let u6 := setPso(eng, l3, 400, Store.lit("mg_ar_sample_logits_batched"));
   1
 
+partial def loadPsosCascade(eng: u64, l3: u64, l4: u64, forceM3: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let u0 := if forceM3 = 0 then setPso(eng, l4, 410, Store.lit("mg_m4_cascade_prefix_nax")) else 0;
+  let u1 := setPso2(eng, l3, 411, Store.lit("mg_attn_gqa16_cascade_merge"), Store.lit("mg_m3_cascade_prefix"));
+  1
+
+-- Lazy refcounted Prefix Slot 0 allocator/deallocator (0 B extra VRAM until a prefix is set!)
+partial def freeCascadePrefixKvLoop(ctx: u64, arr: u64, s: u64, schedLen: u64) : u64 uses [Metal, Store] :=
+  if s >= schedLen then 0
+  else
+    let b := chkMul(s, 4);
+    let f0 := mFreeBuf(ctx, ld(arr, b));
+    let f1 := mFreeBuf(ctx, ld(arr, chkAdd(b, 1)));
+    freeCascadePrefixKvLoop(ctx, arr, chkAdd(s, 1), schedLen)
+
+partial def freeCascadePrefixKv(eng: u64) : u64 uses [Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let arr := ld(eng, 405);
+  let u0 := if arr != 0 then
+    let fl := freeCascadePrefixKvLoop(ctx, arr, 0, ld(eng, 231));
+    Store.free(arr)
+  else 0;
+  let u1 := mFreeBuf(ctx, ld(eng, 406));
+  let w0 := st(eng, 402, 0);
+  let w1 := st(eng, 403, 0);
+  let w2 := st(eng, 405, 0);
+  let w3 := st(eng, 406, 0);
+  let w4 := st(eng, 408, 0);
+  st(eng, 409, 0)
+
+partial def allocCascadePrefixKvStep(eng: u64, s: u64, pCap: u64, kvArr: u64, kvDescBuf: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let ctx := ld(eng, 0);
+  let phys := ld(ld(eng, 233), s);
+  let isSl := if chkMod(phys, 4) != 3 then 1 else 0;
+  let kvCap := if isSl = 1 then 4096 else chkAdd(pCap, 256);
+  let kvBytes := chkMul(kvCap, 512);
+  let kc := mAllocPrivate(ctx, kvBytes);
+  let vc := mAllocPrivate(ctx, kvBytes);
+  let zk := mZero(ctx, kc, 0, kvBytes);
+  let zv := mZero(ctx, vc, 0, kvBytes);
+  let kvBase := chkMul(s, 4);
+  let k0 := st(kvArr, kvBase, kc);
+  let k1 := st(kvArr, chkAdd(kvBase, 1), vc);
+  let k2 := st(kvArr, chkAdd(kvBase, 2), isSl);
+  let k3 := st(kvArr, chkAdd(kvBase, 3), kvCap);
+  let kdOff := chkMul(s, 24);
+  let u0 := Metal.writeU64(ctx, kvDescBuf, kdOff, Metal.bufGpuAddr(ctx, kc));
+  let u1 := Metal.writeU64(ctx, kvDescBuf, chkAdd(kdOff, 8), Metal.bufGpuAddr(ctx, vc));
+  let u2 := Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 16), isSl);
+  Metal.writeU32(ctx, kvDescBuf, chkAdd(kdOff, 20), 0)
+
+partial def allocCascadePrefixKvLoop(eng: u64, s: u64, schedLen: u64, pCap: u64, kvArr: u64, kvDescBuf: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if s >= schedLen then 0
+  else
+    let u := allocCascadePrefixKvStep(eng, s, pCap, kvArr, kvDescBuf);
+    allocCascadePrefixKvLoop(eng, chkAdd(s, 1), schedLen, pCap, kvArr, kvDescBuf)
+
+partial def ensureCascadePrefixKv(eng: u64, pLen: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 405) != 0 && ld(eng, 403) >= pLen then 1
+  else
+    let ctx := ld(eng, 0);
+    let uf := freeCascadePrefixKv(eng);
+    let schedLen := ld(eng, 231);
+    let kvArr := zalloc(chkMul(chkMul(schedLen, 4), 8));
+    let kvDescBuf := mAlloc(ctx, chkMul(schedLen, 24));
+    let ul := allocCascadePrefixKvLoop(eng, 0, schedLen, pLen, kvArr, kvDescBuf);
+    let br := mBarrier(ctx);
+    let w0 := st(eng, 403, pLen);
+    let w1 := st(eng, 405, kvArr);
+    let w2 := st(eng, 406, kvDescBuf);
+    1
+
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64, metaBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   let z0 := mZero(ctx, b61, 0, 4096);
   let z1 := mZero(ctx, b108, 0, 32768);
@@ -394,7 +473,7 @@ partial def allocTargetScratch(eng: u64, ctx: u64, cfg: u64, maxChunk: u64, want
   let s216 := st(eng, 216, if isBat = 1 && wantDraft = 1 then mAllocPrivate(ctx, trBytes) else 0);
   let s217 := st(eng, 217, if isBat = 1 then mAlloc(ctx, chkMul(maxChunk, 4)) else 0);
   let s219 := st(eng, 219, if isBat = 1 then zalloc(4096) else 0);
-  let s363 := st(eng, 363, if isBat = 1 then mAlloc(ctx, 65536) else 0);
+  let s363 := st(eng, 363, if isBat = 1 then mAlloc(ctx, u64Max2(65536, chkAdd(16384, chkMul(maxChunk, 4)))) else 0);
   -- Climb 5A/6B scratch: x_sum [maxChunk, 520] f32 + 32 MiB PartSal + GPU-zeroed Private SAL locks + 1 MiB execBatch tape!
   let s74 := st(eng, 74, mAllocPrivate(ctx, chkMul(chkMul(maxChunk, 520), 4)));
   let s75 := st(eng, 75, mAllocPrivate(ctx, 33554432));
@@ -593,7 +672,9 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let m5NaxM8 := chkMod(chkDiv(flagsPack, 32), 2);
   let wantW8A8 := chkMod(chkDiv(flagsPack, 64), 2);
   let wantServeBatch := chkMod(chkDiv(flagsPack, 128), 2);
-  let isBatchEng := if batchSize > 1 || wantServeBatch = 1 then 1 else 0;
+  let wantCascade := chkMod(chkDiv(flagsPack, 256), 2);
+  let tailCtxReq := chkDiv(flagsPack, 512);
+  let isBatchEng := if batchSize > 1 || wantServeBatch = 1 || wantCascade = 1 then 1 else 0;
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1..64)"))
   else
   let minChunk := if batchSize = 1 then 64 else if wantDraft = 1 then u64Max2(64, chkMul(batchSize, 16)) else u64Max2(64, batchSize);
@@ -614,6 +695,11 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let hasMsl41 := ld(eng, 321);
     let w215 := st(eng, 215, batchSize);
     let w104 := st(eng, 104, zalloc(128));
+    let tailCap := if wantCascade = 1 && tailCtxReq > 0 && tailCtxReq < maxCtx then tailCtxReq else maxCtx;
+    let sufSlCap := if wantCascade = 1 && tailCtxReq > 0 && tailCtxReq < maxCtx then pow2TailRing(tailCap) else 4096;
+    let w401 := st(eng, 401, wantCascade);
+    let w404 := st(eng, 404, chkSub(sufSlCap, 1));
+    let w413 := st(eng, 413, tailCap);
     let uSc := storeSchedIntoEng(eng, schedCfg);
 
     let l3 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m3.metallib"), Store.lit("mg_kernels_m3.metal"), 3);
@@ -633,6 +719,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
       loadPsosM5B1(eng, l3, l4)
     else 0;
     let upBat := if isBatchEng = 1 then loadPsosBatch(eng, l3, l4) else 0;
+    let upCas := if wantCascade = 1 then loadPsosCascade(eng, l3, l4, forceM3) else 0;
 
     -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
     let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280), ld(eng, 304));
