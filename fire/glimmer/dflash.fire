@@ -212,9 +212,11 @@ partial def draftLoad(eng: u64, draftDir: u64, selRankOpt: u64, selFlags: u64) :
   else 0;
   let selInt8 := chkMod(selFlags, 2);
   let dumpRanks := chkDiv(selFlags, 2);
-  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128), ld(eng, 242), ld(eng, 280));
+  let stD := stLoadDirTiled(ctx, draftDir, 0, ld(eng, 47), ld(eng, 128), ld(eng, 242), ld(eng, 280), ld(eng, 304));
   let w80 := st(eng, 80, stD);
   let w103 := st(eng, 103, ld(stD, 10));
+  let w303 := st(eng, 303, ld(stD, 27));
+  let w306 := st(eng, 306, ld(stD, 29));
   let w223 := st(eng, 223, selRank);
   let w224 := st(eng, 224, selInt8);
 
@@ -275,7 +277,7 @@ partial def draftCommitKvMatmulLoop(eng: u64, s: u64, tNew: u64) : u64 uses [Con
     let p2 := eSetParam(eng, 2, 2);
     let p3 := eSetParam(eng, 3, chkAdd(chkMul(phys, 8), 1));
     let p4 := eSetParam(eng, 4, 4);
-    let pso := if isGs64 = 1 then ld(eng, 150) else ld(eng, 147);
+    let pso := if ld(eng, 303) = 1 then ld(eng, 309) else if isGs64 = 1 then ld(eng, 150) else ld(eng, 147);
     let ud := eDisp(eng, pso, 32, 1, 4, 128);
     draftCommitKvMatmulLoop(eng, chkAdd(s, 1), tNew)
 
@@ -361,7 +363,7 @@ partial def draftCommitContext(eng: u64, tNew: u64, basePos: u64, skipRows: u64)
       let p4 := eSetParam(eng, 4, 0);
       let upk := eDisp(eng, ld(eng, 42), chkDiv(inK, 256), tNew, 1, 256);
       let bp := eBarrier(eng);
-      let pso := if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
+      let pso := if ld(eng, 303) = 1 then ld(eng, 307) else if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
       let c0 := eSetBuf(eng, 0, ld(eng, 53), 0);
       let c1 := eSetBuf(eng, 1, ld(eng, 102), 0);
       let c2 := eSetBuf(eng, 2, ld(eng, 50), 0);
@@ -848,7 +850,7 @@ partial def draftCommitContextBatch(eng: u64, bd: u64, totalT: u64) : u64 uses [
       let p5 := eSetParam(eng, 5, 0);
       let upk := eDisp(eng, ld(eng, 42), chkDiv(inK, 256), totalT, 1, 256);
       let bp := eBarrier(eng);
-      let pso := if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
+      let pso := if ld(eng, 303) = 1 then ld(eng, 307) else if isGs64 = 1 then ld(eng, 149) else ld(eng, 146);
       let c0 := eSetBuf(eng, 0, ld(eng, 53), 0);
       let c1 := eSetBuf(eng, 1, ld(eng, 102), 0);
       let c2 := eSetBuf(eng, 2, ld(eng, 50), 0);
@@ -1126,7 +1128,7 @@ partial def draftForwardTop16Batch(eng: u64, bs: u64, blockR: u64) : u64 uses [C
   let cp1 := copyDraftPropRowsLoop(eng, 0, nAct, blockR, propP, rowBytes);
   let bc1 := eBarrier(eng);
 
-  let ufn := dispRmsNormBf16From(eng, ld(eng, 51), 0, ld(eng, 87), pTot, ld(cfg, 12), 0, 0);
+  let ufn := dispRmsNormBf16From(eng, ld(eng, 51), 0, ld(eng, 87), pTot, ld(cfg, 12), 0, chkMul(ld(eng, 284), 2));
   let b1 := eBarrier(eng);
 
   let ulm := dispLmHead(eng, pTot, 0);
