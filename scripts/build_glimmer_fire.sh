@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-15.0}
+
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 FIRELANG_ROOT=${FIRELANG_ROOT:-$HOME/firelang}
 FIREC=${FIREC:-$FIRELANG_ROOT/.fire-build/firec}
