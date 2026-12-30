@@ -116,7 +116,7 @@ pub const MegaAdapter = struct {
         var knobs: Knobs = blk: {
             const json_bytes = if (opts.knobs_arg) |arg|
                 presets.byName(arg) orelse try loader.readFile(a, arg)
-            else if (builtin.os.tag != .ios and (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm2")))
+            else if (builtin.os.tag != .ios and std.mem.eql(u8, model_type, "lfm2"))
                 presets.mlx_prefill
             else
                 presets.defaultJsonForModel(model_type);
@@ -132,9 +132,12 @@ pub const MegaAdapter = struct {
         }
         try knobs.validate();
 
-        // Use `gpu.open()` so full kernel library (including `m1_opt.metal` for LFM3 and DFlash2)
-        // is always available across all `src/mega/` frontends.
-        self.ctx = try gpu.open();
+        // Use `gpu.openHybrid()` for LFM3 so it automatically gets Metal 4 MPP NAX
+        // (`lfm3_m4.metal`) alongside full `source` (`cls/cls.metal`, `dflash2.metal`, etc.).
+        self.ctx = if (std.mem.eql(u8, model_type, "lfm3") or std.mem.eql(u8, model_type, "lfm3_vl"))
+            try gpu.openHybrid()
+        else
+            try gpu.open();
         errdefer self.ctx.deinit();
 
         self.store = try weights.Store.init(a, self.ctx, opts.model_dir, try exec.quantGroup(a, cfg_bytes));
