@@ -8,6 +8,40 @@
 -- 296..299 temperature, top-p, seed and RNG step.
 -- 302..318 INT8 (MLX-8bit gs=64, flags=2): 302 targetIsInt8, 303 draftIsInt8, 304 psoRepackMlxQ8,
 -- 305 psoEmbedMlxQ8, 306 draftKpIsBf16Q4, 307..318 M4 INT8 candC/multi/gu/prefill PSOs.
+-- 320..362 Apple10/M5 NAX (eng zalloc(3584) = 448 slots):
+-- 320 isApple10, 321 hasMsl41, 322 useM5NaxM8,
+-- 324..335 M5 NAX single (3 qmodes x m16_sk/m32_sk/m64/m128),
+-- 336..347 M5 NAX multi  (3 qmodes x m16_sk/m32_sk/m64/m128),
+-- 348..356 M5 NAX gu     (3 qmodes x m16_sk/m32/m64),
+-- 357..362 M5 NAX up_swiglu (3 qmodes x m64/m128).
+
+partial def loadLibM41Try(ctx: u64, dirH: u64, lib41H: u64, lib40H: u64, srcFileH: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+  let p0 := joinPath(dirH, lib41H);
+  let l0 := mLoadLib(ctx, p0, 4);
+  let f0 := Store.free(p0);
+  if l0 != 0 then l0
+  else
+    let p1 := joinPath(dirH, srcFileH);
+    let l1 := mLoadLib(ctx, p1, 4);
+    let f1 := Store.free(p1);
+    if l1 != 0 then l1
+    else
+      let relSrc := joinPath(dirH, Store.lit("../../src/glimmer"));
+      let p2 := joinPath(relSrc, srcFileH);
+      let fRel := Store.free(relSrc);
+      let l2 := mLoadLib(ctx, p2, 4);
+      let f2 := Store.free(p2);
+      if l2 != 0 then l2
+      else
+        let p3 := joinPath(Store.lit("src/glimmer"), srcFileH);
+        let l3 := mLoadLib(ctx, p3, 4);
+        let f3 := Store.free(p3);
+        if l3 != 0 then l3
+        else
+          let p4 := joinPath(dirH, lib40H);
+          let l4 := mLoadLib(ctx, p4, 4);
+          let f4 := Store.free(p4);
+          if l4 = 0 then dieMetal(ctx, srcFileH) else l4
 
 partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u64) : u64 uses [Console.Write, Files.Read, Metal, Store]
   requires ver = 3 || ver = 4
@@ -325,6 +359,50 @@ partial def loadPsosClimb12Prefill(eng: u64, ctx: u64, l4: u64) : u64 uses [Cons
   let s213 := st(eng, 213, mPipe(ctx, l4, Store.lit("mg_m4_post_res_prenorm_ane_tmp")));
   1
 
+partial def loadPsosM5NaxQ(eng: u64, ctx: u64, l4: u64, qm: u64, tag: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let sBase := chkAdd(324, chkMul(qm, 4));
+  let mBase := chkAdd(336, chkMul(qm, 4));
+  let gBase := chkAdd(348, chkMul(qm, 3));
+  let uBase := chkAdd(357, chkMul(qm, 2));
+  let pfx := strCat2(Store.lit("mg_m5_nax_"), tag);
+  let k0 := strCat2(pfx, Store.lit("_m16_sk"));
+  let k1 := strCat2(pfx, Store.lit("_m32_sk"));
+  let k2 := strCat2(pfx, Store.lit("_m64"));
+  let k3 := strCat2(pfx, Store.lit("_m128"));
+  let s0 := st(eng, sBase, mPipe(ctx, l4, k0));
+  let s1 := st(eng, chkAdd(sBase, 1), mPipe(ctx, l4, k1));
+  let s2 := st(eng, chkAdd(sBase, 2), mPipe(ctx, l4, k2));
+  let s3 := st(eng, chkAdd(sBase, 3), mPipe(ctx, l4, k3));
+  let f0 := Store.free(k0); let f1 := Store.free(k1); let f2 := Store.free(k2); let f3 := Store.free(k3);
+  let k4 := strCat2(pfx, Store.lit("_multi_m16_sk"));
+  let k5 := strCat2(pfx, Store.lit("_multi_m32_sk"));
+  let k6 := strCat2(pfx, Store.lit("_multi_m64"));
+  let k7 := strCat2(pfx, Store.lit("_multi_m128"));
+  let m0 := st(eng, mBase, mPipe(ctx, l4, k4));
+  let m1 := st(eng, chkAdd(mBase, 1), mPipe(ctx, l4, k5));
+  let m2 := st(eng, chkAdd(mBase, 2), mPipe(ctx, l4, k6));
+  let m3 := st(eng, chkAdd(mBase, 3), mPipe(ctx, l4, k7));
+  let f4 := Store.free(k4); let f5 := Store.free(k5); let f6 := Store.free(k6); let f7 := Store.free(k7);
+  let k8 := strCat2(pfx, Store.lit("_gu_m16_sk"));
+  let k9 := strCat2(pfx, Store.lit("_gu_m32"));
+  let k10 := strCat2(pfx, Store.lit("_gu_m64"));
+  let g0 := st(eng, gBase, mPipe(ctx, l4, k8));
+  let g1 := st(eng, chkAdd(gBase, 1), mPipe(ctx, l4, k9));
+  let g2 := st(eng, chkAdd(gBase, 2), mPipe(ctx, l4, k10));
+  let f8 := Store.free(k8); let f9 := Store.free(k9); let f10 := Store.free(k10);
+  let k11 := strCat2(pfx, Store.lit("_up_swiglu_m64"));
+  let k12 := strCat2(pfx, Store.lit("_up_swiglu_m128"));
+  let u0 := st(eng, uBase, mPipe(ctx, l4, k11));
+  let u1 := st(eng, chkAdd(uBase, 1), mPipe(ctx, l4, k12));
+  let f11 := Store.free(k11); let f12 := Store.free(k12);
+  let fp := Store.free(pfx);
+  1
+
+partial def loadPsosM5Nax(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let u0 := loadPsosM5NaxQ(eng, ctx, l4, 0, Store.lit("q4_g256"));
+  let u1 := loadPsosM5NaxQ(eng, ctx, l4, 1, Store.lit("q4_g64"));
+  loadPsosM5NaxQ(eng, ctx, l4, 2, Store.lit("q8_g64"))
+
 partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64, metaBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   let z0 := mZero(ctx, b61, 0, 4096);
   let z1 := mZero(ctx, b108, 0, 32768);
@@ -333,7 +411,7 @@ partial def zeroPrivateScratch(ctx: u64, b61: u64, b70: u64, b71: u64, b108: u64
   mBarrier(ctx)
 
 partial def allocClimb6Scratch(eng: u64, ctx: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let s53 := st(eng, 53, mAllocPrivate(ctx, 638976));
+  let s53 := st(eng, 53, mAllocPrivate(ctx, 1064960));
   let s58 := st(eng, 58, mAllocPrivate(ctx, 319488));
   let s96 := st(eng, 96, mAllocPrivate(ctx, 638976));
   let s60 := st(eng, 60, mAllocPrivate(ctx, 16384));
@@ -574,6 +652,8 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let profile := chkMod(chkDiv(flagsPack, 2), 2);
   let wantDraft := chkMod(chkDiv(flagsPack, 4), 2);
   let wantCls := chkMod(chkDiv(flagsPack, 8), 2);
+  let noM5Nax := chkMod(chkDiv(flagsPack, 16), 2);
+  let m5NaxM8 := chkMod(chkDiv(flagsPack, 32), 2);
   if validBatchSize(batchSize) = 0 then die(Store.lit("Unsupported batch size (must be 1, 2, 4, or 8)"))
   else
   let minChunk := if batchSize = 1 then 64 else u64Max2(64, chkMul(batchSize, 16));
@@ -581,7 +661,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
   let ctx := Metal.open();
   if ctx = 0 then dieMetal(0, Store.lit("Metal.open"))
   else
-    let eng := zalloc(2560);
+    let eng := zalloc(3584);
     let w0 := st(eng, 0, ctx);
     let cfg := cfgLoadTarget(modelDir);
     let w1 := st(eng, 1, cfg);
@@ -590,12 +670,20 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let w15 := st(eng, 15, 0);
     let w16 := st(eng, 16, forceM3);
     let w17 := st(eng, 17, profile);
+    let isApple10 := if forceM3 = 0 && noM5Nax = 0 && Metal.info(ctx, 0) >= 10 then 1 else 0;
+    let hasMsl41 := if forceM3 = 0 && Metal.info(ctx, 7) != 0 then 1 else 0;
+    let w320 := st(eng, 320, isApple10);
+    let w321 := st(eng, 321, hasMsl41);
+    let w322 := st(eng, 322, if isApple10 = 1 && m5NaxM8 = 1 then 1 else 0);
     let w215 := st(eng, 215, batchSize);
     let w104 := st(eng, 104, zalloc(128));
     let uSc := storeSchedIntoEng(eng, schedCfg);
 
     let l3 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m3.metallib"), Store.lit("mg_kernels_m3.metal"), 3);
-    let l4 := loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
+    let l4 := if hasMsl41 = 1 then
+      loadLibM41Try(ctx, shadersDir, Store.lit("mg_kernels_m41.metallib"), Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"))
+    else
+      loadLibTry(ctx, shadersDir, Store.lit("mg_kernels_m4.metallib"), Store.lit("mg_kernels_m4.metal"), 4);
     let up3 := loadPsosM3(eng, ctx, l3);
     let up4 := loadPsosM4(eng, ctx, l4);
     let s300 := if wantCls != 0 then st(eng, 300, mPipe(ctx, l3, Store.lit("mg_cls_telemetry"))) else 0;
@@ -603,6 +691,7 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up6 := loadPsosClimb6(eng, ctx, l3, l4);
     let up12d := loadPsosDecodeC12(eng, ctx, l3, l4);
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
+    let upM5 := if isApple10 = 1 then loadPsosM5Nax(eng, ctx, l4) else 0;
 
     -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
     let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280), ld(eng, 304));
