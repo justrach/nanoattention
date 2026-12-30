@@ -62,6 +62,10 @@ else
     xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m3.air" -o "$OUT_DIR/mg_kernels_m3.metallib"
     xcrun -sdk macosx metal -std=metal4.0 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m4.metal" -o "$OUT_DIR/mg_kernels_m4.air"
     xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m4.air" -o "$OUT_DIR/mg_kernels_m4.metallib"
+    if printf '' | xcrun -sdk macosx metal -std=metal4.1 -x metal - -c -o /dev/null >/dev/null 2>&1; then
+        xcrun -sdk macosx metal -std=metal4.1 -O2 -Wall -Werror -c "$ROOT/src/glimmer/mg_kernels_m4.metal" -o "$OUT_DIR/mg_kernels_m41.air"
+        xcrun -sdk macosx metallib "$OUT_DIR/mg_kernels_m41.air" -o "$OUT_DIR/mg_kernels_m41.metallib"
+    fi
     xcrun -sdk macosx metal -std=metal3.2 -O2 -Wall -Werror -c "$ROOT/src/glimmer/gl_vision.metal" -o "$OUT_DIR/gl_vision.air"
     xcrun -sdk macosx metallib "$OUT_DIR/gl_vision.air" -o "$OUT_DIR/gl_vision.metallib"
     xcrun -sdk macosx metal -std=metal4.0 -O2 -Wall -Werror -c "$ROOT/src/glimmer/gl_vision_m4.metal" -o "$OUT_DIR/gl_vision_m4.air"
