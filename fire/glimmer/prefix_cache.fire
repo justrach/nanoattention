@@ -48,6 +48,7 @@ partial def pcCfgHash(eng: u64, opts: u64) : u64 uses [Store] :=
   let u4 := pcPushCfgWords(sb, cfg, 0, 8);
   let u5 := pcPushCfgWords(sb, cfg, 12, 16);
   let u6 := pcPushU64Le(sb, ld(stObj, 10));
+  let u6b := if ld(stObj, 27) = 1 then pcPushU64Le(sb, 8) else 0;
   let u7 := pcPushU64Le(sb, wantDraft);
   let u8 := if wantDraft = 1 then
     let stD := ld(eng, 80);
@@ -55,7 +56,8 @@ partial def pcCfgHash(eng: u64, opts: u64) : u64 uses [Store] :=
     let d1 := if dDir != 0 then sbPushStr(sb, dDir) else 0;
     let d2 := sbPushByte(sb, 0);
     let d3 := pcPushU64Le(sb, ld(stD, 22));
-    pcPushU64Le(sb, ld(eng, 103))
+    let d4 := pcPushU64Le(sb, ld(eng, 103));
+    if ld(eng, 303) = 1 then pcPushU64Le(sb, 8) else 0
   else 0;
   let u9 := if ld(eng, 169) = 0 && ld(eng, 16) = 0 && ld(opts, 8) >= ld(eng, 160) then
     let a1 := pcPushU64Le(sb, 1095648561); -- "ANE1"

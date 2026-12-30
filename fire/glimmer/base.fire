@@ -342,9 +342,9 @@ partial def mTrGpuAddr(ctx: u64, tr: u64) : u64 uses [Metal] :=
 partial def mWriteDesc(ctx: u64, descBuf: u64, slotIdx: u64, arr: u64, arrOff: u64, n: u64, k: u64) : u64 uses [Metal, Store] :=
   let off := chkMul(slotIdx, 32);
   let wp := mTrGpuAddr(ctx, ld(arr, chkAdd(arrOff, 1)));
-  let wpBytes := chkDiv(chkMul(n, k), 2);
-  let wso := chkAdd(wp, wpBytes);
   let flags := ld(arr, chkAdd(arrOff, 3));
+  let wpBytes := if flags = 2 then chkMul(n, k) else chkDiv(chkMul(n, k), 2);
+  let wso := chkAdd(wp, wpBytes);
   let u0 := Metal.writeU64(ctx, descBuf, off, wp);
   let u1 := Metal.writeU64(ctx, descBuf, chkAdd(off, 8), wso);
   let u2 := Metal.writeU64(ctx, descBuf, chkAdd(off, 16), flags);

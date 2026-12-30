@@ -1401,6 +1401,62 @@ Evaluated `videlalvaro/ane-book` techniques empirically against real `Muse-Glimm
 
 ---
 
+## Climb 18: Native INT8 (`qMode=3`, `MLX-8bit gs=64`, `flags=2`) + `gs=64` `B=2..8` Fixes vs Official Splash `1.9.3` (`0f6074d`) / `1.9.1` (`4250b86`) & `MLX`
+
+- **Base & Toolchain**: `nanoattention` `v0.3.93` (`c79e36a9`, branch `feat/glimmer-int8-bench`), self-hosted `justrach/firelang` `origin/main` (`354f6019`, `stage2 == stage3`).
+- **Build & Footprint**: `glimmer_runtime.fire` = **`464,717 / 524,288 B`** (`+8,826 B`, **`59,571 B`** headroom), `0` `--system`, `<= 8` params/fn, `0` Metal 3.2/4.0 `-Wall -Werror` warnings, `otool -L` Apple system frameworks only. Raw receipt: [`benchmarks/muse-glimmer-1.5-30b-int8-vs-splash193-mlx.json`](muse-glimmer-1.5-30b-int8-vs-splash193-mlx.json).
+- **Shared Checkpoints (Single Copy)**:
+  - Target: `netprojects/Muse-Glimmer-1.5-30B-MLX-8bit` (`bits=8, group_size=64` affine, `31 GiB` on disk, all `418` `U32` tensors at odd `off % 16 == 7`, `0` cross-shard `language_model` groups).
+  - Draft: `meta-models/Muse-Glimmer-1.5-30B-assistant` (`BF16`, compatible with `nano-glimmer`, `Splash 1.9.3`, `Splash 1.9.1`, and `MLX`; `kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-8bit` was skipped because Splash `1.9.3` `DraftCheckpoint.cpp` refuses `U32` non-`fractional_q4` drafts).
+- **Parity & Regression Gates (`IOAccelerator recoveryCount: 4 -> 4`, delta `0`)**:
+  - **INT4 Regression Gate**: `check_glimmer_cli.py` **`28/28`**, `check_muse.py` **`19/19` sequences / `1,476` tokens matched**.
+  - **INT8 Logits vs `mlx_vlm`**: `top1=13796 (" Paris")`, **`top5=5/5` exact**, **`cos=0.9999783`** (`--force-m3`: `0.9999786`), `KL=0.000297`.
+  - **Token-level Parity**: `code_gen` `--no-draft` matches `mlx_vlm` **`64/64` bit-for-bit** (`first_diff=None`, step 53 is a `0.0625` 1-BF16-ULP tie); `json_tool` **`128/128`** across `AR`/`BF16`/`INT4` drafts; `math_128t@40` is an exact `0.00000`-nat BF16 tie (`16.50000` vs `16.50000`) in `mlx_vlm`; `B=4/8` `json_tool` **`4/4` & `8/8`** exact; `B=4` ragged `DF` **`4/4`** exact.
+  - **Public CoreML ANE `--ane-verify`**: `52` `S=1024` `.mlmodelc` bundles compiled in `85.22 s`, **`0` silent CPU fallbacks**, warm verify **`0.26–0.87 s`** (`52L` `cos=0.99632`, `16/16` exact greedy; `50L --skip-layers 28,33` `cos=0.99969`, `top5=5/5` exact).
+
+### 18.1 `B=1` INT8 Standard Workloads (`T=0`, `--ignore-eos`, 1 warmup + 3 repeats, `median / best tok/s`)
+
+| Workload (`P → G`) | `nano` INT8 AR | **`nano` INT8 + BF16** | `nano` INT8 + INT4 | `Splash 1.9.3` INT8 (`cli / srv`) | `Splash 1.9.1` INT8 *(spot)* | `MLX` INT8 + BF16 | `nano` vs `Splash 1.9.3` / `MLX` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`math_128t`** (`29→128`) | `22.40` | **`89.70 / 90.69`** (`58.99ms`) | `86.02 / 96.74` | `77.69 / 74.80` (`70.74ms`) | `78.70 / 75.62` | `36.21` | **`+15.5% / +19.9%` · `2.48×`** |
+| **`code_gen`** (`109→256`) | `22.39` | **`68.78 / 70.23`** (`60.77ms`) | `65.19 / 65.55` | `57.68 / 57.69` (`73.50ms`) | `58.33 / 58.34` | `31.81` | **`+19.2%` · `2.16×`** |
+| **`json_tool`** (`148→256`) | `22.37` | **`92.28 / 99.32`** (`58.79ms`) | `78.17 / 80.36` | `77.40 / 77.42` (`73.19ms`) | — | `42.28` | **`+19.2%` · `2.18×`** |
+| **`math_reasoning`** (`124→256`) | `22.35` | **`80.17 / 88.44`** (`64.91ms`) | `71.64 / 72.22` | `72.93 / 72.94` (`68.55ms`) | — | `36.50` | **`+9.9%` · `2.20×`** |
+| **`tech_prose`** (`145→256`) | `22.52` | **`38.23 / 39.01`** (`68.05ms`) | `35.35 / 35.41` | `36.51 / 36.51` (`68.48ms`) | — | `24.74` | **`+4.7%` · `1.55×`** |
+
+- **Memory (`B=1` INT8)**: `nano` **`30.43 GiB` fp / `0.031 GiB` steady RSS** vs `Splash 1.9.3` **`31.33–31.59 GiB` / `2.98–3.23 GiB` RSS** vs `MLX` **`37.20–37.31 GiB` / `36.92 GiB` RSS**.
+
+### 18.2 Batched INT8 Decode (`B=2, 4, 8`) & `Splash 1.9.3` Regression Check
+
+| Batch | Workload | `nano` INT8 (`AR / DF`) | `Splash 1.9.3` INT8 (`cli / srv`) | `Splash 1.9.1` INT8 *(spot)* | `MLX` INT8 AR | `nano` vs `Splash 1.9.3` (`cli / srv`) |
+|---:|---|---|---:|---:|---:|---:|
+| **`B=2`** | `math_128t` | `40.46 / 113.08` (`56.54/l`) | **`116.05 / 121.82`** (`58.02/l`) | — | `29.01` | `-2.6% / -7.2%` |
+| **`B=2`** | `code_gen` | `40.46 /` **`105.26`** (`52.63/l`) | `85.77 / 92.75` (`42.89/l`) | — | `29.40` | **`+22.7% / +13.5%`** |
+| **`B=4`** | `math_128t` | `81.96 /` **`176.50`** (`44.12/l`) | `129.35 / 144.12` (`32.34/l`) | — | `47.84` | **`+36.5% / +22.5%`** |
+| **`B=4`** | `code_gen` | `82.11 /` **`158.95`** (`39.73/l`) | `90.78 / 105.18` (`22.69/l`) | — | `49.09` | **`+75.1% / +51.1%`** |
+| **`B=8`** | `math_128t` | `164.27 /` **`186.05`** (`23.25/l`) | `116.97 / 136.14` (`14.62/l`) | `154.09 / 182.97` (`19.26/l`) | `101.50` | **`+59.1% / +36.7%`** (`+20.7% / +1.7%` vs `1.9.1`) |
+| **`B=8`** | `code_gen` | **`154.20`** `/ 153.67` (`19.27/l`) | `86.04 / 104.96` (`10.75/l`) | — | `102.65` | **`+79.2% / +46.9%`** |
+| **`B=8`** | `hetero_b8` | `140.42 /` **`141.11`** (`17.63/l`) | `59.88 / 106.82` (`7.48/l`) | — | `100.63` | **`+135.7% / +32.1%`** |
+
+- **`Splash 1.9.3` (`0f6074d`) vs `1.9.1` (`4250b86`) Regression on M3 Ultra**:
+  - **INT4 spot-check**: `1.9.3` was **`-16.6%` to `-28.6%` slower** (`+10.8 to +15.2 ms/step`: `math_128t` `99.74/95.75` vs `121.28`, `code_gen` `64.84` vs `86.23`, `INT4 draft` `math_128t` `113.16/108.20` vs `135.67`, `code_gen` `60.27` vs `84.44`), while trimming `~1.0 GiB` footprint.
+  - **INT8 spot-check**: `B=1` nearly flat (`-1.1%` to `-1.3%`), **`B=8` regressed `-24.1% cli / -25.6% srv`** (`116.97/136.14` vs `154.09/182.97`, `+99.3 ms/step`).
+
+### 18.3 Long-Context INT8 Prefill (`1K–32K`) & Warm Decode (`24K / 32K → 64g`)
+
+| Ctx | `nano` GPU | `Splash 1.9.3` GPU | `nano` ANE 52L (`50L`) | `Splash 1.9.3` ANE | `nano` ANE vs `Splash` ANE |
+|---:|---:|---:|---:|---:|---:|
+| **`1K`** | `241.85` | **`336.49`** | — | — | — |
+| **`4K`** | `247.94` | `305.57` | **`403.45`** (**`412.70`**) | `390.68` | **`+3.3%`** (`50L: +5.6%`) |
+| **`8K`** | `271.42` | `315.10` | **`394.64`** | `372.58` | **`+5.9%`** |
+| **`16K`** | `255.52` | `265.00` | `380.61` (`390.62`) | **`395.02`** | `-3.6%` (`50L: -1.1%`) |
+| **`32K`** | **`269.49`** | `237.93` (`+13.3%` nano) | `333.66` (`29.02G` fp) | **`373.50`** (`33.70G` fp) | `-10.7%` (`-4.68 GiB` fp) |
+
+- **Warm `24K` decode**: `nano` lossless BF16 KV **`71.44 ms/step`** (`51.87 tok/s`, `acc=3.70`, **`30.69 GiB` fp**) vs `Splash 1.9.3` `72.88 ms/step` (`int8` KV, `34.10 GiB`) and `75.93 ms/step` (`q4_gs32_zpf16` KV, `31.53 GiB`).
+- **Warm `32K` decode**: `nano` lossless BF16 KV **`77.06 ms/step`** (`62.88 tok/s`, `acc=4.84`, **`30.80 GiB` fp**, `~30 MiB` steady RSS) vs `Splash 1.9.3` `77.48 ms/step` (`int8` KV, `34.46 GiB`) and `74.24 ms/step` (`q4_gs32_zpf16` KV, `31.93 GiB`).
+
+---
+
 ## Provenance, Reproducibility & Upstream PRs
 
 - **Raw Benchmark Artifact**: [`benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json`](muse-glimmer-1.5-30b-vs-splash-mlx.json) (Climb 6 merged `2026-12-20T15:05:42Z`; Climb 7 ANE offload under `climb7_ane_offload`, `2026-12-20T19:12:48Z`; Climb 8 back-to-back vs Official Splash `1.9.0` under `climb8_vs_splash190`; Climb 9 long-context `16K/24K/32K` + regression vs Official Splash `1.9.0 --max-context 36864` under `climb9_longctx_vs_splash190`; Climb 10 mutually-exclusive interleaved `1K–32K` ANE & pure-GPU prefill + short/long decode + warm `24K` cache vs Official Splash `1.9.0 --max-context 36864` under `climb10_prefill_vs_splash190`; Climb 11 Fire `0.0.3.12` + AGX DAG hardening + full head-to-head vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb11_vs_splash_1_9_1`; Climb 12 fused decode SwiGLU + hoisted `gs64`/`Table16` + shared-stage Metal 4 prefill GEMM + FP16-aligned 2-pass MLP + KV-head-outer PP-FA + tiled ANE bridge vs Official Splash `1.9.1` `4250b86 --max-context 36864` under `climb12_vs_splash_1_9_1`; Climb 13 batched `B=1,2,4,8` + `CandC_m16` + inline `x_t16` + runtime GPU `E`-sorted `candidate_selector` compaction vs Official Splash `1.9.1` `4250b86 --max-context 36864` and `mlx_vlm 0.8.5` `BatchGenerator` under `climb13_batch_bn_and_latent_pruning`; Climb 14 runtime layer activations/pruning/looping in [`muse-glimmer-1.5-30b-layer-pruning-looping.json`](muse-glimmer-1.5-30b-layer-pruning-looping.json); Climb 15 native `--loop-adapter` + `--trace-steps` engine & Contiguous-Pass-1 trainer + Climb 16 pure-runtime speed hill-climb recorded cleanly on `388,685 B` checked Firelang with `recoveryCount: 4 -> 4`, all local paths sanitized).

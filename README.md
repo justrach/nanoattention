@@ -87,7 +87,7 @@ python3 tools/check_muse.py --model /path/to/Muse-Glimmer-1.5-30B-INT4 \
 
 The check compares each mode to its own previous output across 19 sequences. The baseline already differs between chunk sizes 1 and 512 on one prompt and between greedy and speculative decoding on the JSON prompt. Use `tools/verify_glimmer_fire.py` for cross-mode parity and reference logits.
 
-With a single lane, `nano-glimmer` also accepts MLX affine 4-bit text checkpoints with group size 64. For seeded sampling, pass `--temperature 0.7 --top-p 0.9 --seed 42`. Greedy decoding remains the default. Image features require `nano-glimmer-vision` with BF16 vision tensors, a matching number of image tokens and a single lane. A checkpoint with a quantized vision tower cannot supply those BF16 tensors.
+With `B=1, 2, 4, 8` lanes, `nano-glimmer` accepts MLX affine 4-bit and 8-bit (`INT8`) text checkpoints with group size 64 (including hybrid CoreML ANE prefill with `--ane-verify` on INT8). For seeded sampling, pass `--temperature 0.7 --top-p 0.9 --seed 42`. Greedy decoding remains the default. Image features require `nano-glimmer-vision` with BF16 vision tensors, a matching number of image tokens and a single lane. A checkpoint with a quantized vision tower cannot supply those BF16 tensors.
 
 ## NVIDIA CUDA (Linux)
 
