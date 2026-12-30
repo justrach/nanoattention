@@ -198,7 +198,7 @@ pub fn readFileConfined(
     const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
     defer allocator.free(req_z);
 
-    var last_err: SecurityError = error.PathEscapesAllowlist;
+    var last_err: ?SecurityError = null;
     for (allowed_dirs) |root| {
         if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
         const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
@@ -215,14 +215,14 @@ pub fn readFileConfined(
         }
         switch (st) {
             mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
-            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
+            mk.MK_ERR_SECURITY => return error.PathEscapesAllowlist,
             mk.MK_ERR_IO => {
-                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                if (last_err == null) last_err = error.FileReadFailed;
             },
             else => last_err = error.FileReadFailed,
         }
     }
-    return last_err;
+    return last_err orelse error.FileReadFailed;
 }
 
 fn tryReadConfinedSibling(
@@ -543,7 +543,7 @@ pub fn loadConfinedPage(
     const req_z = allocator.dupeSentinel(u8, req_path, 0) catch return error.OutOfMemory;
     defer allocator.free(req_z);
 
-    var last_err: SecurityError = error.PathEscapesAllowlist;
+    var last_err: ?SecurityError = null;
     for (policy.allowed_dirs) |root| {
         if (root.len == 0 or std.mem.indexOfScalar(u8, root, 0) != null) continue;
         const root_z = allocator.dupeSentinel(u8, root, 0) catch return error.OutOfMemory;
@@ -575,14 +575,14 @@ pub fn loadConfinedPage(
         }
         switch (st) {
             mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
-            mk.MK_ERR_SECURITY => last_err = error.PathEscapesAllowlist,
+            mk.MK_ERR_SECURITY => return error.PathEscapesAllowlist,
             mk.MK_ERR_IO => {
-                if (last_err != error.PathEscapesAllowlist) last_err = error.FileReadFailed;
+                if (last_err == null) last_err = error.FileReadFailed;
             },
             else => last_err = error.FileReadFailed,
         }
     }
-    return last_err;
+    return last_err orelse error.FileReadFailed;
 }
 
 /// Decode and verify an opt-in inline base64 MongrelKV payload (`spec/SECURITY.md` §4).
@@ -622,7 +622,7 @@ fn stripKnownPageExt(path: []const u8) []const u8 {
 }
 
 fn dupZ(alloc: std.mem.Allocator, s: []const u8) [*:0]const u8 {
-    const z = alloc.dupeSentinel(u8, s, 0) catch return "";
+    const z = alloc.dupeSentinel(u8, s, 0) catch @panic("OOM deriving MongrelKV isolation salt");
     return z.ptr;
 }
 
@@ -635,9 +635,9 @@ pub fn computePrefixCacheIsolationSalt(
     base_fingerprint: ?[]const u8,
     pos_offset: u32,
 ) [MONGRELKV_SALT_PREFIX.len + 64]u8 {
-    var stack_buf: [8192]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    const alloc = fba.allocator();
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     const tenant_z: [*:0]const u8 = if (tenant_id.len > 0) dupZ(alloc, tenant_id) else "";
     const sys_z: ?[*:0]const u8 = if (system_prompt_sha256) |s| dupZ(alloc, s) else null;

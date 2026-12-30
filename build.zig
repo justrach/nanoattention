@@ -4,29 +4,53 @@ const MongrelKvDeps = struct {
     c_mod: *std.Build.Module,
     mod: *std.Build.Module,
     c_obj: *std.Build.Step.Compile,
+    test_opts_mod: *std.Build.Module,
 
     fn attach(self: @This(), target_mod: *std.Build.Module) void {
         target_mod.addImport("mongrelkv", self.mod);
         target_mod.addImport("mongrelkv_c", self.c_mod);
+        target_mod.addImport("mongrelkv_test_options", self.test_opts_mod);
     }
 };
 
-fn resolveMongrelKvCDir(b: *std.Build) std.Build.LazyPath {
+const MongrelKvPaths = struct {
+    c_dir: std.Build.LazyPath,
+    conformance_dir: std.Build.LazyPath,
+};
+
+fn resolveMongrelKvPaths(b: *std.Build) ?MongrelKvPaths {
     if (b.option([]const u8, "mongrelkv-c-dir", "Directory containing canonical mongrelkv.h C11 header")) |dir| {
-        return .{ .cwd_relative = dir };
+        return .{
+            .c_dir = .{ .cwd_relative = dir },
+            .conformance_dir = .{ .cwd_relative = b.pathJoin(&.{ dir, "..", "conformance" }) },
+        };
     }
     if (b.graph.environ_map.get("MONGRELKV_C_DIR")) |dir| {
-        if (dir.len > 0) return .{ .cwd_relative = b.dupe(dir) };
+        if (dir.len > 0) {
+            const dup = b.dupe(dir);
+            return .{
+                .c_dir = .{ .cwd_relative = dup },
+                .conformance_dir = .{ .cwd_relative = b.pathJoin(&.{ dup, "..", "conformance" }) },
+            };
+        }
     }
-    return b.dependency("mongrelkv", .{}).path("c");
+    const dep = b.lazyDependency("mongrelkv", .{}) orelse return null;
+    return .{
+        .c_dir = dep.path("c"),
+        .conformance_dir = dep.path("conformance"),
+    };
 }
 
 fn addMongrelKvDeps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    mk_c_dir: std.Build.LazyPath,
+    mk_paths: MongrelKvPaths,
 ) MongrelKvDeps {
+    const mk_c_dir = mk_paths.c_dir;
+    const mk_test_opts = b.addOptions();
+    mk_test_opts.addOptionPathUntracked("conformance_dir", mk_paths.conformance_dir);
+    const test_opts_mod = mk_test_opts.createModule();
     const translate = b.addTranslateC(.{
         .root_source_file = mk_c_dir.path(b, "mongrelkv.h"),
         .target = target,
@@ -60,7 +84,7 @@ fn addMongrelKvDeps(
     });
     mk_mod.addObject(c_obj);
 
-    return .{ .c_mod = c_mod, .mod = mk_mod, .c_obj = c_obj };
+    return .{ .c_mod = c_mod, .mod = mk_mod, .c_obj = c_obj, .test_opts_mod = test_opts_mod };
 }
 
 fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void {
@@ -189,8 +213,8 @@ fn addSmokeExe(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const mk_c_dir = resolveMongrelKvCDir(b);
-    const mongrelkv_deps = addMongrelKvDeps(b, target, optimize, mk_c_dir);
+    const mk_paths = resolveMongrelKvPaths(b) orelse return;
+    const mongrelkv_deps = addMongrelKvDeps(b, target, optimize, mk_paths);
 
     // Cross-platform CPU MongrelKV conformance, security, RoPE, and sparse/hybrid tests (works on Linux & macOS).
     const mk_test_mod = b.createModule(.{
@@ -200,6 +224,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "mongrelkv_c", .module = mongrelkv_deps.c_mod },
+            .{ .name = "mongrelkv_test_options", .module = mongrelkv_deps.test_opts_mod },
         },
     });
     mk_test_mod.addObject(mongrelkv_deps.c_obj);
@@ -228,7 +253,7 @@ pub fn build(b: *std.Build) void {
         break :blk false;
     } else blk: {
         const want = cuda_opt orelse (nvcc_detected != null);
-        if (!want) @panic("nanoattention Linux build has CUDA disabled (no nvcc found or -Dcuda=false); non-CUDA Linux targets are not supported");
+        if (!want) return; // CPU-only test-mongrelkv step is registered above
         break :blk true;
     };
 

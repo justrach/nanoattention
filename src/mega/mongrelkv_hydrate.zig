@@ -837,8 +837,20 @@ pub fn hydrateEngine(
         if (derived.tok_hist_state) |th_sid| {
             if (engine.caches[th_sid] == null) return error.MissingBackingCache;
             const st_spec = engine.program.states[th_sid];
+            const post_reset_seq_cap: u32 = if (engine.growable_seq) blk: {
+                var cap: u32 = engine.initial_seq_cap;
+                if (hydrated_end > cap) {
+                    const aligned = ((hydrated_end + engine.seq_cap_align - 1) / engine.seq_cap_align) * engine.seq_cap_align;
+                    cap = @max(cap, 1);
+                    while (cap < aligned and cap < engine.context) {
+                        cap = @min(engine.context, cap * 2);
+                    }
+                    cap = @min(engine.context, @max(cap, aligned));
+                }
+                break :blk cap;
+            } else @max(engine.seq_cap, hydrated_end);
             const th_cap: u32 = if (st_spec.kind == .sequence)
-                st_spec.capacity(engine.batch, @max(engine.seq_cap, hydrated_end))
+                st_spec.capacity(engine.batch, post_reset_seq_cap)
             else
                 engine.stateCapacity(th_sid);
             if (staged.n_tokens > 0 and staged.tok_hist.len != staged.n_tokens) return error.GeometryMismatch;
@@ -1415,6 +1427,7 @@ fn findConformanceDir(allocator: std.mem.Allocator) !?[]u8 {
         if (s.len > 0) return try allocator.dupe(u8, s);
     }
     const candidates = [_][]const u8{
+        @import("mongrelkv_test_options").conformance_dir,
         "../mongrelkv/conformance",
         "../../mongrelkv/conformance",
     };

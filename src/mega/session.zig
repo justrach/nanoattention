@@ -789,8 +789,32 @@ const ClsState = struct {
     owned_tok: ?tokenizer_mod.Tokenizer = null,
     owned_tok_path: ?[]u8 = null,
     router: ?cls_router.HybridServingRouter = null,
+    session_salts: std.StringHashMapUnmanaged(?[]u8) = .{},
     model_cfg_hash: u64 = 0,
     max_resident_sessions: usize = 64,
+
+    fn saltsEqual(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null and b == null) return true;
+        if (a != null and b != null) return std.mem.eql(u8, a.?, b.?);
+        return false;
+    }
+
+    fn checkSessionSalt(self: *const ClsState, session_id: []const u8, salt: ?[]const u8) error{CacheSaltMismatch}!void {
+        if (self.session_salts.get(session_id)) |bound| {
+            if (!saltsEqual(bound, salt)) return error.CacheSaltMismatch;
+        }
+    }
+
+    fn bindSessionSalt(self: *ClsState, session_id: []const u8, salt: ?[]const u8) !void {
+        const gop = try self.session_salts.getOrPut(self.gpa, session_id);
+        if (!gop.found_existing) {
+            errdefer _ = self.session_salts.remove(session_id);
+            gop.key_ptr.* = try self.gpa.dupe(u8, session_id);
+            gop.value_ptr.* = if (salt) |s| try self.gpa.dupe(u8, s) else null;
+        } else {
+            if (!saltsEqual(gop.value_ptr.*, salt)) return error.CacheSaltMismatch;
+        }
+    }
 
     // Ordinary sessions never read tokenizer files or allocate a CLS tokenizer.
     fn loadDefaultTokenizer(self: *ClsState, a: Allocator) !void {
@@ -812,6 +836,12 @@ const ClsState = struct {
     }
 
     fn deinit(self: *ClsState, engine: *exec.Engine) void {
+        var it = self.session_salts.iterator();
+        while (it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |s| self.gpa.free(s);
+        }
+        self.session_salts.deinit(self.gpa);
         if (self.default_tok) |*t| t.deinit();
         if (self.router) |*r| {
             r.deinit(engine);
@@ -901,6 +931,11 @@ fn handle(
 
     if (request.cls_cmd) |cmd| {
         if (request.reset) {
+            if (cls_state.router) |*r| {
+                if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                    r.clearActive(engine);
+                }
+            }
             engine.reset();
             if (draft) |d| d.reset();
             isolation.reset(gpa);
@@ -909,12 +944,15 @@ fn handle(
         switch (cmd) {
             .ingest => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const ctx_file = request.cls_context_file.?;
                 const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
                 const context_bytes = try loader.readFile(a, ctx_file);
                 const router = try cls_state.ensureRouter(request, true);
                 const summary = try router.ingestAndStore(gpa, engine, tok, session_id, repo_id, context_bytes);
+                try cls_state.bindSessionSalt(session_id, std_salt);
+                try isolation.setSalt(gpa, std_salt, false);
                 if (draft) |d| d.reset();
                 const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
                     try router.saveSession(gpa, session_id, sp)
@@ -939,9 +977,11 @@ fn handle(
             },
             .load => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const load_path = request.cls_load_path.?;
                 const router = try cls_state.ensureRouter(request, false);
                 const summary = try router.loadAndStore(gpa, engine, session_id, load_path, request.cls_repo);
+                try cls_state.bindSessionSalt(session_id, std_salt);
                 const ev: ClsLoadEvent = .{
                     .id = request.id,
                     .cls_session = session_id,
@@ -960,12 +1000,15 @@ fn handle(
             },
             .diff => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const diff_file = request.cls_diff_file.?;
                 const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
                 const diff_bytes = try loader.readFile(a, diff_file);
                 const router = try cls_state.ensureRouter(request, false);
                 const summary = try router.applyDiffToSession(gpa, engine, tok, session_id, repo_id, diff_bytes);
+                try cls_state.bindSessionSalt(session_id, std_salt);
+                try isolation.setSalt(gpa, std_salt, false);
                 if (draft) |d| d.reset();
                 const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
                     try router.saveSession(gpa, session_id, sp)
@@ -1003,6 +1046,7 @@ fn handle(
             .query => {
                 if (request.kv_in != null) return error.ConflictingKvAndCls;
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const router = try cls_state.ensureRouter(request, false);
                 var decoded_query: std.ArrayList(u8) = .empty;
@@ -1621,6 +1665,22 @@ test "session isolation enforces MongrelKV-vs-standard and cross-tenant salt sep
     try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_none, false, null));
     const reset_b = try parse(a, "{\"tokens\":[3],\"reset\":true,\"cache_salt\":\"tenant-b\"}");
     try iso.checkTurn(4, false, reset_b, false, "tenant-b");
+
+    // 4. Parked CLS session cache_salt isolation: distinct tenants MUST NOT restore or overwrite each other's parked sessions.
+    var cls_s: ClsState = .{ .gpa = gpa };
+    defer {
+        var it = cls_s.session_salts.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |s| gpa.free(s);
+        }
+        cls_s.session_salts.deinit(gpa);
+    }
+    try cls_s.bindSessionSalt("s1", "tenant-a");
+    try cls_s.checkSessionSalt("s1", "tenant-a");
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.checkSessionSalt("s1", "tenant-b"));
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.checkSessionSalt("s1", null));
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.bindSessionSalt("s1", "tenant-b"));
 }
 
 test "session request parses DRY and loop_breaker_repeats fields strictly" {

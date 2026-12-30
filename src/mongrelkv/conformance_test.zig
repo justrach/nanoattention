@@ -24,6 +24,7 @@ fn findConformanceDir(allocator: std.mem.Allocator) !?[]u8 {
         if (s.len > 0) return try allocator.dupe(u8, s);
     }
     const candidates = [_][]const u8{
+        @import("mongrelkv_test_options").conformance_dir,
         "../mongrelkv/conformance",
         "../../mongrelkv/conformance",
     };
@@ -1286,5 +1287,27 @@ test "mongrelkv non-Bolt pure full-attention full_0_23 and Bolt fa_plus_22 stagi
             try testing.expect(rej != null);
             try testing.expect(prep == null);
         }
+    }
+
+    // 5. Long tenant_id (> 8192 bytes) MUST NOT silently truncate or collapse distinct isolation salts.
+    {
+        const long_a = try a.alloc(u8, 9000);
+        defer a.free(long_a);
+        @memset(long_a, 'a');
+        const long_b = try a.alloc(u8, 9000);
+        defer a.free(long_b);
+        @memset(long_b, 'b');
+        const psha = [_][]const u8{"99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746"};
+        const sa = security.computePrefixCacheIsolationSalt(long_a, &psha, null, null, 0);
+        const sb = security.computePrefixCacheIsolationSalt(long_b, &psha, null, null, 0);
+        const se = security.computePrefixCacheIsolationSalt("", &psha, null, null, 0);
+        try testing.expect(!std.mem.eql(u8, &sa, &sb));
+        try testing.expect(!std.mem.eql(u8, &sa, &se));
+    }
+
+    // 6. Missing file in confined loader reports FileReadFailed (not PathEscapesAllowlist).
+    {
+        const dirs = [_][]const u8{dir};
+        try expectError(error.FileReadFailed, security.readFileConfined(a, &dirs, "definitely_missing_page.mkkv", 1024));
     }
 }
