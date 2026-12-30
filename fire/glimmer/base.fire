@@ -519,6 +519,62 @@ partial def eTimestamp(eng: u64, slot: u64) : u64 uses [Console.Write, Metal, St
     let w2 := Store.setU32(tape, chkAdd(base, 8), slot);
     tapeStep(eng, cnt)
 
+partial def eEventCmd(eng: u64, subop: u64, slot: u64, postBar: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let fl := chkAdd(655360, if postBar != 0 then 2 else 0);
+  if ld(eng, 107) = 0 then
+    let tape := ld(eng, 105);
+    let z := tapeZeroCmd(tape, 0);
+    let w0 := Store.setU32(tape, 0, subop);
+    let w1 := Store.setU32(tape, 4, fl);
+    let w2 := Store.setU32(tape, 8, slot);
+    mExecBatch(ld(eng, 0), tape, 0, 1)
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let w0 := Store.setU32(tape, base, subop);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), fl);
+    let w2 := Store.setU32(tape, chkAdd(base, 8), slot);
+    tapeStep(eng, cnt)
+
+partial def eRecordToken(eng: u64, slot: u64, postBar: u64) : u64 uses [Console.Write, Metal, Store] :=
+  eEventCmd(eng, 0, slot, postBar)
+
+partial def eWaitToken(eng: u64, slot: u64, postBar: u64) : u64 uses [Console.Write, Metal, Store] :=
+  eEventCmd(eng, 1, slot, postBar)
+
+partial def eHostWaitToken(eng: u64, slot: u64) : u64 uses [Console.Write, Metal, Store] :=
+  eEventCmd(eng, 2, slot, 0)
+
+partial def eWaitAne(eng: u64, jobH: u64, postBar: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then mAneWait(ld(eng, 0), jobH, 1)
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let fl := chkAdd(655360, if postBar != 0 then 2 else 0);
+    let w0 := Store.setU32(tape, base, 3);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), fl);
+    let o0 := Store.setU64(tape, chkAdd(base, 80), jobH);
+    tapeStep(eng, cnt)
+
+partial def eSliceGuard2(eng: u64, b0: u64, o0: u64, l0: u64, b1: u64, o1: u64, l1: u64, wMask: u64) : u64 uses [Console.Write, Metal, Store] :=
+  if ld(eng, 107) = 0 then 0
+  else
+    let cnt := ld(eng, 106);
+    let tape := ld(eng, 105);
+    let base := chkMul(cnt, 256);
+    let w0 := Store.setU32(tape, base, 2);
+    let w1 := Store.setU32(tape, chkAdd(base, 4), 786432);
+    let w2 := Store.setU32(tape, chkAdd(base, 8), wMask);
+    let s0 := Store.setU32(tape, chkAdd(base, 32), b0);
+    let s1 := Store.setU32(tape, chkAdd(base, 36), b1);
+    let f0 := Store.setU64(tape, chkAdd(base, 80), o0);
+    let f1 := Store.setU64(tape, chkAdd(base, 88), o1);
+    let k0 := Store.setU64(tape, chkAdd(base, 120), l0);
+    let k1 := Store.setU64(tape, chkAdd(base, 128), l1);
+    tapeStep(eng, cnt)
+
 partial def eBarrier(eng: u64) : u64 uses [Metal, Store] :=
   if ld(eng, 107) = 0 then mBarrier(ld(eng, 0))
   else

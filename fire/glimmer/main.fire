@@ -58,6 +58,7 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
       chkAdd(i, 2)
   else if strEq(a, Store.lit("--ane-verify")) = 1 then
     let w := st(opts, 45, 1);
+    let we := st(opts, 58, 1);
     chkAdd(i, 1)
   else if strEq(a, Store.lit("--no-m5-nax")) = 1 then
     let w := st(opts, 56, 1);
@@ -100,12 +101,16 @@ partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
     chkAdd(i, 1)
   else if strEq(a, Store.lit("--ane-f")) = 1 && hasNext = 1 then
     let w := st(opts, 29, parseU64(Cli.argStore(chkAdd(i, 1))));
+    let we := st(opts, 58, 1);
+    let wf := st(opts, 59, 1);
     chkAdd(i, 2)
   else if strEq(a, Store.lit("--ane-s")) = 1 && hasNext = 1 then
     let w := st(opts, 30, parseU64(Cli.argStore(chkAdd(i, 1))));
+    let we := st(opts, 58, 1);
     chkAdd(i, 2)
   else if strEq(a, Store.lit("--ane-cache")) = 1 && hasNext = 1 then
     let w := st(opts, 31, Cli.argStore(chkAdd(i, 1)));
+    let we := st(opts, 58, 1);
     chkAdd(i, 2)
   else if hasNext = 0 && (strEq(a, Store.lit("--image-feats")) = 1 || strEq(a, Store.lit("--temperature")) = 1 || strEq(a, Store.lit("--top-p")) = 1 || strEq(a, Store.lit("--seed")) = 1) then
     die2(Store.lit("Missing value for "), a)
@@ -398,7 +403,7 @@ def aneSafeJobWindow() : u64 := 3968
 
 -- Prefill prompt tokens in chunks of chunkSz. Commits traces to draft only for the last 2048 tokens (exact!).
 -- Uses single upfront token upload + offset-indexed eng[68] + mBarrier (non-blocking across chunks!).
-partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64, chunkSz: u64, dumpPath: u64, dumpPos: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
+partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64, chunkSz: u64, dumpPath: u64, dumpPos: u64, chunkIdx: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
   if startIdx >= nPrompt then 0
   else
     let ctx := ld(eng, 0);
@@ -437,6 +442,10 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
       st(eng, 19, endIdx)
     else 0;
 
+    let fj := ld(eng, 174);
+    let lj := ld(eng, 173);
+    let pendAne := if fj != 0 && lj >= fj then chkAdd(chkSub(lj, fj), 1) else 0;
+    let needSync := if useOffset = 0 || pendAne >= aneSafeJobWindow() then 1 else 0;
     let uDump := if hasDumpHere = 1 then
       let sy := mSync(ctx);
       let ua := aneCheckChunkJobs(eng);
@@ -451,12 +460,21 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
         if ld(eng, 296) = 0 then dispArgmax(eng, 1) else dispArSample(eng, 1)
       else 0
     else if isLast = 0 then
-      let sy := mSync(ctx);
-      aneCheckChunkJobs(eng)
+      if needSync = 1 then
+        let sy := mSync(ctx);
+        aneCheckChunkJobs(eng)
+      else
+        let curSlot := chkAdd(4, chkMod(chunkIdx, 2));
+        let prevSlot := chkAdd(4, chkMod(chkAdd(chunkIdx, 1), 2));
+        let tb := tapeBegin(eng);
+        let rc := eRecordToken(eng, curSlot, 1);
+        let hw := if chunkIdx > 0 then eHostWaitToken(eng, prevSlot) else 0;
+        tapeEnd(eng)
     else 0;
 
+    let nextIdx := if hasDumpHere = 1 || needSync = 1 then 0 else chkAdd(chunkIdx, 1);
     let wPos := st(eng, 15, endIdx);
-    prefillChunks(eng, promptIds, nPrompt, endIdx, chunkSz, dumpPath, dumpPos)
+    prefillChunks(eng, promptIds, nPrompt, endIdx, chunkSz, dumpPath, dumpPos, nextIdx)
 
 -- Standard autoregressive target decode loop
 partial def decodeAutoLoop(eng: u64, genBox: u64, curTok: u64, maxTok: u64, ignoreEos: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
@@ -803,7 +821,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
     let zLj := st(eng, 173, 0);
     let tokCap0 := u64Max2(ld(eng, 13), ld(eng, 14));
     let upAll := if nPrompt <= tokCap0 then Metal.upload(ctx, ld(eng, 68), 0, promptIds, 0, chkMul(nPrompt, 4)) else 0;
-    let up := prefillChunks(eng, promptIds, nPrompt, startIdx, chunkSz, dumpPath, dumpPos);
+    let up := prefillChunks(eng, promptIds, nPrompt, startIdx, chunkSz, dumpPath, dumpPos, 0);
     let sy := mSync(ctx);
     aneCheckChunkJobs(eng)
   else 0;
@@ -1045,7 +1063,7 @@ partial def buildSchedCfg(opts: u64) : u64 uses [Console.Write, Store] :=
         let actDMask := if rawDMask = 31 then u64Max() else rawDMask;
 
         let allPassZero := checkAllPassZeroLoop(schedPass, 0, sLen);
-        let aneSchedOk := if allPassZero = 1 && sLen >= 2 && ld(opts, 38) = 0 && ld(opts, 43) = 0 && ld(opts, 32) = 1 then 1 else 0;
+        let aneSchedOk := if allPassZero = 1 && sLen >= 2 && ld(opts, 38) = 0 && ld(opts, 43) = 0 then 1 else 0;
 
         let sc := zalloc(128);
         let w0 := st(sc, 0, sLen);
@@ -2517,6 +2535,7 @@ partial def prefillBatchLoop(eng: u64, pBoxes: u64, startArr: u64, firstTokArr: 
       else 0
     else 0;
     let sy := mSync(ctx);
+    let uaAne := aneCheckChunkJobs(eng);
     let ur := if nFin > 0 then readFinToksLoop(ctx, ld(eng, 69), finLaneArr, firstTokArr, 0, nFin) else 0;
     let ua := advancePrefillStartsLoop(bd, startArr, 0, bSize);
     prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr)
@@ -2873,7 +2892,7 @@ partial def freeGenBoxesLoop(genBoxes: u64, b: u64, bSize: u64) : u64 uses [Stor
     let f2 := Store.free(gb);
     freeGenBoxesLoop(genBoxes, chkAdd(b, 1), bSize)
 
-partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let bSize := ld(eng, 215);
   let uRst := resetActStats(eng);
@@ -2898,11 +2917,17 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
   let cBd := zalloc(4096);
   let finLaneArr := zalloc(512);
 
+  let sumPrompt := sumBoxLensLoop(pBoxes, 0, bSize, 0, 0);
+  let maxBatchM := chkMul(bSize, chkDiv(chunkSz, bSize));
   let tPre0 := Clock.ns();
+  let aneInitNs := if maxBatchM >= ld(eng, 160) && sumPrompt >= ld(eng, 160) then aneEnsureInit(eng, sumPrompt) else 0;
+  let zFj := st(eng, 174, 0);
+  let zLj := st(eng, 173, 0);
   let wPh0 := st(eng, 249, 0);
   let uPre := prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr);
   let tPre1 := Clock.ns();
-  let preNs := chkSub(tPre1, tPre0);
+  let rawPreNs := chkSub(tPre1, tPre0);
+  let preNs := if rawPreNs > aneInitNs then chkSub(rawPreNs, aneInitNs) else 0;
 
   let genBoxes := zalloc(512);
   let bs := zalloc(5120);
@@ -3048,7 +3073,7 @@ partial def printBatchStatsPrefixed(eng: u64, prefixH: u64, runIdx: u64, loadNs:
   let fl := sbFlushFd(2, sb);
   sbFree(sb)
 
-partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBoxes: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBoxes: u64) : u64 uses [Clock, Console.Write, Files.Read, Metal, Store] :=
   let nReps := ld(repState, 7);
   let bSize := ld(eng, 215);
   if repIdx >= nReps then lastGenBoxes
@@ -3069,14 +3094,14 @@ partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBox
     let sd := st(decArr, repIdx, ld(metrics, 1));
     let sumGen := sumBoxLensLoop(gbs, 0, bSize, 0, 0);
     let sumDec := sumBoxLensLoop(gbs, 0, bSize, 1, 0);
+    let effLoadNs := chkAdd(loadNs, ld(eng, 175));
     let uLog := if nReps > 1 then
-      printBatchStatsPrefixed(eng, Store.lit("STATS_RUN "), chkAdd(repIdx, 1), loadNs, sumPrompt, sumGen, sumDec, metrics)
+      printBatchStatsPrefixed(eng, Store.lit("STATS_RUN "), chkAdd(repIdx, 1), effLoadNs, sumPrompt, sumGen, sumDec, metrics)
     else 0;
     runBatchRepeatsLoop(eng, repState, chkAdd(repIdx, 1), gbs)
 
 partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let bSize := ld(opts, 32);
-  let wDisAne := st(opts, 28, 1);
   let pOut3 := zalloc(24);
   let uPrep := loadBatchPromptsAndBumpCtx(modelDir, opts, pOut3);
   let tok := ld(pOut3, 0);
@@ -3092,6 +3117,7 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   let flagsPack := buildEngineFlags(opts, wantDraft, 0);
   let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
   let uTb := resolveDefaultTreeBudget(eng, opts);
+  let uAneCfg := aneConfigure(eng, opts, modelDir);
   let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
   let uCal := applyAutoTreeCal(eng, opts);
@@ -3130,9 +3156,10 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   else 0;
 
   let uOut := printBatchGenLanesLoop(genBoxes, 0, bSize);
-  let uSt := printBatchStatsPrefixed(eng, Store.lit("STATS "), 0, loadNs, sumPrompt, sumGen, sumDec, metrics);
+  let uSt := printBatchStatsPrefixed(eng, Store.lit("STATS "), 0, chkAdd(loadNs, ld(eng, 175)), sumPrompt, sumGen, sumDec, metrics);
   let uPr := printProfile(eng);
   let uDmp := dumpLayerStatsJson(eng, ld(opts, 38));
+  let uAneSd := aneShutdown(eng);
   let cl := Metal.close(ld(eng, 0));
   Console.exit(0)
 
@@ -3169,7 +3196,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   let optBlockChk := ld(opts, 2);
   let uChkBlk := if optBlockChk != 0 && (optBlockChk < 2 || optBlockChk > 16) then die(Store.lit("Invalid --draft-block (must be 2..16)")) else 0;
   let schedCfg := buildSchedCfg(opts);
-  -- Auto-disable ANE when schedule is not ANE-compatible (requires all pass=0, sLen>=2, no layer stats, no loop adapter, batch=1)
+  -- Auto-disable ANE when schedule is not ANE-compatible (requires all pass=0, sLen>=2, no layer stats, no loop adapter)
   let uNoAne := if ld(schedCfg, 14) = 0 then st(opts, 28, 1) else 0;
   let aneSAuto := if ld(opts, 30) = 0 then 1 else 0;
   let chunkAuto := if ld(opts, 8) = 0 then 1 else 0;
@@ -3219,12 +3246,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
     let promptIds := ld(pBox, 0);
     let nPrompt := ld(pBox, 1);
 
-    -- Auto-select S=512 (2-half 512+512 Hybrid2) for nPrompt in [768, 1535] when --ane-s is not pinned;
-    -- nPrompt < 768 keeps aneS=1024 so aneEnsureInit lazy-skips (pure GPU, zero padding).
-    let useAuto512 := if ld(opts, 28) = 0 && ld(opts, 12) = 0 && aneSAuto = 1 && nPrompt >= 768 && nPrompt <= 1535 then 1 else 0;
-    let wAneS1 := if useAuto512 = 1 then st(opts, 30, 512) else 0;
-    let wChk1 := if useAuto512 = 1 && chunkAuto = 1 then st(opts, 8, 1024) else 0;
-    let effMaxChunk := if useAuto512 = 1 && chunkAuto = 1 then 1024 else maxChunkReq;
+    let effMaxChunk := if chunkAuto = 1 && ld(opts, 12) = 0 then u64Max2(maxChunkReq, 2048) else maxChunkReq;
 
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
@@ -3234,6 +3256,16 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
     let uTb := resolveDefaultTreeBudget(eng, opts);
     let uImg := loadImageFeats(eng, ld(opts, 46), promptIds, nPrompt);
     let uAneCfg := aneConfigure(eng, opts, modelDir);
+    -- Auto-select S=512 (2-half 512+512 Hybrid2) ONLY when ANE is actually enabled!
+    -- When ANE is disabled (e.g. --disable-ane or M5 NAX default), keep full 2048 GPU prefill chunk.
+    let useAuto512 := if ld(eng, 169) = 0 && ld(eng, 16) = 0 && aneSAuto = 1 && nPrompt >= 768 && nPrompt <= 1535 then 1 else 0;
+    let wAneS1 := if useAuto512 = 1 then
+      let ws0 := st(opts, 30, 512);
+      st(eng, 160, 512)
+    else 0;
+    let wChk1 := if useAuto512 = 1 && chunkAuto = 1 then st(opts, 8, 1024)
+                 else if ld(eng, 169) = 1 && chunkAuto = 1 && ld(opts, 12) = 0 then st(opts, 8, 2048)
+                 else 0;
     let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
     let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
     let uCal := applyAutoTreeCal(eng, opts);

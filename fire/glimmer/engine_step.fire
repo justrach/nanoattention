@@ -33,6 +33,18 @@ def m4BmForM(m: u64) : u64 :=
   if m <= 8 then 8 else if m <= 16 then 16 else 32
 
 -- Fast per-group (gs=256 or gs=64) BF16 sum -> xsBuf
+partial def dispBf16GroupSumAt(eng: u64, xBuf: u64, xOff: u64, xsOff: u64, m: u64, k: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let b0 := eSetBuf(eng, 0, xBuf, xOff);
+  let b1 := eSetBuf(eng, 1, ld(eng, 74), xsOff);
+  let p0 := eSetParam(eng, 0, m);
+  let p1 := eSetParam(eng, 1, k);
+  let p2 := eSetParam(eng, 2, gs64Mode);
+  let d := if ld(eng, 16) = 0 && gs64Mode = 0 && m >= 32 then
+    eDisp(eng, ld(eng, 192), ceilDiv(chkDiv(k, 256), 8), m, 1, 256)
+  else
+    eDisp(eng, ld(eng, 48), chkDiv(k, 256), m, 1, 32);
+  eBarrier(eng)
+
 partial def dispBf16GroupSumTo(eng: u64, xBuf: u64, xOff: u64, xsBuf: u64, m: u64, k: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
   let b0 := eSetBuf(eng, 0, xBuf, xOff);
   let b1 := eSetBuf(eng, 1, xsBuf, 0);
@@ -46,7 +58,7 @@ partial def dispBf16GroupSumTo(eng: u64, xBuf: u64, xOff: u64, xsBuf: u64, m: u6
   eBarrier(eng)
 
 partial def dispBf16GroupSum(eng: u64, xBuf: u64, xOff: u64, m: u64, k: u64, gs64Mode: u64) : u64 uses [Console.Write, Metal, Store] :=
-  dispBf16GroupSumTo(eng, xBuf, xOff, ld(eng, 74), m, k, gs64Mode)
+  dispBf16GroupSumAt(eng, xBuf, xOff, 0, m, k, gs64Mode)
 
 -- Single Q4 linear dispatch via tiled MGLinearDesc (no softcap; CandC for M=2..8, bulk+tail for M>16!)
 def pack2x32(hi: u64, lo: u64) : u64 := chkAdd(chkMul(hi, 4294967296), lo)
@@ -253,6 +265,7 @@ partial def dispQ4M4(eng: u64, descBuf: u64, descIdx: u64, xMode: u64, yBuf: u64
       let p2 := eSetParam(eng, 2, k);
       let p3 := eSetParam(eng, 3, descIdx);
       let p4 := eSetParam(eng, 4, 0);
+      let p7 := eSetParam(eng, 7, 0);
       let sk := if isGs64 = 1 then 4 else if k >= 16384 then 8 else 4;
       let p8 := eSetParam(eng, 8, sk);
       if m <= 8 then
@@ -799,7 +812,7 @@ partial def dispRmsNormBf16At(eng: u64, hByteOff: u64, xnByteOff: u64, xsByteOff
   let p2 := eSetParam(eng, 2, epsBits);
   let p3 := eSetParam(eng, 3, centered);
   let p4 := eSetParam(eng, 4, 0);
-  let p6 := eSetParam(eng, 6, 0);
+  let p6 := eSetParam(eng, 6, ld(eng, 284));
   let p7 := eSetParam(eng, 7, if useM5NaxForM(eng, m) = 1 then 2 else 0);
   eDisp(eng, ld(eng, 22), m, 1, 1, 1024)
 
@@ -828,6 +841,8 @@ partial def dispRmsNormBf16(eng: u64, hByteOff: u64, wTR: u64, m: u64, epsBits: 
 
 partial def dispQ4DownProjPartial(eng: u64, descIdx: u64, m: u64, kGpu: u64, gFull: u64) : u64 uses [Console.Write, Metal, Store] :=
   let hDim := ld(ld(eng, 1), 0);
+  let isGs64 := if ld(eng, 320) = 0 && ld(eng, 302) = 0 && ld(eng, 284) = 1 then 1 else 0;
+  let uXs := if isGs64 = 1 then dispBf16GroupSum(eng, ld(eng, 62), 0, m, kGpu, 1) else 0;
   let b0 := eSetBuf(eng, 0, ld(eng, 62), 0);
   let b1 := eSetBuf(eng, 1, ld(eng, 73), 0);
   let b2 := eSetBuf(eng, 2, ld(eng, 51), 0);
@@ -837,7 +852,7 @@ partial def dispQ4DownProjPartial(eng: u64, descIdx: u64, m: u64, kGpu: u64, gFu
   let p3 := eSetParam(eng, 3, descIdx);
   let p4 := eSetParam(eng, 4, 0);
   let p7 := eSetParam(eng, 7, gFull);
-  let p8 := eSetParam(eng, 8, 0);
+  let p8 := eSetParam(eng, 8, isGs64);
   if ld(eng, 320) = 1 then
     let qm := descQMode(eng, ld(eng, 73), descIdx);
     let sBase := chkAdd(324, chkMul(qm, 4));
@@ -848,13 +863,18 @@ partial def dispQ4DownProjPartial(eng: u64, descIdx: u64, m: u64, kGpu: u64, gFu
       eDisp(eng, ld(eng, chkAdd(sBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
   else if ld(eng, 302) = 1 then
     eDisp(eng, ld(eng, 314), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
+  else if isGs64 = 1 then
+    let b3 := eSetBuf(eng, 3, ld(eng, 74), 0);
+    let b4 := eSetBuf(eng, 4, ld(eng, 75), 0);
+    let b5 := eSetBuf(eng, 5, ld(eng, 108), 0);
+    eDisp(eng, ld(eng, 156), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 128)
   else
     eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
 
 partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, writeAneX: u64, resScaleBits: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
-  let useBf16X := if ld(eng, 302) = 1 || ld(eng, 320) = 1 then 1 else 0;
+  let useBf16X := if ld(eng, 302) = 1 || ld(eng, 284) = 1 || ld(eng, 320) = 1 then 1 else 0;
   let b0 := eSetBuf(eng, 0, ld(eng, 50), 0);
   let b1 := eSetBuf(eng, 1, ld(eng, 51), 0);
   let b2 := eSetTR(eng, 2, wPostTR);
@@ -875,15 +895,25 @@ partial def dispPostResPreNormF16(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   let p10 := eSetParam(eng, 10, 1040187392); -- 0.125f
   let p11 := eSetParam(eng, 11, resScaleBits);
   let uN := eDisp(eng, ld(eng, 213), m, 1, 1, 1024);
-  if writeAneX = 1 then
+  if writeAneX != 0 then
     let br := eBarrier(eng);
     let aneS := ld(eng, 160);
-    let w0 := eSetBuf(eng, 0, if useBf16X = 1 then ld(eng, 75) else ld(eng, 52), 0);
+    let srcB := if useBf16X = 1 then ld(eng, 75) else ld(eng, 52);
+    let m0 := if writeAneX = 2 then aneS else m;
+    let w0 := eSetBuf(eng, 0, srcB, 0);
     let w1 := eSetBuf(eng, 1, ld(eng, 161), 0);
-    let wp0 := eSetParam(eng, 0, m);
+    let wp0 := eSetParam(eng, 0, m0);
     let wp1 := eSetParam(eng, 1, hDim);
     let wp2 := eSetParam(eng, 2, aneS);
-    eDisp(eng, ld(eng, 211), ceilDiv(aneS, 32), ceilDiv(hDim, 32), 1, 256)
+    let d0 := eDisp(eng, ld(eng, 211), ceilDiv(aneS, 32), ceilDiv(hDim, 32), 1, 256);
+    if writeAneX = 2 then
+      let v0 := eSetBuf(eng, 0, srcB, chkMul(aneS, chkMul(hDim, 2)));
+      let v1 := eSetBuf(eng, 1, ld(eng, 176), 0);
+      let vp0 := eSetParam(eng, 0, chkSub(m, aneS));
+      let vp1 := eSetParam(eng, 1, hDim);
+      let vp2 := eSetParam(eng, 2, aneS);
+      eDisp(eng, ld(eng, 211), ceilDiv(aneS, 32), ceilDiv(hDim, 32), 1, 256)
+    else d0
   else uN
 
 -- Fused PostNorm(1+w, eps=1e-8) + ResidualAdd(h_buf) (+ trace) + NextPreNorm(1+w, eps=1e-5) -> xn_bf16 + x_sum_buf + X_t16_A
@@ -1056,38 +1086,17 @@ partial def dispLayerActStats(eng: u64, nTok: u64, slotIdx: u64) : u64 uses [Con
   let d := eDisp(eng, ld(eng, 244), 1, 1, 1, 256);
   eBarrier(eng)
 
--- Climb 7/8A hybrid prefill PostNorm+Res+PreNorm with fused ANE X/8 write (aneFlags=2) or ANE Y join (aneFlags=1)
-partial def dispAnePostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, doNext: u64, traceSlot: u64, aneFlags: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let cfg := ld(eng, 1);
-  let hDim := ld(cfg, 0);
+-- Tiled ANE output join: eng[51][yOff..] += yAneBuf * 8.0f
+partial def dispAneJoinY(eng: u64, yOff: u64, yAneBuf: u64, m: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hDim := ld(ld(eng, 1), 0);
   let aneS := ld(eng, 160);
-  let b0 := eSetBuf(eng, 0, ld(eng, 50), 0);
-  let b1 := eSetBuf(eng, 1, ld(eng, 51), 0);
-  let b2 := eSetTR(eng, 2, wPostTR);
-  let b3 := eSetTR(eng, 3, wNextTR);
-  let b4 := eSetBuf(eng, 4, ld(eng, 52), 0);
-  let b5 := eSetBuf(eng, 5, ld(eng, 72), 0);
-  let b6 := eSetBuf(eng, 6, ld(eng, 74), 0);
-  let b7 := eSetBuf(eng, 7, ld(eng, 58), 0);
-  let b8 := eSetBuf(eng, 8, ld(eng, 162), 0);
-  let b9 := eSetBuf(eng, 9, ld(eng, 161), 0);
-  let p0 := eSetParam(eng, 0, m);
-  let p1 := eSetParam(eng, 1, hDim);
-  let p2 := eSetParam(eng, 2, ld(cfg, 13));
-  let p3 := eSetParam(eng, 3, ld(cfg, 12));
-  let p4 := eSetParam(eng, 4, 1);
-  let p5 := eSetParam(eng, 5, 1);
-  let p6 := eSetParam(eng, 6, doNext);
-  let p7 := eSetParam(eng, 7, traceSlot);
-  let p8 := eSetParam(eng, 8, 0);
-  let p9 := eSetParam(eng, 9, 1);
-  let p10 := eSetParam(eng, 10, aneFlags);
-  let p11 := eSetParam(eng, 11, aneS);
-  let p12 := eSetParam(eng, 12, aneS);
-  let p13 := eSetParam(eng, 13, 1090519040); -- 8.0f (Compact-SiLU v2 outputs y/8, free GPU *8 join)
-  let p14 := eSetParam(eng, 14, 1040187392); -- 0.125f input scale (prevents ANE FP16 conv overflow)
-  let gx := if aneFlags = 2 then aneS else m;
-  eDisp(eng, ld(eng, 163), gx, 1, 1, 1024)
+  let j0 := eSetBuf(eng, 0, ld(eng, 51), yOff);
+  let j1 := eSetBuf(eng, 1, yAneBuf, 0);
+  let jp0 := eSetParam(eng, 0, m);
+  let jp1 := eSetParam(eng, 1, hDim);
+  let jp2 := eSetParam(eng, 2, aneS);
+  let jp3 := eSetParam(eng, 3, 1090519040); -- 8.0f
+  eDisp(eng, ld(eng, 212), ceilDiv(m, 32), ceilDiv(hDim, 32), 1, 256)
 
 partial def dispLmHeadAt(eng: u64, rowOff: u64, m: u64, applySoftcap: u64) : u64 uses [Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
@@ -1502,33 +1511,45 @@ partial def targetLayerMlpHybrid(eng: u64, stepIdx: u64, nSteps: u64, nTok: u64,
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
   let gpuF := ld(eng, 159);
+  let aneS := ld(eng, 160);
+  let twoHalves := if nTok > aneS then 1 else 0;
   let phys := ld(ld(eng, 233), stepIdx);
   let dBase := chkMul(phys, 8);
   let tp7 := profBegin(eng);
 
-  -- Flush attn + X_ane prep CB and submit concurrent ANE FFN slice [F_gpu .. F_full)
+  -- Commit attn + X_ane prep CB (ordered=1 so GPU FFN waits for X) and submit ANE FFN slice(s)
+  let rt := eRecordToken(eng, 0, 1);
   let fl1 := tapeFlush(eng);
   let aneH := ld(ld(eng, 166), phys);
-  let job := mAneSubmit(ctx, aneH, ld(eng, 167), 0, 2, 1);
-  let uFj := if ld(eng, 174) = 0 then st(eng, 174, job) else 0;
-  let uLj := st(eng, 173, job);
+  let job0 := mAneSubmit(ctx, aneH, ld(eng, 167), 0, 2, 1);
+  let uFj := if ld(eng, 174) = 0 then st(eng, 174, job0) else 0;
+  let job1 := if twoHalves = 1 then mAneSubmit(ctx, aneH, ld(eng, 167), 32, 2, 1) else 0;
+  let uLj := st(eng, 173, if twoHalves = 1 then job1 else job0);
 
-  -- Concurrent GPU FFN slice [0 .. F_gpu): staged 2-pass gate+up+swiglu -> staged down_proj (ZERO bf16_group_sum!)
+  -- Concurrent GPU FFN slice [0 .. F_gpu)
+  let uXs := if ld(eng, 284) = 1 && ld(eng, 302) = 0 && ld(eng, 320) = 0 then
+    dispBf16GroupSum(eng, ld(eng, 52), 0, nTok, hDim, 1)
+  else 0;
   let ugu := dispGateUpSwiglu(eng, descBuf, chkAdd(dBase, 5), 0, ld(eng, 62), nTok, gpuF, hDim);
   let b2 := eBarrier(eng);
   let ud := dispQ4DownProjPartial(eng, chkAdd(dBase, 7), nTok, gpuF, chkDiv(ffnDim, 256));
   let b4 := eBarrier(eng);
 
-  -- Flush GPU FFN CB and hardware-wait for BOTH GPU FFN and ANE done_event (0 CPU stall!)
-  let fl2 := tapeFlush(eng);
-  let uw := mAneWait(ctx, job, 1);
+  -- In-tape hardware wait for ANE done_event(s) + tiled join into eng[51] (0 extra execBatch!)
+  let uw0 := eWaitAne(eng, job0, 2);
+  let uj0 := dispAneJoinY(eng, 0, ld(eng, 162), if twoHalves = 1 then aneS else nTok);
+  let uj1 := if twoHalves = 1 then
+    let uw1 := eWaitAne(eng, job1, 2);
+    dispAneJoinY(eng, chkMul(aneS, chkMul(hDim, 4)), ld(eng, 177), chkSub(nTok, aneS))
+  else 0;
+  let bJ := eBarrier(eng);
 
-  -- Join ANE Y0 into eng[51] + post_ffn_norm + residual (+ trace) + next input_layernorm
+  -- Post-FFN norm + residual (+ trace) + next input_layernorm (native gs64 & M5 NAX support!)
   let tSlot := if recordTrace = 1 then ld(ld(eng, 235), stepIdx) else 99;
   let hasNext := if chkAdd(stepIdx, 1) < nSteps then 1 else 0;
   let wPost := stepPffNormTR(eng, stepIdx);
   let wNext := if hasNext = 1 then stepInNormTR(eng, chkAdd(stepIdx, 1)) else wPost;
-  let upf := dispAnePostResPreNorm(eng, wPost, wNext, nTok, hasNext, tSlot, 1);
+  let upf := dispPostResPreNorm(eng, wPost, wNext, nTok, hasNext, tSlot, 0, 0);
   let b5 := eBarrier(eng);
   profEnd(eng, 7, tp7)
 
@@ -1548,6 +1569,12 @@ partial def aneHalfQkvg(eng: u64, layerIdx: u64, m: u64, xBaseOff: u64, xsBaseOf
     let p3 := eSetParam(eng, 3, chkMul(layerIdx, 8));
     if ld(eng, 302) = 1 then
       eDisp(eng, ld(eng, 316), 272, ceilDiv(m, 64), 1, 64)
+    else if ld(eng, 284) = 1 then
+      let b6 := eSetBuf(eng, 6, ld(eng, 74), xsBaseOff);
+      let b7 := eSetBuf(eng, 7, ld(eng, 75), 0);
+      let b8 := eSetBuf(eng, 8, ld(eng, 108), 0);
+      let p4 := eSetParam(eng, 4, 1);
+      eDisp(eng, ld(eng, 157), 272, ceilDiv(m, 64), 1, 128)
     else
       eDisp(eng, ld(eng, 206), 272, ceilDiv(m, 64), 1, 64)
 
@@ -1573,6 +1600,12 @@ partial def aneHalfOproj(eng: u64, descIdx: u64, m: u64, yBaseOff: u64, xsBaseOf
       eDisp(eng, ld(eng, chkAdd(sBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
   else if ld(eng, 302) = 1 then
     eDisp(eng, ld(eng, 314), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
+  else if ld(eng, 284) = 1 then
+    let b3 := eSetBuf(eng, 3, ld(eng, 74), xsBaseOff);
+    let b4 := eSetBuf(eng, 4, ld(eng, 75), 0);
+    let b5 := eSetBuf(eng, 5, ld(eng, 108), 0);
+    let p8s := eSetParam(eng, 8, 1);
+    eDisp(eng, ld(eng, 156), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 128)
   else
     eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), ceilDiv(m, 64), 1, 64)
 
@@ -1583,21 +1616,15 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
   let rowBase := if halfIdx = 0 then 0 else ld(eng, 180);
   let hOff := chkMul(rowBase, chkMul(hDim, 4));
   let xnOff := chkMul(rowBase, chkMul(hDim, 2));
-  let xsOff := if halfIdx = 0 then 0 else chkMul(aneS, 256);
+  let xsOff := if halfIdx = 0 then 0 else chkMul(aneS, 1280);
   let xAne := if halfIdx = 0 then ld(eng, 161) else ld(eng, 176);
   let yAne := if halfIdx = 0 then ld(eng, 162) else ld(eng, 177);
   let uJoin := if aneFlags = 1 then
-    let j0 := eSetBuf(eng, 0, ld(eng, 51), hOff);
-    let j1 := eSetBuf(eng, 1, yAne, 0);
-    let jp0 := eSetParam(eng, 0, m);
-    let jp1 := eSetParam(eng, 1, hDim);
-    let jp2 := eSetParam(eng, 2, aneS);
-    let jp3 := eSetParam(eng, 3, 1090519040); -- 8.0f
-    let jd := eDisp(eng, ld(eng, 212), ceilDiv(m, 32), ceilDiv(hDim, 32), 1, 256);
+    let jd := dispAneJoinY(eng, hOff, yAne, m);
     eBarrier(eng)
   else 0;
   if aneFlags = 2 then
-    let useBf16X := if ld(eng, 302) = 1 || ld(eng, 320) = 1 then 1 else 0;
+    let useBf16X := if ld(eng, 302) = 1 || ld(eng, 284) = 1 || ld(eng, 320) = 1 then 1 else 0;
     let b0 := eSetBuf(eng, 0, ld(eng, 50), hOff);
     let b1 := eSetBuf(eng, 1, ld(eng, 51), hOff);
     let b2 := eSetTR(eng, 2, wPostTR);
@@ -1647,7 +1674,7 @@ partial def aneHalfPostResPreNorm(eng: u64, wPostTR: u64, wNextTR: u64, m: u64, 
     let p10 := eSetParam(eng, 10, 0);
     let p11 := eSetParam(eng, 11, 0);
     let p12 := eSetParam(eng, 12, ld(eng, 284));
-    let p13 := eSetParam(eng, 13, ld(eng, 320));
+    let p13 := eSetParam(eng, 13, if ld(eng, 320) = 1 || ld(eng, 302) = 1 then 1 else 0);
     if ld(eng, 16) = 0 && hDim = 6656 then
       eDisp(eng, ld(eng, 194), m, 1, 1, 256)
     else
@@ -1662,7 +1689,7 @@ partial def aneHalfAttn(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Consol
   let posStart := chkAdd(ld(eng, 182), rowBase);
   let hOff := chkMul(rowBase, chkMul(hDim, 4));
   let xnOff := chkMul(rowBase, chkMul(hDim, 2));
-  let xsOff := if halfIdx = 0 then 0 else chkMul(aneS, 256);
+  let xsOff := if halfIdx = 0 then 0 else chkMul(aneS, 1280);
   let phys := ld(ld(eng, 233), stepIdx);
   let dBase := chkMul(phys, 8);
   let kvArr := ld(eng, 236);
@@ -1698,6 +1725,9 @@ partial def aneHalfAttn(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Consol
   let u3 := dispTargetAttnCore(eng, kc, vc, isSl, kvCap, nTok, posStart, 0);
   let zXs := st(eng, 186, 0);
   let b3 := eBarrier(eng);
+  let uAxs := if ld(eng, 284) = 1 && ld(eng, 302) = 0 && ld(eng, 320) = 0 then
+    dispBf16GroupSumAt(eng, ld(eng, 59), 0, xsOff, nTok, 4096, 1)
+  else 0;
 
   let u4 := aneHalfOproj(eng, chkAdd(dBase, 4), nTok, hOff, xsOff);
   let b4 := eBarrier(eng);
@@ -1710,16 +1740,19 @@ partial def aneHalfFfnGpu(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Cons
   let hDim := ld(cfg, 0);
   let ffnDim := ld(cfg, 1);
   let gpuF := ld(eng, 159);
+  let aneS := ld(eng, 160);
   let m := if halfIdx = 0 then ld(eng, 180) else ld(eng, 181);
   let rowBase := if halfIdx = 0 then 0 else ld(eng, 180);
   let hOff := chkMul(rowBase, chkMul(hDim, 4));
   let xnOff := chkMul(rowBase, chkMul(hDim, 2));
+  let xsOff := if halfIdx = 0 then 0 else chkMul(aneS, 1280);
   let phys := ld(ld(eng, 233), stepIdx);
   let dBase := chkMul(phys, 8);
   let gxF := chkDiv(gpuF, 32);
   let gyM := ceilDiv(m, 64);
+  let isGs64 := if ld(eng, 320) = 0 && ld(eng, 302) = 0 && ld(eng, 284) = 1 then 1 else 0;
 
-  -- 2-pass staged gate -> up_swiglu -> partial-K down_proj (M5 NAX / INT8 / M4 staged!)
+  -- Gate+Up+SwiGLU -> eng[62] (M5 NAX / INT8 / gs64 / M4 staged)
   let uGu := if ld(eng, 320) = 1 then
     let qm := if ld(eng, 302) = 1 then 2 else if ld(eng, 284) = 1 then 1 else 0;
     let sBase := chkAdd(324, chkMul(qm, 4));
@@ -1759,6 +1792,18 @@ partial def aneHalfFfnGpu(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Cons
     let gp3 := eSetParam(eng, 3, chkAdd(dBase, 5));
     let dGu := eDisp(eng, ld(eng, 318), gxF, gyM, 1, 64);
     eBarrier(eng)
+  else if isGs64 = 1 then
+    let uXs1 := dispBf16GroupSumAt(eng, ld(eng, 52), xnOff, xsOff, m, hDim, 1);
+    let g0 := eSetBuf(eng, 0, ld(eng, 52), xnOff);
+    let g1 := eSetBuf(eng, 1, ld(eng, 73), 0);
+    let g2 := eSetBuf(eng, 2, ld(eng, 62), 0);
+    let g3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
+    let gp0 := eSetParam(eng, 0, m);
+    let gp1 := eSetParam(eng, 1, gpuF);
+    let gp2 := eSetParam(eng, 2, hDim);
+    let gp3 := eSetParam(eng, 3, chkAdd(dBase, 5));
+    let dGu := eDisp(eng, ld(eng, 283), gxF, gyM, 1, 128);
+    eBarrier(eng)
   else
     let g0 := eSetBuf(eng, 0, ld(eng, 52), xnOff);
     let g1 := eSetBuf(eng, 1, ld(eng, 73), 0);
@@ -1780,6 +1825,7 @@ partial def aneHalfFfnGpu(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Cons
     let dU := eDisp(eng, ld(eng, 208), gxF, gyM, 1, 64);
     eBarrier(eng);
 
+  let uXs2 := if isGs64 = 1 then dispBf16GroupSumAt(eng, ld(eng, 62), 0, xsOff, m, gpuF, 1) else 0;
   let dd0 := eSetBuf(eng, 0, ld(eng, 62), 0);
   let dd1 := eSetBuf(eng, 1, ld(eng, 73), 0);
   let dd2 := eSetBuf(eng, 2, ld(eng, 51), hOff);
@@ -1789,7 +1835,7 @@ partial def aneHalfFfnGpu(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Cons
   let dp3 := eSetParam(eng, 3, chkAdd(dBase, 7));
   let dp4 := eSetParam(eng, 4, 0);
   let dp7 := eSetParam(eng, 7, chkDiv(ffnDim, 256));
-  let dp8 := eSetParam(eng, 8, 0);
+  let dp8 := eSetParam(eng, 8, isGs64);
   let dD := if ld(eng, 320) = 1 then
     let qm := if ld(eng, 302) = 1 then 2 else if ld(eng, 284) = 1 then 1 else 0;
     let sBase := chkAdd(324, chkMul(qm, 4));
@@ -1800,6 +1846,11 @@ partial def aneHalfFfnGpu(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Cons
       eDisp(eng, ld(eng, chkAdd(sBase, 3)), chkMul(ceilDiv(m, 128), nTiles), 1, 1, 256)
   else if ld(eng, 302) = 1 then
     eDisp(eng, ld(eng, 314), chkDiv(hDim, 32), gyM, 1, 64)
+  else if isGs64 = 1 then
+    let dd3 := eSetBuf(eng, 3, ld(eng, 74), xsOff);
+    let dd4 := eSetBuf(eng, 4, ld(eng, 75), 0);
+    let dd5 := eSetBuf(eng, 5, ld(eng, 108), 0);
+    eDisp(eng, ld(eng, 156), chkDiv(hDim, 32), gyM, 1, 128)
   else
     eDisp(eng, ld(eng, 205), chkDiv(hDim, 32), gyM, 1, 64);
   eBarrier(eng)
@@ -1814,8 +1865,16 @@ partial def aneHalfJoin(eng: u64, stepIdx: u64, halfIdx: u64, nSteps: u64) : u64
   let u := aneHalfPostResPreNorm(eng, wPost, wNext, m, hasNext, tSlot, halfIdx, 1);
   eBarrier(eng)
 
+partial def aneHalfGuard(eng: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let hBytes := chkMul(ld(ld(eng, 1), 0), 4);
+  let n0B := chkMul(ld(eng, 180), hBytes);
+  let n1B := chkMul(ld(eng, 181), hBytes);
+  eSliceGuard2(eng, ld(eng, 51), 0, n0B, ld(eng, 51), n0B, n1B, 3)
+
 partial def aneSubmitHalf(eng: u64, stepIdx: u64, halfIdx: u64) : u64 uses [Console.Write, Metal, Store] :=
   let ctx := ld(eng, 0);
+  -- Commit Attn CB with ordered=0 so aneSubmit(wait_gpu=1) sees had_open==0 and preserves Metal 4 OOO!
+  let rt := eRecordToken(eng, halfIdx, 0);
   let fl := tapeFlush(eng);
   let phys := ld(ld(eng, 233), stepIdx);
   let aneH := ld(ld(eng, 166), phys);
@@ -1829,30 +1888,38 @@ partial def targetLayersLoopHybrid2(eng: u64, stepIdx: u64, nSteps: u64) : u64 u
   let last := chkSub(nSteps, 1);
   if stepIdx >= last then 0
   else
-    let ctx := ld(eng, 0);
     let nxt := chkAdd(stepIdx, 1);
-    -- Step 1 (Attn-First): H1 Attn -> X1 -> submit job1 immediately so ANE queues stepIdx H1 behind stepIdx H0
+    -- Step 1 (Attn-First): wait H0 Attn(stepIdx) & previous H1 Join, run H1 Attn -> record(1) -> submit job1
+    let wA0 := eWaitToken(eng, 0, 1);
     let uA1 := aneHalfAttn(eng, stepIdx, 1);
     let j1 := aneSubmitHalf(eng, stepIdx, 1);
     let wJ1 := st(eng, 185, j1);
-    -- Step 2: overlap GPU H0 F_gpu FFN with in-flight ANE job0/job1, flush tape, wait job0, join Y0
+    -- Step 2: H0 F_gpu FFN runs concurrently with H1 Attn via DAG tokens + sliceGuard, then in-tape WAIT_ANE(job0) + Join
+    let wF0a := eWaitToken(eng, 0, 0);
+    let wF0b := if stepIdx > 0 then eWaitToken(eng, 3, 0) else 0;
+    let g0 := aneHalfGuard(eng);
     let uF0 := aneHalfFfnGpu(eng, stepIdx, 0);
-    let fl0 := tapeFlush(eng);
-    let w0 := mAneWait(ctx, ld(eng, 184), 1);
+    let rF0 := eRecordToken(eng, 2, 0);
+    let wAne0 := eWaitAne(eng, ld(eng, 184), 0);
+    let wF0j := eWaitToken(eng, 2, 0);
     let uJ0 := aneHalfJoin(eng, stepIdx, 0, nSteps);
-    -- Step 3 (Attn-First): H0 Attn(stepIdx+1) -> X0 -> submit job0' immediately so ANE never idles
+    -- Step 3 (Attn-First, same tape!): wait H1 Attn(stepIdx) & H0 Join, run H0 Attn(nxt) -> record(0) -> submit job0'
+    let wA1 := eWaitToken(eng, 1, 1);
     let uA0 := aneHalfAttn(eng, nxt, 0);
     let j0 := aneSubmitHalf(eng, nxt, 0);
     let wJ0 := st(eng, 184, j0);
-    -- Step 4: overlap GPU H1 F_gpu FFN with in-flight ANE job1/job0', flush tape, wait job1, join Y1
+    -- Step 4: H1 F_gpu FFN runs concurrently with H0 Attn(nxt) via DAG tokens + sliceGuard, then in-tape WAIT_ANE(job1) + Join
+    let wF1a := eWaitToken(eng, 1, 0);
+    let wF1b := eWaitToken(eng, 2, 0);
+    let g1 := aneHalfGuard(eng);
     let uF1 := aneHalfFfnGpu(eng, stepIdx, 1);
-    let fl1 := tapeFlush(eng);
-    let w1 := mAneWait(ctx, j1, 1);
+    let rF1 := eRecordToken(eng, 3, 0);
+    let wAne1 := eWaitAne(eng, j1, 0);
+    let wF1j := eWaitToken(eng, 3, 0);
     let uJ1 := aneHalfJoin(eng, stepIdx, 1, nSteps);
     targetLayersLoopHybrid2(eng, nxt, nSteps)
 
 partial def targetLayersHybrid2Run(eng: u64, nTok: u64, basePos: u64, recordTrace: u64) : u64 uses [Console.Write, Metal, Store] :=
-  let ctx := ld(eng, 0);
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let nSteps := ld(eng, 231);
@@ -1867,10 +1934,10 @@ partial def targetLayersHybrid2Run(eng: u64, nTok: u64, basePos: u64, recordTrac
   -- Initial RMSNorm0 for H0 (offset 0) and H1 (offset n0) using step 0 input norm
   let wIn0 := stepInNormTR(eng, 0);
   let uN0 := dispRmsNormBf16At(eng, 0, 0, 0, wIn0, n0, ld(cfg, 12), 1);
-  let uN1 := dispRmsNormBf16At(eng, chkMul(n0, chkMul(hDim, 4)), chkMul(n0, chkMul(hDim, 2)), chkMul(aneS, 256), wIn0, n1, ld(cfg, 12), 1);
+  let uN1 := dispRmsNormBf16At(eng, chkMul(n0, chkMul(hDim, 4)), chkMul(n0, chkMul(hDim, 2)), chkMul(aneS, 1280), wIn0, n1, ld(cfg, 12), 1);
   let bN := eBarrier(eng);
 
-  -- Prologue: step=0 H0 Attn -> X0 -> submit job0
+  -- Prologue: step=0 H0 Attn -> X0 -> record(0) -> submit job0
   let uA0 := aneHalfAttn(eng, 0, 0);
   let j0 := aneSubmitHalf(eng, 0, 0);
   let wJ0 := st(eng, 184, j0);
@@ -1878,18 +1945,29 @@ partial def targetLayersHybrid2Run(eng: u64, nTok: u64, basePos: u64, recordTrac
   -- Steady-state cross-layer loop stepIdx = 0 .. nSteps-2
   let uLoop := targetLayersLoopHybrid2(eng, 0, nSteps);
 
-  -- Epilogue: step = nSteps-1 (Attn-First)
+  -- Epilogue: step = nSteps-1 (Attn-First + in-tape DAG WAIT_ANE + final join barrier)
   let last := chkSub(nSteps, 1);
+  let wA0 := eWaitToken(eng, 0, 1);
   let uA1 := aneHalfAttn(eng, last, 1);
   let j1 := aneSubmitHalf(eng, last, 1);
+  let wF0a := eWaitToken(eng, 0, 0);
+  let wF0b := eWaitToken(eng, 3, 0);
+  let g0 := aneHalfGuard(eng);
   let uF0 := aneHalfFfnGpu(eng, last, 0);
-  let fl0 := tapeFlush(eng);
-  let w0 := mAneWait(ctx, ld(eng, 184), 1);
+  let rF0 := eRecordToken(eng, 2, 0);
+  let wAne0 := eWaitAne(eng, ld(eng, 184), 0);
+  let wF0j := eWaitToken(eng, 2, 0);
   let uJ0 := aneHalfJoin(eng, last, 0, nSteps);
+  let rJ0 := eRecordToken(eng, 0, 0);
+  let wF1a := eWaitToken(eng, 1, 0);
+  let wF1b := eWaitToken(eng, 2, 0);
+  let g1 := aneHalfGuard(eng);
   let uF1 := aneHalfFfnGpu(eng, last, 1);
-  let fl1 := tapeFlush(eng);
-  let w1 := mAneWait(ctx, j1, 1);
-  aneHalfJoin(eng, last, 1, nSteps)
+  let rF1 := eRecordToken(eng, 3, 0);
+  let wAne1 := eWaitAne(eng, j1, 0);
+  let wF1j := eWaitToken(eng, 3, 0);
+  let uJ1 := aneHalfJoin(eng, last, 1, nSteps);
+  eWaitToken(eng, 0, 1)
 
 partial def targetLayersLoop(eng: u64, stepIdx: u64, nSteps: u64, nTok: u64, basePos: u64, recordTrace: u64, useTreeMask: u64, isDecode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if stepIdx >= nSteps then 0
@@ -1914,7 +1992,7 @@ partial def targetForward(eng: u64, nTok: u64, basePos: u64, logitsMode: u64, lo
   let dumpStats := ld(eng, 243);
   let aneS := ld(eng, 160);
   let minHalf := chkDiv(aneS, 2);
-  let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 && ld(eng, 275) = 1 && dumpStats = 0 && ld(eng, 259) = 0 then 1 else 0;
+  let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 && ld(eng, 275) = 1 && dumpStats = 0 && ld(eng, 259) = 0 && nTok > 64 && chkMul(nTok, chkMul(hDim, 2)) <= 33554432 then 1 else 0;
   let useAne2 := if aneReady = 1 && nTok >= chkAdd(aneS, minHalf) && nTok <= chkMul(aneS, 2) then 1 else 0;
   let useAne1 := if aneReady = 1 && useAne2 = 0 && nTok = aneS then 1 else 0;
 
@@ -2478,7 +2556,7 @@ partial def targetAttnPass2BatchLoop(eng: u64, stepIdx: u64, bd: u64, b: u64, bS
     else 0;
     targetAttnPass2BatchLoop(eng, stepIdx, bd, chkAdd(b, 1), bSize)
 
-partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u64, aneWriteX: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   let cfg := ld(eng, 1);
   let hDim := ld(cfg, 0);
   let phys := ld(ld(eng, 233), stepIdx);
@@ -2525,7 +2603,9 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let uLoraO := adpPostOProj(eng, stepIdx, totalM);
   let wPa := stepPaNormTR(eng, stepIdx);
   let wPf := stepPfNormTR(eng, stepIdx);
-  let upa := if ld(eng, 16) = 0 && ld(eng, 284) = 0 && ld(eng, 320) = 0 && totalM > 64 then
+  let upa := if aneWriteX != 0 then
+    dispPostResPreNormF16(eng, wPa, wPf, totalM, aneWriteX, resScale)
+  else if ld(eng, 16) = 0 && ld(eng, 284) = 0 && ld(eng, 320) = 0 && totalM > 64 then
     dispPostResPreNormF16(eng, wPa, wPf, totalM, 0, resScale)
   else
     dispPostResPreNorm(eng, wPa, wPf, totalM, 1, 99, resScale, hasAdp);
@@ -2533,13 +2613,16 @@ partial def targetLayerAttnBatch(eng: u64, stepIdx: u64, bd: u64, useTreeMask: u
   let uSn1 := if ld(eng, 243) = 1 then snapActBuf(eng, ld(eng, 247), totalM) else 0;
   profEnd(eng, 5, tp5)
 
-partial def targetLayersLoopBatch(eng: u64, stepIdx: u64, nSteps: u64, bd: u64, recordTrace: u64, useTreeMask: u64, isDecode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def targetLayersLoopBatch(eng: u64, stepIdx: u64, nSteps: u64, bd: u64, recordTrace: u64, useTreeMask: u64, isDecode: u64, aneMode: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
   if stepIdx >= nSteps then 0
   else
     let totalM := ld(bd, 322);
-    let ua := targetLayerAttnBatch(eng, stepIdx, bd, useTreeMask);
-    let um := targetLayerMlp(eng, stepIdx, nSteps, totalM, recordTrace, isDecode);
-    targetLayersLoopBatch(eng, chkAdd(stepIdx, 1), nSteps, bd, recordTrace, useTreeMask, isDecode)
+    let ua := targetLayerAttnBatch(eng, stepIdx, bd, useTreeMask, aneMode);
+    let um := if aneMode != 0 then
+      targetLayerMlpHybrid(eng, stepIdx, nSteps, totalM, recordTrace)
+    else
+      targetLayerMlp(eng, stepIdx, nSteps, totalM, recordTrace, isDecode);
+    targetLayersLoopBatch(eng, chkAdd(stepIdx, 1), nSteps, bd, recordTrace, useTreeMask, isDecode, aneMode)
 
 partial def copyFinishRowsLoop(eng: u64, bd: u64, idx: u64, nFinish: u64, rowBytes: u64) : u64 uses [Console.Write, Metal, Store] :=
   if idx >= nFinish then 0
@@ -2584,7 +2667,10 @@ partial def targetForwardBatch(eng: u64, bd: u64, logitsMode: u64, recordTrace: 
     let b1 := eBarrier(eng);
     let pe1 := profEnd(eng, 1, tp1);
 
-    let uLay := targetLayersLoopBatch(eng, 0, nSteps, bd, recordTrace, useTreeMask, isDecode);
+    let aneS := ld(eng, 160);
+    let aneReady := if ld(eng, 168) = 1 && ld(eng, 169) = 0 && useTreeMask = 0 && isDecode = 0 && ld(eng, 275) = 1 && ld(eng, 243) = 0 && ld(eng, 259) = 0 && totalM > 64 && chkMul(totalM, chkMul(hDim, 2)) <= 33554432 then 1 else 0;
+    let aneMode := if aneReady = 1 && totalM >= aneS && totalM <= chkMul(aneS, 2) then (if totalM > aneS then 2 else 1) else 0;
+    let uLay := targetLayersLoopBatch(eng, 0, nSteps, bd, recordTrace, useTreeMask, isDecode, aneMode);
 
     let uTail := if logitsMode = 2 then 0
     else if logitsMode = 1 then

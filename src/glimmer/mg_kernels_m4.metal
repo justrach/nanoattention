@@ -1293,6 +1293,7 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
 
     const MGLinearDesc d = descs[desc_idx];
     const uint G = uint(K) >> 8;
+    const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
     const uint G64 = G << 2;
     const int M_ext = ((M + BM - 1) / BM) * BM;
 
@@ -1315,7 +1316,7 @@ kernel void mg_m4_q4_gs64_gemm_sal_impl(
     const uint g_chunk = (G + SK - 1u) / SK;
     const uint g_beg = min(sk * g_chunk, G);
     const uint g_end = min(g_beg + g_chunk, G);
-    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G_w);
 
     if constexpr (BM == 8) {
         const int gm = m0 + acc_g.get_multidimensional_index(uint16_t(0))[1];

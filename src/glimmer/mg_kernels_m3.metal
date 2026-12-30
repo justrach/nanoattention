@@ -6103,6 +6103,7 @@ kernel void mg_ane_repack_q4_w8_rows(
 
     const MGLinearDesc d = descs[desc_idx];
     const bool is_int8 = (d.flags & 2ull) != 0ull;
+    const bool is_gs64 = (d.flags & 1ull) != 0ull;
     device const uint *wp32 = (device const uint *)d.wp;
     device const uint *wso32 = reinterpret_cast<device const uint *>(d.wso);
     const uint G = H >> 8;
@@ -6121,6 +6122,15 @@ kernel void mg_ane_repack_q4_w8_rows(
             const char q8 = as_type<char>(d.wp[tidx * 8192ull + uint64_t(r) * 256ull + uint64_t(tid)]);
             const float2 so = mg_unpack_bf16_sc_mid(wso32[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
             const float w = fma(so.x, float(q8), so.y);
+            mx = max(mx, fabs(w));
+        }
+    } else if (is_gs64) {
+        for (uint g = 0u; g < G; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+            const uint q4 = (packed >> shift) & 15u;
+            const float2 so = float2(d.wso[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
+            const float w = fma(so.x, float(q4), so.y);
             mx = max(mx, fabs(w));
         }
     } else {
@@ -6154,6 +6164,16 @@ kernel void mg_ane_repack_q4_w8_rows(
             const char q8 = as_type<char>(d.wp[tidx * 8192ull + uint64_t(r) * 256ull + uint64_t(tid)]);
             const float2 so = mg_unpack_bf16_sc_mid(wso32[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
             const float w = fma(so.x, float(q8), so.y);
+            const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
+            dst_row[(uint64_t(g) << 8) + uint64_t(tid)] = char(q);
+        }
+    } else if (is_gs64) {
+        for (uint g = 0u; g < G; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+            const uint q4 = (packed >> shift) & 15u;
+            const float2 so = float2(d.wso[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
+            const float w = fma(so.x, float(q4), so.y);
             const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
             dst_row[(uint64_t(g) << 8) + uint64_t(tid)] = char(q);
         }
@@ -6192,6 +6212,7 @@ kernel void mg_ane_repack_q4_w8_cols(
 
     const MGLinearDesc d = descs[desc_idx];
     const bool is_int8 = (d.flags & 2ull) != 0ull;
+    const bool is_gs64 = (d.flags & 1ull) != 0ull;
     device const uint *wp32 = (device const uint *)d.wp;
     device const uint *wso32 = reinterpret_cast<device const uint *>(d.wso);
     const uint G_full = K_full >> 8;
@@ -6211,6 +6232,15 @@ kernel void mg_ane_repack_q4_w8_cols(
             const char q8 = as_type<char>(d.wp[tidx * 8192ull + uint64_t(r) * 256ull + uint64_t(tid)]);
             const float2 so = mg_unpack_bf16_sc_mid(wso32[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
             const float w = fma(so.x, float(q8), so.y);
+            mx = max(mx, fabs(w));
+        }
+    } else if (is_gs64) {
+        for (uint ga = 0u; ga < G_ane; ++ga) {
+            const uint64_t tidx = nt_g + uint64_t(g_start + ga);
+            const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+            const uint q4 = (packed >> shift) & 15u;
+            const float2 so = float2(d.wso[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
+            const float w = fma(so.x, float(q4), so.y);
             mx = max(mx, fabs(w));
         }
     } else {
@@ -6244,6 +6274,16 @@ kernel void mg_ane_repack_q4_w8_cols(
             const char q8 = as_type<char>(d.wp[tidx * 8192ull + uint64_t(r) * 256ull + uint64_t(tid)]);
             const float2 so = mg_unpack_bf16_sc_mid(wso32[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
             const float w = fma(so.x, float(q8), so.y);
+            const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
+            dst_row[(uint64_t(ga) << 8) + uint64_t(tid)] = char(q);
+        }
+    } else if (is_gs64) {
+        for (uint ga = 0u; ga < G_ane; ++ga) {
+            const uint64_t tidx = nt_g + uint64_t(g_start + ga);
+            const uint packed = wp32[tidx * 1024ull + uint64_t(r) * 32ull + uint64_t(w_idx)];
+            const uint q4 = (packed >> shift) & 15u;
+            const float2 so = float2(d.wso[tidx * 128ull + uint64_t(sub_s) * 32ull + uint64_t(r)]);
+            const float w = fma(so.x, float(q4), so.y);
             const int q = int(clamp(rint(w * inv_s), -127.0f, 127.0f));
             dst_row[(uint64_t(ga) << 8) + uint64_t(tid)] = char(q);
         }
