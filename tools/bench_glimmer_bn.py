@@ -669,7 +669,7 @@ def run_nano_case(
     allow_busy: bool = False,
 ) -> Dict[str, Any]:
     B = len(prompt_token_lists)
-    assert B in (1, 2, 4, 8), f"Unsupported batch size: {B}"
+    assert 1 <= B <= 64, f"Unsupported batch size: {B}"
 
     tmp_tok_file: Optional[str] = None
     cmd = [
