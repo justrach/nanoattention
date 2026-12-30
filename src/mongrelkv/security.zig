@@ -102,69 +102,121 @@ pub const VerifiedPage = struct {
     }
 };
 
+const crc32_slicing8: [8][256]u32 = blk: {
+    @setEvalBranchQuota(16000);
+    var t: [8][256]u32 = undefined;
+    for (0..256) |i| {
+        var crc: u32 = @intCast(i);
+        for (0..8) |_| {
+            crc = (crc >> 1) ^ ((crc & 1) * 0xEDB88320);
+        }
+        t[0][i] = crc;
+    }
+    for (1..8) |k| {
+        for (0..256) |i| {
+            const prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][prev & 0xFF];
+        }
+    }
+    break :blk t;
+};
+
+fn hexNibble(ch: u8) ?u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return null;
+}
+
+fn decodeHex64(input: []const u8) SecurityError![32]u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (trimmed.len != 64) return error.InvalidHexDigest;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        const hi = hexNibble(trimmed[i * 2]) orelse return error.InvalidHexDigest;
+        const lo = hexNibble(trimmed[i * 2 + 1]) orelse return error.InvalidHexDigest;
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
 pub fn computeCrc32(data: []const u8) u32 {
-    return mk.mk_crc32(if (data.len == 0) null else data.ptr, data.len);
+    if (data.len < 64) return std.hash.Crc32.hash(data);
+    var crc: u32 = 0xFFFF_FFFF;
+    var i: usize = 0;
+    while (i + 8 <= data.len) : (i += 8) {
+        const one = crc ^ std.mem.readInt(u32, data[i..][0..4], .little);
+        const two = std.mem.readInt(u32, data[i + 4 ..][0..4], .little);
+        crc = crc32_slicing8[7][one & 0xFF] ^
+            crc32_slicing8[6][(one >> 8) & 0xFF] ^
+            crc32_slicing8[5][(one >> 16) & 0xFF] ^
+            crc32_slicing8[4][(one >> 24) & 0xFF] ^
+            crc32_slicing8[3][two & 0xFF] ^
+            crc32_slicing8[2][(two >> 8) & 0xFF] ^
+            crc32_slicing8[1][(two >> 16) & 0xFF] ^
+            crc32_slicing8[0][(two >> 24) & 0xFF];
+    }
+    while (i < data.len) : (i += 1) {
+        crc = crc32_slicing8[0][(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFF_FFFF;
+}
+
+pub fn computeSha256Bytes(data: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return digest;
 }
 
 pub fn computeSha256Hex(data: []const u8) [64]u8 {
+    return std.fmt.bytesToHex(computeSha256Bytes(data), .lower);
+}
+
+pub fn computeSha256AndCrc32(data: []const u8) struct { sha256: [64]u8, crc32: u32 } {
+    if (data.len < 1024 * 1024 or @import("builtin").single_threaded) {
+        return .{ .sha256 = computeSha256Hex(data), .crc32 = computeCrc32(data) };
+    }
+    const CrcJob = struct {
+        data: []const u8,
+        out: u32 = 0,
+        fn run(self: *@This()) void {
+            self.out = computeCrc32(self.data);
+        }
+    };
+    var job: CrcJob = .{ .data = data };
+    if (std.Thread.spawn(.{}, CrcJob.run, .{&job})) |t| {
+        const sha = computeSha256Hex(data);
+        t.join();
+        return .{ .sha256 = sha, .crc32 = job.out };
+    } else |_| {
+        return .{ .sha256 = computeSha256Hex(data), .crc32 = computeCrc32(data) };
+    }
+}
+
+pub fn computeCombinedChecksumBytes(raw: []const u8, page: ?[]const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    if (raw.len > 0) h.update(raw);
+    const sep: [1]u8 = .{if (page != null) 0x01 else 0x00};
+    h.update(&sep);
+    if (page) |p| if (p.len > 0) h.update(p);
     var digest: [32]u8 = undefined;
-    mk.mk_sha256(if (data.len == 0) null else data.ptr, data.len, &digest);
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
+    h.final(&digest);
+    return digest;
 }
 
 pub fn computeCombinedChecksumHex(raw: []const u8, page: ?[]const u8) SecurityError![64]u8 {
-    var digest: [32]u8 = undefined;
-    const p_ptr: ?[*]const u8 = if (page) |p| (if (p.len == 0) null else p.ptr) else null;
-    const p_len: usize = if (page) |p| p.len else 0;
-    const st = mk.mk_combined_page_checksum(
-        if (raw.len == 0) null else raw.ptr,
-        raw.len,
-        p_ptr,
-        p_len,
-        &digest,
-    );
-    if (st != mk.MK_OK) return error.CombinedChecksumMismatch;
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&digest, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
+    return std.fmt.bytesToHex(computeCombinedChecksumBytes(raw, page), .lower);
 }
 
 pub fn ctEqHex32(a: []const u8, b: []const u8) SecurityError!bool {
-    const trimmed_a = std.mem.trim(u8, a, " \t\r\n");
-    const trimmed_b = std.mem.trim(u8, b, " \t\r\n");
-    if (trimmed_a.len != 64 or trimmed_b.len != 64) return error.InvalidHexDigest;
-    var da: [32]u8 = undefined;
-    var db: [32]u8 = undefined;
-    var ha: [65]u8 = undefined;
-    var hb: [65]u8 = undefined;
-    @memcpy(ha[0..64], trimmed_a);
-    ha[64] = 0;
-    @memcpy(hb[0..64], trimmed_b);
-    hb[64] = 0;
-    if (mk.mk_hex_decode_32(&ha, &da) != mk.MK_OK) return error.InvalidHexDigest;
-    if (mk.mk_hex_decode_32(&hb, &db) != mk.MK_OK) return error.InvalidHexDigest;
-    return mk.mk_ct_eq(&da, &db, 32) != 0;
+    const da = try decodeHex64(a);
+    const db = try decodeHex64(b);
+    return std.crypto.timing_safe.eql([32]u8, da, db);
 }
 
 pub fn normalizeHex64(input: []const u8) SecurityError![64]u8 {
-    const trimmed = std.mem.trim(u8, input, " \t\r\n");
-    if (trimmed.len != 64) return error.InvalidHexDigest;
-    var raw: [32]u8 = undefined;
-    var z: [65]u8 = undefined;
-    @memcpy(z[0..64], trimmed);
-    z[64] = 0;
-    if (mk.mk_hex_decode_32(&z, &raw) != mk.MK_OK) return error.InvalidHexDigest;
-    var hex_buf: [65]u8 = undefined;
-    mk.mk_hex_encode(&raw, 32, &hex_buf);
-    var out: [64]u8 = undefined;
-    @memcpy(&out, hex_buf[0..64]);
-    return out;
+    const raw = try decodeHex64(input);
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 /// Syntax-level path validation before handing off to `mk_read_file_confined`.
@@ -329,22 +381,36 @@ pub fn parseManifestJson(allocator: std.mem.Allocator, json_bytes: []const u8) S
     if (mf.has_enable_thinking != 0 and mf.enable_thinking != 0) return error.EnableThinkingForbidden;
 }
 
-/// Verify canonical RFC 2104 HMAC-SHA256 signature on manifest JSON using `mk_verify_manifest_json_hmac`.
-pub fn verifyManifestHmac(manifest_json: []const u8, hmac_key: []const u8) SecurityError!void {
+fn verifyParsedManifestHmac(m: *const mk.mk_manifest_t, hmac_key: []const u8) SecurityError!void {
     if (hmac_key.len == 0) return error.InvalidHmacKey;
-    const st = mk.mk_verify_manifest_json_hmac(
-        if (manifest_json.len == 0) null else manifest_json.ptr,
-        manifest_json.len,
-        hmac_key.ptr,
-        hmac_key.len,
-    );
-    if (st != mk.MK_OK) return error.ManifestHmacMismatch;
+    if (m.has_manifest_hmac_hex == 0) return error.ManifestHmacMismatch;
+    var tag_d = decodeHex64(mkStrSlice(m.manifest_hmac_hex)) catch return error.ManifestHmacMismatch;
+    defer std.crypto.secureZero(u8, &tag_d);
+
+    var canon_ptr: [*c]u8 = null;
+    var canon_len: usize = 0;
+    const cst = mk.mk_manifest_canonical_signing_json(m, &canon_ptr, &canon_len);
+    if (cst != mk.MK_OK or canon_ptr == null) {
+        if (canon_ptr != null) mk.mk_free(canon_ptr);
+        return if (cst == mk.MK_ERR_ALLOC) error.OutOfMemory else error.InvalidManifestJson;
+    }
+    defer mk.mk_free(canon_ptr);
+
+    var act_mac: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &act_mac);
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&act_mac, canon_ptr[0..canon_len], hmac_key);
+    if (!std.crypto.timing_safe.eql([32]u8, act_mac, tag_d)) return error.ManifestHmacMismatch;
 }
 
-fn dupeSentinelOpt(allocator: std.mem.Allocator, s: ?[]const u8) SecurityError!?[:0]u8 {
-    const slice = s orelse return null;
-    if (std.mem.indexOfScalar(u8, slice, 0) != null) return error.InvalidManifestJson;
-    return allocator.dupeSentinel(u8, slice, 0) catch return error.OutOfMemory;
+/// Verify canonical RFC 2104 HMAC-SHA256 signature on manifest JSON using canonical signing JSON + Zig HmacSha256.
+pub fn verifyManifestHmac(manifest_json: []const u8, hmac_key: []const u8) SecurityError!void {
+    if (hmac_key.len == 0) return error.InvalidHmacKey;
+    if (manifest_json.len == 0 or manifest_json.len > MAX_MANIFEST_BYTES) return error.ManifestHmacMismatch;
+    var m: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
+    const st = mk.mk_manifest_parse(manifest_json.ptr, manifest_json.len, &m);
+    if (st != mk.MK_OK) return error.ManifestHmacMismatch;
+    defer mk.mk_manifest_free(&m);
+    return verifyParsedManifestHmac(&m, hmac_key);
 }
 
 fn mkStrSlice(s: mk.mk_str_t) []const u8 {
@@ -352,10 +418,9 @@ fn mkStrSlice(s: mk.mk_str_t) []const u8 {
     return s.ptr[0..s.len];
 }
 
-/// Verify page bytes + optional manifest JSON + optional `.raw` sidecar bytes under `policy`,
-/// delegating manifest parsing, 42-key schema validation, HMAC, `.raw` combined checksum,
-/// provenance verification, and hybrid envelope <-> manifest cross-checking directly to
-/// canonical `mk_verify_manifest_bundle` in `<mongrelkv.h>`.
+/// Verify page bytes + optional manifest JSON + optional `.raw` sidecar bytes under `policy`.
+/// Single-pass hardware-accelerated SHA-256 + slicing-by-8 CRC32 + single manifest parse + single Zig HMAC-SHA256
+/// (eliminates duplicate `verifyManifestHmac`, duplicate `mk_verify_manifest_bundle` re-hash, and scalar C SHA-256).
 /// Caller retains ownership of `page_bytes` on error; on success ownership transfers into `VerifiedPage`.
 pub fn verifyPageAndManifest(
     allocator: std.mem.Allocator,
@@ -364,21 +429,49 @@ pub fn verifyPageAndManifest(
     raw_bytes: ?[]const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
+    _ = allocator;
     if (page_bytes.len == 0 or page_bytes.len > policy.max_page_bytes or page_bytes.len > MAX_PAGE_BYTES) {
         return error.SizeLimitExceeded;
     }
 
-    const crc = computeCrc32(page_bytes);
+    // Compute CRC32 and SHA-256 ONCE (concurrently for blobs >= 1 MiB).
+    const digests = computeSha256AndCrc32(page_bytes);
+    const crc = digests.crc32;
     if (policy.expected_crc32) |exp_crc| {
         if (crc != exp_crc) return error.Crc32Mismatch;
     }
 
-    const sha_hex = computeSha256Hex(page_bytes);
-    var exp_sha_z: [65]u8 = @splat(0);
+    const sha_hex = digests.sha256;
     if (policy.expected_sha256_hex) |exp_sha| {
         const norm = try normalizeHex64(exp_sha);
         if (!try ctEqHex32(&sha_hex, &norm)) return error.PageSha256Mismatch;
-        @memcpy(exp_sha_z[0..64], &norm);
+    }
+
+    const det_fmt = mk.mk_detect_format(page_bytes.ptr, page_bytes.len);
+    const is_hybrid = det_fmt == mk.MK_FORMAT_MHSP or det_fmt == mk.MK_FORMAT_CHSP;
+
+    var hyb_env: mk.mk_hybrid_envelope_t = std.mem.zeroes(mk.mk_hybrid_envelope_t);
+    var have_hyb_env = false;
+    if (is_hybrid) {
+        if (mk.mk_hybrid_envelope_decode(page_bytes.ptr, page_bytes.len, &hyb_env) == mk.MK_OK) {
+            have_hyb_env = true;
+            if (policy.expected_model_fingerprint) |exp| {
+                const ed = decodeHex64(exp) catch return error.HybridFingerprintMismatch;
+                if (!std.crypto.timing_safe.eql([32]u8, hyb_env.model_fingerprint, ed)) return error.HybridFingerprintMismatch;
+            }
+            if (policy.expected_tokenizer_fingerprint) |exp| {
+                const ed = decodeHex64(exp) catch return error.HybridFingerprintMismatch;
+                if (!std.crypto.timing_safe.eql([32]u8, hyb_env.tokenizer_fingerprint, ed)) return error.HybridFingerprintMismatch;
+            }
+            if (policy.expected_adapter_fingerprint) |exp| {
+                const ed = decodeHex64(exp) catch return error.HybridFingerprintMismatch;
+                if (!std.crypto.timing_safe.eql([32]u8, hyb_env.adapter_fingerprint, ed)) return error.HybridFingerprintMismatch;
+            }
+            if (policy.expected_prefix_token_sha256) |exp| {
+                const ed = decodeHex64(exp) catch return error.HybridFingerprintMismatch;
+                if (!std.crypto.timing_safe.eql([32]u8, hyb_env.prefix_token_sha256, ed)) return error.HybridFingerprintMismatch;
+            }
+        }
     }
 
     const needs_hmac = policy.require_hmac or policy.hmac_key != null;
@@ -404,110 +497,125 @@ pub fn verifyPageAndManifest(
     }
     out.has_manifest = true;
 
-    if (policy.hmac_key) |key| {
-        try verifyManifestHmac(mjson, key);
-    } else if (policy.require_hmac) {
+    if (policy.hmac_key == null and policy.require_hmac) {
         return error.InvalidHmacKey;
     }
 
-    // Build canonical `mk_bundle_policy_t` (including `is_hybrid_page` for MHSP/CHSP envelope cross-check).
-    const det_fmt = mk.mk_detect_format(page_bytes.ptr, page_bytes.len);
-    var bpol: mk.mk_bundle_policy_t = std.mem.zeroes(mk.mk_bundle_policy_t);
-    bpol.is_hybrid_page = if (det_fmt == mk.MK_FORMAT_MHSP or det_fmt == mk.MK_FORMAT_CHSP) 1 else 0;
-    if (policy.expected_crc32) |exp_crc| {
-        bpol.check_crc32 = 1;
-        bpol.expected_crc32 = exp_crc;
-    }
-    if (policy.expected_sha256_hex != null) bpol.expected_page_sha256 = &exp_sha_z;
-    if (policy.hmac_key) |key| {
-        bpol.hmac_key = key.ptr;
-        bpol.hmac_key_len = key.len;
-        bpol.require_manifest = 1;
-        bpol.require_checksum = 1;
-    }
-    if (needs_manifest) bpol.require_manifest = 1;
-    if (needs_sys_prov) bpol.require_system_prompt_sha256 = 1;
-    var exp_sys_z: [65]u8 = @splat(0);
-    if (policy.expected_system_prompt_sha256) |exp_sys| {
-        const norm = try normalizeHex64(exp_sys);
-        @memcpy(exp_sys_z[0..64], &norm);
-        bpol.expected_system_prompt_sha256 = &exp_sys_z;
-    }
-    if (needs_base_prov) bpol.require_base_fingerprint = 1;
-    var exp_vo_z: [65]u8 = @splat(0);
-    if (policy.expected_base_fingerprint) |exp_vo| {
-        const norm = try normalizeHex64(exp_vo);
-        @memcpy(exp_vo_z[0..64], &norm);
-        bpol.expected_vo_basis_sha256 = &exp_vo_z;
-    }
-    if (policy.expected_is_oscar_rv_folded) |exp_folded| {
-        bpol.check_is_oscar_rv_folded = 1;
-        bpol.expected_is_oscar_rv_folded = @intFromBool(exp_folded);
-    }
-    const exp_model_z = try dupeSentinelOpt(allocator, policy.expected_model_fingerprint);
-    defer if (exp_model_z) |z| allocator.free(z);
-    if (exp_model_z) |z| bpol.expected_model_fingerprint = z.ptr;
-
-    const exp_tok_z = try dupeSentinelOpt(allocator, policy.expected_tokenizer_fingerprint);
-    defer if (exp_tok_z) |z| allocator.free(z);
-    if (exp_tok_z) |z| bpol.expected_tokenizer_fingerprint = z.ptr;
-
-    const exp_adp_z = try dupeSentinelOpt(allocator, policy.expected_adapter_fingerprint);
-    defer if (exp_adp_z) |z| allocator.free(z);
-    if (exp_adp_z) |z| bpol.expected_adapter_fingerprint = z.ptr;
-
-    var exp_pref_z: [65]u8 = @splat(0);
-    if (policy.expected_prefix_token_sha256) |exp_pref| {
-        const norm = try normalizeHex64(exp_pref);
-        @memcpy(exp_pref_z[0..64], &norm);
-        bpol.expected_prefix_token_sha256 = &exp_pref_z;
-    }
-
-    const r_ptr: ?[*]const u8 = if (raw_bytes) |r| (if (r.len == 0) null else r.ptr) else null;
-    const r_len: usize = if (raw_bytes) |r| r.len else 0;
-    const has_raw: c_int = if (raw_bytes != null) 1 else 0;
-
+    // Parse manifest JSON ONCE via canonical 42-key closed-schema parser in `<mongrelkv.h>`.
     var mf: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
-    const vst = mk.mk_verify_manifest_bundle(
-        page_bytes.ptr,
-        page_bytes.len,
-        mjson.ptr,
-        mjson.len,
-        r_ptr,
-        r_len,
-        has_raw,
-        &bpol,
-        &mf,
-    );
-    if (vst != mk.MK_OK) {
-        // Map canonical status into specific SecurityError variants for callers & diagnostics.
-        if (vst == mk.MK_ERR_HMAC_MISMATCH) return error.ManifestHmacMismatch;
-        if (vst == mk.MK_ERR_CRC_MISMATCH) return error.Crc32Mismatch;
-        if (vst == mk.MK_ERR_DIGEST_MISMATCH) return error.CombinedChecksumMismatch;
-        if (vst == mk.MK_ERR_BAD_HEADER or vst == mk.MK_ERR_INVALID_ARG or vst == mk.MK_ERR_TRAILING_BYTES) return error.InvalidManifestJson;
-        // Distinguish provenance mismatch vs missing provenance on MK_ERR_SECURITY.
-        var pm: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
-        if (mk.mk_manifest_parse(mjson.ptr, mjson.len, &pm) == mk.MK_OK) {
-            defer mk.mk_manifest_free(&pm);
-            if (pm.has_enable_thinking != 0 and pm.enable_thinking != 0) return error.EnableThinkingForbidden;
-            if (needs_hmac and (pm.content_hash.len == 0 or pm.checksum.len == 0)) return error.MissingManifestProvenance;
-            if (policy.expected_system_prompt_sha256) |exp_sys| {
-                if (pm.has_system_prompt_sha256 == 0) return error.MissingManifestProvenance;
-                if (!(ctEqHex32(mkStrSlice(pm.system_prompt_sha256), exp_sys) catch false)) return error.SystemPromptSha256Mismatch;
-            }
-            if (policy.expected_base_fingerprint) |exp_vo| {
-                if (pm.has_base_fingerprint == 0 or pm.base_fingerprint.has_vo_basis_sha256 == 0) return error.MissingManifestProvenance;
-                if (!(ctEqHex32(mkStrSlice(pm.base_fingerprint.vo_basis_sha256), exp_vo) catch false)) return error.BaseFingerprintMismatch;
-            }
-            if (policy.expected_is_oscar_rv_folded) |exp_f| {
-                if (pm.has_base_fingerprint == 0 or pm.base_fingerprint.has_is_oscar_rv_folded == 0) return error.MissingManifestProvenance;
-                if ((pm.base_fingerprint.is_oscar_rv_folded != 0) != exp_f) return error.OscarFoldedMismatch;
-            }
-            if (bpol.is_hybrid_page != 0) return error.HybridFingerprintMismatch;
-        }
-        return error.MissingManifestProvenance;
+    const pst = mk.mk_manifest_parse(mjson.ptr, mjson.len, &mf);
+    if (pst != mk.MK_OK) {
+        return if (pst == mk.MK_ERR_ALLOC) error.OutOfMemory else error.InvalidManifestJson;
     }
     defer mk.mk_manifest_free(&mf);
+
+    if (mf.has_enable_thinking != 0 and mf.enable_thinking != 0) return error.EnableThinkingForbidden;
+    if (is_hybrid and mf.has_captured_token_origin != 0 and mf.captured_token_origin != 0) return error.HybridFingerprintMismatch;
+
+    // Verify manifest HMAC ONCE (no duplicate parse or scalar C SHA-256).
+    if (policy.hmac_key) |key| {
+        try verifyParsedManifestHmac(&mf, key);
+    }
+
+    // Verify `.raw` sidecar content_hash and combined checksum via hardware-accelerated Zig SHA-256.
+    const ch_str = mkStrSlice(mf.content_hash);
+    const cs_str = mkStrSlice(mf.checksum);
+    if (needs_hmac) {
+        if (ch_str.len == 0 or cs_str.len == 0) return error.MissingManifestProvenance;
+        const exp_ch = decodeHex64(ch_str) catch return error.MissingManifestProvenance;
+        const exp_cs = decodeHex64(cs_str) catch return error.MissingManifestProvenance;
+        const rbytes = raw_bytes orelse return error.MissingRawSidecar;
+        const act_raw = computeSha256Bytes(rbytes);
+        if (!std.crypto.timing_safe.eql([32]u8, act_raw, exp_ch)) return error.CombinedChecksumMismatch;
+        const act_comb = computeCombinedChecksumBytes(rbytes, page_bytes);
+        if (!std.crypto.timing_safe.eql([32]u8, act_comb, exp_cs)) return error.CombinedChecksumMismatch;
+    } else if (ch_str.len > 0 or cs_str.len > 0) {
+        const rbytes = raw_bytes orelse return error.MissingManifestProvenance;
+        if (ch_str.len > 0) {
+            const exp_ch = decodeHex64(ch_str) catch return error.CombinedChecksumMismatch;
+            const act_raw = computeSha256Bytes(rbytes);
+            if (!std.crypto.timing_safe.eql([32]u8, act_raw, exp_ch)) return error.CombinedChecksumMismatch;
+        }
+        if (cs_str.len > 0) {
+            const exp_cs = decodeHex64(cs_str) catch return error.CombinedChecksumMismatch;
+            const act_comb = computeCombinedChecksumBytes(rbytes, page_bytes);
+            if (!std.crypto.timing_safe.eql([32]u8, act_comb, exp_cs)) return error.CombinedChecksumMismatch;
+        }
+    }
+
+    // Authenticated manifest `system_prompt_sha256` provenance.
+    if (needs_sys_prov) {
+        if (mf.has_system_prompt_sha256 == 0) return error.MissingManifestProvenance;
+        const sp_str = mkStrSlice(mf.system_prompt_sha256);
+        _ = decodeHex64(sp_str) catch return error.MissingManifestProvenance;
+        if (policy.expected_system_prompt_sha256) |exp_sys| {
+            const norm_exp = try normalizeHex64(exp_sys);
+            if (!(ctEqHex32(sp_str, &norm_exp) catch false)) return error.SystemPromptSha256Mismatch;
+        }
+    }
+
+    // Authenticated manifest `base_fingerprint` provenance.
+    if (policy.require_base_fingerprint or policy.expected_base_fingerprint != null) {
+        if (mf.has_base_fingerprint == 0 or mf.base_fingerprint.has_vo_basis_sha256 == 0) return error.MissingManifestProvenance;
+        const vo_str = mkStrSlice(mf.base_fingerprint.vo_basis_sha256);
+        _ = decodeHex64(vo_str) catch return error.MissingManifestProvenance;
+        if (policy.expected_base_fingerprint) |exp_vo| {
+            const norm_exp = try normalizeHex64(exp_vo);
+            if (!(ctEqHex32(vo_str, &norm_exp) catch false)) return error.BaseFingerprintMismatch;
+        }
+    }
+    if (policy.expected_is_oscar_rv_folded) |exp_f| {
+        if (mf.has_base_fingerprint == 0 or mf.base_fingerprint.has_is_oscar_rv_folded == 0) return error.MissingManifestProvenance;
+        if ((mf.base_fingerprint.is_oscar_rv_folded != 0) != exp_f) return error.OscarFoldedMismatch;
+    }
+
+    // Cross-check manifest fields against binary hybrid envelope.
+    if (have_hyb_env) {
+        if (mf.has_n_pos != 0 and mf.n_pos != hyb_env.n_pos) return error.HybridFingerprintMismatch;
+        if (mf.has_tmax != 0 and mf.tmax != hyb_env.tmax) return error.HybridFingerprintMismatch;
+        if (mf.has_family != 0) {
+            const exp_fam: []const u8 = if (std.mem.eql(u8, &hyb_env.magic, "MHSP")) "qwen4" else "cascade";
+            if (!std.mem.eql(u8, mkStrSlice(mf.family), exp_fam)) return error.HybridFingerprintMismatch;
+        }
+        const mfp = mkStrSlice(mf.model_fingerprint);
+        if (mfp.len > 0) {
+            const md = decodeHex64(mfp) catch return error.HybridFingerprintMismatch;
+            if (!std.crypto.timing_safe.eql([32]u8, hyb_env.model_fingerprint, md)) return error.HybridFingerprintMismatch;
+        }
+        const tfp = mkStrSlice(mf.tokenizer_fingerprint);
+        if (tfp.len > 0) {
+            const md = decodeHex64(tfp) catch return error.HybridFingerprintMismatch;
+            if (!std.crypto.timing_safe.eql([32]u8, hyb_env.tokenizer_fingerprint, md)) return error.HybridFingerprintMismatch;
+        }
+        if (mf.has_adapter_fingerprint != 0) {
+            const afp = mkStrSlice(mf.adapter_fingerprint);
+            if (afp.len > 0) {
+                const md = decodeHex64(afp) catch return error.HybridFingerprintMismatch;
+                if (!std.crypto.timing_safe.eql([32]u8, hyb_env.adapter_fingerprint, md)) return error.HybridFingerprintMismatch;
+            }
+        }
+        if (mf.has_prefix_token_sha256 != 0) {
+            const psha = mkStrSlice(mf.prefix_token_sha256);
+            const md = decodeHex64(psha) catch return error.HybridFingerprintMismatch;
+            if (!std.crypto.timing_safe.eql([32]u8, hyb_env.prefix_token_sha256, md)) return error.HybridFingerprintMismatch;
+        }
+    }
+
+    // Model / tokenizer / adapter / prefix identities on manifest.
+    if (policy.expected_model_fingerprint) |exp_m| {
+        if (!ctEqBytes(mkStrSlice(mf.model_fingerprint), exp_m)) return error.HybridFingerprintMismatch;
+    }
+    if (policy.expected_tokenizer_fingerprint) |exp_t| {
+        if (!ctEqBytes(mkStrSlice(mf.tokenizer_fingerprint), exp_t)) return error.HybridFingerprintMismatch;
+    }
+    if (policy.expected_adapter_fingerprint) |exp_a| {
+        if (mf.has_adapter_fingerprint == 0 or !ctEqBytes(mkStrSlice(mf.adapter_fingerprint), exp_a)) return error.HybridFingerprintMismatch;
+    }
+    if (policy.expected_prefix_token_sha256) |exp_p| {
+        if (mf.has_prefix_token_sha256 == 0) return error.MissingManifestProvenance;
+        const norm_p = try normalizeHex64(exp_p);
+        if (!(ctEqHex32(mkStrSlice(mf.prefix_token_sha256), &norm_p) catch false)) return error.HybridFingerprintMismatch;
+    }
 
     out.captured_token_origin = if (mf.has_captured_token_origin != 0) mf.captured_token_origin else 0;
     if (mf.has_system_prompt_sha256 != 0 and mf.system_prompt_sha256.len > 0) {

@@ -7,12 +7,16 @@ pub const security = @import("security.zig");
 pub const page = @import("page.zig");
 pub const request = @import("request.zig");
 pub const host = @import("host.zig");
+pub const fast = @import("fast_kernels.zig");
 
 pub const Policy = security.Policy;
 pub const VerifiedPage = security.VerifiedPage;
 pub const SecurityError = security.SecurityError;
 
 pub const PageFormat = page.PageFormat;
+pub const KvTargetDtype = page.KvTargetDtype;
+pub const KvData = page.KvData;
+pub const StagedKvLayer = page.StagedKvLayer;
 pub const RopeStyle = page.RopeStyle;
 pub const LayerSpec = page.LayerSpec;
 pub const ArchFamily = page.ArchFamily;
@@ -32,56 +36,45 @@ pub const CpuLayerCache = struct {
     offset: u32 = 0,
     n_kv_heads: u32 = 0,
     head_dim: u32 = 0,
-    k_bhtd: std.ArrayList(f32) = .empty,
-    v_bhtd: std.ArrayList(f32) = .empty,
+    k_thd: std.ArrayList(f32) = .empty,
+    v_thd: std.ArrayList(f32) = .empty,
 
     pub fn deinit(self: *CpuLayerCache, allocator: std.mem.Allocator) void {
-        self.k_bhtd.deinit(allocator);
-        self.v_bhtd.deinit(allocator);
+        self.k_thd.deinit(allocator);
+        self.v_thd.deinit(allocator);
     }
 
-    pub fn appendBhtd(
+    pub fn appendThd(
         self: *CpuLayerCache,
         allocator: std.mem.Allocator,
         n_kv_heads: u32,
         n_tokens: u32,
         head_dim: u32,
-        k_new: []const f32,
-        v_new: []const f32,
+        k_new: KvData,
+        v_new: KvData,
     ) !void {
         const elems = @as(usize, n_kv_heads) * @as(usize, n_tokens) * @as(usize, head_dim);
-        if (k_new.len != elems or v_new.len != elems) return error.GeometryMismatch;
+        if (k_new.len() != elems or v_new.len() != elems) return error.GeometryMismatch;
         if (!self.initialized) {
             self.n_kv_heads = n_kv_heads;
             self.head_dim = head_dim;
-            try self.k_bhtd.appendSlice(allocator, k_new);
-            try self.v_bhtd.appendSlice(allocator, v_new);
-            self.offset = n_tokens;
             self.initialized = true;
-            return;
+        } else if (self.n_kv_heads != n_kv_heads or self.head_dim != head_dim) {
+            return error.GeometryMismatch;
         }
-        if (self.n_kv_heads != n_kv_heads or self.head_dim != head_dim) return error.GeometryMismatch;
-        const old_t: usize = self.offset;
-        const new_t: usize = old_t + n_tokens;
-        const h_count: usize = n_kv_heads;
-        const hd: usize = head_dim;
-        var k_merged = try std.ArrayList(f32).initCapacity(allocator, h_count * new_t * hd);
-        errdefer k_merged.deinit(allocator);
-        var v_merged = try std.ArrayList(f32).initCapacity(allocator, h_count * new_t * hd);
-        errdefer v_merged.deinit(allocator);
-        for (0..h_count) |h| {
-            const old_off = h * old_t * hd;
-            const add_off = h * @as(usize, n_tokens) * hd;
-            k_merged.appendSliceAssumeCapacity(self.k_bhtd.items[old_off .. old_off + old_t * hd]);
-            k_merged.appendSliceAssumeCapacity(k_new[add_off .. add_off + @as(usize, n_tokens) * hd]);
-            v_merged.appendSliceAssumeCapacity(self.v_bhtd.items[old_off .. old_off + old_t * hd]);
-            v_merged.appendSliceAssumeCapacity(v_new[add_off .. add_off + @as(usize, n_tokens) * hd]);
+
+        const old_len = self.k_thd.items.len;
+        try self.k_thd.resize(allocator, old_len + elems);
+        try self.v_thd.resize(allocator, old_len + elems);
+        switch (k_new) {
+            .f32 => |s| @memcpy(self.k_thd.items[old_len..][0..elems], s),
+            .bf16 => |s| try fast.bf16SliceToF32Slice(s, self.k_thd.items[old_len..][0..elems]),
         }
-        self.k_bhtd.deinit(allocator);
-        self.v_bhtd.deinit(allocator);
-        self.k_bhtd = k_merged;
-        self.v_bhtd = v_merged;
-        self.offset = @intCast(new_t);
+        switch (v_new) {
+            .f32 => |s| @memcpy(self.v_thd.items[old_len..][0..elems], s),
+            .bf16 => |s| try fast.bf16SliceToF32Slice(s, self.v_thd.items[old_len..][0..elems]),
+        }
+        self.offset += n_tokens;
     }
 };
 
@@ -156,13 +149,13 @@ pub const CpuReferenceCache = struct {
 
         // Phase 2: Commit into populated layers only.
         for (staged.kv_layers) |l| {
-            self.layers[l.layer_id].appendBhtd(
+            self.layers[l.layer_id].appendThd(
                 self.allocator,
                 l.n_kv_heads,
                 l.n_tokens,
                 l.head_dim,
-                l.k_bhtd,
-                l.v_bhtd,
+                l.k_thd,
+                l.v_thd,
             ) catch return error.OutOfMemory;
         }
         for (staged.recurrent_layers) |r| {

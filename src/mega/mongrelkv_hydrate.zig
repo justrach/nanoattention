@@ -136,10 +136,12 @@ fn inferStandardRopeBase(freqs: []const f32, rot: u32) ?f64 {
 pub fn deriveGeometry(engine: *const exec.Engine, layers_buf: *[max_layers]mongrelkv.LayerSpec) DerivedGeometry {
     const prog = engine.program;
     const mt = prog.meta.model_type;
+    const kv_dtype: mongrelkv.KvTargetDtype = if (engine.kv_dtype == 1) .bf16 else .f32;
     var out: DerivedGeometry = .{
         .geo = .{
             .arch = .other,
             .model_type = mt,
+            .kv_dtype = kv_dtype,
             .vocab_size = prog.meta.vocab,
             .max_context = engine.context,
         },
@@ -576,49 +578,55 @@ const StagedUpload = struct {
     target: enum { state_buf, cuda_qsa_raw, cuda_qsa_pooled },
     state_id: ir.StateId,
     byte_off: usize,
-    data: []u8,
+    data: []const u8,
 };
 
-fn convertBhtdToThdBytes(
+/// Convert or zero-copy borrow a `[T, H, D]` staged KV slice into target engine bytes (`f32` or `bf16`).
+/// When the staged dtype matches `kv_dtype` (the standard fast path via `deriveGeometry`), this is O(1)
+/// zero-copy and zero-allocation; otherwise it performs direct SIMD `[T, H, D] -> [T, H, D]` conversion
+/// with zero transpose.
+fn kvDataToTargetBytes(
     allocator: std.mem.Allocator,
-    bhtd: []const f32,
-    n_kv_heads: usize,
-    n_tokens: usize,
-    head_dim: usize,
+    data: mongrelkv.KvData,
+    expected_elems: usize,
     kv_dtype: u32,
-) EngineHydrateError![]u8 {
-    const elems = n_tokens * n_kv_heads * head_dim;
-    if (bhtd.len != elems) return error.GeometryMismatch;
+) EngineHydrateError![]const u8 {
+    if (data.len() != expected_elems) return error.GeometryMismatch;
+    const is_le = comptime @import("builtin").cpu.arch.endian() == .little;
     if (kv_dtype == 0) {
-        const out = allocator.alloc(u8, elems * @sizeOf(f32)) catch return error.OutOfMemory;
-        errdefer allocator.free(out);
-        for (0..n_tokens) |t| {
-            for (0..n_kv_heads) |h| {
-                const src_off = (h * n_tokens + t) * head_dim;
-                const dst_off = (t * n_kv_heads + h) * head_dim;
-                for (0..head_dim) |d| {
-                    const v = bhtd[src_off + d];
-                    if (!std.math.isFinite(v)) return error.NonFiniteValue;
-                    std.mem.writeInt(u32, out[(dst_off + d) * 4 ..][0..4], @bitCast(v), .little);
-                }
-            }
+        switch (data) {
+            .f32 => |s| {
+                if (is_le) return std.mem.sliceAsBytes(s);
+                const out = allocator.alloc(u8, expected_elems * @sizeOf(f32)) catch return error.OutOfMemory;
+                for (s, 0..) |v, i| std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little);
+                return out;
+            },
+            .bf16 => |s| {
+                const f32_buf = allocator.alloc(f32, expected_elems) catch return error.OutOfMemory;
+                try mongrelkv.fast.bf16SliceToF32Slice(s, f32_buf);
+                if (is_le) return std.mem.sliceAsBytes(f32_buf);
+                const out = allocator.alloc(u8, expected_elems * @sizeOf(f32)) catch return error.OutOfMemory;
+                for (f32_buf, 0..) |v, i| std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little);
+                return out;
+            },
         }
-        return out;
     } else if (kv_dtype == 1) {
-        const out = allocator.alloc(u8, elems * @sizeOf(u16)) catch return error.OutOfMemory;
-        errdefer allocator.free(out);
-        for (0..n_tokens) |t| {
-            for (0..n_kv_heads) |h| {
-                const src_off = (h * n_tokens + t) * head_dim;
-                const dst_off = (t * n_kv_heads + h) * head_dim;
-                for (0..head_dim) |d| {
-                    var bits: u16 = 0;
-                    if (mk.mk_f32_to_bf16_finite(bhtd[src_off + d], &bits) != mk.MK_OK) return error.NonFiniteValue;
-                    std.mem.writeInt(u16, out[(dst_off + d) * 2 ..][0..2], bits, .little);
-                }
-            }
+        switch (data) {
+            .bf16 => |s| {
+                if (is_le) return std.mem.sliceAsBytes(s);
+                const out = allocator.alloc(u8, expected_elems * @sizeOf(u16)) catch return error.OutOfMemory;
+                for (s, 0..) |v, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], v, .little);
+                return out;
+            },
+            .f32 => |s| {
+                const bf_buf = allocator.alloc(u16, expected_elems) catch return error.OutOfMemory;
+                try mongrelkv.fast.f32SliceToBf16Slice(s, bf_buf);
+                if (is_le) return std.mem.sliceAsBytes(bf_buf);
+                const out = allocator.alloc(u8, expected_elems * @sizeOf(u16)) catch return error.OutOfMemory;
+                for (bf_buf, 0..) |v, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], v, .little);
+                return out;
+            },
         }
-        return out;
     }
     return error.UnsupportedKvDtype;
 }
@@ -721,18 +729,19 @@ pub fn hydrateEngine(
 
     const kv_elem_bytes: usize = if (engine.kv_dtype == 1) @sizeOf(u16) else @sizeOf(f32);
 
-    // 1A. Stage attention KV layers (`[H, T, D]` -> `[T, H, D]` in `f32` or `bf16`).
+    // 1A. Stage attention KV layers directly in engine-native `[T, H, D]` `f32` or `bf16` (zero-copy when dtypes match).
     for (staged.kv_layers) |kvl| {
         const bind = derived.findAttn(kvl.layer_id) orelse return error.GeometryMismatch;
         if (kvl.n_kv_heads != bind.kv_heads or kvl.head_dim != bind.head_dim) return error.GeometryMismatch;
         if (engine.caches[bind.k_state] == null or engine.caches[bind.v_state] == null) return error.MissingBackingCache;
         const row_bytes: usize = @as(usize, bind.kv_heads) * @as(usize, bind.head_dim) * kv_elem_bytes;
         const layer_byte_off: usize = @as(usize, staged.pos_offset) * row_bytes;
+        const expected_elems: usize = @as(usize, kvl.n_tokens) * @as(usize, kvl.n_kv_heads) * @as(usize, kvl.head_dim);
 
-        const k_bytes = try convertBhtdToThdBytes(sa, kvl.k_bhtd, kvl.n_kv_heads, kvl.n_tokens, kvl.head_dim, engine.kv_dtype);
+        const k_bytes = try kvDataToTargetBytes(sa, kvl.k_thd, expected_elems, engine.kv_dtype);
         try uploads.append(sa, .{ .target = .state_buf, .state_id = bind.k_state, .byte_off = layer_byte_off, .data = k_bytes });
 
-        const v_bytes = try convertBhtdToThdBytes(sa, kvl.v_bhtd, kvl.n_kv_heads, kvl.n_tokens, kvl.head_dim, engine.kv_dtype);
+        const v_bytes = try kvDataToTargetBytes(sa, kvl.v_thd, expected_elems, engine.kv_dtype);
         try uploads.append(sa, .{ .target = .state_buf, .state_id = bind.v_state, .byte_off = layer_byte_off, .data = v_bytes });
     }
 
@@ -754,11 +763,11 @@ pub fn hydrateEngine(
 
             const expected_rec_elems: usize = @as(usize, bind.v_heads) * @as(usize, bind.v_head_dim) * @as(usize, bind.k_head_dim);
             if (rl.state_f32.len != expected_rec_elems) return error.GeometryMismatch;
-            const rec_bytes: []u8 = if (metal.is_cuda and engine.gdn_dtype == 1)
+            const rec_bytes: []const u8 = if (metal.is_cuda and engine.gdn_dtype == 1)
                 try convertF32SliceToF16Bytes(sa, rl.state_f32)
             else blk: {
-                for (rl.state_f32) |v| if (!std.math.isFinite(v)) return error.NonFiniteValue;
-                break :blk sa.dupe(u8, std.mem.sliceAsBytes(rl.state_f32)) catch return error.OutOfMemory;
+                try mongrelkv.fast.checkFiniteF32Slice(rl.state_f32);
+                break :blk std.mem.sliceAsBytes(rl.state_f32);
             };
             try uploads.append(sa, .{ .target = .state_buf, .state_id = bind.rec_state, .byte_off = 0, .data = rec_bytes });
         }
@@ -1132,17 +1141,22 @@ pub fn extractEngineMhsp(
 
     // Hash tok_hist LE u32s -> prefix_token_sha256 and convert to i32 slice.
     const tok_i32 = sa.alloc(i32, n_pos) catch return error.OutOfMemory;
-    var sha_ctx: mk.mk_sha256_ctx_t = undefined;
-    mk.mk_sha256_init(&sha_ctx);
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
     for (tok_hist, 0..) |t, i| {
         if (t >= engine.program.meta.vocab or t > 0x7FFF_FFFF) return error.GeometryMismatch;
         tok_i32[i] = @intCast(t);
-        var le: [4]u8 = undefined;
-        std.mem.writeInt(u32, &le, t, .little);
-        mk.mk_sha256_update(&sha_ctx, &le, 4);
+    }
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        sha.update(std.mem.sliceAsBytes(tok_hist));
+    } else {
+        for (tok_hist) |t| {
+            var le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &le, t, .little);
+            sha.update(&le);
+        }
     }
     var prefix_sha: [32]u8 = undefined;
-    mk.mk_sha256_final(&sha_ctx, &prefix_sha);
+    sha.final(&prefix_sha);
 
     const n_layers: usize = derived.geo.num_hidden_layers;
     const clayers = sa.alloc(mk.mk_mhsp_layer_t, n_layers) catch return error.OutOfMemory;
@@ -1571,9 +1585,11 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
         try testing.expectError(error.UnsupportedArchitecture, mongrelkv.page.stageVerifiedPage(gpa, &v_chsp, &derived.geo, .{}));
 
         // Construct a deterministic staged MKKV hydration for all 4 layers at pos_offset = 2,
-        // applying real FP64 RoPE rebasing via `mongrelkv.page.rebaseRopeKeysF32` (`mongrelkv.h`).
+        // applying real FP64 RoPE rebasing via `mongrelkv.page.rebaseRopeKeysF32` (`mongrelkv.h`)
+        // directly in engine-native `[T, H, D]` layout (f32 or bf16, zero double-transpose).
         const pos_offset: u32 = 2;
         const kv_layers = try gpa.alloc(mongrelkv.page.StagedKvLayer, n_layers);
+        const ref_k_f32 = try a.alloc([]f32, n_layers);
         for (0..n_layers) |li| {
             const k_thd = try a.alloc(f32, elems_per_layer);
             const v_thd = try a.alloc(f32, elems_per_layer);
@@ -1593,19 +1609,34 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
                 false,
                 0.0,
             );
-            const k_bhtd = try gpa.alloc(f32, elems_per_layer);
-            const v_bhtd = try gpa.alloc(f32, elems_per_layer);
-            try mongrelkv.page.transposeThdToBhtdChecked(k_thd, k_bhtd, n_tokens, n_kv_heads, head_dim);
-            try mongrelkv.page.transposeThdToBhtdChecked(v_thd, v_bhtd, n_tokens, n_kv_heads, head_dim);
-            kv_layers[li] = .{
-                .layer_id = @intCast(li),
-                .is_global = true,
-                .n_kv_heads = n_kv_heads,
-                .n_tokens = n_tokens,
-                .head_dim = head_dim,
-                .k_bhtd = k_bhtd,
-                .v_bhtd = v_bhtd,
-            };
+            ref_k_f32[li] = k_thd;
+            if (kv_dt == 1) {
+                const k_bf16 = try gpa.alloc(u16, elems_per_layer);
+                const v_bf16 = try gpa.alloc(u16, elems_per_layer);
+                try mongrelkv.fast.f32SliceToBf16Slice(k_thd, k_bf16);
+                try mongrelkv.fast.f32SliceToBf16Slice(v_thd, v_bf16);
+                kv_layers[li] = .{
+                    .layer_id = @intCast(li),
+                    .is_global = true,
+                    .n_kv_heads = n_kv_heads,
+                    .n_tokens = n_tokens,
+                    .head_dim = head_dim,
+                    .k_thd = .{ .bf16 = k_bf16 },
+                    .v_thd = .{ .bf16 = v_bf16 },
+                };
+            } else {
+                const k_copy = try gpa.dupe(f32, k_thd);
+                const v_copy = try gpa.dupe(f32, v_thd);
+                kv_layers[li] = .{
+                    .layer_id = @intCast(li),
+                    .is_global = true,
+                    .n_kv_heads = n_kv_heads,
+                    .n_tokens = n_tokens,
+                    .head_dim = head_dim,
+                    .k_thd = .{ .f32 = k_copy },
+                    .v_thd = .{ .f32 = v_copy },
+                };
+            }
         }
         const fake_sha = mongrelkv.security.computeSha256Hex("nanbeige-gpu-test");
         const fake_crc = mongrelkv.security.computeCrc32("nanbeige-gpu-test");
@@ -1623,11 +1654,8 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
             .page_sha256 = fake_sha,
             .isolation_salt = salt,
             .cache_variant = mongrelkv.security.variantFromIsolationSalt(&salt),
-            .staged_sha256 = @splat('0'),
             .kv_layers = kv_layers,
         };
-        // Compute staged digest via verify helper? Wait: use `prepare` flow or computeStagedDigest.
-        // Let's tamper-test by setting pinned_crc32 to wrong value first!
         var prep: mongrelkv.PreparedRequest = .{
             .allocator = gpa,
             .staged = staged,
@@ -1640,9 +1668,8 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
         try testing.expectEqual(@as(u32, 0), eng.position);
         try testing.expect(!eng.mongrel_kv_isolated);
 
-        // Fix pinned CRC and compute exact staged digest.
+        // Fix pinned CRC.
         prep.pinned_crc32 = fake_crc;
-        prep.staged.staged_sha256 = mongrelkv.page.computeStagedDigest(&prep.staged);
 
         // Multimodal MUST fail closed with zero engine mutation!
         try testing.expectError(error.MultimodalUnsupported, hydrateEngine(&eng, gpa, &prep, &.{ 1, 2 }, true, null));
@@ -1653,7 +1680,6 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
         {
             var partial_prep = prep;
             partial_prep.staged.kv_layers = prep.staged.kv_layers[0..1];
-            partial_prep.staged.staged_sha256 = mongrelkv.page.computeStagedDigest(&partial_prep.staged);
             try testing.expectError(error.UnsupportedArchitecture, hydrateEngine(&eng, gpa, &partial_prep, &.{ 1, 2 }, false, null));
             try testing.expectEqual(@as(u32, 0), eng.position);
             try testing.expect(!eng.mongrel_kv_isolated);
@@ -1661,7 +1687,6 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
         {
             var sparse_prep = prep;
             sparse_prep.staged.sparse_swa_compacted = true;
-            sparse_prep.staged.staged_sha256 = mongrelkv.page.computeStagedDigest(&sparse_prep.staged);
             try testing.expectError(error.UnsupportedArchitecture, hydrateEngine(&eng, gpa, &sparse_prep, &.{ 1, 2 }, false, null));
             try testing.expectEqual(@as(u32, 0), eng.position);
             try testing.expect(!eng.mongrel_kv_isolated);
@@ -1686,9 +1711,18 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
             const bind = derived.findAttn(@intCast(li)).?;
             const kbuf = eng.caches[bind.k_state].?;
             try kbuf.download(eng.ctx, @as(usize, pos_offset) * row_bytes, readback);
-            const expected = try convertBhtdToThdBytes(gpa, prep.staged.kv_layers[li].k_bhtd, n_kv_heads, n_tokens, head_dim, kv_dt);
-            defer gpa.free(expected);
-            try testing.expectEqualSlices(u8, expected, readback);
+            try testing.expectEqualSlices(u8, prep.staged.kv_layers[li].kBytes(), readback);
+            // Cross-check against canonical FP32 reference conversion too.
+            if (kv_dt == 1) {
+                const got_bf16 = std.mem.bytesAsSlice(u16, readback);
+                for (ref_k_f32[li], 0..) |fv, ei| {
+                    var bits: u16 = 0;
+                    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_f32_to_bf16_finite(fv, &bits));
+                    try testing.expectEqual(bits, got_bf16[ei]);
+                }
+            } else {
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_k_f32[li]), readback);
+            }
         }
 
         // Run live continuation forward on the GPU right after the hydrated page!
@@ -1722,7 +1756,6 @@ test "gpu: Nanbeige MKKV v2 hydration, FP64 RoPE pos_offset, BF16 KV, continuati
                 .page_sha256 = @splat('0'),
                 .isolation_salt = @splat('0'),
                 .cache_variant = 0,
-                .staged_sha256 = @splat('0'),
             },
             .pinned_sha256 = @splat('0'),
             .pinned_crc32 = 0,
@@ -1912,9 +1945,8 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
             const kv_elem_bytes: usize = if (mode.kv_dt == 1) @sizeOf(u16) else @sizeOf(f32);
             const k0_got = try a.alloc(u8, @as(usize, end_pos) * kv_dim * kv_elem_bytes);
             try eng.caches[k0].?.download(eng.ctx, 0, k0_got);
-            const k0_exp = try convertBhtdToThdBytes(gpa, prep.staged.kv_layers[0].k_bhtd, 2, end_pos, 64, mode.kv_dt);
-            defer gpa.free(k0_exp);
-            try testing.expectEqualSlices(u8, k0_exp, k0_got);
+            try testing.expectEqualSlices(u8, prep.staged.kv_layers[0].kBytes(), k0_got);
+            try testing.expectEqual(if (mode.kv_dt == 1) mongrelkv.KvTargetDtype.bf16 else mongrelkv.KvTargetDtype.f32, prep.staged.kv_layers[0].dtype());
 
             const rec_exp: []u8 = if (metal.is_cuda and mode.gdn_dt == 1)
                 try convertF32SliceToF16Bytes(gpa, prep.staged.recurrent_layers[0].state_f32)
@@ -2100,12 +2132,12 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
         defer qeng.deinit();
 
         const n_pos: u32 = 4;
-        const k_bhtd = try gpa.alloc(f32, @as(usize, 2) * n_pos * 64);
-        const v_bhtd = try gpa.alloc(f32, @as(usize, 2) * n_pos * 64);
-        for (k_bhtd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 13)) - 6)) * 0.125;
-        for (v_bhtd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 11)) - 5)) * 0.125;
+        const k_thd = try gpa.alloc(f32, @as(usize, n_pos) * 2 * 64);
+        const v_thd = try gpa.alloc(f32, @as(usize, n_pos) * 2 * 64);
+        for (k_thd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 13)) - 6)) * 0.125;
+        for (v_thd, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 11)) - 5)) * 0.125;
         const kv_arr = try gpa.alloc(mongrelkv.page.StagedKvLayer, 1);
-        kv_arr[0] = .{ .layer_id = 0, .is_global = true, .n_kv_heads = 2, .n_tokens = n_pos, .head_dim = 64, .k_bhtd = k_bhtd, .v_bhtd = v_bhtd };
+        kv_arr[0] = .{ .layer_id = 0, .is_global = true, .n_kv_heads = 2, .n_tokens = n_pos, .head_dim = 64, .k_thd = .{ .f32 = k_thd }, .v_thd = .{ .f32 = v_thd } };
 
         const ring_f32 = try gpa.alloc(f32, 64 * 128);
         @memset(ring_f32, 0);
@@ -2120,7 +2152,7 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
         const qsha = mongrelkv.security.computeSha256Hex("qsa-cuda-gpu-test");
         const qcrc = mongrelkv.security.computeCrc32("qsa-cuda-gpu-test");
         const qsha_s = [_][]const u8{&qsha};
-        var qstaged: mongrelkv.StagedHydration = .{
+        const qstaged: mongrelkv.StagedHydration = .{
             .allocator = gpa,
             .format = .mhsp,
             .version = 2,
@@ -2132,11 +2164,9 @@ test "gpu: Qwen4 MHSP v1/v2 conformance hydration (GDN + QSA + PLE + KV) on live
             .page_sha256 = qsha,
             .isolation_salt = mongrelkv.security.computePrefixCacheIsolationSalt("qsa-gpu", &qsha_s, null, null, 0),
             .cache_variant = 1,
-            .staged_sha256 = @splat('0'),
             .kv_layers = kv_arr,
             .qsa_indexers = qsa_arr,
         };
-        qstaged.staged_sha256 = mongrelkv.page.computeStagedDigest(&qstaged);
         var qprep: mongrelkv.PreparedRequest = .{
             .allocator = gpa,
             .staged = qstaged,
