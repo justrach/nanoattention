@@ -18,6 +18,8 @@ def main():
         (["--temperature", ".7", "--top-p", "0.9", "--seed", "42"], usage),
         (["--temperature", "1e-6", "--skip-layers", "28,33"], usage),
         (["--batch", "4", "--selector-int8", "--selector-rank", "64"], usage),
+        (["--m5-nax-m8"], usage),
+        (["--no-m5-nax"], usage),
         (["--temperature", "-1"], "--temperature must"),
         (["--temperature", "1e-9"], "--temperature must"),
         (["--temperature", "abc"], "Invalid number for --temperature"),

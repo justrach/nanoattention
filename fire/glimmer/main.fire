@@ -1,6 +1,6 @@
 -- Nano-Glimmer CLI entry point: prefill, autoregressive & DFlash2 speculative chain/tree decode,
 -- 3/4-gram history lookup, resident --repeats N, logit dump, tokenize/detok, and STATS reporting.
--- opts struct (56 u64 words = 448 bytes):
+-- opts struct (64 u64 words = 512 bytes):
 --  0=modelDir, 1=draftDir, 2=draftBlock(0=auto), 3=prompt, 4=promptFile, 5=promptCsv,
 --  6=maxTok(64), 7=maxCtx(8192), 8=chunk(0=auto->aneS or 512 if ANE off), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
@@ -12,8 +12,9 @@
 --  35=selRank(0=256), 36=selInt8(0), 37=dumpSelRanks(0),
 --  38=dumpLayerStatsPath(0), 39=skipLayersStr(0), 40=layerScheduleStr(0),
 --  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0),
---  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42)
---  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0)
+--  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42),
+--  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0),
+--  56=noM5Nax(0), 57=m5NaxM8(0)
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -58,8 +59,20 @@ partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--ane-verify")) = 1 then
     let w := st(opts, 45, 1);
     chkAdd(i, 1)
+  else if strEq(a, Store.lit("--no-m5-nax")) = 1 then
+    let w := st(opts, 56, 1);
+    chkAdd(i, 1)
+  else if strEq(a, Store.lit("--m5-nax-m8")) = 1 then
+    let w := st(opts, 57, 1);
+    chkAdd(i, 1)
   else
     chkAdd(i, 1)
+
+partial def buildEngineFlags(opts: u64, wantDraft: u64, wantCls: u64) : u64 uses [Store] :=
+  let b01 := chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2));
+  let b23 := chkAdd(chkMul(wantDraft, 4), chkMul(wantCls, 8));
+  let b45 := chkAdd(chkMul(ld(opts, 56), 16), chkMul(ld(opts, 57), 32));
+  chkAdd(chkAdd(b01, b23), b45)
 
 -- F32.parseStoreBits accepts a prefix and returns 0 on a failed parse. Check
 -- the whole argument so an invalid temperature cannot silently enable greedy mode.
@@ -1574,7 +1587,7 @@ partial def runClsTelemetry(modelDir: u64, opts: u64, chunkAuto: u64, schedCfg: 
     let maxSeq := u64Max2(maxSeq0, 1);
     let chunk0 := if chunkAuto = 1 then 128 else ld(opts, 8);
     let chunkSz := u64Min(u64Max2(chunk0, 1), maxSeq);
-    let eng := engineLoad(modelDir, ld(opts, 18), maxSeq, chunkSz, chkAdd(8, chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2))), 1, schedCfg);
+    let eng := engineLoad(modelDir, ld(opts, 18), maxSeq, chunkSz, buildEngineFlags(opts, 0, 1), 1, schedCfg);
     let disAne := st(opts, 28, 1);
     let uAne := aneConfigure(eng, opts, modelDir);
     let ctx := ld(eng, 0);
@@ -2158,7 +2171,7 @@ partial def runClsServe(modelDir: u64, opts: u64, maxChunkReq: u64, schedCfg: u6
   let fCfg := Store.free(tmpCfg);
   let draftDir := ld(opts, 1);
   let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-  let eng := engineLoad(modelDir, ld(opts, 18), maxSeq, serveMaxChunk, chkAdd(8, chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4))), 1, schedCfg);
+  let eng := engineLoad(modelDir, ld(opts, 18), maxSeq, serveMaxChunk, buildEngineFlags(opts, wantDraft, 1), 1, schedCfg);
   let uAneCfg := aneConfigure(eng, opts, modelDir);
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2))) else 0;
   let uCal := applyAutoTreeCal(eng, opts);
@@ -3061,7 +3074,7 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   let tLoad0 := Clock.ns();
   let draftDir := ld(opts, 1);
   let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-  let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
+  let flagsPack := buildEngineFlags(opts, wantDraft, 0);
   let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
   let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
@@ -3108,7 +3121,7 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   Console.exit(0)
 
 partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(448);
+  let opts := zalloc(512);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
@@ -3202,7 +3215,7 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
     let tLoad0 := Clock.ns();
     let draftDir := ld(opts, 1);
     let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
-    let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
+    let flagsPack := buildEngineFlags(opts, wantDraft, 0);
     let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effMaxChunk, flagsPack, 1, schedCfg);
     let uImg := loadImageFeats(eng, ld(opts, 46), promptIds, nPrompt);
     let uAneCfg := aneConfigure(eng, opts, modelDir);
