@@ -88,6 +88,7 @@ const run_help =
     \\  --mongrel-kv-system-prompt-sha256 HEX  require matching manifest system_prompt_sha256
     \\  --mongrel-kv-base-fingerprint HEX      require matching manifest vo_basis_sha256
     \\  --enable-mongrel-kv-inline        allow inline base64 MongrelKV payloads
+    \\  --mongrel-kv-immutable-cache      opt-in immutable path cache (default off; mutable paths always re-hash)
     \\  --mongrel-kv-page PATH            hydrate a MongrelKV (.mkkv/.mhsp) page before generation
     \\  --mongrel-kv-pos-offset N         logical token offset for MKKV RoPE rebasing (default 0)
     \\  --mongrel-kv-tenant-id ID         tenant identifier bound into prefix-cache isolation salt
@@ -269,6 +270,7 @@ const Options = struct {
     mongrel_kv_system_prompt_sha256: ?[]const u8 = null,
     mongrel_kv_base_fingerprint: ?[]const u8 = null,
     mongrel_kv_allow_inline: bool = false,
+    mongrel_kv_immutable_cache: bool = false,
     mongrel_kv_page: ?[]const u8 = null,
     mongrel_kv_pos_offset: u32 = 0,
     mongrel_kv_pos_offset_set: bool = false,
@@ -293,7 +295,7 @@ const generation_options = [_][]const u8{
     "--context",      "--prefill",      "--loop-passes",  "--loopcd",             "--loopcd-omega",    "--loopcd-weak-pass", "--nope",
     "--draft",        "--tree",         "--tree-nodes",   "--image",        "--max-image-tokens",
     "--enable-mongrel-kv-dir", "--mongrel-kv-hmac-key-file", "--mongrel-kv-system-prompt-sha256",
-    "--mongrel-kv-base-fingerprint", "--enable-mongrel-kv-inline",
+    "--mongrel-kv-base-fingerprint", "--enable-mongrel-kv-inline", "--mongrel-kv-immutable-cache",
     "--mongrel-kv-page", "--mongrel-kv-pos-offset", "--mongrel-kv-tenant-id",
     "--knobs",        "--knob",         "--sampling",     "--temperature",
     "--top-k",        "--top-p",        "--repetition-penalty", "--seed",
@@ -429,6 +431,8 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.mongrel_kv_base_fingerprint = value;
         } else if (eql(name, "--enable-mongrel-kv-inline")) {
             o.mongrel_kv_allow_inline = true;
+        } else if (eql(name, "--mongrel-kv-immutable-cache")) {
+            o.mongrel_kv_immutable_cache = true;
         } else if (eql(name, "--mongrel-kv-page")) {
             o.mongrel_kv_page = value;
         } else if (eql(name, "--mongrel-kv-pos-offset")) {
@@ -1225,6 +1229,7 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
         .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
         .base_fingerprint = o.mongrel_kv_base_fingerprint,
         .allow_inline = o.mongrel_kv_allow_inline,
+        .immutable_page_cache = o.mongrel_kv_immutable_cache,
     }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
     defer if (mk_launch) |*lc| lc.deinit();
 
@@ -1360,6 +1365,7 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
         .system_prompt_sha256 = o.mongrel_kv_system_prompt_sha256,
         .base_fingerprint = o.mongrel_kv_base_fingerprint,
         .allow_inline = o.mongrel_kv_allow_inline,
+        .immutable_page_cache = o.mongrel_kv_immutable_cache,
     }) catch |err| return fail("mongrelkv policy refused: {s}", .{@errorName(err)});
     defer if (mk_launch) |*lc| lc.deinit();
 

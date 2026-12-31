@@ -18,6 +18,7 @@ pub const LaunchFlags = struct {
     system_prompt_sha256: ?[]const u8 = null,
     base_fingerprint: ?[]const u8 = null,
     allow_inline: bool = false,
+    immutable_page_cache: bool = false,
 };
 
 const max_key_file_bytes: usize = 4096;
@@ -112,12 +113,13 @@ pub fn readHmacKeyFile(allocator: std.mem.Allocator, path: []const u8) KeyReadEr
 /// Returns `null` when disabled (zero overhead on standard paths), or an explicit error on refused flags.
 pub fn buildLaunchConfig(gpa: std.mem.Allocator, flags: LaunchFlags) LaunchError!?LaunchConfig {
     const any_set = flags.dirs.len > 0 or flags.hmac_key_file != null or
-        flags.system_prompt_sha256 != null or flags.base_fingerprint != null or flags.allow_inline;
+        flags.system_prompt_sha256 != null or flags.base_fingerprint != null or flags.allow_inline or flags.immutable_page_cache;
     if (!any_set) return null;
 
     var cfg: LaunchConfig = .{
         .arena = .init(gpa),
         .allow_inline_pages = flags.allow_inline,
+        .immutable_page_cache = flags.immutable_page_cache,
     };
     errdefer cfg.deinit();
     const a = cfg.arena.allocator();

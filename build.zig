@@ -234,7 +234,7 @@ pub fn build(b: *std.Build) void {
 
     const cuda_opt = b.option(bool, "cuda", "Enable NVIDIA CUDA backend (Linux only; automatically disabled on non-CUDA targets)");
     const cuda_arch = b.option([]const u8, "cuda-arch", "NVIDIA CUDA architecture (default sm_120a)") orelse "sm_120a";
-    const cuda_path = b.option([]const u8, "cuda-path", "CUDA toolkit root path") orelse "/usr/local/cuda";
+    const cuda_path_opt = b.option([]const u8, "cuda-path", "CUDA toolkit root path");
     const firec_opt = b.option([]const u8, "firec", "Path to firec compiler binary");
     const fire_cli_opt = b.option([]const u8, "fire", "Path to fire CLI script (for zig-lib)");
     const fire_baseline = b.option(bool, "fire-baseline", "Compile baseline .fire kernels (pre-PRs)") orelse false;
@@ -243,17 +243,31 @@ pub fn build(b: *std.Build) void {
         @panic("Firelang backend (-Dfirec) currently requires Apple Silicon macOS");
     const fire_cli_val = if (has_fire) (fire_cli_opt orelse @panic("Pass -Dfire=/path/to/fire alongside -Dfirec=...")) else "";
 
-    const nvcc_detected: ?[]const u8 = if (target.result.os.tag == .linux)
-        b.findProgram(.{ .names = &.{ b.pathJoin(&.{ cuda_path, "bin", "nvcc" }), "nvcc" } })
-    else
-        null;
+    const nvcc_detected: ?[]const u8 = if (target.result.os.tag == .linux) blk: {
+        if (cuda_path_opt) |cp| {
+            break :blk b.findProgram(.{ .names = &.{ b.pathJoin(&.{ cp, "bin", "nvcc" }), "nvcc" } });
+        }
+        break :blk b.findProgram(.{ .names = &.{ "nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc" } });
+    } else null;
+
+    const cuda_path: []const u8 = cuda_path_opt orelse blk: {
+        if (nvcc_detected) |nvcc_path| {
+            if (std.fs.path.dirname(nvcc_path)) |bin_dir| {
+                if (std.fs.path.dirname(bin_dir)) |root_dir| break :blk root_dir;
+            }
+        }
+        break :blk "/usr/local/cuda";
+    };
 
     const enable_cuda: bool = if (target.result.os.tag != .linux) blk: {
         if (cuda_opt == true) @panic("nanoattention CUDA backend is only supported on Linux (disabled on macOS/iOS)");
         break :blk false;
     } else blk: {
         const want = cuda_opt orelse (nvcc_detected != null);
-        if (!want) return; // CPU-only test-mongrelkv step is registered above
+        if (!want) {
+            b.step("test", "Run MongrelKV CPU tests").dependOn(&run_mk_tests.step);
+            return; // CPU-only test-mongrelkv & test steps registered above
+        }
         break :blk true;
     };
 
@@ -413,6 +427,10 @@ pub fn build(b: *std.Build) void {
         gpu_step.dependOn(&run_gpu_mk_tests.step);
         gpu_step.dependOn(&run_session_tests.step);
         gpu_step.dependOn(&run_cli_tests.step);
+
+        const linux_test_step = b.step("test", "Run MongrelKV CPU and live CUDA GPU test suites");
+        linux_test_step.dependOn(&run_mk_tests.step);
+        linux_test_step.dependOn(gpu_step);
         return;
     }
 
@@ -816,6 +834,7 @@ pub fn build(b: *std.Build) void {
     tests.step.dependOn(&proofs.step);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run checkpoint and headless Metal kernel tests");
+    test_step.dependOn(&run_mk_tests.step);
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_nano_tests.step);
     test_step.dependOn(&run_parakeet_tests.step);

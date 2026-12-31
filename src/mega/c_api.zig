@@ -105,6 +105,7 @@ pub const NanoSession = struct {
     loaded: *loader.Loaded,
     model_dir: []u8,
     mongrel_kv_policy: ?mongrelkv.LaunchConfig = null,
+    mongrel_kv_req_cache: mongrelkv.RequestCache,
     vision: ?vision_mod.VisionEncoder = null,
     draft: ?*dflash2.Draft = null,
     tok: ?tokenizer.Tokenizer,
@@ -266,6 +267,7 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
         .load_arena = load_arena,
         .loaded = loaded,
         .model_dir = model_dir,
+        .mongrel_kv_req_cache = mongrelkv.RequestCache.init(gpa, .{}),
         .vision = vision,
         .tok = tok,
         .template = frontend.chatTemplate(loaded.program.meta.model_type),
@@ -281,6 +283,7 @@ pub export fn nano_close(session: ?*NanoSession) callconv(.c) void {
     const gpa = s.gpa;
     const load_arena = s.load_arena;
     if (s.mongrel_kv_policy) |*p| p.deinit();
+    s.mongrel_kv_req_cache.deinit();
     if (s.draft) |d| d.deinit();
     if (s.vision) |*v| v.deinit();
     if (s.tok) |*t| t.deinit();
@@ -948,6 +951,11 @@ pub export fn nano_set_mongrel_kv_policy(
     if (policy == null) {
         if (s.mongrel_kv_policy) |*old| old.deinit();
         s.mongrel_kv_policy = null;
+        s.mongrel_kv_req_cache.invalidateAll();
+        if (s.loaded.engine.mongrel_kv_gpu_cache) |ptr| {
+            const gc: *mongrelkv_hydrate.GpuHydratedCache = @ptrCast(@alignCast(ptr));
+            gc.invalidate();
+        }
         return 0;
     }
     const p = policy.?;
@@ -993,6 +1001,11 @@ pub export fn nano_set_mongrel_kv_policy(
     };
     if (s.mongrel_kv_policy) |*old| old.deinit();
     s.mongrel_kv_policy = built;
+    s.mongrel_kv_req_cache.invalidateAll();
+    if (s.loaded.engine.mongrel_kv_gpu_cache) |ptr| {
+        const gc: *mongrelkv_hydrate.GpuHydratedCache = @ptrCast(@alignCast(ptr));
+        gc.invalidate();
+    }
     return 0;
 }
 
@@ -1033,24 +1046,40 @@ pub export fn nano_hydrate_mongrel_kv_page(
     };
 
     const engine = &s.loaded.engine;
-    var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
-    const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
     const policy_ptr: ?*const mongrelkv.LaunchConfig = if (s.mongrel_kv_policy) |*p| p else null;
-    var prep: ?*mongrelkv.PreparedRequest = null;
-    if (mongrelkv.request.prepareDirect(s.gpa, direct, policy_ptr, &derived.geo, s.model_dir, &prep)) |rej| {
-        setError(rej.msg);
+    const gpu_cache = mongrelkv_hydrate.getOrAttachGpuCache(engine) catch {
+        setError("out of memory initializing MongrelKV GPU cache");
         return -1;
+    };
+    const res = mongrelkv_hydrate.hydrateDirectCached(
+        engine,
+        s.gpa,
+        &s.mongrel_kv_req_cache,
+        gpu_cache,
+        direct,
+        policy_ptr,
+        s.model_dir,
+        prefix,
+        false,
+        s.draft,
+        .{ .allow_prefix_reuse = true },
+    );
+    switch (res) {
+        .ok => |outcome| {
+            if (out_position) |op| op.* = outcome.hydrated_end;
+            return 0;
+        },
+        .rejected => |rej| {
+            setError(rej.msg);
+            return -1;
+        },
+        .none => {
+            setError("mongrelkv request requires page_path or page_b64");
+            return -1;
+        },
+        .err => |err| {
+            setErrorFmt("mongrelkv hydration failed: {s}", .{@errorName(err)});
+            return -1;
+        },
     }
-    const p = prep orelse {
-        setError("mongrelkv request requires page_path or page_b64");
-        return -1;
-    };
-    defer p.deinit();
-
-    const end_pos = mongrelkv_hydrate.hydrateEngine(engine, s.gpa, p, prefix, false, s.draft) catch |err| {
-        setErrorFmt("mongrelkv hydration failed: {s}", .{@errorName(err)});
-        return -1;
-    };
-    if (out_position) |op| op.* = end_pos;
-    return 0;
 }

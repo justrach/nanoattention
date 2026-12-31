@@ -64,6 +64,7 @@ pub const Model = struct {
     /// begins the same way (the same system message and examples) is only
     /// read from where it differs.
     held: std.ArrayList(u32) = .empty,
+    mk_req_cache: mongrelkv.RequestCache,
 
     pub fn load(gpa: std.mem.Allocator, directory: []const u8, options: Options) !*Model {
         const m = try gpa.create(Model);
@@ -98,11 +99,13 @@ pub const Model = struct {
         m.think_open = m.tok.addedId(m.template.think_open);
         m.think_close = m.tok.addedId(m.template.think_close);
         m.held = .empty;
+        m.mk_req_cache = mongrelkv.RequestCache.init(gpa, .{});
         return m;
     }
 
     pub fn deinit(m: *Model) void {
         const gpa = m.gpa;
+        m.mk_req_cache.deinit();
         m.held.deinit(gpa);
         m.tok.deinit();
         gpa.free(m.model_dir);
@@ -228,26 +231,39 @@ pub const Model = struct {
             req.effective_system_prompt = if (saw_system) sys_buf.items else (m.template.default_system orelse "");
         }
 
-        var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
-        const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
-        var prep: ?*mongrelkv.PreparedRequest = null;
-        if (mongrelkv.request.prepareDirect(gpa, req, policy, &derived.geo, m.model_dir, &prep)) |_| {
-            return error.MongrelKvRejected;
-        }
-        const p = prep orelse return error.MongrelKvRejected;
-        defer p.deinit();
-
         const text = try m.template.render(a, clean, .{ .thinking = false, .generate = true });
         var prompt: std.ArrayList(u32) = .empty;
         try m.tok.encode(a, text, &prompt);
         if (prompt.items.len == 0) return error.EmptyPrompt;
-        if (p.staged.pos_offset >= prompt.items.len) return error.PrefixTooShort;
-        const suffix = prompt.items[p.staged.pos_offset..];
-        const hydrated_end = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
-        if (hydrated_end + suffix.len >= engine.context) return error.PromptTooLong;
+        if (req.pos_offset >= prompt.items.len) return error.PrefixTooShort;
+        const suffix = prompt.items[req.pos_offset..];
 
+        const gpu_cache = try mongrelkv_hydrate.getOrAttachGpuCache(engine);
+        const res = mongrelkv_hydrate.hydrateDirectCached(
+            engine,
+            gpa,
+            &m.mk_req_cache,
+            gpu_cache,
+            req,
+            policy,
+            m.model_dir,
+            prompt.items[0..req.pos_offset],
+            false,
+            null,
+            .{
+                .allow_prefix_reuse = true,
+                .extra_reserved_tokens = @as(u64, suffix.len) + 1,
+            },
+        );
+        switch (res) {
+            .ok => {},
+            .rejected, .none => return error.MongrelKvRejected,
+            .err => |err| return switch (err) {
+                error.ContextOverflow => error.PromptTooLong,
+                else => err,
+            },
+        }
         m.held.clearRetainingCapacity();
-        _ = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, prompt.items[0..p.staged.pos_offset], false, null);
 
         var at: usize = 0;
         var row: u32 = 0;

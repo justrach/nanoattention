@@ -672,17 +672,18 @@ kernel void mk_attention(device float *arena [[buffer(0)]], device const float *
                          device const float *V [[buffer(2)]], constant MK &p [[buffer(8)]],
                          uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float maxes[MK_ATT_SIMDS], sums[MK_ATT_SIMDS], outs[MK_ATT_SIMDS][256];
+    threadgroup float maxes[MK_ATT_SIMDS], sums[MK_ATT_SIMDS], outs[MK_ATT_SIMDS][512];
     uint r = tgid / p.heads, h = tgid % p.heads;
     if (r >= p.rows) return;
     uint row = p.row0 + r;
     uint position = p.pos + row;
     uint kvh = h / (p.heads / p.kv_heads);
     uint start = p.window && position + 1 > p.window ? position + 1 - p.window : 0;
+    if (p.window && p.pad_r > start) start = p.pad_r;
     uint E = (p.dim + 31) / 32;
-    float q[8], o[8];
+    float q[16], o[16];
     device const float *qp = arena + p.x + row * p.xs + h * p.dim;
-    for (uint e = 0; e < 8; ++e) {
+    for (uint e = 0; e < 16; ++e) {
         uint d = lane + 32 * e;
         q[e] = (e < E && d < p.dim) ? p.scale * qp[d] : 0;
         o[e] = 0;
@@ -703,17 +704,17 @@ kernel void mk_attention(device float *arena [[buffer(0)]], device const float *
     for (uint e = 0; e < E; ++e) { uint d = lane + 32 * e; if (d < p.dim) outs[simd][d] = o[e]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd != 0) return;
-    float M = maxes[0];
-    for (uint s = 1; s < MK_ATT_SIMDS; ++s) M = max(M, maxes[s]);
+    float M = -INFINITY;
+    for (uint s = 0; s < MK_ATT_SIMDS; ++s) if (sums[s] > 0.0f) M = max(M, maxes[s]);
     float total = 0;
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     for (uint s = 0; s < MK_ATT_SIMDS; ++s) {
         float f = sums[s] == 0 ? 0.0f : metal::precise::exp(maxes[s] - M);
         total += sums[s] * f;
         for (uint e = 0; e < E; ++e) { uint d = lane + 32 * e; if (d < p.dim) acc[e] += outs[s][d] * f; }
     }
     device float *out = arena + p.y + row * p.ys + h * p.dim;
-    for (uint e = 0; e < E; ++e) { uint d = lane + 32 * e; if (d < p.dim) out[d] = acc[e] / total; }
+    for (uint e = 0; e < E; ++e) { uint d = lane + 32 * e; if (d < p.dim) out[d] = total > 0.0f ? (acc[e] / total) : 0.0f; }
 }
 
 // ---- argmax ----------------------------------------------------------------------

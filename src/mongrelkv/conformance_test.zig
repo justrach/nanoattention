@@ -7,6 +7,23 @@ const mk = @import("mongrelkv_c");
 const mongrelkv = @import("root.zig");
 const security = mongrelkv.security;
 const page_mod = mongrelkv.page;
+const request_mod = mongrelkv.request;
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
+extern "c" fn rmdir(path: [*:0]const u8) c_int;
+
+fn writeFileBytes(path_z: [:0]const u8, data: []const u8) !void {
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.FileOpenFailed;
+    defer _ = std.c.close(fd);
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data[off..].ptr, data.len - off);
+        if (n <= 0) return error.FileWriteFailed;
+        off += @intCast(n);
+    }
+}
 
 /// Local error-equality helper without cross-root imports.
 fn expectError(expected: anyerror, actual: anytype) !void {
@@ -2093,5 +2110,401 @@ test "gemma4 30L/60L/E2B scope_id=8 generic_global asymmetric kv_heads and 24L f
     for ([_][]u8{ bad_nonasc, bad_v1loc, bad_empty, bad_65 }) |bad| {
         var vp_bad: security.VerifiedPage = .{ .bytes = bad, .crc32 = security.computeCrc32(bad), .sha256_hex = security.computeSha256Hex(bad) };
         try testing.expect(if (page_mod.stageVerifiedPage(a, &vp_bad, &geo30, .{})) |_| false else |_| true);
+    }
+}
+
+test "mongrelkv wave2: zero-dequant parsePageMetadata & validatePageMetadata across MKKV/MHSP/CHSP + malformed" {
+    const a = testing.allocator;
+    const dir = (try findConformanceDir(a)) orelse return error.SkipZigTest;
+    defer a.free(dir);
+
+    // 1. MKKV v1/v2 positive fixtures
+    const mkkv_geo = boltE4bGeometry();
+    for ([_][]const u8{
+        "positive/mkkv_v1_bf16.mkkv",
+        "positive/mkkv_v1_int8_g32.mkkv",
+        "positive/mkkv_v1_int4_g32.mkkv",
+        "positive/mkkv_v1_fa_plus_22_int4.mkkv",
+        "positive/mkkv_v2_mixed_l23q8_restq4.mkkv",
+    }) |rel| {
+        const raw = try readLocalFile(a, dir, rel);
+        defer a.free(raw);
+        var meta = try page_mod.parsePageMetadata(a, raw, true);
+        defer meta.deinit();
+        try testing.expectEqual(mongrelkv.PageFormat.mkkv, meta.format);
+        try testing.expect(meta.n_tokens > 0);
+        try testing.expect(meta.mkkv_layers.len > 0);
+        const val = try page_mod.validatePageMetadata(a, &meta, &mkkv_geo, .{}, 0);
+        try testing.expect(!val.is_complete_pure_attention_mkkv); // Bolt has SWA layers
+        // Partial slice rejected on SWA model
+        try testing.expectError(error.UnsupportedPosOffset, page_mod.validatePageMetadata(a, &meta, &mkkv_geo, .{ .source_token_start = 1 }, 0));
+        // Wrong arch rejected
+        const hyb_geo: mongrelkv.ModelGeometry = .{ .arch = .hybrid_mhsp };
+        try testing.expectError(error.UnsupportedArchitecture, page_mod.validatePageMetadata(a, &meta, &hyb_geo, .{}, 0));
+        // Truncated wire rejected fail-closed
+        try testing.expectError(error.DecodeFailed, page_mod.parsePageMetadata(a, raw[0 .. raw.len - 1], true));
+    }
+
+    // 2. MHSP v1/v2 zero-dequant metadata + compact tok_hist_le32 prefix match
+    const mhsp_geo: mongrelkv.ModelGeometry = .{ .arch = .hybrid_mhsp, .model_type = "qwen4_moe_text" };
+    for ([_][]const u8{ "positive/mhsp_v1.mhsp", "positive/mhsp_v2_bf16.mhsp", "positive/mhsp_v2_int8_g32.mhsp" }) |rel| {
+        const raw = try readLocalFile(a, dir, rel);
+        defer a.free(raw);
+        var meta = try page_mod.parsePageMetadata(a, raw, false);
+        defer meta.deinit();
+        try testing.expectEqual(mongrelkv.PageFormat.mhsp, meta.format);
+        try testing.expect(meta.n_tokens > 0);
+        try testing.expectEqual(@as(usize, meta.n_tokens) * 4, meta.tok_hist_le32.len);
+        _ = try page_mod.validatePageMetadata(a, &meta, &mhsp_geo, .{}, 0);
+        // Non-zero pos_offset or partial slice fails closed on MHSP
+        try testing.expectError(error.UnsupportedPosOffset, page_mod.validatePageMetadata(a, &meta, &mhsp_geo, .{ .pos_offset = 1 }, 0));
+        try testing.expectError(error.UnsupportedPosOffset, page_mod.validatePageMetadata(a, &meta, &mhsp_geo, .{ .source_token_start = 1 }, 0));
+
+        // Verify exact matchTokHistPrefix positive & negative
+        const toks = try a.alloc(u32, meta.n_tokens + 2);
+        defer a.free(toks);
+        for (0..meta.n_tokens) |i| {
+            toks[i] = @intCast(std.mem.readInt(i32, meta.tok_hist_le32[i * 4 ..][0..4], .little));
+        }
+        toks[meta.n_tokens] = 99;
+        toks[meta.n_tokens + 1] = 100;
+        try testing.expect(meta.matchTokHistPrefix(toks));
+        try testing.expect(!meta.matchTokHistPrefix(toks[0 .. meta.n_tokens - 1]));
+        toks[0] ^= 1;
+        try testing.expect(!meta.matchTokHistPrefix(toks));
+
+        // Corrupt a tok_hist byte -> prefix_token_sha256 mismatch fails closed in parsePageMetadata!
+        const bad = try a.dupe(u8, raw);
+        defer a.free(bad);
+        const nextn_b = @as(usize, meta.mhsp_hdr.hc) * meta.mhsp_hdr.hidden * 4;
+        const tok_pos = bad.len - nextn_b - 4;
+        bad[tok_pos] ^= 0x01;
+        try testing.expectError(error.HybridFingerprintMismatch, page_mod.parsePageMetadata(a, bad, false));
+    }
+
+    // 3. CHSP v1/v2 zero-dequant metadata
+    const chsp_geo: mongrelkv.ModelGeometry = .{ .arch = .nemotron_h_cascade, .model_type = "nemotron_h" };
+    for ([_][]const u8{ "positive/chsp_v1.chsp", "positive/chsp_v2_bf16.chsp", "positive/chsp_v2_int8_g32.chsp" }) |rel| {
+        const raw = try readLocalFile(a, dir, rel);
+        defer a.free(raw);
+        var meta = try page_mod.parsePageMetadata(a, raw, false);
+        defer meta.deinit();
+        try testing.expectEqual(mongrelkv.PageFormat.chsp, meta.format);
+        try testing.expect(meta.n_tokens > 0);
+        _ = try page_mod.validatePageMetadata(a, &meta, &chsp_geo, .{}, 0);
+        try testing.expectError(error.DecodeFailed, page_mod.parsePageMetadata(a, raw[0 .. raw.len - 4], false));
+    }
+}
+
+test "mongrelkv wave2: RequestCache base_fingerprint once, TOCTOU-safe digest cache, opt-in immutable path cache" {
+    const a = testing.allocator;
+
+    var tmp_dir_buf = "/tmp/nano-mk-cache-XXXXXX".*;
+    const tmp_dir = std.mem.span(mkdtemp(&tmp_dir_buf) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(tmp_dir);
+
+    var model_dir_buf = "/tmp/nano-mk-mdir-XXXXXX".*;
+    const model_dir = std.mem.span(mkdtemp(&model_dir_buf) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(model_dir);
+
+    const vo_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const bf_path = try std.fmt.allocPrintSentinel(a, "{s}/mindfall_base_fingerprint.json", .{model_dir}, 0);
+    defer a.free(bf_path);
+    defer _ = unlink(bf_path);
+    try writeFileBytes(bf_path, "{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"vo_basis_sha256\":\"" ++ vo_hex ++ "\",\"is_oscar_rv_folded\":false}");
+
+    // Build a valid 2-layer pure-GQA scope_id=8 page.
+    var lspecs = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 2,
+        .max_context = 1024,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .layers = &lspecs,
+    };
+    const wire = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 0, 1 }, 64, 1);
+    defer a.free(wire);
+    const raw_sidecar = "cached-page-raw-text";
+    const sys_prompt = "You are a concise assistant.";
+    const sys_sha = security.computeSha256Hex(sys_prompt);
+    const raw_sha = security.computeSha256Hex(raw_sidecar);
+    const comb_sha = try security.computeCombinedChecksumHex(raw_sidecar, wire);
+    const hmac_key = "test-wave2-hmac-key-0123456789abcdef";
+
+    const page_path = try std.fmt.allocPrintSentinel(a, "{s}/cached.mkkv", .{tmp_dir}, 0);
+    defer a.free(page_path);
+    defer _ = unlink(page_path);
+    const raw_path = try std.fmt.allocPrintSentinel(a, "{s}/cached.raw", .{tmp_dir}, 0);
+    defer a.free(raw_path);
+    defer _ = unlink(raw_path);
+    const man_path = try std.fmt.allocPrintSentinel(a, "{s}/cached.manifest.json", .{tmp_dir}, 0);
+    defer a.free(man_path);
+    defer _ = unlink(man_path);
+
+    try writeFileBytes(page_path, wire);
+    try writeFileBytes(raw_path, raw_sidecar);
+
+    const unsigned_man = try std.fmt.allocPrint(
+        a,
+        "{{\"memory_id\":101,\"revision_id\":101,\"parent_id\":null,\"lineage_id\":10,\"principal_scope\":[1,1],\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1700000000,\"valid_to_ts\":1900000000,\"content_hash\":\"{s}\",\"source_byte_ranges\":[[0,20]],\"tokenizer_fingerprint\":\"tok-w2\",\"token_ids\":[1,2,3,4],\"byte_token_map\":[[0,0],[5,1],[10,2],[15,3]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\",\"model_fingerprint\":\"model-w2\",\"adapter_fingerprint\":\"adapter-w2\",\"layer_set\":[0,1],\"shape\":[2,4,2],\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\",\"position_contract\":\"rope_delta\",\"payload_reference\":\"cached.mkkv\",\"checksum\":\"{s}\",\"enable_thinking\":false,\"system_prompt_sha256\":\"{s}\",\"captured_token_origin\":0,\"base_fingerprint\":{{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"base_model_name_or_path\":\"wave2-model\",\"vo_basis_sha256\":\"{s}\",\"is_oscar_rv_folded\":false}}}}",
+        .{ raw_sha, comb_sha, sys_sha, vo_hex },
+    );
+    defer a.free(unsigned_man);
+    var mf: mk.mk_manifest_t = std.mem.zeroes(mk.mk_manifest_t);
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_manifest_parse(unsigned_man.ptr, unsigned_man.len, &mf));
+    defer mk.mk_manifest_free(&mf);
+    var canon_ptr: [*c]u8 = null;
+    var canon_len: usize = 0;
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_manifest_canonical_signing_json(&mf, &canon_ptr, &canon_len));
+    defer mk.mk_free(canon_ptr);
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, canon_ptr[0..canon_len], hmac_key);
+    const mac_hex = std.fmt.bytesToHex(mac, .lower);
+    const signed_man = try std.fmt.allocPrint(
+        a,
+        "{{\"memory_id\":101,\"revision_id\":101,\"parent_id\":null,\"lineage_id\":10,\"principal_scope\":[1,1],\"policy_generation\":1,\"transaction_generation\":1,\"valid_from_ts\":1700000000,\"valid_to_ts\":1900000000,\"content_hash\":\"{s}\",\"source_byte_ranges\":[[0,20]],\"tokenizer_fingerprint\":\"tok-w2\",\"token_ids\":[1,2,3,4],\"byte_token_map\":[[0,0],[5,1],[10,2],[15,3]],\"embedder_fingerprint\":\"none\",\"representation_kind\":\"mongrel_kv\",\"model_fingerprint\":\"model-w2\",\"adapter_fingerprint\":\"adapter-w2\",\"layer_set\":[0,1],\"shape\":[2,4,2],\"dtype\":\"mixed_v2\",\"quantization\":\"mixed_v2\",\"position_contract\":\"rope_delta\",\"payload_reference\":\"cached.mkkv\",\"checksum\":\"{s}\",\"manifest_hmac_hex\":\"{s}\",\"enable_thinking\":false,\"system_prompt_sha256\":\"{s}\",\"captured_token_origin\":0,\"base_fingerprint\":{{\"schema\":\"mindfall.base_vo_fingerprint.v2\",\"base_model_name_or_path\":\"wave2-model\",\"vo_basis_sha256\":\"{s}\",\"is_oscar_rv_folded\":false}}}}",
+        .{ raw_sha, comb_sha, mac_hex, sys_sha, vo_hex },
+    );
+    defer a.free(signed_man);
+    try writeFileBytes(man_path, signed_man);
+
+    var req_cache = mongrelkv.RequestCache.init(a, .{});
+    defer req_cache.deinit();
+
+    var lcfg: mongrelkv.LaunchConfig = .{
+        .arena = std.heap.ArenaAllocator.init(a),
+        .allowed_dirs = &.{tmp_dir},
+        .hmac_key = try a.dupe(u8, hmac_key),
+        .immutable_page_cache = false, // MUST default false!
+    };
+    defer {
+        a.free(lcfg.hmac_key.?);
+        lcfg.hmac_key = null;
+        lcfg.deinit();
+    }
+
+    const base_req: mongrelkv.DirectRequest = .{
+        .page_path = "cached.mkkv",
+        .tenant_id = "tenant-a",
+        .effective_system_prompt = sys_prompt,
+    };
+
+    // 1. Cold admission: 1 base_fp disk read, 1 digest miss, 1 metadata parse.
+    var adm1: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &adm1) == null);
+    defer adm1.?.deinit();
+    try testing.expect(!adm1.?.digest_cache_hit);
+    try testing.expect(!adm1.?.immutable_cache_hit);
+    try testing.expect(adm1.?.page_bytes != null);
+    var st = req_cache.snapshotStats();
+    try testing.expectEqual(@as(u64, 1), st.base_fp_disk_reads);
+    try testing.expectEqual(@as(u64, 1), st.digest_cache_misses);
+    try testing.expectEqual(@as(u64, 1), st.metadata_parses);
+
+    // 2. Warm admission (immutable_page_cache=false): base_fp HIT, digest cache HIT, ZERO metadata re-parse!
+    var adm2: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &adm2) == null);
+    defer adm2.?.deinit();
+    try testing.expect(adm2.?.digest_cache_hit);
+    try testing.expect(!adm2.?.immutable_cache_hit);
+    st = req_cache.snapshotStats();
+    try testing.expectEqual(@as(u64, 1), st.base_fp_disk_reads);
+    try testing.expectEqual(@as(u64, 1), st.base_fp_cache_hits);
+    try testing.expectEqual(@as(u64, 1), st.digest_cache_hits);
+    try testing.expectEqual(@as(u64, 1), st.metadata_parses);
+
+    // 3. Per-request security constraints STILL enforced on digest cache hit!
+    {
+        var bad_crc_req = base_req;
+        bad_crc_req.expected_crc32 = adm1.?.page_crc32 ^ 1;
+        var out_bad: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirect(&req_cache, a, bad_crc_req, &lcfg, &geo, model_dir, &out_bad) != null);
+        try testing.expect(out_bad == null);
+
+        var bad_sys_req = base_req;
+        bad_sys_req.effective_system_prompt = "Different system prompt!";
+        try testing.expect(request_mod.admitDirect(&req_cache, a, bad_sys_req, &lcfg, &geo, model_dir, &out_bad) != null);
+        try testing.expect(out_bad == null);
+
+        var bad_think_req = base_req;
+        bad_think_req.enable_thinking = true;
+        try testing.expect(request_mod.admitDirect(&req_cache, a, bad_think_req, &lcfg, &geo, model_dir, &out_bad) != null);
+    }
+
+    // 4. TOCTOU safety (immutable_page_cache=false): mutating file in place MUST be detected immediately!
+    const mutated = try a.dupe(u8, wire);
+    defer a.free(mutated);
+    mutated[mutated.len - 1] ^= 0x01;
+    try writeFileBytes(page_path, mutated);
+    {
+        var out_mut: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &out_mut) != null);
+        try testing.expect(out_mut == null);
+    }
+    try writeFileBytes(page_path, wire); // restore original
+
+    // 5. Opt-in immutable path cache (`immutable_page_cache = true`): skips disk read on hit, invalidates cleanly!
+    lcfg.immutable_page_cache = true;
+    var adm3: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &adm3) == null);
+    defer adm3.?.deinit();
+    try testing.expect(!adm3.?.immutable_cache_hit); // first immutable lookup misses & populates
+
+    var adm4: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &adm4) == null);
+    defer adm4.?.deinit();
+    try testing.expect(adm4.?.immutable_cache_hit);
+    try testing.expect(adm4.?.page_bytes == null); // zero disk read on immutable hit!
+
+    // Per-request constraint STILL enforced on immutable path hit!
+    {
+        var bad_sys = base_req;
+        bad_sys.effective_system_prompt = "Wrong prompt on immutable hit";
+        var out_bad: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirect(&req_cache, a, bad_sys, &lcfg, &geo, model_dir, &out_bad) != null);
+    }
+
+    // If file mutated while immutable cache holds it, cold `stageAdmitted` STILL fails closed with ToctouMismatch!
+    try writeFileBytes(page_path, mutated);
+    {
+        var out_prep: ?*mongrelkv.PreparedRequest = null;
+        try testing.expect(request_mod.stageAdmitted(a, adm4.?, base_req, &lcfg, &geo, 0, null, &out_prep) != null);
+        try testing.expect(out_prep == null);
+    }
+    try writeFileBytes(page_path, wire);
+
+    // Explicit invalidation forces reload from disk.
+    req_cache.invalidateImmutableCache();
+    var adm5: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirect(&req_cache, a, base_req, &lcfg, &geo, model_dir, &adm5) == null);
+    defer adm5.?.deinit();
+    try testing.expect(!adm5.?.immutable_cache_hit);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().base_fp_disk_reads);
+}
+
+test "mongrelkv wave2: Issue 4 partial-overlap slice-injection with captured_token_origin delta_pos & out-of-slice validation" {
+    const a = testing.allocator;
+    const n_tokens: u32 = 8;
+    const n_kv_heads: u16 = 2;
+    const head_dim: u16 = 64;
+    const elems: usize = @as(usize, n_tokens) * n_kv_heads * head_dim;
+
+    var lspecs = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = head_dim, .n_kv_heads = n_kv_heads, .rope_dim = head_dim, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = head_dim, .n_kv_heads = n_kv_heads, .rope_dim = head_dim, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 2,
+        .max_context = 1024,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .layers = &lspecs,
+    };
+
+    var ks: [2][]f32 = undefined;
+    var vs: [2][]f32 = undefined;
+    for (0..2) |li| {
+        ks[li] = try a.alloc(f32, elems);
+        vs[li] = try a.alloc(f32, elems);
+        for (0..elems) |i| {
+            ks[li][i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + li * 37) % 31)) - 15)) * 0.0625;
+            vs[li][i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + li * 23) % 29)) - 14)) * 0.0625;
+        }
+    }
+    defer for (0..2) |li| {
+        a.free(ks[li]);
+        a.free(vs[li]);
+    };
+
+    for ([_]mk.mk_mkkv_quant_t{ mk.MK_MKKV_QUANT_BF16, mk.MK_MKKV_QUANT_INT8_G32, mk.MK_MKKV_QUANT_INT4_G32 }) |q| {
+        // Encode 4 canonical quantized layers via `mk_mkkv_encode_v2` (FA_5_11_17_23), then
+        // repack the first 2 layers verbatim into a canonical `scope_id=8` (`generic_global`)
+        // page for our 2-layer pure-GQA model (`layer_ids = [0, 1]`).
+        var inputs4: [4]mk.mk_mkkv_layer_input_t = .{
+            .{ .layer_id = 5, .head_dim = head_dim, .is_global = 1, .quant = q, .k_f32 = ks[0].ptr, .v_f32 = vs[0].ptr },
+            .{ .layer_id = 11, .head_dim = head_dim, .is_global = 1, .quant = q, .k_f32 = ks[1].ptr, .v_f32 = vs[1].ptr },
+            .{ .layer_id = 17, .head_dim = head_dim, .is_global = 1, .quant = q, .k_f32 = ks[0].ptr, .v_f32 = vs[0].ptr },
+            .{ .layer_id = 23, .head_dim = head_dim, .is_global = 1, .quant = q, .k_f32 = ks[1].ptr, .v_f32 = vs[1].ptr },
+        };
+        var raw4_ptr: [*c]u8 = null;
+        var raw4_len: usize = 0;
+        try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_encode_v2(mk.MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads, &inputs4, 4, 0, &raw4_ptr, &raw4_len));
+        defer mk.mk_free(raw4_ptr);
+        const raw4 = raw4_ptr[0..raw4_len];
+        // Compute exact byte size of each uniform layer block in v2: (raw4_len - 20) / 4.
+        const per_layer_bytes = (raw4_len - 20) / 4;
+        const wire = try a.alloc(u8, 20 + 2 * per_layer_bytes);
+        defer a.free(wire);
+        @memcpy(wire[0..20], raw4[0..20]);
+        wire[6] = 8; // scope_id = generic_global
+        std.mem.writeInt(u16, wire[16..18], 2, .little); // n_layers = 2
+        @memcpy(wire[20 .. 20 + 2 * per_layer_bytes], raw4[20 .. 20 + 2 * per_layer_bytes]);
+        std.mem.writeInt(u16, wire[20..22], 0, .little); // layer 0
+        std.mem.writeInt(u16, wire[20 + per_layer_bytes ..][0..2], 1, .little); // layer 1
+
+        // Test P_orig == 0 (+16), P_orig == 16 with pos_offset == 64 (+48), and negative delta (P_orig == 64, pos_offset == 8 -> -56)!
+        const cases = [_]struct { pos_offset: u32, p_orig: u32, src_start: u32, load_cnt: u32 }{
+            .{ .pos_offset = 16, .p_orig = 0, .src_start = 3, .load_cnt = 5 },
+            .{ .pos_offset = 64, .p_orig = 16, .src_start = 2, .load_cnt = 6 },
+            .{ .pos_offset = 8, .p_orig = 64, .src_start = 5, .load_cnt = 3 },
+        };
+        for (cases) |c| {
+            var vp: security.VerifiedPage = .{
+                .bytes = wire,
+                .crc32 = security.computeCrc32(wire),
+                .sha256_hex = security.computeSha256Hex(wire),
+                .captured_token_origin = c.p_orig,
+            };
+            for ([_]mongrelkv.KvTargetDtype{ .f32, .bf16 }) |dt| {
+                var full = try page_mod.stageVerifiedPage(a, &vp, &geo, .{ .pos_offset = c.pos_offset, .kv_dtype_override = dt });
+                defer full.deinit();
+                var part = try page_mod.stageVerifiedPage(a, &vp, &geo, .{
+                    .pos_offset = c.pos_offset,
+                    .source_token_start = c.src_start,
+                    .load_token_count = c.load_cnt,
+                    .kv_dtype_override = dt,
+                });
+                defer part.deinit();
+
+                try testing.expectEqual(c.src_start, part.source_token_start);
+                try testing.expectEqual(c.load_cnt, part.effectiveLoadTokens());
+                try testing.expectEqual(c.pos_offset + c.src_start, part.destinationStart());
+
+                const eb: usize = if (dt == .bf16) 2 else 4;
+                const row_b: usize = @as(usize, n_kv_heads) * head_dim * eb;
+                for (0..2) |li| {
+                    try testing.expectEqualSlices(u8, full.kv_layers[li].kBytes()[c.src_start * row_b ..][0 .. c.load_cnt * row_b], part.kv_layers[li].kBytes());
+                    try testing.expectEqualSlices(u8, full.kv_layers[li].vBytes()[c.src_start * row_b ..][0 .. c.load_cnt * row_b], part.kv_layers[li].vBytes());
+                }
+            }
+        }
+
+        // Out-of-slice wire corruption (token 0 when requesting [3..8)) MUST STILL fail closed!
+        if (q == mk.MK_MKKV_QUANT_BF16 or q == mk.MK_MKKV_QUANT_INT8_G32) {
+            const corrupt = try a.dupe(u8, wire);
+            defer a.free(corrupt);
+            // Layer 0 K payload starts immediately after 20B header + 24B v2 descriptor = offset 44.
+            if (q == mk.MK_MKKV_QUANT_BF16) {
+                std.mem.writeInt(u16, corrupt[44..46], 0x7FC0, .little); // qNaN in token 0
+            } else {
+                corrupt[44] = 0x80; // illegal INT8 q = -128 in token 0
+            }
+            var vp_bad: security.VerifiedPage = .{
+                .bytes = corrupt,
+                .crc32 = security.computeCrc32(corrupt),
+                .sha256_hex = security.computeSha256Hex(corrupt),
+            };
+            const exp_err = if (q == mk.MK_MKKV_QUANT_BF16) error.NonFiniteValue else error.DecodeFailed;
+            try testing.expectError(exp_err, page_mod.stageVerifiedPage(a, &vp_bad, &geo, .{
+                .pos_offset = 16,
+                .source_token_start = 3,
+                .load_token_count = 5,
+            }));
+        }
     }
 }

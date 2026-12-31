@@ -183,6 +183,7 @@ fn runMain(init: std.process.Init) !void {
     var mk_sys_sha: ?[]const u8 = null;
     var mk_base_fp: ?[]const u8 = null;
     var mk_allow_inline: bool = false;
+    var mk_immutable_cache: bool = false;
     var mk_page: ?[]const u8 = null;
     var mk_pos_offset: u32 = 0;
     var mk_pos_offset_set: bool = false;
@@ -191,6 +192,10 @@ fn runMain(init: std.process.Init) !void {
     while (args.next()) |flag| {
         if (std.mem.eql(u8, flag, "--enable-mongrel-kv-inline")) {
             mk_allow_inline = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--mongrel-kv-immutable-cache")) {
+            mk_immutable_cache = true;
             continue;
         }
         if (std.mem.eql(u8, flag, "--tree")) {
@@ -325,6 +330,7 @@ fn runMain(init: std.process.Init) !void {
         .system_prompt_sha256 = mk_sys_sha,
         .base_fingerprint = mk_base_fp,
         .allow_inline = mk_allow_inline,
+        .immutable_page_cache = mk_immutable_cache,
     });
     defer if (mk_launch) |*lc| lc.deinit();
     const mk_policy_ptr: ?*const mongrelkv.LaunchConfig = if (mk_launch) |*lc| lc else null;

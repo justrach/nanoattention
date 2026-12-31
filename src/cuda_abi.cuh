@@ -112,6 +112,16 @@ struct CudaBuf {
 
 static constexpr int CUDA_GRAPH_CACHE_CAP = 64;
 static constexpr int CUDA_GRAPH_SEEN_CAP = 128;
+static constexpr int CUDA_SWA_SKIP_RING = 4;
+static constexpr int CUDA_STAGE_SLAB_RING = 2;
+static constexpr size_t CUDA_STAGE_SLAB_MAX_BYTES = 64ull * 1024ull * 1024ull;
+
+struct FcUploadSpan {
+    void* dst_buf;
+    size_t dst_off;
+    const void* src_host;
+    size_t bytes;
+};
 
 struct CudaGraphEntry {
     uint64_t key;
@@ -148,6 +158,17 @@ struct CudaCtx {
     uint32_t slot_pos_cap;
     uint32_t active_slots;
     uint32_t slot_max_pos;
+    uint32_t* d_swa_skip_pos;
+    uint32_t swa_skip_cap;
+    uint32_t* h_swa_skip_ring[CUDA_SWA_SKIP_RING];
+    cudaEvent_t ev_swa_skip[CUDA_SWA_SKIP_RING];
+    bool swa_skip_ring_used[CUDA_SWA_SKIP_RING];
+    uint32_t swa_skip_ring_idx;
+    uint8_t* h_stage_slab[CUDA_STAGE_SLAB_RING];
+    size_t h_stage_cap[CUDA_STAGE_SLAB_RING];
+    cudaEvent_t ev_stage[CUDA_STAGE_SLAB_RING];
+    bool stage_ring_used[CUDA_STAGE_SLAB_RING];
+    uint32_t stage_ring_idx;
     uint32_t kv_dtype;
     uint32_t gdn_dtype;
     cudaEvent_t ev_start;
@@ -162,6 +183,8 @@ struct CudaCtx {
     uint64_t capture_key;
     uint64_t capture_dispatches_start;
     uint64_t graph_clock;
+    uint64_t graph_launches;
+    uint64_t graph_captures;
     uint64_t graph_seen_keys[CUDA_GRAPH_SEEN_CAP];
     uint32_t graph_seen_hits[CUDA_GRAPH_SEEN_CAP];
     uint64_t graph_seen_last[CUDA_GRAPH_SEEN_CAP];
@@ -205,6 +228,7 @@ int cuda_ensure_moe_part(CudaCtx* ctx, size_t floats);
 int cuda_ensure_tmp(CudaCtx* ctx, size_t floats);
 int cuda_prealloc_decode(CudaCtx* ctx);
 int cuda_prealloc_batch(CudaCtx* ctx, uint32_t max_rows);
+int cuda_warmup_attention_kernels(CudaCtx* ctx);
 
 int cuda_bf16_linear(
     CudaCtx* ctx,

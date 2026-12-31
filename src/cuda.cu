@@ -272,13 +272,53 @@ void* fm_open(const char* source) {
     if (err != cudaSuccess || cudaMemset(ctx->d_step_pos, 0, sizeof(uint32_t)) != cudaSuccess) {
         cuda_set_error("d_step_pos alloc failed: %s", cudaGetErrorString(err));
         if (ctx->d_step_pos) cudaFree(ctx->d_step_pos);
-    if (ctx->d_slot_pos) cudaFree(ctx->d_slot_pos);
+        if (ctx->d_slot_pos) cudaFree(ctx->d_slot_pos);
         cublasLtDestroy(ctx->cublas_lt);
         cublasDestroy(ctx->cublas);
         if (ctx->d_cublas_ws) cudaFree(ctx->d_cublas_ws);
         cudaStreamDestroy(ctx->stream);
         free(ctx);
         return nullptr;
+    }
+    ctx->swa_skip_cap = 512u;
+    err = cudaMalloc(&ctx->d_swa_skip_pos, (size_t)ctx->swa_skip_cap * sizeof(uint32_t));
+    if (err != cudaSuccess || cudaMemset(ctx->d_swa_skip_pos, 0, (size_t)ctx->swa_skip_cap * sizeof(uint32_t)) != cudaSuccess) {
+        cuda_set_error("d_swa_skip_pos alloc failed: %s", cudaGetErrorString(err));
+        if (ctx->d_swa_skip_pos) cudaFree(ctx->d_swa_skip_pos);
+        cudaFree(ctx->d_step_pos);
+        cublasLtDestroy(ctx->cublas_lt);
+        cublasDestroy(ctx->cublas);
+        if (ctx->d_cublas_ws) cudaFree(ctx->d_cublas_ws);
+        cudaStreamDestroy(ctx->stream);
+        free(ctx);
+        return nullptr;
+    }
+    for (int i = 0; i < CUDA_SWA_SKIP_RING; ++i) {
+        err = cudaHostAlloc(&ctx->h_swa_skip_ring[i], (size_t)ctx->swa_skip_cap * sizeof(uint32_t), cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            cuda_set_error("h_swa_skip_ring alloc failed: %s", cudaGetErrorString(err));
+            for (int j = 0; j < i; ++j) {
+                cudaFreeHost(ctx->h_swa_skip_ring[j]);
+                cudaEventDestroy(ctx->ev_swa_skip[j]);
+            }
+            cudaFree(ctx->d_swa_skip_pos);
+            cudaFree(ctx->d_step_pos);
+            cublasLtDestroy(ctx->cublas_lt);
+            cublasDestroy(ctx->cublas);
+            if (ctx->d_cublas_ws) cudaFree(ctx->d_cublas_ws);
+            cudaStreamDestroy(ctx->stream);
+            free(ctx);
+            return nullptr;
+        }
+        memset(ctx->h_swa_skip_ring[i], 0, (size_t)ctx->swa_skip_cap * sizeof(uint32_t));
+        cudaEventCreateWithFlags(&ctx->ev_swa_skip[i], cudaEventDisableTiming);
+        ctx->swa_skip_ring_used[i] = false;
+    }
+    for (int i = 0; i < CUDA_STAGE_SLAB_RING; ++i) {
+        ctx->h_stage_slab[i] = nullptr;
+        ctx->h_stage_cap[i] = 0;
+        cudaEventCreateWithFlags(&ctx->ev_stage[i], cudaEventDisableTiming);
+        ctx->stage_ring_used[i] = false;
     }
     cudaEventCreate(&ctx->ev_start);
     cudaEventCreate(&ctx->ev_mid);
@@ -304,6 +344,16 @@ void fm_close(void* handle) {
     cudaStreamSynchronize(ctx->stream);
     destroy_graphs(ctx);
     if (ctx->d_step_pos) cudaFree(ctx->d_step_pos);
+    if (ctx->d_slot_pos) cudaFree(ctx->d_slot_pos);
+    if (ctx->d_swa_skip_pos) cudaFree(ctx->d_swa_skip_pos);
+    for (int i = 0; i < CUDA_SWA_SKIP_RING; ++i) {
+        if (ctx->h_swa_skip_ring[i]) cudaFreeHost(ctx->h_swa_skip_ring[i]);
+        if (ctx->ev_swa_skip[i]) cudaEventDestroy(ctx->ev_swa_skip[i]);
+    }
+    for (int i = 0; i < CUDA_STAGE_SLAB_RING; ++i) {
+        if (ctx->h_stage_slab[i]) cudaFreeHost(ctx->h_stage_slab[i]);
+        if (ctx->ev_stage[i]) cudaEventDestroy(ctx->ev_stage[i]);
+    }
     if (ctx->d_bf16_act) cudaFree(ctx->d_bf16_act);
     if (ctx->d_tmp) cudaFree(ctx->d_tmp);
     if (ctx->d_moe_scratch) cudaFree(ctx->d_moe_scratch);
@@ -728,6 +778,208 @@ int fc_set_slot_mode(void* ctx_handle, uint32_t slots, const uint32_t* host_pos,
     return 1;
 }
 
+static int ensure_stage_slab(CudaCtx* ctx, uint32_t slot, size_t need_bytes) {
+    if (need_bytes > CUDA_STAGE_SLAB_MAX_BYTES) need_bytes = CUDA_STAGE_SLAB_MAX_BYTES;
+    if (ctx->h_stage_cap[slot] >= need_bytes) return 1;
+    if (ctx->stage_ring_used[slot]) {
+        CUDA_OK(cudaEventSynchronize(ctx->ev_stage[slot]));
+        ctx->stage_ring_used[slot] = false;
+    }
+    if (ctx->h_stage_slab[slot]) {
+        CUDA_OK(cudaFreeHost(ctx->h_stage_slab[slot]));
+        ctx->h_stage_slab[slot] = nullptr;
+        ctx->h_stage_cap[slot] = 0;
+    }
+    size_t cap = 4ull * 1024ull * 1024ull;
+    while (cap < need_bytes && cap < CUDA_STAGE_SLAB_MAX_BYTES) cap <<= 1;
+    if (cap > CUDA_STAGE_SLAB_MAX_BYTES) cap = CUDA_STAGE_SLAB_MAX_BYTES;
+    CUDA_OK(cudaHostAlloc(&ctx->h_stage_slab[slot], cap, cudaHostAllocDefault));
+    ctx->h_stage_cap[slot] = cap;
+    return 1;
+}
+
+int fc_upload_batch_async(void* ctx_handle, const FcUploadSpan* spans, size_t count) {
+    CudaCtx* ctx = (CudaCtx*)ctx_handle;
+    if (!ctx) return 0;
+    if (count == 0) return 1;
+    if (!spans) {
+        cuda_set_error("fc_upload_batch_async: null spans");
+        return 0;
+    }
+    if (ctx->capturing) {
+        cuda_set_error("fc_upload_batch_async inside CUDA graph capture");
+        return 0;
+    }
+
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const FcUploadSpan& sp = spans[i];
+        if (sp.bytes == 0) continue;
+        CudaBuf* dst = (CudaBuf*)sp.dst_buf;
+        if (!dst || !dst->dev || !sp.src_host) {
+            cuda_set_error("fc_upload_batch_async: null dst/src at span %zu", i);
+            return 0;
+        }
+        if (sp.dst_off > dst->len || sp.bytes > dst->len - sp.dst_off) {
+            cuda_set_error("fc_upload_batch_async: bounds exceeded at span %zu", i);
+            return 0;
+        }
+        if (total_bytes < CUDA_STAGE_SLAB_MAX_BYTES) {
+            size_t rem = CUDA_STAGE_SLAB_MAX_BYTES - total_bytes;
+            total_bytes += (sp.bytes < rem) ? sp.bytes : rem;
+        }
+    }
+    if (total_bytes == 0) return 1;
+
+    uint32_t slot = ctx->stage_ring_idx & (CUDA_STAGE_SLAB_RING - 1u);
+    if (!ensure_stage_slab(ctx, slot, total_bytes)) return 0;
+    if (ctx->stage_ring_used[slot]) {
+        CUDA_OK(cudaEventSynchronize(ctx->ev_stage[slot]));
+        ctx->stage_ring_used[slot] = false;
+    }
+    size_t slab_off = 0;
+    size_t slab_cap = ctx->h_stage_cap[slot];
+    bool slot_dirty = false;
+
+    auto rotate_slab = [&](size_t next_need) -> int {
+        if (slot_dirty) {
+            CUDA_OK(cudaEventRecord(ctx->ev_stage[slot], ctx->stream));
+            ctx->stage_ring_used[slot] = true;
+            slot_dirty = false;
+        }
+        ctx->stage_ring_idx += 1u;
+        slot = ctx->stage_ring_idx & (CUDA_STAGE_SLAB_RING - 1u);
+        if (!ensure_stage_slab(ctx, slot, next_need)) return 0;
+        if (ctx->stage_ring_used[slot]) {
+            CUDA_OK(cudaEventSynchronize(ctx->ev_stage[slot]));
+            ctx->stage_ring_used[slot] = false;
+        }
+        slab_off = 0;
+        slab_cap = ctx->h_stage_cap[slot];
+        return 1;
+    };
+
+    for (size_t i = 0; i < count; ++i) {
+        const FcUploadSpan& sp = spans[i];
+        if (sp.bytes == 0) continue;
+        CudaBuf* dst = (CudaBuf*)sp.dst_buf;
+        size_t done = 0;
+        while (done < sp.bytes) {
+            size_t rem = sp.bytes - done;
+            size_t aligned_off = (slab_off + 15ull) & ~15ull;
+            if (aligned_off >= slab_cap || (rem <= slab_cap && aligned_off + rem > slab_cap)) {
+                size_t next_need = (rem > CUDA_STAGE_SLAB_MAX_BYTES) ? CUDA_STAGE_SLAB_MAX_BYTES : rem;
+                if (!rotate_slab(next_need)) return 0;
+                aligned_off = 0;
+            }
+            size_t avail = slab_cap - aligned_off;
+            size_t chunk = (rem < avail) ? rem : avail;
+            uint8_t* h_ptr = ctx->h_stage_slab[slot] + aligned_off;
+            memcpy(h_ptr, (const uint8_t*)sp.src_host + done, chunk);
+            CUDA_OK(cudaMemcpyAsync(
+                (uint8_t*)dst->dev + sp.dst_off + done,
+                h_ptr,
+                chunk,
+                cudaMemcpyHostToDevice,
+                ctx->stream));
+            slab_off = aligned_off + chunk;
+            slot_dirty = true;
+            done += chunk;
+        }
+    }
+    if (slot_dirty) {
+        CUDA_OK(cudaEventRecord(ctx->ev_stage[slot], ctx->stream));
+        ctx->stage_ring_used[slot] = true;
+        ctx->stage_ring_idx += 1u;
+    }
+    ctx->stream_dirty = true;
+    return 1;
+}
+
+int fc_set_swa_skip_pos(void* ctx_handle, const uint32_t* host_skip, uint32_t count) {
+    CudaCtx* ctx = (CudaCtx*)ctx_handle;
+    if (!ctx || !ctx->d_swa_skip_pos) return 0;
+    if (count == 0u) return 1;
+    if (!host_skip || count > 65536u) {
+        cuda_set_error("fc_set_swa_skip_pos: invalid args (count=%u)", count);
+        return 0;
+    }
+    if (count > ctx->swa_skip_cap) {
+        if (ctx->capturing) {
+            cuda_set_error("fc_set_swa_skip_pos(%u) inside CUDA graph capture", count);
+            return 0;
+        }
+        CUDA_OK(cudaStreamSynchronize(ctx->stream));
+        uint32_t new_cap = ctx->swa_skip_cap ? ctx->swa_skip_cap : 512u;
+        while (new_cap < count) new_cap *= 2u;
+        uint32_t* new_dev = nullptr;
+        CUDA_OK(cudaMalloc(&new_dev, (size_t)new_cap * sizeof(uint32_t)));
+        if (cudaMemset(new_dev, 0, (size_t)new_cap * sizeof(uint32_t)) != cudaSuccess) {
+            cudaFree(new_dev);
+            cuda_set_error("fc_set_swa_skip_pos: memset failed");
+            return 0;
+        }
+        uint32_t* new_ring[CUDA_SWA_SKIP_RING] = {nullptr};
+        for (int i = 0; i < CUDA_SWA_SKIP_RING; ++i) {
+            if (cudaHostAlloc(&new_ring[i], (size_t)new_cap * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess) {
+                for (int j = 0; j < i; ++j) cudaFreeHost(new_ring[j]);
+                cudaFree(new_dev);
+                cuda_set_error("fc_set_swa_skip_pos: host ring alloc failed");
+                return 0;
+            }
+            memset(new_ring[i], 0, (size_t)new_cap * sizeof(uint32_t));
+        }
+        cudaFree(ctx->d_swa_skip_pos);
+        ctx->d_swa_skip_pos = new_dev;
+        for (int i = 0; i < CUDA_SWA_SKIP_RING; ++i) {
+            if (ctx->h_swa_skip_ring[i]) cudaFreeHost(ctx->h_swa_skip_ring[i]);
+            ctx->h_swa_skip_ring[i] = new_ring[i];
+            ctx->swa_skip_ring_used[i] = false;
+        }
+        ctx->swa_skip_cap = new_cap;
+    }
+    uint32_t slot = ctx->swa_skip_ring_idx & (CUDA_SWA_SKIP_RING - 1u);
+    ctx->swa_skip_ring_idx += 1u;
+    if (ctx->swa_skip_ring_used[slot]) {
+        CUDA_OK(cudaEventSynchronize(ctx->ev_swa_skip[slot]));
+        ctx->swa_skip_ring_used[slot] = false;
+    }
+    memcpy(ctx->h_swa_skip_ring[slot], host_skip, (size_t)count * sizeof(uint32_t));
+    ctx->h_swa_skip_ring[slot][0] = 0u;
+    CUDA_OK(cudaMemcpyAsync(
+        ctx->d_swa_skip_pos,
+        ctx->h_swa_skip_ring[slot],
+        (size_t)count * sizeof(uint32_t),
+        cudaMemcpyHostToDevice,
+        ctx->stream));
+    CUDA_OK(cudaEventRecord(ctx->ev_swa_skip[slot], ctx->stream));
+    ctx->swa_skip_ring_used[slot] = true;
+    ctx->stream_dirty = true;
+    return 1;
+}
+
+int fc_warmup_mongrelkv(void* ctx_handle) {
+    CudaCtx* ctx = (CudaCtx*)ctx_handle;
+    if (!ctx) return 0;
+    if (!cuda_warmup_attention_kernels(ctx)) return 0;
+    if (!ctx->capturing && ctx->h_stage_cap[0] == 0) {
+        if (!ensure_stage_slab(ctx, 0, 4ull * 1024ull * 1024ull)) return 0;
+    }
+    return 1;
+}
+
+int fm_warmup_pipeline(void* ctx_handle, const char* name) {
+    (void)ctx_handle;
+    (void)name;
+    return 1;
+}
+
+void fc_graph_stats(void* ctx_handle, uint64_t* out_launches, uint64_t* out_captures) {
+    CudaCtx* ctx = (CudaCtx*)ctx_handle;
+    if (out_launches) *out_launches = ctx ? ctx->graph_launches : 0ull;
+    if (out_captures) *out_captures = ctx ? ctx->graph_captures : 0ull;
+}
+
 int fc_fill_kv_seed(
     void* buf_handle, void* ctx_handle, uint32_t kv_dtype,
     uint64_t total_rows, uint32_t kv_heads, uint32_t head_dim) {
@@ -869,6 +1121,7 @@ int fc_graph_try_launch(void* ctx_handle, uint64_t key, uint32_t min_hits) {
             ctx->stream_dirty = true;
             ctx->dispatches += ctx->graphs[i].dispatches;
             ctx->graphs[i].last_used = ++ctx->graph_clock;
+            ctx->graph_launches += 1;
             return 1;
         }
     }
@@ -961,6 +1214,8 @@ int fc_graph_end_and_launch(void* ctx_handle) {
         ctx->has_work = true;
     }
     CUDA_OK(cudaGraphLaunch(exec, ctx->stream));
+    ctx->graph_captures += 1;
+    ctx->graph_launches += 1;
     ctx->stream_dirty = true;
     return 1;
 }

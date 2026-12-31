@@ -374,13 +374,88 @@ pub fn mkkvWireToF32(
     }
 }
 
+pub const WireSlice = struct {
+    data: []const u8,
+    scales: []const u8,
+};
+
+pub fn sliceMkkvWireRange(
+    data: []const u8,
+    scales_f16: []const u8,
+    quant: mk.mk_mkkv_quant_t,
+    elem_start: usize,
+    elem_count: usize,
+) KernelError!WireSlice {
+    return sliceMkkvWireVec(data, scales_f16, quant, elem_start, elem_count);
+}
+
+/// Zero-allocation full numeric & canonical-encoding validation of an MKKV wire tensor slice
+/// (used on out-of-slice wire regions during partial-overlap slice-injection so corrupt bytes
+/// outside the active slice still fail closed per spec/SECURITY.md §3.3).
+pub fn validateMkkvWire(
+    data: []const u8,
+    scales_f16: []const u8,
+    quant: mk.mk_mkkv_quant_t,
+    n_elems: usize,
+) KernelError!void {
+    if (n_elems == 0) return;
+    switch (quant) {
+        mk.MK_MKKV_QUANT_BF16 => {
+            if (data.len != n_elems * 2 or scales_f16.len != 0) return error.DecodeFailed;
+            var i: usize = 0;
+            if (comptime builtin.cpu.arch.endian() == .little) {
+                const exp_mask: @Vector(16, u16) = @splat(0x7F80);
+                while (i + 16 <= n_elems) : (i += 16) {
+                    const raw: [32]u8 = data[i * 2 ..][0..32].*;
+                    const v: @Vector(16, u16) = @bitCast(raw);
+                    if (@reduce(.Or, (v & exp_mask) == exp_mask)) return error.NonFiniteValue;
+                }
+            }
+            while (i < n_elems) : (i += 1) {
+                const bits = readU16Le(data.ptr + i * 2);
+                if ((bits & 0x7F80) == 0x7F80) return error.NonFiniteValue;
+            }
+        },
+        mk.MK_MKKV_QUANT_INT8_G32 => {
+            if ((n_elems % 32) != 0) return error.DecodeFailed;
+            const n_groups = n_elems / 32;
+            if (data.len != n_elems or scales_f16.len != n_groups * 2) return error.DecodeFailed;
+            const min_i8: @Vector(8, i8) = @splat(-128);
+            const zero_i8: @Vector(8, i8) = @splat(0);
+            for (0..n_groups) |g| {
+                const s_bits = readU16Le(scales_f16.ptr + g * 2);
+                if ((s_bits & 0x7C00) == 0x7C00) return error.NonFiniteValue;
+                if ((s_bits & 0x8000) != 0) return error.DecodeFailed;
+                const base = g * 32;
+                inline for (0..4) |chunk| {
+                    const off = base + chunk * 8;
+                    const raw: [8]u8 = data[off..][0..8].*;
+                    const q: @Vector(8, i8) = @bitCast(raw);
+                    if (@reduce(.Or, q == min_i8)) return error.DecodeFailed;
+                    if (s_bits == 0 and @reduce(.Or, q != zero_i8)) return error.DecodeFailed;
+                }
+            }
+        },
+        mk.MK_MKKV_QUANT_INT4_G32 => {
+            if ((n_elems % 32) != 0) return error.DecodeFailed;
+            const n_groups = n_elems / 32;
+            if (data.len != n_groups * 16 or scales_f16.len != n_groups * 2) return error.DecodeFailed;
+            for (0..n_groups) |g| {
+                const s_bits = readU16Le(scales_f16.ptr + g * 2);
+                if ((s_bits & 0x7C00) == 0x7C00) return error.NonFiniteValue;
+            }
+        },
+        else => return error.DecodeFailed,
+    }
+}
+
 fn sliceMkkvWireVec(
     data: []const u8,
     scales_f16: []const u8,
     quant: mk.mk_mkkv_quant_t,
     elem_start: usize,
     elem_count: usize,
-) KernelError!struct { data: []const u8, scales: []const u8 } {
+) KernelError!WireSlice {
     switch (quant) {
         mk.MK_MKKV_QUANT_BF16 => {
             const b0 = elem_start * 2;

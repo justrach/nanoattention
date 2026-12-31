@@ -86,6 +86,66 @@ pub const ManifestInfo = struct {
     base_fingerprint: ?BaseFingerprint = null,
 };
 
+pub const CachedBaseFingerprint = struct {
+    present: bool = false,
+    vo_basis_sha256: ?[64]u8 = null,
+    is_oscar_rv_folded: ?bool = null,
+};
+
+pub const ConfinedBundleRaw = struct {
+    page_bytes: []u8,
+    page_crc32: u32,
+    page_sha256: [64]u8,
+    manifest_json: ?[]u8 = null,
+    manifest_sha256: ?[64]u8 = null,
+    raw_bytes: ?[]u8 = null,
+    raw_sha256: ?[64]u8 = null,
+
+    pub fn deinit(self: *ConfinedBundleRaw, allocator: std.mem.Allocator) void {
+        if (self.page_bytes.len > 0) allocator.free(self.page_bytes);
+        if (self.manifest_json) |m| allocator.free(m);
+        if (self.raw_bytes) |r| allocator.free(r);
+        self.* = .{ .page_bytes = &.{}, .page_crc32 = 0, .page_sha256 = @splat(0) };
+    }
+};
+
+/// Compute a collision-free SHA-256 digest of security policy parameters that govern manifest
+/// verification and path confinement, so digest/immutable caches never leak across policies.
+pub fn computePolicyDigest(policy: Policy) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("mk-policy-v1");
+    var u64_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &u64_buf, policy.max_page_bytes, .little);
+    h.update(&u64_buf);
+    std.mem.writeInt(u64, &u64_buf, policy.max_manifest_bytes, .little);
+    h.update(&u64_buf);
+    std.mem.writeInt(u64, &u64_buf, policy.max_inline_bytes, .little);
+    h.update(&u64_buf);
+    const flags_byte: [1]u8 = .{
+        (@as(u8, @intFromBool(policy.allow_inline_pages)) << 0) |
+            (@as(u8, @intFromBool(policy.require_hmac)) << 1) |
+            (@as(u8, @intFromBool(policy.hmac_key != null)) << 2),
+    };
+    h.update(&flags_byte);
+    if (policy.hmac_key) |k| {
+        const kh = computeSha256Bytes(k);
+        h.update(&kh);
+    } else {
+        const z: [32]u8 = @splat(0);
+        h.update(&z);
+    }
+    std.mem.writeInt(u64, &u64_buf, policy.allowed_dirs.len, .little);
+    h.update(&u64_buf);
+    for (policy.allowed_dirs) |d| {
+        std.mem.writeInt(u64, &u64_buf, d.len, .little);
+        h.update(&u64_buf);
+        h.update(d);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 pub const VerifiedPage = struct {
     bytes: []u8,
     crc32: u32,
@@ -368,6 +428,17 @@ pub fn readBaseFingerprintFromDir(allocator: std.mem.Allocator, dir: []const u8)
     };
 }
 
+/// Parse a standalone `mindfall_base_fingerprint.json` file from a directory using confined POSIX I/O,
+/// returning a cacheable `CachedBaseFingerprint` (missing file -> `present = false`, malformed -> error).
+pub fn readBaseFingerprintCached(allocator: std.mem.Allocator, dir: []const u8) SecurityError!CachedBaseFingerprint {
+    const fp = (try readBaseFingerprintFromDir(allocator, dir)) orelse return .{ .present = false };
+    return .{
+        .present = true,
+        .vo_basis_sha256 = fp.vo_basis_sha256,
+        .is_oscar_rv_folded = fp.is_oscar_rv_folded,
+    };
+}
+
 /// Strictly parse manifest JSON bytes via canonical `mk_manifest_parse` in `<mongrelkv.h>`.
 /// Enforces the full 42-key closed `MemoryPageManifest` schema, duplicate-key rejection,
 /// strict JSON booleans (`enable_thinking`, `is_oscar_rv_folded`), and base_fingerprint schema.
@@ -429,19 +500,33 @@ pub fn verifyPageAndManifest(
     raw_bytes: ?[]const u8,
     policy: Policy,
 ) SecurityError!VerifiedPage {
+    if (page_bytes.len == 0 or page_bytes.len > policy.max_page_bytes or page_bytes.len > MAX_PAGE_BYTES) {
+        return error.SizeLimitExceeded;
+    }
+    const digests = computeSha256AndCrc32(page_bytes);
+    return verifyPageAndManifestPrehashed(allocator, page_bytes, digests.sha256, digests.crc32, manifest_json, raw_bytes, policy);
+}
+
+/// Same as `verifyPageAndManifest`, reusing caller-precomputed `page_sha256` and `page_crc32`
+/// to avoid double-hashing on cache misses.
+pub fn verifyPageAndManifestPrehashed(
+    allocator: std.mem.Allocator,
+    page_bytes: []u8,
+    sha_hex: [64]u8,
+    crc: u32,
+    manifest_json: ?[]const u8,
+    raw_bytes: ?[]const u8,
+    policy: Policy,
+) SecurityError!VerifiedPage {
     _ = allocator;
     if (page_bytes.len == 0 or page_bytes.len > policy.max_page_bytes or page_bytes.len > MAX_PAGE_BYTES) {
         return error.SizeLimitExceeded;
     }
 
-    // Compute CRC32 and SHA-256 ONCE (concurrently for blobs >= 1 MiB).
-    const digests = computeSha256AndCrc32(page_bytes);
-    const crc = digests.crc32;
     if (policy.expected_crc32) |exp_crc| {
         if (crc != exp_crc) return error.Crc32Mismatch;
     }
 
-    const sha_hex = digests.sha256;
     if (policy.expected_sha256_hex) |exp_sha| {
         const norm = try normalizeHex64(exp_sha);
         if (!try ctEqHex32(&sha_hex, &norm)) return error.PageSha256Mismatch;
@@ -637,14 +722,14 @@ fn ctEqBytes(a: []const u8, b: []const u8) bool {
     return mk.mk_ct_eq(if (a.len == 0) null else a.ptr, if (b.len == 0) null else b.ptr, a.len) != 0;
 }
 
-/// Load a MongrelKV page from an allowlisted directory via canonical single-pinned-dirfd
-/// `mk_read_confined_bundle`, automatically discovering and verifying its confined companion
-/// `.manifest.json` and `.raw` sidecars without multi-open TOCTOU.
-pub fn loadConfinedPage(
+/// Read a confined bundle (`page`, optional `.manifest.json`, optional `.raw`) via single pinned `dirfd`
+/// and compute hardware SHA-256 + IEEE CRC32 once before manifest/HMAC/metadata validation.
+/// Allows TOCTOU-safe digest caches to verify fresh disk digests before skipping re-parsing and re-HMAC.
+pub fn readConfinedBundleRaw(
     allocator: std.mem.Allocator,
     req_path: []const u8,
     policy: Policy,
-) SecurityError!VerifiedPage {
+) SecurityError!ConfinedBundleRaw {
     if (policy.allowed_dirs.len == 0) return error.DiskLoadingDisabled;
     try validatePathSyntax(req_path);
 
@@ -661,25 +746,50 @@ pub fn loadConfinedPage(
         const st = mk.mk_read_confined_bundle(root_z.ptr, req_z.ptr, policy.max_page_bytes, &bundle);
         if (st == mk.MK_OK) {
             defer mk.mk_confined_bundle_free(&bundle);
-            if (bundle.has_manifest != 0 and bundle.manifest_len > policy.max_manifest_bytes) {
+            if (bundle.page_len == 0 or bundle.page_len > policy.max_page_bytes or bundle.page_len > MAX_PAGE_BYTES) {
                 return error.SizeLimitExceeded;
             }
-            if (bundle.has_raw != 0 and bundle.raw_len > policy.max_page_bytes) {
+            if (bundle.has_manifest != 0 and (bundle.manifest_len > policy.max_manifest_bytes or bundle.manifest_len > MAX_MANIFEST_BYTES)) {
                 return error.SizeLimitExceeded;
             }
+            if (bundle.has_raw != 0 and (bundle.raw_len > policy.max_page_bytes or bundle.raw_len > MAX_PAGE_BYTES)) {
+                return error.SizeLimitExceeded;
+            }
+
             const page_copy = allocator.alloc(u8, bundle.page_len) catch return error.OutOfMemory;
             errdefer allocator.free(page_copy);
-            if (bundle.page_len > 0) @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
+            @memcpy(page_copy, bundle.page_bytes[0..bundle.page_len]);
 
-            const manifest_slice: ?[]const u8 = if (bundle.has_manifest != 0)
-                bundle.manifest_json[0..bundle.manifest_len]
-            else
-                null;
-            const raw_slice: ?[]const u8 = if (bundle.has_raw != 0)
-                bundle.raw_bytes[0..bundle.raw_len]
-            else
-                null;
-            return verifyPageAndManifest(allocator, page_copy, manifest_slice, raw_slice, policy);
+            var manifest_copy: ?[]u8 = null;
+            errdefer if (manifest_copy) |m| allocator.free(m);
+            var manifest_sha: ?[64]u8 = null;
+            if (bundle.has_manifest != 0) {
+                const mc = allocator.alloc(u8, bundle.manifest_len) catch return error.OutOfMemory;
+                if (bundle.manifest_len > 0) @memcpy(mc, bundle.manifest_json[0..bundle.manifest_len]);
+                manifest_copy = mc;
+                manifest_sha = computeSha256Hex(mc);
+            }
+
+            var raw_copy: ?[]u8 = null;
+            errdefer if (raw_copy) |r| allocator.free(r);
+            var raw_sha: ?[64]u8 = null;
+            if (bundle.has_raw != 0) {
+                const rc = allocator.alloc(u8, bundle.raw_len) catch return error.OutOfMemory;
+                if (bundle.raw_len > 0) @memcpy(rc, bundle.raw_bytes[0..bundle.raw_len]);
+                raw_copy = rc;
+                raw_sha = computeSha256Hex(rc);
+            }
+
+            const digests = computeSha256AndCrc32(page_copy);
+            return .{
+                .page_bytes = page_copy,
+                .page_crc32 = digests.crc32,
+                .page_sha256 = digests.sha256,
+                .manifest_json = manifest_copy,
+                .manifest_sha256 = manifest_sha,
+                .raw_bytes = raw_copy,
+                .raw_sha256 = raw_sha,
+            };
         }
         switch (st) {
             mk.MK_ERR_SIZE_LIMIT => return error.SizeLimitExceeded,
@@ -691,6 +801,31 @@ pub fn loadConfinedPage(
         }
     }
     return last_err orelse error.FileReadFailed;
+}
+
+/// Load a MongrelKV page from an allowlisted directory via canonical single-pinned-dirfd
+/// `mk_read_confined_bundle`, automatically discovering and verifying its confined companion
+/// `.manifest.json` and `.raw` sidecars without multi-open TOCTOU.
+pub fn loadConfinedPage(
+    allocator: std.mem.Allocator,
+    req_path: []const u8,
+    policy: Policy,
+) SecurityError!VerifiedPage {
+    var raw_bundle = try readConfinedBundleRaw(allocator, req_path, policy);
+    errdefer raw_bundle.deinit(allocator);
+    const verified = try verifyPageAndManifestPrehashed(
+        allocator,
+        raw_bundle.page_bytes,
+        raw_bundle.page_sha256,
+        raw_bundle.page_crc32,
+        raw_bundle.manifest_json,
+        raw_bundle.raw_bytes,
+        policy,
+    );
+    // Ownership of `page_bytes` transferred to `verified`; free only sidecar buffers.
+    if (raw_bundle.manifest_json) |m| allocator.free(m);
+    if (raw_bundle.raw_bytes) |r| allocator.free(r);
+    return verified;
 }
 
 /// Decode and verify an opt-in inline base64 MongrelKV payload (`spec/SECURITY.md` §4).

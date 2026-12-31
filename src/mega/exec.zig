@@ -506,6 +506,17 @@ pub const Engine = struct {
     /// Prevents prefix-cache reuse by standard callers and blocks `.nkv` cartridge export.
     mongrel_kv_isolated: bool = false,
     mongrel_kv_salt: ?[74]u8 = null,
+    mongrel_kv_hydrated_end: u32 = 0,
+    mongrel_kv_prefix_tokens: ?[]u32 = null,
+    /// Opaque bounded GPU hydrated cache owned by this engine (freed in `deinit()`).
+    mongrel_kv_gpu_cache: ?*anyopaque = null,
+    mongrel_kv_gpu_cache_deinit: ?*const fn (*anyopaque) void = null,
+    /// Per-state 1-based SWA layer slot index (`0` for non-SWA / global layers), used on CUDA
+    /// to index the persistent `d_swa_skip_pos` device buffer without changing graph parameters.
+    swa_layer_slot: []u32 = &.{},
+    /// Host mirror of per-SWA-layer skip floors (`swa_skip_host[0] == 0` always).
+    swa_skip_host: []u32 = &.{},
+    has_active_swa_skip: bool = false,
     slot_caps: []u32 = &.{},
     state_kv_heads: []u32 = &.{},
     state_head_dim: []u32 = &.{},
@@ -1762,10 +1773,37 @@ pub const Engine = struct {
             break :blk ctx.recommendedWorkingSetSize() >= @as(u64, 16) * 1024 * 1024 * 1024;
         } else false;
         var nax_max_k: u32 = 0;
+        var has_any_attn = false;
+        var swa_slot_count: u32 = 1; // slot 0 is permanently 0 (non-SWA / no skip)
+        const swa_layer_slot = try gpa.alloc(u32, n);
+        @memset(swa_layer_slot, 0);
+        errdefer gpa.free(swa_layer_slot);
         for (program.ops) |op| switch (op) {
             .linear => |l| nax_max_k = @max(nax_max_k, l.x.width),
+            .attention => |at| {
+                has_any_attn = true;
+                if (at.window > 0 and swa_layer_slot[at.keys] == 0) {
+                    swa_layer_slot[at.keys] = swa_slot_count;
+                    swa_slot_count += 1;
+                }
+            },
             else => {},
         };
+        const swa_skip_host = try gpa.alloc(u32, swa_slot_count);
+        @memset(swa_skip_host, 0);
+        errdefer gpa.free(swa_skip_host);
+        if (metal.is_cuda) {
+            if (swa_slot_count > 1) ctx.setSwaSkipPos(swa_skip_host) catch {};
+            // Issue 11: pre-warm CUDA attention kernel attributes & pinned staging slab at startup.
+            ctx.warmupMongrelKv() catch {};
+        } else if (has_any_attn) {
+            // Issue 11: pre-compile Metal MongrelKV/sparse-SWA attention pipelines at startup.
+            ctx.warmupPipeline("mk_attention") catch {};
+            for (steps) |st| if (st == .gate) {
+                ctx.warmupPipeline("mk_attention_gated") catch {};
+                break;
+            };
+        }
         return .{
             .engine_id = next_engine_id.fetchAdd(1, .monotonic),
             .gpa = gpa,
@@ -1872,6 +1910,8 @@ pub const Engine = struct {
             .slots = slots,
             .kv_dtype = kv_dtype,
             .gdn_dtype = gdn_dtype,
+            .swa_layer_slot = swa_layer_slot,
+            .swa_skip_host = swa_skip_host,
             .slot_caps = slot_caps,
             .state_kv_heads = state_kv_heads,
             .state_head_dim = state_head_dim,
@@ -1914,6 +1954,17 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         self.d2Release() catch {}; // decode climb 2: no committed work may outlive the buffers
+        if (self.mongrel_kv_gpu_cache) |ptr| {
+            if (self.mongrel_kv_gpu_cache_deinit) |dfn| dfn(ptr);
+            self.mongrel_kv_gpu_cache = null;
+            self.mongrel_kv_gpu_cache_deinit = null;
+        }
+        if (self.mongrel_kv_prefix_tokens) |pt| {
+            self.gpa.free(pt);
+            self.mongrel_kv_prefix_tokens = null;
+        }
+        if (self.swa_layer_slot.len > 0) self.gpa.free(self.swa_layer_slot);
+        if (self.swa_skip_host.len > 0) self.gpa.free(self.swa_skip_host);
         self.freeClsTempBuffers();
         if (self.d2_redos != 0) std.debug.print("nano: d2_gate recomputed {d} token(s) whose gate gave up first\n", .{self.d2_redos});
         if (self.d2_gate_buf) |b| b.deinit();
@@ -2115,7 +2166,112 @@ pub const Engine = struct {
         self.gdn_tape_active = false;
     }
 
-    /// Logical rewind after a speculative verification batch of length `<= batch`.
+    /// Active SWA skip floor for attention layer `k_state` (0 if global or fully populated).
+    pub fn swaSkipPos(self: *const Engine, k_state: ir.StateId) u32 {
+        if (k_state >= self.swa_layer_slot.len) return 0;
+        const slot = self.swa_layer_slot[k_state];
+        if (slot == 0 or slot >= self.swa_skip_host.len) return 0;
+        return self.swa_skip_host[slot];
+    }
+
+    /// Update per-SWA-layer skip floors (`swa_skip_host[0]` is always forced to 0) and push
+    /// asynchronously to the persistent CUDA device buffer (`d_swa_skip_pos`) so CUDA decode
+    /// graphs stay active with zero softmax dilution on sparse empty-SWA pages (Issue 5).
+    pub fn setSwaSkipPos(self: *Engine, new_skips: []const u32) !void {
+        if (new_skips.len != self.swa_skip_host.len) return error.InvalidDispatch;
+        if (self.swa_skip_host.len == 0) {
+            self.has_active_swa_skip = false;
+            return;
+        }
+        @memcpy(self.swa_skip_host, new_skips);
+        self.swa_skip_host[0] = 0;
+        var any_active = false;
+        for (self.swa_skip_host[1..]) |v| {
+            if (v > 0) {
+                any_active = true;
+                break;
+            }
+        }
+        self.has_active_swa_skip = any_active;
+        if (metal.is_cuda and self.swa_skip_host.len > 1) {
+            try self.ctx.setSwaSkipPos(self.swa_skip_host);
+        }
+    }
+
+    /// Clear all active SWA skip floors back to 0 (async H2D on CUDA when previously active).
+    pub fn clearSwaSkipPos(self: *Engine) void {
+        if (self.swa_skip_host.len == 0) {
+            self.has_active_swa_skip = false;
+            return;
+        }
+        const was_active = self.has_active_swa_skip;
+        @memset(self.swa_skip_host, 0);
+        self.has_active_swa_skip = false;
+        if (metal.is_cuda and was_active and self.swa_skip_host.len > 1) {
+            self.ctx.setSwaSkipPos(self.swa_skip_host) catch {
+                self.failed = true;
+            };
+        }
+    }
+
+    /// Returns true iff this engine has purely linear `.sequence` full-attention KV caches
+    /// (no sliding window, no recurrent/GDN/SSM, no conv rings, no QSA/LSA, no HKV, single slot).
+    pub fn isPureGqa(self: *const Engine) bool {
+        if (self.slots != 1 or self.has_recurrent or self.has_relative_attention or
+            self.hkv_l4 != null or self.qsa_layers != null or self.lsa_layers != null)
+        {
+            return false;
+        }
+        for (self.program.states) |s| {
+            if (s.kind == .ring or s.kind == .recurrent) return false;
+        }
+        var has_attn = false;
+        for (self.program.ops) |op| switch (op) {
+            .attention => |a| {
+                has_attn = true;
+                if (a.window > 0 or a.qsa != null) return false;
+            },
+            .gated_delta_net,
+            .relative_attention,
+            .depth_attention,
+            .qsa_attention,
+            .conv,
+            .inkling_short_conv,
+            .inkling_dynamic_conv,
+            .ple_hash,
+            .ple_gather,
+            .ple_gate_conv,
+            .ple_gate_broadcast,
+            .ple_gather_cuda,
+            => return false,
+            else => {},
+        };
+        return has_attn;
+    }
+
+    /// Exact O(1) prefix rewind for pure-GQA engines to any `0 <= new_position <= self.position`
+    /// without full `reset()` (Issue 4).
+    pub fn rewindPureGqa(self: *Engine, new_position: u32) !void {
+        try self.d2Release();
+        if (!self.isPureGqa()) return error.UnsupportedRewind;
+        return self.rewindNoDrain(new_position);
+    }
+
+    pub fn setMongrelKvPrefixTokens(self: *Engine, tokens: []const u32) !void {
+        const copy: ?[]u32 = if (tokens.len > 0) try self.gpa.dupe(u32, tokens) else null;
+        if (self.mongrel_kv_prefix_tokens) |old| self.gpa.free(old);
+        self.mongrel_kv_prefix_tokens = copy;
+    }
+
+    pub fn clearMongrelKvPrefixTokens(self: *Engine) void {
+        if (self.mongrel_kv_prefix_tokens) |old| {
+            self.gpa.free(old);
+            self.mongrel_kv_prefix_tokens = null;
+        }
+    }
+
+    /// Logical rewind after a speculative verification batch of length `<= batch`
+    /// (or any distance `0..self.position` on pure-GQA engines).
     pub fn rewind(self: *Engine, new_position: u32) !void {
         try self.d2Release();
         return self.rewindNoDrain(new_position);
@@ -2128,6 +2284,11 @@ pub const Engine = struct {
         self.d1_prefix_gen +%= 1;
         if (new_position > self.position) return error.InvalidRewindPosition;
         if (new_position == self.position) return;
+        if (self.has_active_swa_skip) {
+            var max_skip: u32 = 0;
+            for (self.swa_skip_host) |v| max_skip = @max(max_skip, v);
+            if (new_position < max_skip) return error.InvalidRewindPosition;
+        }
         var has_rec = false;
         for (self.program.states) |s| if (s.kind == .recurrent) {
             has_rec = true;
@@ -2150,7 +2311,8 @@ pub const Engine = struct {
             }
         }
         const rewound = self.position - new_position;
-        if (rewound > self.batch) return error.InvalidRewindDistance;
+        const pure_gqa = self.isPureGqa();
+        if (!pure_gqa and rewound > self.batch) return error.InvalidRewindDistance;
         for (self.program.states, 0..) |s, i| if (s.kind == .ring and self.caches[i] != null) {
             if (self.cache_caps[i] < s.horizon + rewound) return error.InvalidRewindDistance;
         };
@@ -2162,6 +2324,9 @@ pub const Engine = struct {
         self.out_end = if (self.out_end > rewound and self.out_first <= self.out_end - rewound) self.out_end - rewound else 0;
         if (self.out_end == 0) self.out_first = 0;
         self.position = new_position;
+        if (self.mongrel_kv_isolated and new_position < self.mongrel_kv_hydrated_end) {
+            self.mongrel_kv_hydrated_end = new_position;
+        }
         if (self.mrope_enabled) {
             if (self.mrope_after) |ma| self.mrope_cursor = ma[new_position];
         }
@@ -2204,6 +2369,9 @@ pub const Engine = struct {
         self.failed = false;
         self.mongrel_kv_isolated = false;
         self.mongrel_kv_salt = null;
+        self.mongrel_kv_hydrated_end = 0;
+        self.clearMongrelKvPrefixTokens();
+        self.clearSwaSkipPos();
         self.out_first = 0;
         self.out_end = 0;
         self.mrope_enabled = false;
@@ -7502,6 +7670,13 @@ pub const Engine = struct {
                 p.kv_heads = a.kv_heads;
                 p.dim = a.dim;
                 p.window = a.window;
+                p.pad_r = if (a.window > 0)
+                    (if (metal.is_cuda)
+                        (if (a.keys < self.swa_layer_slot.len) self.swa_layer_slot[a.keys] else 0)
+                    else
+                        self.swaSkipPos(a.keys))
+                else
+                    0;
                 p.scale = a.scale;
                 if (metal.is_cuda) p.dtype = self.kv_dtype;
                 p.capacity = if (metal.is_cuda) self.slot_caps[a.keys] else self.stateCapacity(a.keys);
@@ -10827,6 +11002,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.kv_heads = a.kv_heads;
             p.dim = a.dim;
             p.window = a.window;
+            p.pad_r = if (a.window > 0)
+                (if (metal.is_cuda)
+                    (if (a.keys < self.swa_layer_slot.len) self.swa_layer_slot[a.keys] else 0)
+                else
+                    self.swaSkipPos(a.keys))
+            else
+                0;
             p.scale = a.scale;
             p.capacity = self.stateCapacity(a.keys);
             try gpu.dispatch(self.ctx, "mk_attention_gated", &.{ self.arena, self.caches[a.keys].?, self.caches[a.values].? }, &p, @as(usize, rows) * a.heads * 256, 256);
@@ -11552,6 +11734,7 @@ fn encodeRelativeStriped(self: *Engine, a: @FieldType(ir.Op, "relative_attention
 /// head dim up to 256 with ceil(dim / 32) in {1, 2, 4, 8}, up to 8 query heads per KV head.
 /// Returns false (caller encodes the reference kernel) when it does not apply.
 fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
+    if (a.window > 0 and self.swaSkipPos(a.keys) > 0) return false;
     if (self.knobs.decode_attention == 0 or rows != 1 or self.scores == null or self.cuda_graph_bucket_end != 0) return false;
     if (a.dim == 0 or a.dim > 256 or a.heads % a.kv_heads != 0) return false;
     const E = (a.dim + 31) / 32;
@@ -11615,7 +11798,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
 
 /// Striped FP32 GQA-6 verify attention for rows=2..8, dim=128, heads=6*kv_heads.
 fn encodeVerifyAttentionGqa6(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
-    if (metal.is_cuda) return false;
+    if (metal.is_cuda or (a.window > 0 and self.swaSkipPos(a.keys) > 0)) return false;
     const parts = self.verify_att_parts orelse return false;
     if (self.knobs.decode_attention == 0 or rows < 2 or rows > 8 or gate != null) return false;
     if (a.dim != 128 or a.kv_heads == 0 or a.heads != a.kv_heads * 6 or a.heads > self.verify_att_heads) return false;
@@ -11655,6 +11838,7 @@ fn encodeVerifyAttentionGqa6(self: *Engine, a: @FieldType(ir.Op, "attention"), g
 /// scalars, value chains and merge for rows > 1, head dim 97..128 and 4 query heads
 /// per KV head (the compiled variants); otherwise false (the reference runs).
 fn encodeX2Attention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
+    if (a.window > 0 and self.swaSkipPos(a.keys) > 0) return false;
     const bufs = self.x2att orelse return false;
     if (rows < 2 or self.cuda_graph_bucket_end != 0 or !exact2.attentionApplies(a.heads, a.kv_heads, a.dim)) return false;
     const capacity = self.stateCapacity(a.keys);
@@ -12516,6 +12700,7 @@ pub fn mlxAttention(ctx: metal.Context, arena: metal.Buffer, keys: metal.Buffer,
 /// knobs.mlx_attention: MLX's attention for a multi-row forward, with the
 /// sigmoid-gate epilogue when `gate` is given; false when it does not apply.
 fn encodeMlxAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
+    if (a.window > 0 and self.swaSkipPos(a.keys) > 0) return false;
     if (!self.knobs.mlx_attention or self.cuda_graph_bucket_end != 0 or !mlxAttentionApplies(rows, a.heads, a.kv_heads, a.dim)) return false;
     const q = self.words(a.q);
     var p: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position };

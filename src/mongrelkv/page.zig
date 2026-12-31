@@ -218,6 +218,8 @@ pub const StagedHydration = struct {
     pos_offset: u32,
     captured_token_origin: u32,
     sparse_swa_compacted: bool,
+    source_token_start: u32 = 0,
+    load_token_count: u32 = 0,
     page_crc32: u32,
     page_sha256: [64]u8,
     isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
@@ -253,6 +255,17 @@ pub const StagedHydration = struct {
         if (self.last_h_nextn_f32.len > 0) a.free(self.last_h_nextn_f32);
         if (self.last_hidden_f32.len > 0) a.free(self.last_hidden_f32);
         self.* = undefined;
+    }
+
+    /// Effective number of tokens materialized into `kv_layers` (equals `n_tokens` on full loads,
+    /// or the sliced tail count on partial-overlap pure-GQA slice-injection).
+    pub fn effectiveLoadTokens(self: *const StagedHydration) u32 {
+        return if (self.load_token_count > 0) self.load_token_count else self.n_tokens;
+    }
+
+    /// Logical destination start token (`pos_offset + source_token_start`) with overflow check.
+    pub fn destinationStart(self: *const StagedHydration) HydrateError!u32 {
+        return std.math.add(u32, self.pos_offset, self.source_token_start) catch error.ContextOverflow;
     }
 
     /// Worker-side TOCTOU verification against scheduler-pinned wire page SHA-256 and CRC32.
@@ -353,6 +366,8 @@ pub fn rebaseRopeKeysF32(
 
 pub const StageOptions = struct {
     pos_offset: u32 = 0,
+    source_token_start: u32 = 0,
+    load_token_count: ?u32 = null,
     tenant_id: []const u8 = "",
     strict_bolt_geometry: bool = false,
     kv_dtype_override: ?KvTargetDtype = null,
@@ -361,6 +376,633 @@ pub const StageOptions = struct {
     expected_adapter_fp: ?[32]u8 = null,
     expected_prefix_token_sha256: ?[32]u8 = null,
 };
+
+pub const MkkvLayerMeta = struct {
+    layer_id: u16,
+    head_dim: u16,
+    is_global_wire: bool,
+    quant: mk.mk_mkkv_quant_t,
+};
+
+pub const MhspLayerMeta = struct {
+    layer_id: u16,
+    layer_type: u8,
+    presence: u8,
+    pool_stride: u32,
+    n_pool: u32,
+};
+
+pub const ValidatedMeta = struct {
+    sparse_swa_compacted: bool = false,
+    is_complete_pure_attention_mkkv: bool = false,
+};
+
+/// Zero-dequant wire metadata summary for `MKKV`, `MHSP`, and `CHSP` pages.
+/// Validates framing, header geometry, 256 MiB expanded FP32 decompression-bomb ceiling,
+/// and MHSP `tok_hist` range + `prefix_token_sha256` without allocating or dequantizing any KV/GDN/SSM tensors.
+pub const PageMetadata = struct {
+    allocator: std.mem.Allocator,
+    format: PageFormat,
+    version: u16,
+    scope_id: u8 = 0,
+    n_tokens: u32,
+    n_kv_heads: u32 = 0,
+    expanded_fp32_bytes: usize = 0,
+    mkkv_layers: []MkkvLayerMeta = &.{},
+    mhsp_env: mk.mk_hybrid_envelope_t = std.mem.zeroes(mk.mk_hybrid_envelope_t),
+    mhsp_hdr: mk.mk_mhsp_header_t = std.mem.zeroes(mk.mk_mhsp_header_t),
+    mhsp_layers: []MhspLayerMeta = &.{},
+    /// Packed little-endian `i32` `tok_hist` bytes (exact 4 B/token) for MHSP prefix validation.
+    tok_hist_le32: []u8 = &.{},
+    chsp_env: mk.mk_hybrid_envelope_t = std.mem.zeroes(mk.mk_hybrid_envelope_t),
+    chsp_hdr: mk.mk_chsp_header_t = std.mem.zeroes(mk.mk_chsp_header_t),
+    chsp_layer_pattern: []u8 = &.{},
+
+    pub fn deinit(self: *PageMetadata) void {
+        if (self.mkkv_layers.len > 0) self.allocator.free(self.mkkv_layers);
+        if (self.mhsp_layers.len > 0) self.allocator.free(self.mhsp_layers);
+        if (self.tok_hist_le32.len > 0) self.allocator.free(self.tok_hist_le32);
+        if (self.chsp_layer_pattern.len > 0) self.allocator.free(self.chsp_layer_pattern);
+        self.* = undefined;
+    }
+
+    pub fn clone(self: *const PageMetadata, allocator: std.mem.Allocator) error{OutOfMemory}!PageMetadata {
+        const ml: []MkkvLayerMeta = if (self.mkkv_layers.len > 0)
+            try allocator.dupe(MkkvLayerMeta, self.mkkv_layers)
+        else
+            &.{};
+        errdefer if (ml.len > 0) allocator.free(ml);
+        const mhl: []MhspLayerMeta = if (self.mhsp_layers.len > 0)
+            try allocator.dupe(MhspLayerMeta, self.mhsp_layers)
+        else
+            &.{};
+        errdefer if (mhl.len > 0) allocator.free(mhl);
+        const th: []u8 = if (self.tok_hist_le32.len > 0)
+            try allocator.dupe(u8, self.tok_hist_le32)
+        else
+            &.{};
+        errdefer if (th.len > 0) allocator.free(th);
+        const lp: []u8 = if (self.chsp_layer_pattern.len > 0)
+            try allocator.dupe(u8, self.chsp_layer_pattern)
+        else
+            &.{};
+        var out = self.*;
+        out.allocator = allocator;
+        out.mkkv_layers = ml;
+        out.mhsp_layers = mhl;
+        out.tok_hist_le32 = th;
+        out.chsp_layer_pattern = lp;
+        out.chsp_hdr.position_contract = null;
+        out.chsp_hdr.layer_pattern = null;
+        return out;
+    }
+
+    pub fn estimatedBytes(self: *const PageMetadata) usize {
+        return 512 +
+            self.mkkv_layers.len * @sizeOf(MkkvLayerMeta) +
+            self.mhsp_layers.len * @sizeOf(MhspLayerMeta) +
+            self.tok_hist_le32.len +
+            self.chsp_layer_pattern.len;
+    }
+
+    /// Overflow-safe exact prefix match of `prompt_tokens[0..n_tokens]` against compact `tok_hist_le32`.
+    pub fn matchTokHistPrefix(self: *const PageMetadata, prompt_tokens: []const u32) bool {
+        if (self.format != .mhsp or self.n_tokens == 0) return true;
+        if (self.tok_hist_le32.len != @as(usize, self.n_tokens) * 4) return false;
+        if (prompt_tokens.len < self.n_tokens) return false;
+        for (0..self.n_tokens) |i| {
+            const raw = std.mem.readInt(i32, self.tok_hist_le32[i * 4 ..][0..4], .little);
+            if (raw < 0 or @as(u32, @intCast(raw)) != prompt_tokens[i]) return false;
+        }
+        return true;
+    }
+};
+
+fn checkedByteLen(factors: []const u64, limit: usize) HydrateError!usize {
+    var acc: u64 = 1;
+    for (factors) |f| {
+        acc = std.math.mul(u64, acc, f) catch return error.DecodeFailed;
+        if (acc > limit) return error.DecodeFailed;
+    }
+    return @intCast(acc);
+}
+
+fn hybridKvWireBytes(kv_type: u8, n_pos: u32, n_kv_heads: u32, head_dim: u32) HydrateError!usize {
+    if (kv_type == mk.MK_HYBRID_KV_F16) {
+        return checkedByteLen(&.{ n_pos, n_kv_heads, head_dim, 2 }, security.MAX_PAGE_BYTES);
+    }
+    if (kv_type == mk.MK_HYBRID_KV_Q8_0) {
+        if (head_dim == 0 or (head_dim % 32) != 0) return error.GeometryMismatch;
+        const elems = try checkedByteLen(&.{ n_pos, n_kv_heads, head_dim }, security.MAX_PAGE_BYTES);
+        if ((elems % 32) != 0) return error.DecodeFailed;
+        return checkedByteLen(&.{ elems / 32, 34 }, security.MAX_PAGE_BYTES);
+    }
+    return error.DecodeFailed;
+}
+
+fn parseMhspMetadata(allocator: std.mem.Allocator, raw: []const u8) HydrateError!PageMetadata {
+    if (raw.len > security.MAX_PAGE_BYTES or raw.len < 4 or !std.mem.eql(u8, raw[0..4], "MHSP")) {
+        return error.DecodeFailed;
+    }
+    var env: mk.mk_hybrid_envelope_t = std.mem.zeroes(mk.mk_hybrid_envelope_t);
+    const est = mk.mk_hybrid_envelope_decode(raw.ptr, raw.len, &env);
+    if (est != mk.MK_OK) return mapCStatus(est);
+
+    if (env.header_bytes < mk.MK_HYBRID_ENVELOPE_BYTES) return error.GeometryMismatch;
+    const fh_len: usize = @as(usize, env.header_bytes) - mk.MK_HYBRID_ENVELOPE_BYTES;
+    if (fh_len != mk.MK_MHSP_FIXED_HEADER_BYTES) return error.GeometryMismatch;
+    if (@as(usize, env.header_bytes) + @as(usize, env.payload_bytes) != raw.len) return error.DecodeFailed;
+
+    const fh = raw[mk.MK_HYBRID_ENVELOPE_BYTES..][0..mk.MK_MHSP_FIXED_HEADER_BYTES];
+    const payload = raw[env.header_bytes..][0..env.payload_bytes];
+
+    var h: mk.mk_mhsp_header_t = std.mem.zeroes(mk.mk_mhsp_header_t);
+    h.hidden = std.mem.readInt(u32, fh[0..4], .little);
+    h.n_layers = std.mem.readInt(u32, fh[4..8], .little);
+    h.n_qsa = std.mem.readInt(u32, fh[8..12], .little);
+    h.n_gdn = std.mem.readInt(u32, fh[12..16], .little);
+    h.n_kv_heads = std.mem.readInt(u32, fh[16..20], .little);
+    h.head_dim = std.mem.readInt(u32, fh[20..24], .little);
+    h.idx_hd = std.mem.readInt(u32, fh[24..28], .little);
+    h.idx_kpool = std.mem.readInt(u32, fh[28..32], .little);
+    h.ple_index = std.mem.readInt(u32, fh[32..36], .little);
+    h.hc = std.mem.readInt(u32, fh[36..40], .little);
+    h.gdn_nk = std.mem.readInt(u32, fh[40..44], .little);
+    h.gdn_nv = std.mem.readInt(u32, fh[44..48], .little);
+    h.gdn_dk = std.mem.readInt(u32, fh[48..52], .little);
+    h.gdn_dv = std.mem.readInt(u32, fh[52..56], .little);
+    h.gdn_dconv = std.mem.readInt(u32, fh[56..60], .little);
+    h.ple_conv_k = std.mem.readInt(u32, fh[60..64], .little);
+    h.ple_ngram = std.mem.readInt(u32, fh[64..68], .little);
+    h.vocab = std.mem.readInt(u32, fh[68..72], .little);
+    h.kv_type = fh[72];
+    h.has_mtp = fh[73];
+    h.enable_thinking = fh[74];
+    h.reserved = fh[75];
+
+    if (h.enable_thinking != 0 or h.reserved != 0) return error.DecodeFailed;
+    if (h.has_mtp > 1 or h.hidden == 0 or h.head_dim == 0 or h.n_kv_heads == 0 or h.vocab == 0 or h.gdn_dconv == 0 or h.ple_conv_k == 0) {
+        return error.GeometryMismatch;
+    }
+    const max_l: u32 = if (h.has_mtp != 0) 65535 else 65536;
+    if (h.n_layers > max_l or (@as(u64, h.n_qsa) + @as(u64, h.n_gdn)) != @as(u64, h.n_layers)) {
+        return error.GeometryMismatch;
+    }
+    if ((h.n_layers > 0 and h.ple_index >= h.n_layers) or h.ple_ngram > 64) return error.GeometryMismatch;
+
+    const kv_bytes = try hybridKvWireBytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+    const kv_fp32_pair_bytes = try checkedByteLen(&.{ 2, env.n_pos, h.n_kv_heads, h.head_dim, 4 }, security.MAX_PAGE_BYTES);
+    const gdn_keys = std.math.mul(u64, std.math.mul(u64, h.gdn_nk, h.gdn_dk) catch return error.DecodeFailed, 2) catch return error.DecodeFailed;
+    const gdn_vals = std.math.mul(u64, h.gdn_nv, h.gdn_dv) catch return error.DecodeFailed;
+    const gdn_c = std.math.add(u64, gdn_keys, gdn_vals) catch return error.DecodeFailed;
+    const conv_el = try checkedByteLen(&.{ h.gdn_dconv - 1, gdn_c }, security.MAX_PAGE_BYTES);
+    const state_el = try checkedByteLen(&.{ h.gdn_nv, h.gdn_dk, h.gdn_dv }, security.MAX_PAGE_BYTES);
+    const ple_el = try checkedByteLen(&.{ h.ple_conv_k - 1, h.ple_ngram, h.hc, h.hidden }, security.MAX_PAGE_BYTES);
+    const nextn_el = try checkedByteLen(&.{ h.hc, h.hidden }, security.MAX_PAGE_BYTES);
+    const ring_el = try checkedByteLen(&.{ mk.MK_MHSP_INDEXER_RING_ENTRIES, h.idx_hd }, security.MAX_PAGE_BYTES);
+
+    const exp_rows_u64 = std.math.add(u64, h.n_layers, h.has_mtp) catch return error.DecodeFailed;
+    if (exp_rows_u64 > payload.len / mk.MK_MHSP_LAYER_ROW_BYTES) return error.DecodeFailed;
+    const expected_rows: usize = @intCast(exp_rows_u64);
+
+    const rows = allocator.alloc(MhspLayerMeta, expected_rows) catch return error.OutOfMemory;
+    errdefer allocator.free(rows);
+    const seen: []bool = if (h.n_layers > 0) allocator.alloc(bool, h.n_layers) catch return error.OutOfMemory else &.{};
+    defer if (seen.len > 0) allocator.free(seen);
+    if (seen.len > 0) @memset(seen, false);
+
+    var pos: usize = 0;
+    var qsa_rows: u32 = 0;
+    var gdn_rows: u32 = 0;
+    var mtp_rows: u32 = 0;
+    for (0..expected_rows) |i| {
+        const rp = payload[pos..][0..mk.MK_MHSP_LAYER_ROW_BYTES];
+        pos += mk.MK_MHSP_LAYER_ROW_BYTES;
+        const r: MhspLayerMeta = .{
+            .layer_id = std.mem.readInt(u16, rp[0..2], .little),
+            .layer_type = rp[2],
+            .presence = rp[3],
+            .pool_stride = std.mem.readInt(u32, rp[4..8], .little),
+            .n_pool = std.mem.readInt(u32, rp[8..12], .little),
+        };
+        const reserved = std.mem.readInt(u32, rp[12..16], .little);
+        if (reserved != 0 or (r.presence & ~@as(u8, 0x0F)) != 0) return error.DecodeFailed;
+        if (r.pool_stride == 0 or r.n_pool != (env.n_pos / r.pool_stride)) return error.GeometryMismatch;
+        if ((r.presence & mk.MK_MHSP_PRESENCE_INDEXER) != 0) {
+            if (h.idx_hd == 0 or h.idx_kpool == 0 or r.pool_stride > 64 or r.pool_stride != h.idx_kpool) {
+                return error.GeometryMismatch;
+            }
+        }
+        if (r.layer_type == mk.MK_MHSP_LAYER_TYPE_GDN) {
+            if ((r.presence & ~@as(u8, mk.MK_MHSP_PRESENCE_GDN | mk.MK_MHSP_PRESENCE_CONV)) != 0) return error.GeometryMismatch;
+            if (r.layer_id >= h.n_layers or seen[r.layer_id]) return error.GeometryMismatch;
+            seen[r.layer_id] = true;
+            gdn_rows += 1;
+        } else if (r.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA) {
+            if ((r.presence & ~@as(u8, mk.MK_MHSP_PRESENCE_KV | mk.MK_MHSP_PRESENCE_INDEXER)) != 0) return error.GeometryMismatch;
+            if (r.layer_id >= h.n_layers or seen[r.layer_id]) return error.GeometryMismatch;
+            seen[r.layer_id] = true;
+            qsa_rows += 1;
+        } else if (r.layer_type == mk.MK_MHSP_LAYER_TYPE_MTP) {
+            if ((r.presence & ~@as(u8, mk.MK_MHSP_PRESENCE_KV)) != 0) return error.GeometryMismatch;
+            if (r.layer_id != h.n_layers) return error.GeometryMismatch;
+            mtp_rows += 1;
+        } else {
+            return error.GeometryMismatch;
+        }
+        rows[i] = r;
+    }
+    if (qsa_rows != h.n_qsa or gdn_rows != h.n_gdn or mtp_rows != h.has_mtp) return error.GeometryMismatch;
+
+    const ple_bytes = try checkedByteLen(&.{ ple_el, 4 }, security.MAX_PAGE_BYTES);
+    const tok_hist_bytes = try checkedByteLen(&.{ env.n_pos, 4 }, security.MAX_PAGE_BYTES);
+    const nextn_bytes = try checkedByteLen(&.{ nextn_el, 4 }, security.MAX_PAGE_BYTES);
+
+    var sec1_bytes: usize = 0;
+    var sec2_bytes: usize = 0;
+    var sec3_bytes: usize = 0;
+    var expanded_body: usize = 0;
+    for (rows) |r| {
+        if ((r.presence & mk.MK_MHSP_PRESENCE_KV) != 0) {
+            const kv_pair = try checkedByteLen(&.{ 2, kv_bytes }, security.MAX_PAGE_BYTES);
+            sec1_bytes = std.math.add(usize, sec1_bytes, kv_pair) catch return error.DecodeFailed;
+            expanded_body = std.math.add(usize, expanded_body, kv_fp32_pair_bytes) catch return error.DecodeFailed;
+        }
+        if ((r.presence & mk.MK_MHSP_PRESENCE_INDEXER) != 0) {
+            const ring_b = try checkedByteLen(&.{ ring_el, 4 }, security.MAX_PAGE_BYTES);
+            const pooled_b = try checkedByteLen(&.{ r.n_pool, h.idx_hd, 4 }, security.MAX_PAGE_BYTES);
+            sec2_bytes = std.math.add(usize, sec2_bytes, ring_b) catch return error.DecodeFailed;
+            sec2_bytes = std.math.add(usize, sec2_bytes, pooled_b) catch return error.DecodeFailed;
+            expanded_body = std.math.add(usize, expanded_body, ring_b) catch return error.DecodeFailed;
+            expanded_body = std.math.add(usize, expanded_body, pooled_b) catch return error.DecodeFailed;
+        }
+        if ((r.presence & mk.MK_MHSP_PRESENCE_CONV) != 0) {
+            const conv_b = try checkedByteLen(&.{ conv_el, 4 }, security.MAX_PAGE_BYTES);
+            sec3_bytes = std.math.add(usize, sec3_bytes, conv_b) catch return error.DecodeFailed;
+            expanded_body = std.math.add(usize, expanded_body, conv_b) catch return error.DecodeFailed;
+        }
+        if ((r.presence & mk.MK_MHSP_PRESENCE_GDN) != 0) {
+            var wire_sb: usize = 0;
+            const rst = mk.mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &wire_sb);
+            if (rst != mk.MK_OK) return mapCStatus(rst);
+            const fp32_sb = try checkedByteLen(&.{ state_el, 4 }, security.MAX_PAGE_BYTES);
+            sec3_bytes = std.math.add(usize, sec3_bytes, wire_sb) catch return error.DecodeFailed;
+            expanded_body = std.math.add(usize, expanded_body, fp32_sb) catch return error.DecodeFailed;
+        }
+    }
+
+    var expected_body = std.math.add(usize, sec1_bytes, sec2_bytes) catch return error.DecodeFailed;
+    expected_body = std.math.add(usize, expected_body, sec3_bytes) catch return error.DecodeFailed;
+    expected_body = std.math.add(usize, expected_body, ple_bytes) catch return error.DecodeFailed;
+    expected_body = std.math.add(usize, expected_body, tok_hist_bytes) catch return error.DecodeFailed;
+    expected_body = std.math.add(usize, expected_body, nextn_bytes) catch return error.DecodeFailed;
+    if (expected_body != payload.len - pos) return error.DecodeFailed;
+
+    var expanded_total: usize = @intCast(env.header_bytes);
+    expanded_total = std.math.add(usize, expanded_total, expected_rows * mk.MK_MHSP_LAYER_ROW_BYTES) catch return error.DecodeFailed;
+    expanded_total = std.math.add(usize, expanded_total, expanded_body) catch return error.DecodeFailed;
+    expanded_total = std.math.add(usize, expanded_total, ple_bytes) catch return error.DecodeFailed;
+    expanded_total = std.math.add(usize, expanded_total, tok_hist_bytes) catch return error.DecodeFailed;
+    expanded_total = std.math.add(usize, expanded_total, nextn_bytes) catch return error.DecodeFailed;
+    if (expanded_total > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+
+    // O(1) skip over Section 1 (KV), Section 2 (Indexer), Section 3 (Conv+GDN), and PLE conv (ZERO tensor dequant!).
+    const skip_to_tok = std.math.add(usize, pos, sec1_bytes) catch return error.DecodeFailed;
+    const skip_to_tok2 = std.math.add(usize, skip_to_tok, sec2_bytes) catch return error.DecodeFailed;
+    const skip_to_tok3 = std.math.add(usize, skip_to_tok2, sec3_bytes) catch return error.DecodeFailed;
+    const tok_off = std.math.add(usize, skip_to_tok3, ple_bytes) catch return error.DecodeFailed;
+    const tok_end = std.math.add(usize, tok_off, tok_hist_bytes) catch return error.DecodeFailed;
+    if (tok_end > payload.len) return error.DecodeFailed;
+
+    const tok_wire = payload[tok_off..tok_end];
+    for (0..env.n_pos) |ti| {
+        const raw_tok = std.mem.readInt(i32, tok_wire[ti * 4 ..][0..4], .little);
+        if (raw_tok < 0 or @as(u64, @intCast(raw_tok)) >= @as(u64, h.vocab)) return error.GeometryMismatch;
+    }
+    const tok_sha = security.computeSha256Bytes(tok_wire);
+    if (!std.crypto.timing_safe.eql([32]u8, tok_sha, env.prefix_token_sha256)) {
+        return error.HybridFingerprintMismatch;
+    }
+    const tok_copy: []u8 = if (tok_hist_bytes > 0)
+        allocator.dupe(u8, tok_wire) catch return error.OutOfMemory
+    else
+        &.{};
+    errdefer if (tok_copy.len > 0) allocator.free(tok_copy);
+
+    return .{
+        .allocator = allocator,
+        .format = .mhsp,
+        .version = env.version,
+        .n_tokens = env.n_pos,
+        .n_kv_heads = h.n_kv_heads,
+        .expanded_fp32_bytes = expanded_total,
+        .mhsp_env = env,
+        .mhsp_hdr = h,
+        .mhsp_layers = rows,
+        .tok_hist_le32 = tok_copy,
+    };
+}
+
+fn parseChspMetadata(allocator: std.mem.Allocator, raw: []const u8) HydrateError!PageMetadata {
+    if (raw.len > security.MAX_PAGE_BYTES or raw.len < 4 or !std.mem.eql(u8, raw[0..4], "CHSP")) {
+        return error.DecodeFailed;
+    }
+    var env: mk.mk_hybrid_envelope_t = std.mem.zeroes(mk.mk_hybrid_envelope_t);
+    const est = mk.mk_hybrid_envelope_decode(raw.ptr, raw.len, &env);
+    if (est != mk.MK_OK) return mapCStatus(est);
+
+    if (env.header_bytes < mk.MK_HYBRID_ENVELOPE_BYTES) return error.GeometryMismatch;
+    const fh_len: usize = @as(usize, env.header_bytes) - mk.MK_HYBRID_ENVELOPE_BYTES;
+    if (fh_len < mk.MK_CHSP_FIXED_HEADER_BYTES) return error.DecodeFailed;
+    if (@as(usize, env.header_bytes) + @as(usize, env.payload_bytes) != raw.len) return error.DecodeFailed;
+
+    const fh = raw[mk.MK_HYBRID_ENVELOPE_BYTES..][0..fh_len];
+    const payload_len: usize = @intCast(env.payload_bytes);
+
+    var h: mk.mk_chsp_header_t = std.mem.zeroes(mk.mk_chsp_header_t);
+    h.hidden = std.mem.readInt(u32, fh[0..4], .little);
+    h.n_mamba = std.mem.readInt(u32, fh[4..8], .little);
+    h.n_attn = std.mem.readInt(u32, fh[8..12], .little);
+    h.n_heads = std.mem.readInt(u32, fh[12..16], .little);
+    h.n_kv_heads = std.mem.readInt(u32, fh[16..20], .little);
+    h.head_dim = std.mem.readInt(u32, fh[20..24], .little);
+    h.rope_dim = std.mem.readInt(u32, fh[24..28], .little);
+    h.ssm_conv_kernel = std.mem.readInt(u32, fh[28..32], .little);
+    h.ssm_inner_size = std.mem.readInt(u32, fh[32..36], .little);
+    h.ssm_n_groups = std.mem.readInt(u32, fh[36..40], .little);
+    h.ssm_state_size = std.mem.readInt(u32, fh[40..44], .little);
+    h.ssm_n_heads = std.mem.readInt(u32, fh[44..48], .little);
+    h.ssm_head_dim = std.mem.readInt(u32, fh[48..52], .little);
+    h.kv_type = fh[52];
+    h.last_hidden_valid = fh[53];
+    h.position_contract_len = std.mem.readInt(u16, fh[54..56], .little);
+    h.layer_pattern_len = std.mem.readInt(u16, fh[56..58], .little);
+
+    const need_fh = mk.MK_CHSP_FIXED_HEADER_BYTES + @as(usize, h.position_contract_len) + @as(usize, h.layer_pattern_len);
+    if (need_fh != fh_len) return error.DecodeFailed;
+
+    const pc = fh[mk.MK_CHSP_FIXED_HEADER_BYTES..][0..h.position_contract_len];
+    for (pc) |c| if (c < 0x20 or c > 0x7E) return error.GeometryMismatch;
+    const lp = fh[mk.MK_CHSP_FIXED_HEADER_BYTES + h.position_contract_len ..][0..h.layer_pattern_len];
+    if (lp.len > 0) {
+        var cnt_m: u32 = 0;
+        var cnt_a: u32 = 0;
+        for (lp) |c| {
+            if (c == 'M') cnt_m += 1 else if (c == 'A' or c == '*') cnt_a += 1 else if (c != 'E' and c != '-') return error.GeometryMismatch;
+        }
+        if (cnt_m != h.n_mamba or cnt_a != h.n_attn) return error.GeometryMismatch;
+    }
+
+    if (h.last_hidden_valid != 1 or h.hidden == 0 or h.head_dim == 0 or h.n_kv_heads == 0 or h.ssm_conv_kernel == 0) {
+        return error.GeometryMismatch;
+    }
+    if (h.n_mamba > 65536 or h.n_attn > 65536) return error.GeometryMismatch;
+    if (h.rope_dim != 0 and ((h.rope_dim % 2) != 0 or h.rope_dim > h.head_dim)) return error.GeometryMismatch;
+    if (h.n_mamba > 0) {
+        if (h.ssm_n_heads == 0 or h.ssm_head_dim == 0 or h.ssm_state_size == 0) return error.GeometryMismatch;
+        const exp_inner = std.math.mul(u64, h.ssm_n_heads, h.ssm_head_dim) catch return error.DecodeFailed;
+        if (exp_inner != h.ssm_inner_size) return error.GeometryMismatch;
+    }
+
+    const attn_bytes = try hybridKvWireBytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim);
+    const attn_fp32_pair_bytes = try checkedByteLen(&.{ 2, env.n_pos, h.n_kv_heads, h.head_dim, 4 }, security.MAX_PAGE_BYTES);
+    const groups = std.math.mul(u64, std.math.mul(u64, h.ssm_n_groups, h.ssm_state_size) catch return error.DecodeFailed, 2) catch return error.DecodeFailed;
+    const conv_dim = std.math.add(u64, h.ssm_inner_size, groups) catch return error.DecodeFailed;
+    const conv_el = try checkedByteLen(&.{ h.ssm_conv_kernel - 1, conv_dim }, security.MAX_PAGE_BYTES);
+    const ssm_el = try checkedByteLen(&.{ h.ssm_n_heads, h.ssm_head_dim, h.ssm_state_size }, security.MAX_PAGE_BYTES);
+
+    const conv_bytes = try checkedByteLen(&.{ conv_el, 4 }, security.MAX_PAGE_BYTES);
+    var ssm_bytes: usize = 0;
+    const rst = mk.mk_hybrid_recurrent_encoded_len(ssm_el, env.recurrent_quant, &ssm_bytes);
+    if (rst != mk.MK_OK) return mapCStatus(rst);
+    const mamba_layer_b = std.math.add(usize, conv_bytes, ssm_bytes) catch return error.DecodeFailed;
+    const total_mamba = try checkedByteLen(&.{ h.n_mamba, mamba_layer_b }, security.MAX_PAGE_BYTES);
+    const total_attn = try checkedByteLen(&.{ h.n_attn, 2, attn_bytes }, security.MAX_PAGE_BYTES);
+    const last_hidden_b = try checkedByteLen(&.{ h.hidden, 4 }, security.MAX_PAGE_BYTES);
+
+    var exp_payload = std.math.add(usize, total_mamba, total_attn) catch return error.DecodeFailed;
+    exp_payload = std.math.add(usize, exp_payload, last_hidden_b) catch return error.DecodeFailed;
+    if (exp_payload != payload_len) return error.DecodeFailed;
+
+    const exp_mamba_el = std.math.add(usize, conv_el, ssm_el) catch return error.DecodeFailed;
+    const exp_mamba_layer = try checkedByteLen(&.{ exp_mamba_el, 4 }, security.MAX_PAGE_BYTES);
+    const exp_total_mamba = try checkedByteLen(&.{ h.n_mamba, exp_mamba_layer }, security.MAX_PAGE_BYTES);
+    const exp_total_attn = try checkedByteLen(&.{ h.n_attn, attn_fp32_pair_bytes }, security.MAX_PAGE_BYTES);
+    var exp_total: usize = @intCast(env.header_bytes);
+    exp_total = std.math.add(usize, exp_total, exp_total_mamba) catch return error.DecodeFailed;
+    exp_total = std.math.add(usize, exp_total, exp_total_attn) catch return error.DecodeFailed;
+    exp_total = std.math.add(usize, exp_total, last_hidden_b) catch return error.DecodeFailed;
+    if (exp_total > security.MAX_PAGE_BYTES) return error.DecodeFailed;
+
+    const lp_copy: []u8 = if (lp.len > 0) allocator.dupe(u8, lp) catch return error.OutOfMemory else &.{};
+    return .{
+        .allocator = allocator,
+        .format = .chsp,
+        .version = env.version,
+        .n_tokens = env.n_pos,
+        .n_kv_heads = h.n_kv_heads,
+        .expanded_fp32_bytes = exp_total,
+        .chsp_env = env,
+        .chsp_hdr = h,
+        .chsp_layer_pattern = lp_copy,
+    };
+}
+
+/// Zero-dequant metadata & framing parser for `MKKV`, `MHSP`, and `CHSP` pages.
+pub fn parsePageMetadata(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    strict_bolt_geometry: bool,
+) HydrateError!PageMetadata {
+    const fmt = detectFormat(raw) orelse return error.UnknownMagic;
+    return switch (fmt) {
+        .mkkv => blk: {
+            const parsed = try parseMkkvWireViews(allocator, raw, strict_bolt_geometry);
+            defer allocator.free(parsed.layers);
+            const layers = allocator.alloc(MkkvLayerMeta, parsed.layers.len) catch return error.OutOfMemory;
+            for (parsed.layers, 0..) |lv, i| {
+                layers[i] = .{
+                    .layer_id = lv.layer_id,
+                    .head_dim = lv.head_dim,
+                    .is_global_wire = lv.is_global_wire,
+                    .quant = lv.quant,
+                };
+            }
+            break :blk .{
+                .allocator = allocator,
+                .format = .mkkv,
+                .version = parsed.version,
+                .scope_id = parsed.scope_id,
+                .n_tokens = parsed.n_tokens,
+                .n_kv_heads = parsed.n_kv_heads,
+                .expanded_fp32_bytes = parsed.expanded_fp32_bytes,
+                .mkkv_layers = layers,
+            };
+        },
+        .mhsp => parseMhspMetadata(allocator, raw),
+        .chsp => parseChspMetadata(allocator, raw),
+    };
+}
+
+/// Validate a zero-dequant `PageMetadata` against target `ModelGeometry`, `StageOptions`,
+/// and `captured_token_origin` with zero tensor allocation or dequantization.
+pub fn validatePageMetadata(
+    allocator: std.mem.Allocator,
+    meta: *const PageMetadata,
+    geo: *const ModelGeometry,
+    opts: StageOptions,
+    captured_token_origin: u32,
+) HydrateError!ValidatedMeta {
+    switch (meta.format) {
+        .mkkv => {
+            if (geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
+            if (geo.num_hidden_layers == 0 or meta.n_kv_heads == 0) return error.GeometryMismatch;
+            if (geo.layers.len == 0 and (geo.n_kv_heads == 0 or meta.n_kv_heads != geo.n_kv_heads)) return error.GeometryMismatch;
+            const end_pos = std.math.add(u64, opts.pos_offset, meta.n_tokens) catch return error.ContextOverflow;
+            if (geo.max_context > 0 and end_pos >= geo.max_context) return error.ContextOverflow;
+
+            if (opts.source_token_start > meta.n_tokens) return error.UnsupportedPosOffset;
+            const load_count = opts.load_token_count orelse (meta.n_tokens - opts.source_token_start);
+            if (load_count == 0) return error.UnsupportedPosOffset;
+            const slice_end = std.math.add(u32, opts.source_token_start, load_count) catch return error.ContextOverflow;
+            if (slice_end > meta.n_tokens) return error.UnsupportedPosOffset;
+
+            const delta_pos: i64 = @as(i64, opts.pos_offset) - @as(i64, captured_token_origin);
+            var expected_global: usize = 0;
+            var expected_swa: usize = 0;
+            for (0..geo.num_hidden_layers) |li| {
+                switch (geo.layerSpec(@intCast(li)).kind) {
+                    .full => expected_global += 1,
+                    .sliding => expected_swa += 1,
+                    .gdn, .mamba2, .other => return error.UnsupportedArchitecture,
+                }
+            }
+            const seen_layer_ids = allocator.alloc(bool, geo.num_hidden_layers) catch return error.OutOfMemory;
+            defer allocator.free(seen_layer_ids);
+            @memset(seen_layer_ids, false);
+            var seen_global: usize = 0;
+            var seen_swa: usize = 0;
+            var has_local = false;
+
+            for (meta.mkkv_layers) |lv| {
+                if (lv.layer_id >= geo.num_hidden_layers) return error.GeometryMismatch;
+                if (seen_layer_ids[lv.layer_id]) return error.GeometryMismatch;
+                seen_layer_ids[lv.layer_id] = true;
+                const lspec = geo.layerSpec(lv.layer_id);
+                if (lspec.kind == .gdn or lspec.kind == .mamba2 or lspec.kind == .other) return error.UnsupportedArchitecture;
+                if (geo.has_sliding_window and (lv.is_global_wire != (lspec.kind == .full))) return error.GeometryMismatch;
+                if (lspec.kind == .sliding) {
+                    has_local = true;
+                    seen_swa += 1;
+                } else {
+                    seen_global += 1;
+                }
+                if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
+                const exp_kv_heads = if (lspec.n_kv_heads > 0) lspec.n_kv_heads else geo.n_kv_heads;
+                if (exp_kv_heads == 0 or meta.n_kv_heads != exp_kv_heads) return error.GeometryMismatch;
+                if (delta_pos != 0) {
+                    var rt = try fk.RopeTable.init(
+                        allocator,
+                        lspec.rope_style.toC(),
+                        lv.head_dim,
+                        lspec.rope_dim,
+                        lspec.rope_base,
+                        lspec.freq_scale,
+                        delta_pos,
+                        lspec.has_k_norm_after_rope,
+                        lspec.yarn_ext_factor,
+                    );
+                    rt.deinit(allocator);
+                }
+            }
+            if (seen_global != expected_global) return error.GeometryMismatch;
+            if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
+            if (opts.pos_offset > 0 and has_local) return error.UnsupportedPosOffset;
+
+            const is_complete_pure_attn = (!geo.has_sliding_window and !has_local and expected_swa == 0 and seen_global == expected_global);
+            const is_partial_slice = (opts.source_token_start > 0 or load_count < meta.n_tokens);
+            if (is_partial_slice and !is_complete_pure_attn) return error.UnsupportedPosOffset;
+
+            return .{
+                .sparse_swa_compacted = geo.has_sliding_window and seen_swa < expected_swa,
+                .is_complete_pure_attention_mkkv = is_complete_pure_attn,
+            };
+        },
+        .mhsp => {
+            if (geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
+            if (opts.pos_offset != 0 or captured_token_origin != 0) return error.UnsupportedPosOffset;
+            if (opts.source_token_start != 0 or (opts.load_token_count != null and opts.load_token_count.? != meta.n_tokens)) {
+                return error.UnsupportedPosOffset;
+            }
+            try verifyHybridEnvelopeFingerprints(&meta.mhsp_env, opts);
+            const h = meta.mhsp_hdr;
+            if (geo.num_hidden_layers > 0 and h.n_layers != geo.num_hidden_layers) return error.GeometryMismatch;
+            if (geo.hidden_size > 0 and h.hidden != geo.hidden_size) return error.GeometryMismatch;
+            if (geo.n_kv_heads > 0 and h.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
+            if (geo.head_dim > 0 and h.head_dim != geo.head_dim) return error.GeometryMismatch;
+            if (geo.gdn_nk > 0 and h.gdn_nk != geo.gdn_nk) return error.GeometryMismatch;
+            if (geo.gdn_nv > 0 and h.gdn_nv != geo.gdn_nv) return error.GeometryMismatch;
+            if (geo.gdn_dk > 0 and h.gdn_dk != geo.gdn_dk) return error.GeometryMismatch;
+            if (geo.gdn_dv > 0 and h.gdn_dv != geo.gdn_dv) return error.GeometryMismatch;
+            if (geo.gdn_dconv > 0 and h.gdn_dconv != geo.gdn_dconv) return error.GeometryMismatch;
+            if (geo.hc > 0 and h.hc != geo.hc) return error.GeometryMismatch;
+            if (geo.idx_hd > 0 and h.idx_hd != geo.idx_hd) return error.GeometryMismatch;
+            if (geo.idx_kpool > 0 and h.idx_kpool != geo.idx_kpool) return error.GeometryMismatch;
+            if (geo.ple_conv_k > 0 and h.ple_conv_k != geo.ple_conv_k) return error.GeometryMismatch;
+            if (geo.ple_ngram > 0 and h.ple_ngram != geo.ple_ngram) return error.GeometryMismatch;
+            if (geo.ple_conv_k > 0 and geo.ple_index != h.ple_index) return error.GeometryMismatch;
+            if (geo.max_context > 0 and meta.n_tokens >= geo.max_context) return error.ContextOverflow;
+            if (geo.vocab_size > 0 and meta.n_tokens > 0) {
+                for (0..meta.n_tokens) |ti| {
+                    const raw_tok = std.mem.readInt(i32, meta.tok_hist_le32[ti * 4 ..][0..4], .little);
+                    if (raw_tok < 0 or @as(u32, @intCast(raw_tok)) >= geo.vocab_size) return error.GeometryMismatch;
+                }
+            }
+            for (meta.mhsp_layers) |row| {
+                if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_MTP) continue;
+                if (geo.num_hidden_layers > 0 and row.layer_id >= geo.num_hidden_layers) return error.GeometryMismatch;
+                if (row.layer_id < geo.layers.len) {
+                    const expected_kind = geo.layers[row.layer_id].kind;
+                    if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA and expected_kind != .full) return error.GeometryMismatch;
+                    if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_GDN and expected_kind != .gdn) return error.GeometryMismatch;
+                }
+                if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_QSA) {
+                    if (meta.n_tokens > 0 and (row.presence & mk.MK_MHSP_PRESENCE_KV) == 0) return error.GeometryMismatch;
+                    if (meta.n_tokens > 0 and h.idx_hd > 0 and (row.presence & mk.MK_MHSP_PRESENCE_INDEXER) == 0) return error.GeometryMismatch;
+                    if ((row.presence & mk.MK_MHSP_PRESENCE_INDEXER) != 0 and geo.idx_kpool > 0 and row.pool_stride != geo.idx_kpool) {
+                        return error.GeometryMismatch;
+                    }
+                } else if (row.layer_type == mk.MK_MHSP_LAYER_TYPE_GDN) {
+                    if (meta.n_tokens > 0 and ((row.presence & mk.MK_MHSP_PRESENCE_CONV) == 0 or (row.presence & mk.MK_MHSP_PRESENCE_GDN) == 0)) {
+                        return error.GeometryMismatch;
+                    }
+                }
+            }
+            return .{};
+        },
+        .chsp => {
+            if (geo.arch != .nemotron_h_cascade) return error.UnsupportedArchitecture;
+            if (opts.pos_offset != 0 or captured_token_origin != 0) return error.UnsupportedPosOffset;
+            if (opts.source_token_start != 0 or (opts.load_token_count != null and opts.load_token_count.? != meta.n_tokens)) {
+                return error.UnsupportedPosOffset;
+            }
+            try verifyHybridEnvelopeFingerprints(&meta.chsp_env, opts);
+            const h = meta.chsp_hdr;
+            if (h.rope_dim != 0) return error.GeometryMismatch;
+            if (geo.hidden_size > 0 and h.hidden != geo.hidden_size) return error.GeometryMismatch;
+            if (geo.n_kv_heads > 0 and h.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
+            if (geo.head_dim > 0 and h.head_dim != geo.head_dim) return error.GeometryMismatch;
+            if (geo.ssm_conv_kernel > 0 and h.ssm_conv_kernel != geo.ssm_conv_kernel) return error.GeometryMismatch;
+            if (geo.ssm_inner_size > 0 and h.ssm_inner_size != geo.ssm_inner_size) return error.GeometryMismatch;
+            if (geo.ssm_n_groups > 0 and h.ssm_n_groups != geo.ssm_n_groups) return error.GeometryMismatch;
+            if (geo.ssm_state_size > 0 and h.ssm_state_size != geo.ssm_state_size) return error.GeometryMismatch;
+            if (geo.ssm_n_heads > 0 and h.ssm_n_heads != geo.ssm_n_heads) return error.GeometryMismatch;
+            if (geo.ssm_head_dim > 0 and h.ssm_head_dim != geo.ssm_head_dim) return error.GeometryMismatch;
+            if (geo.max_context > 0 and meta.n_tokens >= geo.max_context) return error.ContextOverflow;
+            return .{};
+        },
+    }
+}
 
 /// Phase 1: Decode, validate geometry/architecture/RoPE/finiteness, and build a complete
 /// CPU-side `StagedHydration` in engine-native `[T, H, D]` layout without mutating any live GPU/cache state.
@@ -401,8 +1043,10 @@ const MkkvWireLayerView = struct {
 
 const MkkvWireParsed = struct {
     version: u16,
+    scope_id: u8,
     n_kv_heads: u16,
     n_tokens: u32,
+    expanded_fp32_bytes: usize,
     layers: []MkkvWireLayerView,
 };
 
@@ -603,8 +1247,10 @@ fn parseMkkvWireViews(
     if (pos != raw.len) return error.DecodeFailed;
     return .{
         .version = version,
+        .scope_id = scope_byte,
         .n_kv_heads = n_kv_heads,
         .n_tokens = n_tokens,
+        .expanded_fp32_bytes = @intCast(expanded_fp32_bytes),
         .layers = layers,
     };
 }
@@ -668,7 +1314,19 @@ fn stageMkkv(
     if (delta_pos != 0 and has_local) return error.UnsupportedRopeRebase;
     if (opts.pos_offset > 0 and has_local) return error.UnsupportedPosOffset;
 
+    if (opts.source_token_start > parsed.n_tokens) return error.UnsupportedPosOffset;
+    const load_count: u32 = opts.load_token_count orelse (parsed.n_tokens - opts.source_token_start);
+    if (load_count == 0) return error.UnsupportedPosOffset;
+    const slice_end_tok = std.math.add(u32, opts.source_token_start, load_count) catch return error.ContextOverflow;
+    if (slice_end_tok > parsed.n_tokens) return error.UnsupportedPosOffset;
+    const is_partial_slice = (opts.source_token_start > 0 or load_count < parsed.n_tokens);
+    const is_complete_pure_attn = (!geo.has_sliding_window and !has_local and expected_swa == 0 and seen_global == expected_global);
+    if (is_partial_slice and !is_complete_pure_attn) return error.UnsupportedPosOffset;
+
     // Pre-validate and precompute per-layer RoPE tables on main thread when delta_pos != 0.
+    // Critical invariant: `delta_pos = pos_offset - captured_token_origin` is NEVER shifted by
+    // `source_token_start` because wire token `src_start + k` captured at `P_orig + src_start + k`
+    // is placed at destination `pos_offset + src_start + k`, so `src_start` cancels out identically.
     const rope_tables = allocator.alloc(fk.RopeTable, n_layers) catch return error.OutOfMemory;
     var rope_built: usize = 0;
     defer {
@@ -695,7 +1353,7 @@ fn stageMkkv(
         rope_built = i + 1;
     }
 
-    // Allocate all target `[T, H, D]` K/V buffers up front so worker threads never contend on allocator locks.
+    // Allocate all target `[load_count, H, D]` K/V buffers up front so worker threads never contend on allocator locks.
     const kv_layers = allocator.alloc(StagedKvLayer, n_layers) catch return error.OutOfMemory;
     var built: usize = 0;
     errdefer {
@@ -705,28 +1363,29 @@ fn stageMkkv(
 
     for (parsed.layers, 0..) |lv, i| {
         const lspec = geo.layerSpec(lv.layer_id);
+        const slice_el: usize = @as(usize, load_count) * @as(usize, parsed.n_kv_heads) * @as(usize, lv.head_dim);
         if (target_dtype == .bf16) {
-            const kb = allocator.alloc(u16, lv.n_el) catch return error.OutOfMemory;
+            const kb = allocator.alloc(u16, slice_el) catch return error.OutOfMemory;
             errdefer allocator.free(kb);
-            const vb = allocator.alloc(u16, lv.n_el) catch return error.OutOfMemory;
+            const vb = allocator.alloc(u16, slice_el) catch return error.OutOfMemory;
             kv_layers[i] = .{
                 .layer_id = lv.layer_id,
                 .is_global = lspec.kind == .full,
                 .n_kv_heads = parsed.n_kv_heads,
-                .n_tokens = parsed.n_tokens,
+                .n_tokens = load_count,
                 .head_dim = lv.head_dim,
                 .k_thd = .{ .bf16 = kb },
                 .v_thd = .{ .bf16 = vb },
             };
         } else {
-            const kf = allocator.alloc(f32, lv.n_el) catch return error.OutOfMemory;
+            const kf = allocator.alloc(f32, slice_el) catch return error.OutOfMemory;
             errdefer allocator.free(kf);
-            const vf = allocator.alloc(f32, lv.n_el) catch return error.OutOfMemory;
+            const vf = allocator.alloc(f32, slice_el) catch return error.OutOfMemory;
             kv_layers[i] = .{
                 .layer_id = lv.layer_id,
                 .is_global = lspec.kind == .full,
                 .n_kv_heads = parsed.n_kv_heads,
-                .n_tokens = parsed.n_tokens,
+                .n_tokens = load_count,
                 .head_dim = lv.head_dim,
                 .k_thd = .{ .f32 = kf },
                 .v_thd = .{ .f32 = vf },
@@ -735,22 +1394,30 @@ fn stageMkkv(
         built = i + 1;
     }
 
-    // Parallel direct wire `[T, H, D]` -> target `[T, H, D]` (`bf16` or `f32`) across all 2 * n_layers planes!
+    // Parallel direct wire `[T, H, D]` -> target `[load_count, H, D]` (`bf16` or `f32`) across all 2 * n_layers planes!
     const Ctx = struct {
         allocator: std.mem.Allocator,
         views: []const MkkvWireLayerView,
         kv_layers: []StagedKvLayer,
         rope_tables: []const fk.RopeTable,
+        n_kv_heads: usize,
+        src_start: usize,
+        load_count: usize,
         n_vecs: usize,
         delta_pos: i64,
+        is_partial: bool,
     };
     const ctx: Ctx = .{
         .allocator = allocator,
         .views = parsed.layers,
         .kv_layers = kv_layers,
         .rope_tables = rope_tables,
-        .n_vecs = @as(usize, parsed.n_tokens) * @as(usize, parsed.n_kv_heads),
+        .n_kv_heads = parsed.n_kv_heads,
+        .src_start = opts.source_token_start,
+        .load_count = load_count,
+        .n_vecs = @as(usize, load_count) * @as(usize, parsed.n_kv_heads),
         .delta_pos = delta_pos,
+        .is_partial = is_partial_slice,
     };
     try fk.parallelFor(n_layers * 2, ctx, struct {
         fn work(w: Ctx, task_idx: usize) HydrateError!void {
@@ -758,21 +1425,44 @@ fn stageMkkv(
             const is_v = (task_idx & 1) == 1;
             const lv = w.views[li];
             const dst_layer = &w.kv_layers[li];
+            const wire_data = if (is_v) lv.v_data else lv.k_data;
+            const wire_scales = if (is_v) lv.v_scales_f16 else lv.k_scales_f16;
+
+            var slice_data = wire_data;
+            var slice_scales = wire_scales;
+            if (w.is_partial) {
+                const tok_el = w.n_kv_heads * @as(usize, lv.head_dim);
+                const el_start = w.src_start * tok_el;
+                const el_len = w.load_count * tok_el;
+                const el_end = el_start + el_len;
+                if (el_start > 0) {
+                    const pre = try fk.sliceMkkvWireRange(wire_data, wire_scales, lv.quant, 0, el_start);
+                    try fk.validateMkkvWire(pre.data, pre.scales, lv.quant, el_start);
+                }
+                if (el_end < lv.n_el) {
+                    const post = try fk.sliceMkkvWireRange(wire_data, wire_scales, lv.quant, el_end, lv.n_el - el_end);
+                    try fk.validateMkkvWire(post.data, post.scales, lv.quant, lv.n_el - el_end);
+                }
+                const mid = try fk.sliceMkkvWireRange(wire_data, wire_scales, lv.quant, el_start, el_len);
+                slice_data = mid.data;
+                slice_scales = mid.scales;
+            }
+
             if (is_v) {
                 switch (dst_layer.v_thd) {
-                    .bf16 => |dst| try fk.mkkvWireToBf16(lv.v_data, lv.v_scales_f16, lv.quant, dst),
-                    .f32 => |dst| try fk.mkkvWireToF32(lv.v_data, lv.v_scales_f16, lv.quant, dst),
+                    .bf16 => |dst| try fk.mkkvWireToBf16(slice_data, slice_scales, lv.quant, dst),
+                    .f32 => |dst| try fk.mkkvWireToF32(slice_data, slice_scales, lv.quant, dst),
                 }
             } else if (w.delta_pos == 0) {
                 switch (dst_layer.k_thd) {
-                    .bf16 => |dst| try fk.mkkvWireToBf16(lv.k_data, lv.k_scales_f16, lv.quant, dst),
-                    .f32 => |dst| try fk.mkkvWireToF32(lv.k_data, lv.k_scales_f16, lv.quant, dst),
+                    .bf16 => |dst| try fk.mkkvWireToBf16(slice_data, slice_scales, lv.quant, dst),
+                    .f32 => |dst| try fk.mkkvWireToF32(slice_data, slice_scales, lv.quant, dst),
                 }
             } else {
                 const rt = &w.rope_tables[li];
                 switch (dst_layer.k_thd) {
-                    .bf16 => |dst| try fk.mkkvWireRopeToBf16(w.allocator, lv.k_data, lv.k_scales_f16, lv.quant, w.n_vecs, rt, dst),
-                    .f32 => |dst| try fk.mkkvWireRopeToF32(lv.k_data, lv.k_scales_f16, lv.quant, w.n_vecs, rt, dst),
+                    .bf16 => |dst| try fk.mkkvWireRopeToBf16(w.allocator, slice_data, slice_scales, lv.quant, w.n_vecs, rt, dst),
+                    .f32 => |dst| try fk.mkkvWireRopeToF32(slice_data, slice_scales, lv.quant, w.n_vecs, rt, dst),
                 }
             }
         }
@@ -787,6 +1477,8 @@ fn stageMkkv(
         .pos_offset = opts.pos_offset,
         .captured_token_origin = verified.captured_token_origin,
         .sparse_swa_compacted = sparse_swa,
+        .source_token_start = opts.source_token_start,
+        .load_token_count = load_count,
         .page_crc32 = verified.crc32,
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
@@ -835,6 +1527,9 @@ fn stageMhsp(
 
     if (geo.arch != .hybrid_mhsp) return error.UnsupportedArchitecture;
     if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
+    if (opts.source_token_start != 0 or (opts.load_token_count != null and opts.load_token_count.? != page.envelope.n_pos)) {
+        return error.UnsupportedPosOffset;
+    }
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
 
@@ -1049,6 +1744,8 @@ fn stageMhsp(
         .pos_offset = 0,
         .captured_token_origin = 0,
         .sparse_swa_compacted = false,
+        .source_token_start = 0,
+        .load_token_count = page.envelope.n_pos,
         .page_crc32 = verified.crc32,
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,
@@ -1081,6 +1778,9 @@ fn stageChsp(
 
     if (geo.arch != .nemotron_h_cascade) return error.UnsupportedArchitecture;
     if (opts.pos_offset != 0 or verified.captured_token_origin != 0) return error.UnsupportedPosOffset;
+    if (opts.source_token_start != 0 or (opts.load_token_count != null and opts.load_token_count.? != page.envelope.n_pos)) {
+        return error.UnsupportedPosOffset;
+    }
 
     try verifyHybridEnvelopeFingerprints(&page.envelope, opts);
 
@@ -1230,6 +1930,8 @@ fn stageChsp(
         .pos_offset = 0,
         .captured_token_origin = 0,
         .sparse_swa_compacted = false,
+        .source_token_start = 0,
+        .load_token_count = page.envelope.n_pos,
         .page_crc32 = verified.crc32,
         .page_sha256 = verified.sha256_hex,
         .isolation_salt = salt,

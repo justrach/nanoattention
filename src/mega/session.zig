@@ -916,6 +916,8 @@ fn handle(
     cls_state: *ClsState,
     opts: Options,
     isolation: *SessionIsolation,
+    mk_req_cache: *mongrelkv.RequestCache,
+    mk_gpu_cache: *mongrelkv_hydrate.GpuHydratedCache,
 ) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1141,18 +1143,20 @@ fn handle(
         prompt_tokens = try expandImagePlaceholders(a, request.tokens, encoded_batch.?.counts, encoded_batch.?.total_tokens, enc.imageTokenId());
     }
 
-    var mk_prepared: ?*mongrelkv.PreparedRequest = null;
-    defer if (mk_prepared) |p| p.deinit();
-    var mk_prefix_tokens: []const u32 = &.{};
     var mk_hydrated_end: u32 = 0;
     if (has_mk) {
-        var lbuf: [mongrelkv_hydrate.max_layers]mongrelkv.LayerSpec = undefined;
-        const derived = mongrelkv_hydrate.deriveGeometry(engine, &lbuf);
+        const req_pos_offset = request.mongrel_kv_pos_offset orelse 0;
+        if (req_pos_offset >= prompt_tokens.len) return error.PrefixTooShort;
+        // Phase-1 preflight BEFORE mutating live GPU state: validate every token (prefix + suffix).
+        const vocab_limit = engine.program.meta.vocab;
+        for (prompt_tokens) |tok| if (tok >= vocab_limit) return error.InvalidToken;
+        const suffix_tokens = prompt_tokens[req_pos_offset..];
+        const mk_prefix_tokens = prompt_tokens[0..req_pos_offset];
         const direct: mongrelkv.DirectRequest = .{
             .page_path = request.mongrel_kv_page,
             .page_b64 = request.mongrel_kv_page_b64,
             .manifest_json = request.mongrel_kv_manifest_json,
-            .pos_offset = request.mongrel_kv_pos_offset orelse 0,
+            .pos_offset = req_pos_offset,
             .tenant_id = request.mongrel_kv_tenant_id orelse "",
             .expected_system_prompt_sha256 = request.mongrel_kv_system_prompt_sha256,
             .expected_base_fingerprint = request.mongrel_kv_base_fingerprint,
@@ -1162,29 +1166,42 @@ fn handle(
             .enable_thinking = request.enable_thinking orelse false,
             .has_media = request.images.len > 0,
         };
-        if (mongrelkv.request.prepareDirect(gpa, direct, opts.mongrel_kv_launch_cfg, &derived.geo, opts.mongrel_kv_model_dir, &mk_prepared)) |rej| {
-            std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
-            return error.MongrelKvRejected;
-        }
-        const p = mk_prepared orelse return error.MongrelKvRejected;
-        if (p.staged.pos_offset >= prompt_tokens.len) return error.PrefixTooShort;
-        // Phase-1 preflight BEFORE mutating live GPU state: validate every token (prefix + suffix)
-        // and verify `hydrated_end + suffix.len + max_tokens <= engine.context`.
-        const vocab_limit = engine.program.meta.vocab;
-        for (prompt_tokens) |tok| if (tok >= vocab_limit) return error.InvalidToken;
-        const planned_end_u64 = @as(u64, p.staged.pos_offset) + p.staged.n_tokens;
-        const suffix_tokens = prompt_tokens[p.staged.pos_offset..];
-        if (planned_end_u64 + suffix_tokens.len + request.max_tokens > engine.context) return error.ContextExhausted;
+        const res = mongrelkv_hydrate.hydrateDirectCached(
+            engine,
+            gpa,
+            mk_req_cache,
+            mk_gpu_cache,
+            direct,
+            opts.mongrel_kv_launch_cfg,
+            opts.mongrel_kv_model_dir,
+            mk_prefix_tokens,
+            false,
+            draft,
+            .{
+                .allow_prefix_reuse = !request.reset,
+                .extra_reserved_tokens = @as(u64, suffix_tokens.len) + @as(u64, request.max_tokens),
+            },
+        );
+        const outcome = switch (res) {
+            .ok => |o| o,
+            .rejected => |rej| {
+                std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
+                return error.MongrelKvRejected;
+            },
+            .err => |err| return switch (err) {
+                error.ContextOverflow => error.ContextExhausted,
+                else => err,
+            },
+            .none => return error.MongrelKvRejected,
+        };
         if (cls_state.router) |*r| {
             if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
                 r.clearActive(engine);
             }
         }
-        mk_prefix_tokens = prompt_tokens[0..p.staged.pos_offset];
         prompt_tokens = suffix_tokens;
-        mk_hydrated_end = try mongrelkv_hydrate.hydrateEngine(engine, gpa, p, mk_prefix_tokens, false, draft);
-        const mk_salt = (try effectiveCacheSalt(a, request, p)).?;
-        try isolation.setSalt(gpa, mk_salt, true);
+        mk_hydrated_end = outcome.hydrated_end;
+        try isolation.setSalt(gpa, &outcome.isolation_salt, true);
     }
 
     if (request.kv_in) |kv_path| {
@@ -1507,6 +1524,9 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
     defer kv_writer.deinit();
     var isolation: SessionIsolation = .{};
     defer isolation.deinit(gpa);
+    var mk_req_cache = mongrelkv.RequestCache.init(gpa, .{});
+    defer mk_req_cache.deinit();
+    const mk_gpu_cache = try mongrelkv_hydrate.getOrAttachGpuCache(engine);
     var cls_state: ClsState = .{
         .gpa = gpa,
         .default_tok_dir = opts.cls_model_dir,
@@ -1525,7 +1545,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation, &mk_req_cache, mk_gpu_cache);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -1536,7 +1556,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation, &mk_req_cache, mk_gpu_cache);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }

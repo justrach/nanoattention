@@ -12,6 +12,7 @@ pub const fast = @import("fast_kernels.zig");
 pub const Policy = security.Policy;
 pub const VerifiedPage = security.VerifiedPage;
 pub const SecurityError = security.SecurityError;
+pub const CachedBaseFingerprint = security.CachedBaseFingerprint;
 
 pub const PageFormat = page.PageFormat;
 pub const KvTargetDtype = page.KvTargetDtype;
@@ -24,12 +25,17 @@ pub const ModelGeometry = page.ModelGeometry;
 pub const HydrateError = page.HydrateError;
 pub const StagedHydration = page.StagedHydration;
 pub const StageOptions = page.StageOptions;
+pub const PageMetadata = page.PageMetadata;
+pub const ValidatedMeta = page.ValidatedMeta;
 
 pub const LaunchConfig = request.LaunchConfig;
 pub const LaunchFlags = host.LaunchFlags;
 pub const Rejection = request.Rejection;
 pub const PreparedRequest = request.PreparedRequest;
 pub const DirectRequest = request.DirectRequest;
+pub const RequestCache = request.RequestCache;
+pub const AdmittedRequest = request.AdmittedRequest;
+pub const VerifiedPageSummary = request.VerifiedPageSummary;
 
 pub const CpuLayerCache = struct {
     initialized: bool = false,

@@ -514,7 +514,7 @@ pub const Program = struct {
                 try self.checkView(a.out, .scratch);
                 const k = try self.checkCache(a.keys);
                 const v = try self.checkCache(a.values);
-                if (a.kv_heads == 0 or a.heads % a.kv_heads != 0 or a.dim == 0 or a.dim > 256) return error.ShapeMismatch;
+                if (a.kv_heads == 0 or a.heads % a.kv_heads != 0 or a.dim == 0 or a.dim > 512) return error.ShapeMismatch;
                 if (a.q.width != a.heads * a.dim or a.out.width != a.q.width or k.width != a.kv_heads * a.dim or v.width != k.width or k.kind != v.kind) return error.ShapeMismatch;
                 if (k.kind == .ring and (a.window == 0 or k.horizon + 1 < a.window or v.horizon != k.horizon)) return error.RingTooShort;
                 if (a.q.state == a.out.state) return error.AttentionAliasing;
