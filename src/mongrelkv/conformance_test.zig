@@ -1908,3 +1908,190 @@ test "mongrelkv negative: damaged wire, non-finite BF16/INT8/INT4/F16, bad CRC/S
         try testing.expectError(error.ToctouMismatch, staged.verifyStagedIntegrity(&vp_good.sha256_hex, vp_good.crc32 ^ 1));
     }
 }
+
+fn buildScope8Bf16TestWire(
+    a: std.mem.Allocator,
+    ver: u16,
+    nkv: u16,
+    ntok: u32,
+    lids: []const u16,
+    hd: u16,
+    v1_is_glob: u8,
+) ![]u8 {
+    const dlen: u32 = ntok * @as(u32, nkv) * @as(u32, hd) * 2;
+    const desc_len: usize = if (ver == 1) 22 else 24;
+    const total = 20 + lids.len * (desc_len + 2 * @as(usize, dlen));
+    const buf = try a.alloc(u8, total);
+    var p: usize = 0;
+    @memcpy(buf[p .. p + 4], "MKKV");
+    p += 4;
+    std.mem.writeInt(u16, buf[p..][0..2], ver, .little);
+    p += 2;
+    buf[p] = 8; // generic_global
+    p += 1;
+    buf[p] = if (ver == 1) 0 else 0xFF;
+    p += 1;
+    std.mem.writeInt(u16, buf[p..][0..2], 0, .little);
+    p += 2;
+    std.mem.writeInt(u16, buf[p..][0..2], nkv, .little);
+    p += 2;
+    std.mem.writeInt(u32, buf[p..][0..4], ntok, .little);
+    p += 4;
+    std.mem.writeInt(u16, buf[p..][0..2], @intCast(lids.len), .little);
+    p += 2;
+    std.mem.writeInt(u16, buf[p..][0..2], 0, .little);
+    p += 2;
+    for (lids) |lid| {
+        std.mem.writeInt(u16, buf[p..][0..2], lid, .little);
+        p += 2;
+        std.mem.writeInt(u16, buf[p..][0..2], hd, .little);
+        p += 2;
+        if (ver == 1) {
+            buf[p] = v1_is_glob;
+            buf[p + 1] = 0;
+            p += 2;
+        } else {
+            buf[p] = 1; // BF16 v2
+            buf[p + 1] = 0;
+            buf[p + 2] = 0;
+            buf[p + 3] = 0;
+            p += 4;
+        }
+        std.mem.writeInt(u32, buf[p..][0..4], dlen, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], dlen, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], 0, .little);
+        p += 4;
+        std.mem.writeInt(u32, buf[p..][0..4], 0, .little);
+        p += 4;
+        var bi: usize = 0;
+        while (bi < 2 * @as(usize, dlen)) : (bi += 2) {
+            buf[p + bi] = 0x80;
+            buf[p + bi + 1] = 0x3F;
+        }
+        p += 2 * @as(usize, dlen);
+    }
+    return buf;
+}
+
+test "gemma4 30L/60L/E2B scope_id=8 generic_global asymmetric kv_heads and 24L fail-closed" {
+    const a = testing.allocator;
+
+    // 1. Gemma 4 30L (global [5,11,17,23,29] with 2 KV heads, SWA with 8 KV heads)
+    var layers30: [30]mongrelkv.LayerSpec = undefined;
+    for (0..30) |i| {
+        const is_g = (i == 5 or i == 11 or i == 17 or i == 23 or i == 29);
+        layers30[i] = .{
+            .kind = if (is_g) .full else .sliding,
+            .head_dim = if (is_g) 512 else 256,
+            .n_kv_heads = if (is_g) 2 else 8,
+            .rope_dim = 128,
+            .rope_base = 1_000_000.0,
+            .rope_style = .proportional,
+        };
+    }
+    const geo30: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 30,
+        .max_context = 131072,
+        .n_kv_heads = 8,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .layers = &layers30,
+    };
+    const w30 = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 5, 11, 17, 23, 29 }, 512, 1);
+    defer a.free(w30);
+    var vp30: security.VerifiedPage = .{ .bytes = w30, .crc32 = security.computeCrc32(w30), .sha256_hex = security.computeSha256Hex(w30) };
+    var st30 = try page_mod.stageVerifiedPage(a, &vp30, &geo30, .{ .pos_offset = 16 });
+    defer st30.deinit();
+    try testing.expectEqual(@as(usize, 5), st30.kv_layers.len);
+    // strict_bolt_geometry MUST reject scope_id=8
+    try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp30, &geo30, .{ .strict_bolt_geometry = true }));
+
+    // 2. 24L fa_5_11_17_23 page MUST fail closed on 30L Gemma 4!
+    const w24 = try buildScope8Bf16TestWire(a, 2, 2, 4, &.{ 5, 11, 17, 23 }, 512, 1);
+    defer a.free(w24);
+    var vp24: security.VerifiedPage = .{ .bytes = w24, .crc32 = security.computeCrc32(w24), .sha256_hex = security.computeSha256Hex(w24) };
+    try testing.expectError(error.GeometryMismatch, page_mod.stageVerifiedPage(a, &vp24, &geo30, .{}));
+
+    // 3. Gemma 4 60L (global [5,11,...,59] with 4 KV heads, SWA with 16 KV heads) v1
+    var layers60: [60]mongrelkv.LayerSpec = undefined;
+    for (0..60) |i| {
+        const is_g = ((i + 1) % 6 == 0);
+        layers60[i] = .{
+            .kind = if (is_g) .full else .sliding,
+            .head_dim = if (is_g) 512 else 256,
+            .n_kv_heads = if (is_g) 4 else 16,
+            .rope_dim = 128,
+            .rope_base = 1_000_000.0,
+            .rope_style = .proportional,
+        };
+    }
+    const geo60: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 60,
+        .max_context = 131072,
+        .n_kv_heads = 16,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .layers = &layers60,
+    };
+    const w60 = try buildScope8Bf16TestWire(a, 1, 4, 2, &.{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59 }, 512, 1);
+    defer a.free(w60);
+    var vp60: security.VerifiedPage = .{ .bytes = w60, .crc32 = security.computeCrc32(w60), .sha256_hex = security.computeSha256Hex(w60) };
+    var st60 = try page_mod.stageVerifiedPage(a, &vp60, &geo60, .{});
+    defer st60.deinit();
+    try testing.expectEqual(@as(usize, 10), st60.kv_layers.len);
+
+    // 4. Gemma 4 E2B ([4,9,14], 1 global KV head)
+    var layers15: [15]mongrelkv.LayerSpec = undefined;
+    for (0..15) |i| {
+        const is_g = (i == 4 or i == 9 or i == 14);
+        layers15[i] = .{
+            .kind = if (is_g) .full else .sliding,
+            .head_dim = if (is_g) 512 else 256,
+            .n_kv_heads = if (is_g) 1 else 4,
+            .rope_dim = 128,
+            .rope_base = 1_000_000.0,
+            .rope_style = .proportional,
+        };
+    }
+    const geo15: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 15,
+        .max_context = 131072,
+        .n_kv_heads = 4,
+        .head_dim = 256,
+        .global_head_dim = 512,
+        .has_sliding_window = true,
+        .sliding_window = 512,
+        .layers = &layers15,
+    };
+    const w15 = try buildScope8Bf16TestWire(a, 2, 1, 3, &.{ 4, 9, 14 }, 512, 1);
+    defer a.free(w15);
+    var vp15: security.VerifiedPage = .{ .bytes = w15, .crc32 = security.computeCrc32(w15), .sha256_hex = security.computeSha256Hex(w15) };
+    var st15 = try page_mod.stageVerifiedPage(a, &vp15, &geo15, .{});
+    defer st15.deinit();
+    try testing.expectEqual(@as(usize, 3), st15.kv_layers.len);
+
+    // 5. Negative scope_id=8 cases
+    const bad_nonasc = try buildScope8Bf16TestWire(a, 2, 2, 1, &.{ 11, 5 }, 64, 1);
+    defer a.free(bad_nonasc);
+    const bad_v1loc = try buildScope8Bf16TestWire(a, 1, 2, 1, &.{ 5, 11 }, 64, 0);
+    defer a.free(bad_v1loc);
+    const bad_empty = try buildScope8Bf16TestWire(a, 2, 2, 1, &.{}, 64, 1);
+    defer a.free(bad_empty);
+    var lids65: [65]u16 = undefined;
+    for (0..65) |i| lids65[i] = @intCast(i);
+    const bad_65 = try buildScope8Bf16TestWire(a, 2, 1, 1, &lids65, 32, 1);
+    defer a.free(bad_65);
+    for ([_][]u8{ bad_nonasc, bad_v1loc, bad_empty, bad_65 }) |bad| {
+        var vp_bad: security.VerifiedPage = .{ .bytes = bad, .crc32 = security.computeCrc32(bad), .sha256_hex = security.computeSha256Hex(bad) };
+        try testing.expect(if (page_mod.stageVerifiedPage(a, &vp_bad, &geo30, .{})) |_| false else |_| true);
+    }
+}

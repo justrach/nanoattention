@@ -195,6 +195,8 @@ pub fn deriveGeometry(engine: *const exec.Engine, layers_buf: *[max_layers]mongr
     var common_kv_heads: u32 = 0;
     var common_head_dim: u32 = 0;
     var uniform_kv_heads = true;
+    var global_kv_heads: u32 = 0;
+    var uniform_global_kv_heads = true;
 
     for (prog.ops, 0..) |op, op_i| {
         const at = switch (op) {
@@ -270,6 +272,13 @@ pub fn deriveGeometry(engine: *const exec.Engine, layers_buf: *[max_layers]mongr
         } else if (common_kv_heads != at.kv_heads) {
             uniform_kv_heads = false;
         }
+        if (!is_sliding) {
+            if (global_kv_heads == 0) {
+                global_kv_heads = at.kv_heads;
+            } else if (global_kv_heads != at.kv_heads) {
+                uniform_global_kv_heads = false;
+            }
+        }
 
         layers_buf[layer_idx] = .{
             .kind = if (is_sliding) .sliding else .full,
@@ -293,12 +302,13 @@ pub fn deriveGeometry(engine: *const exec.Engine, layers_buf: *[max_layers]mongr
         layer_idx += 1;
     }
 
-    if (layer_idx == 0 or !uniform_kv_heads) return out;
+    const kv_heads_supported = uniform_kv_heads or (has_swa and global_kv_heads > 0 and uniform_global_kv_heads);
+    if (layer_idx == 0 or !kv_heads_supported) return out;
     out.attn_count = layer_idx;
     out.geo.arch = .standard_or_gemma;
     out.geo.num_hidden_layers = layer_idx;
     out.geo.hidden_size = hidden_size;
-    out.geo.n_kv_heads = common_kv_heads;
+    out.geo.n_kv_heads = if (global_kv_heads > 0) global_kv_heads else common_kv_heads;
     out.geo.head_dim = common_head_dim;
     out.geo.has_sliding_window = has_swa;
     out.geo.sliding_window = min_window;

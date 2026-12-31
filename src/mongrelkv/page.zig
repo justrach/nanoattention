@@ -447,15 +447,21 @@ fn parseMkkvWireViews(
     const n_layers = std.mem.readInt(u16, raw[16..18], .little);
     const flags = std.mem.readInt(u16, raw[18..20], .little);
 
-    if (flags != 0 or scope_byte > @as(u8, @intCast(mk.MK_SCOPE_TOP_11_23))) return error.DecodeFailed;
+    const is_generic_global = (scope_byte == 8);
+    if (flags != 0 or (!is_generic_global and scope_byte > @as(u8, @intCast(mk.MK_SCOPE_TOP_11_23)))) return error.DecodeFailed;
     var exp_layers_ptr: [*c]const u16 = null;
     var exp_count: usize = 0;
-    if (mk.mk_mkkv_scope_layers(@intCast(scope_byte), &exp_layers_ptr, &exp_count) != mk.MK_OK or exp_layers_ptr == null) {
-        return error.DecodeFailed;
+    if (is_generic_global) {
+        if (strict_bolt_geometry) return error.GeometryMismatch;
+        if (n_tokens == 0 or n_kv_heads == 0 or n_layers < 1 or n_layers > 64) return error.GeometryMismatch;
+        exp_count = @as(usize, n_layers);
+    } else {
+        if (mk.mk_mkkv_scope_layers(@intCast(scope_byte), &exp_layers_ptr, &exp_count) != mk.MK_OK or exp_layers_ptr == null) {
+            return error.DecodeFailed;
+        }
+        if (n_tokens == 0 or n_kv_heads == 0 or @as(usize, n_layers) != exp_count) return error.GeometryMismatch;
+        if (strict_bolt_geometry and n_kv_heads != mk.MK_BOLT_N_KV_HEADS) return error.GeometryMismatch;
     }
-    const exp_layers = exp_layers_ptr[0..exp_count];
-    if (n_tokens == 0 or n_kv_heads == 0 or @as(usize, n_layers) != exp_count) return error.GeometryMismatch;
-    if (strict_bolt_geometry and n_kv_heads != mk.MK_BOLT_N_KV_HEADS) return error.GeometryMismatch;
 
     var page_quant: mk.mk_mkkv_quant_t = mk.MK_MKKV_QUANT_BF16;
     if (version == mk.MK_MKKV_VERSION_V1) {
@@ -473,6 +479,7 @@ fn parseMkkvWireViews(
     var pos: usize = mk.MK_MKKV_HEADER_BYTES;
     var expanded_fp32_bytes: u64 = 0;
     const desc_bytes: usize = if (version == mk.MK_MKKV_VERSION_V1) mk.MK_MKKV_V1_LAYER_DESC_BYTES else mk.MK_MKKV_V2_LAYER_DESC_BYTES;
+    var prev_lid: u16 = 0;
 
     for (0..exp_count) |i| {
         const desc_end = std.math.add(usize, pos, desc_bytes) catch return error.DecodeFailed;
@@ -482,7 +489,14 @@ fn parseMkkvWireViews(
 
         const lid = std.mem.readInt(u16, d[0..2], .little);
         const head_dim = std.mem.readInt(u16, d[2..4], .little);
-        if (lid != exp_layers[i] or head_dim == 0) return error.GeometryMismatch;
+        if (head_dim == 0) return error.GeometryMismatch;
+        if (is_generic_global) {
+            if (i > 0 and lid <= prev_lid) return error.GeometryMismatch;
+            prev_lid = lid;
+        } else {
+            const exp_layers = exp_layers_ptr[0..exp_count];
+            if (lid != exp_layers[i]) return error.GeometryMismatch;
+        }
 
         var is_global: bool = false;
         var lq: mk.mk_mkkv_quant_t = page_quant;
@@ -500,14 +514,18 @@ fn parseMkkvWireViews(
         } else {
             lq = mkkvQuantFromV2(d[4]) orelse return error.DecodeFailed;
             if (@as(u16, d[5]) != mkkvQuantGroupSize(lq) or d[6] != 0 or d[7] != 0) return error.DecodeFailed;
-            is_global = mk.mk_mkkv_is_global_layer(lid) != 0;
+            is_global = if (is_generic_global) true else (mk.mk_mkkv_is_global_layer(lid) != 0);
             k_len = std.mem.readInt(u32, d[8..12], .little);
             v_len = std.mem.readInt(u32, d[12..16], .little);
             ks_len = std.mem.readInt(u32, d[16..20], .little);
             vs_len = std.mem.readInt(u32, d[20..24], .little);
         }
-        if (is_global != (mk.mk_mkkv_is_global_layer(lid) != 0)) return error.GeometryMismatch;
-        if (strict_bolt_geometry) {
+        if (is_generic_global) {
+            if (!is_global) return error.GeometryMismatch;
+        } else {
+            if (is_global != (mk.mk_mkkv_is_global_layer(lid) != 0)) return error.GeometryMismatch;
+        }
+        if (!is_generic_global and strict_bolt_geometry) {
             const exp_hd: u16 = if (is_global) mk.MK_BOLT_GLOBAL_HEAD_DIM else mk.MK_BOLT_LOCAL_HEAD_DIM;
             if (head_dim != exp_hd) return error.GeometryMismatch;
         }
@@ -603,8 +621,8 @@ fn stageMkkv(
     defer allocator.free(parsed.layers);
 
     if (geo.arch != .standard_or_gemma) return error.UnsupportedArchitecture;
-    if (geo.num_hidden_layers == 0 or geo.n_kv_heads == 0) return error.GeometryMismatch;
-    if (parsed.n_kv_heads != geo.n_kv_heads) return error.GeometryMismatch;
+    if (geo.num_hidden_layers == 0 or parsed.n_kv_heads == 0) return error.GeometryMismatch;
+    if (geo.layers.len == 0 and (geo.n_kv_heads == 0 or parsed.n_kv_heads != geo.n_kv_heads)) return error.GeometryMismatch;
     const end_pos = std.math.add(u64, opts.pos_offset, parsed.n_tokens) catch return error.ContextOverflow;
     if (geo.max_context > 0 and end_pos >= geo.max_context) return error.ContextOverflow;
 
@@ -632,7 +650,7 @@ fn stageMkkv(
         seen_layer_ids[lv.layer_id] = true;
         const lspec = geo.layerSpec(lv.layer_id);
         if (lspec.kind == .gdn or lspec.kind == .mamba2 or lspec.kind == .other) return error.UnsupportedArchitecture;
-        if (parsed.version == mk.MK_MKKV_VERSION_V1 and geo.has_sliding_window and (lv.is_global_wire != (lspec.kind == .full))) {
+        if (geo.has_sliding_window and (lv.is_global_wire != (lspec.kind == .full))) {
             return error.GeometryMismatch;
         }
         if (lspec.kind == .sliding) {
@@ -642,6 +660,8 @@ fn stageMkkv(
             seen_global += 1;
         }
         if (lspec.head_dim > 0 and lv.head_dim != lspec.head_dim) return error.GeometryMismatch;
+        const exp_kv_heads = if (lspec.n_kv_heads > 0) lspec.n_kv_heads else geo.n_kv_heads;
+        if (exp_kv_heads == 0 or parsed.n_kv_heads != exp_kv_heads) return error.GeometryMismatch;
     }
 
     if (seen_global != expected_global) return error.GeometryMismatch;
