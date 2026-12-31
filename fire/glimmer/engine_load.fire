@@ -6,6 +6,8 @@
 -- 286..290 image scatter PSO, feature buffer, patch count, cursor and active flag,
 -- 291..295 AR sampling, draft sampling and verification PSOs, proposal probabilities and output,
 -- 296..299 temperature, top-p, seed and RNG step.
+-- 302..318 INT8 (MLX-8bit gs=64, flags=2): 302 targetIsInt8, 303 draftIsInt8, 304 psoRepackMlxQ8,
+-- 305 psoEmbedMlxQ8, 306 draftKpIsBf16Q4, 307..318 M4 INT8 candC/multi/gu/prefill PSOs.
 
 partial def loadLibTry(ctx: u64, dirH: u64, libFileH: u64, srcFileH: u64, ver: u64) : u64 uses [Console.Write, Files.Read, Metal, Store]
   requires ver = 3 || ver = 4
@@ -219,6 +221,23 @@ partial def loadPsosM3(eng: u64, ctx: u64, l3: u64) : u64 uses [Console.Write, M
   let s291 := st(eng, 291, mPipe(ctx, l3, Store.lit("mg_ar_sample_logits")));
   let s292 := st(eng, 292, mPipe(ctx, l3, Store.lit("mg_draft_select_chain_sample")));
   let s293 := st(eng, 293, mPipe(ctx, l3, Store.lit("mg_spec_verify_sample")));
+  let s304 := st(eng, 304, mPipe(ctx, l3, Store.lit("mg_repack_mlx_q8_gs64_tiles")));
+  let s305 := st(eng, 305, mPipe(ctx, l3, Store.lit("mg_embed_mlx_q8")));
+  1
+
+partial def loadPsosM4Q8(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
+  let s307 := st(eng, 307, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_candC_m8")));
+  let s308 := st(eng, 308, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_candC_m16")));
+  let s309 := st(eng, 309, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_multi_m8")));
+  let s310 := st(eng, 310, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_multi_m16")));
+  let s311 := st(eng, 311, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_gu_candC_m8")));
+  let s312 := st(eng, 312, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_gu_candC_m16")));
+  let s313 := st(eng, 313, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_prefill_m32")));
+  let s314 := st(eng, 314, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_prefill_m64")));
+  let s315 := st(eng, 315, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_multi_prefill_m32")));
+  let s316 := st(eng, 316, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_multi_prefill_m64")));
+  let s317 := st(eng, 317, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_gu_prefill_m32")));
+  let s318 := st(eng, 318, mPipe(ctx, l4, Store.lit("mg_m4_q8_gs64_gu_prefill_m64")));
   1
 
 partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
@@ -232,7 +251,7 @@ partial def loadPsosM4Gs64(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Writ
   let s145 := st(eng, 145, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_multi_m32")));
   let s282 := st(eng, 282, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m32")));
   let s283 := st(eng, 283, mPipe(ctx, l4, Store.lit("mg_m4_q4_gs64_gate_up_swiglu_m64")));
-  1
+  loadPsosM4Q8(eng, ctx, l4)
 
 partial def loadPsosM4(eng: u64, ctx: u64, l4: u64) : u64 uses [Console.Write, Metal, Store] :=
   let s112 := st(eng, 112, mPipe(ctx, l4, Store.lit("mg_m4_q4_gemm_m32")));
@@ -586,10 +605,10 @@ partial def engineLoad(modelDir: u64, shadersDir: u64, maxCtx: u64, maxChunk0: u
     let up12p := loadPsosClimb12Prefill(eng, ctx, l4);
 
     -- Text-only LM: skipVision = 1, activeTargetMask skips unused physical layers (0 VRAM / 0 repack)!
-    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280));
+    let stObj := stLoadDirTiled(ctx, modelDir, 1, ld(eng, 47), ld(eng, 128), ld(eng, 238), ld(eng, 280), ld(eng, 304));
     let w2 := st(eng, 2, stObj);
     let w284 := st(eng, 284, ld(stObj, 10));
-    let uMlxBatch := if ld(eng, 284) = 1 && batchSize > 1 then die(Store.lit("MLX gs=64 targets require --batch 1")) else 0;
+    let w302 := st(eng, 302, ld(stObj, 27));
     let isMlxPfx := if htGet(ld(stObj, 0), Store.lit("language_model.model.norm.weight")) != 0 then 1 else 0;
     let w285 := st(eng, 285, isMlxPfx);
 

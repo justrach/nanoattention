@@ -4,7 +4,8 @@
 -- ht struct (40 bytes): [0]=keyStores, [1]=keyOffs, [2]=keyLens, [3]=vals, [4]=mask
 -- stStore struct (256 bytes): [0]=resHt, [1]=shardCnt, [2..9]=hdrBufs, [10]=isGs64,
 --   [11]=crossCnt, [12]=crossArr(64 u64s), [20]=psoRepack, [21]=psoQuant64,
---   [22]=totalShardBytes, [23]=activeMask, [24]=sawQ4, [25]=sizeHt (loop adapter), [26]=psoRepackMlx64
+--   [22]=totalShardBytes, [23]=activeMask, [24]=sawQ4, [25]=sizeHt (loop adapter), [26]=psoRepackMlx64,
+--   [27]=isInt8, [28]=psoRepackMlxQ8, [29]=kpIsBf16Q4
 
 partial def djb2Slice(buf: u64, off: u64, slen: u64, i: u64, h: u64) : u64 uses [Store] :=
   if i >= slen then h
@@ -229,6 +230,7 @@ partial def hasInShardOrRes(shardHt: u64, resHt: u64, hdr: u64, kOff: u64, prefL
 
 partial def classifyMlxQ4(hdr: u64, kOff: u64, kLen: u64, isU32: u64, shardHt: u64, resHt: u64) : u64 uses [Store] :=
   if isEmbedKey(hdr, kOff, kLen) = 1 then 1
+  else if isDraftKernelProj(hdr, kOff, kLen) = 1 && isU32 = 0 then 0
   else if isU32 = 1 && sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight")) = 1 then
     let prefLen := chkSub(kLen, 7);
     let okS := hasInShardOrRes(shardHt, resHt, hdr, kOff, prefLen, Store.lit(".scales"));
@@ -250,7 +252,7 @@ partial def isSelectorKey(buf: u64, off: u64, slen: u64) : u64 uses [Store] :=
   sliceHasPrefix(buf, off, slen, Store.lit("candidate_selector."))
 
 -- Classify entry for Pass 1 misc copy: 1 = copy into miscBuf, 2 = cross-shard temp buf, 3 = standalone private buf (selector), 0 = Q4/BF16 linear (Pass 2)
--- qMode: 0=BF16 draft, 1=fractional Q4 (gs=256), 2=MLX Q4 (gs=64)
+-- qMode: 0=BF16 draft, 1=fractional Q4 (gs=256), 2=MLX Q4 (gs=64), 3=MLX Q8 (gs=64)
 partial def classifyEntry(hdr: u64, kOff: u64, kLen: u64, isU32: u64, qMode: u64, shardHt: u64, resHt: u64) : u64 uses [Store] :=
   if isSelectorKey(hdr, kOff, kLen) = 1 then 3
   else if qMode = 1 then
@@ -268,7 +270,7 @@ partial def classifyEntry(hdr: u64, kOff: u64, kLen: u64, isU32: u64, qMode: u64
       if f = 0 then 2 else 0
     else if isDraftKernelProj(hdr, kOff, kLen) = 1 then 0
     else 1
-  else if qMode = 2 then
+  else if qMode = 2 || qMode = 3 then
     classifyMlxQ4(hdr, kOff, kLen, isU32, shardHt, resHt)
   else
     if isBf16DraftLinear(hdr, kOff, kLen) = 1 then 0 else 1
@@ -357,7 +359,8 @@ partial def repackOneMlxQ4(p2Ctx: u64, kOff: u64, prefLen: u64, n: u64, k: u64) 
   let wpTR := lookupQ4AuxTR(storeObj, hdr, entries, mb, shardHt, kOff, prefLen, Store.lit(".weight"));
   let wsTR := lookupQ4AuxTR(storeObj, hdr, entries, mb, shardHt, kOff, prefLen, Store.lit(".scales"));
   let wbTR := lookupQ4AuxTR(storeObj, hdr, entries, mb, shardHt, kOff, prefLen, Store.lit(".biases"));
-  let wpBytes := chkDiv(chkMul(n, k), 2);
+  let isInt8 := ld(storeObj, 27);
+  let wpBytes := if isInt8 = 1 then chkMul(n, k) else chkDiv(chkMul(n, k), 2);
   let wsoBytes := chkDiv(chkMul(n, k), 16);
   let dstBh := mAllocPrivate(ctx, chkAdd(wpBytes, wsoBytes));
   let wpOff := trOff(wpTR);
@@ -376,7 +379,8 @@ partial def repackOneMlxQ4(p2Ctx: u64, kOff: u64, prefLen: u64, n: u64, k: u64) 
   let p2 := mSetParam(ctx, 2, wpD);
   let p3 := mSetParam(ctx, 3, wsD);
   let p4 := mSetParam(ctx, 4, wbD);
-  let disp := mDispatch(ctx, ld(storeObj, 26), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
+  let pso := if isInt8 = 1 then ld(storeObj, 28) else ld(storeObj, 26);
+  let disp := mDispatch(ctx, pso, chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
   let wKey := buildPrefSuf(hdr, kOff, prefLen, Store.lit(".weight"));
   htPut(ld(storeObj, 0), wKey, 0, Store.len(wKey), trMake(dstBh, 0))
 
@@ -434,13 +438,14 @@ partial def repackLinearsLoop(p2Ctx: u64, i: u64, nEnt: u64) : u64 uses [Console
         let disp := mDispatch(ctx, ld(storeObj, 21), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
         htPut(resHt, hdr, kOff, kLen, trMake(dstBh, 0))
       else 0
-    else if qMode = 2 then
+    else if qMode = 2 || qMode = 3 then
       if isEmbedKey(hdr, kOff, kLen) = 0 then
         if isU32 = 1 && sliceHasSuffix(hdr, kOff, kLen, Store.lit(".weight")) = 1 then
           let prefLen := chkSub(kLen, 7);
+          let kMlx := if qMode = 3 then chkMul(d1, 4) else chkMul(d1, 8);
           if hasInShardOrRes(shardHt, resHt, hdr, kOff, prefLen, Store.lit(".scales")) = 1 &&
              hasInShardOrRes(shardHt, resHt, hdr, kOff, prefLen, Store.lit(".biases")) = 1 then
-            repackOneMlxQ4(p2Ctx, kOff, prefLen, d0, chkMul(d1, 8))
+            repackOneMlxQ4(p2Ctx, kOff, prefLen, d0, kMlx)
           else 0
         else if sliceHasSuffix(hdr, kOff, kLen, Store.lit(".biases")) = 1 then
           let prefLen := chkSub(kLen, 7);
@@ -457,6 +462,20 @@ partial def repackLinearsLoop(p2Ctx: u64, i: u64, nEnt: u64) : u64 uses [Console
              hasInShardOrRes(shardHt, resHt, hdr, kOff, prefLen, Store.lit(".biases")) = 1 then
             repackOneMlxQ4(p2Ctx, kOff, prefLen, d0, chkMul(d1, 64))
           else 0
+        else if isDraftKernelProj(hdr, kOff, kLen) = 1 && isU32 = 0 then
+          let n := d0;
+          let k := d1;
+          let wpBytes := chkDiv(chkMul(n, k), 2);
+          let wsoBytes := chkDiv(chkMul(n, k), 16);
+          let dstBh := mAllocPrivate(ctx, chkAdd(wpBytes, wsoBytes));
+          let b0 := mSetBuf(ctx, 0, mb, dOff);
+          let b1 := mSetBuf(ctx, 1, dstBh, 0);
+          let b2 := mSetBuf(ctx, 2, dstBh, wpBytes);
+          let p0 := mSetParam(ctx, 0, n);
+          let p1 := mSetParam(ctx, 1, k);
+          let disp := mDispatch(ctx, ld(storeObj, 21), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
+          let wKp := st(storeObj, 29, 1);
+          htPut(resHt, hdr, kOff, kLen, trMake(dstBh, 0))
         else 0
       else 0
     else
@@ -472,6 +491,7 @@ partial def repackLinearsLoop(p2Ctx: u64, i: u64, nEnt: u64) : u64 uses [Console
         let p0 := mSetParam(ctx, 0, n);
         let p1 := mSetParam(ctx, 1, k);
         let disp := mDispatch(ctx, ld(storeObj, 21), chkDiv(k, 256), chkDiv(n, 32), 1, 256, 1, 1);
+        let wKp := if isDraftKernelProj(hdr, kOff, kLen) = 1 then st(storeObj, 29, 1) else 0;
         htPut(resHt, hdr, kOff, kLen, trMake(dstBh, 0))
       else 0;
     repackLinearsLoop(p2Ctx, chkAdd(i, 1), nEnt)
@@ -517,7 +537,7 @@ partial def stProcessOneShard(ctx: u64, storeObj: u64, pathH: u64, skipVis: u64)
         let nEnt := ld(meta5, 0);
         let hasQ4 := ld(meta5, 1);
         let hasMlx := ld(meta5, 4);
-        let qMode := if hasQ4 = 1 then 1 else if hasMlx = 1 then 2 else 0;
+        let qMode := if hasQ4 = 1 then 1 else if hasMlx = 1 then (if ld(storeObj, 27) = 1 then 3 else 2) else 0;
         let wSawQ4 := if hasQ4 = 1 then st(storeObj, 24, 1) else 0;
 
         let miscBytes := sumMiscBytesLoop(hdr, entries, 0, nEnt, qMode, shardHt, ld(storeObj, 0), 0);
@@ -650,16 +670,36 @@ partial def finishTiledStore(ctx: u64, storeObj: u64) : u64 uses [Metal, Store] 
   let fr := Store.free(cArr);
   st(storeObj, 12, 0)
 
-partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, psoQuant64: u64, activeMask: u64, psoRepackMlx64: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
+partial def stDetectQuantBits(dirH: u64) : u64 uses [Files.Read, Store] :=
+  let pH := joinPath(dirH, Store.lit("config.json"));
+  let buf := Files.readStore(pH, 0, Store.len(pH));
+  let fp := Store.free(pH);
+  if buf = 0 then 4
+  else
+    let n := Store.len(buf);
+    let q1 := jsonFindKey(buf, n, 0, Store.lit("quantization"));
+    let q2 := if q1 != 0 then q1 else jsonFindKey(buf, n, 0, Store.lit("quantization_config"));
+    let q3 := if q2 != 0 then q2 else
+      let tc := jsonFindKey(buf, n, 0, Store.lit("text_config"));
+      if tc != 0 then jsonFindKey(buf, n, tc, Store.lit("quantization")) else 0;
+    let bits := if q3 != 0 then cfgReadU64(buf, n, q3, Store.lit("bits"), 4) else 4;
+    let fb := Store.free(buf);
+    bits
+
+partial def stLoadDirTiled(ctx: u64, dirH: u64, skipVis: u64, psoRepack: u64, psoQuant64: u64, activeMask: u64, psoRepackMlx64: u64, psoRepackMlxQ8: u64) : u64 uses [Console.Write, Files.Read, Metal, Store] :=
   let storeObj := zalloc(256);
   let ht := htNew(8192);
   let cArr := zalloc(512);
+  let isInt8 := if stDetectQuantBits(dirH) = 8 then 1 else 0;
   let s0 := st(storeObj, 0, ht);
   let s12 := st(storeObj, 12, cArr);
   let s20 := st(storeObj, 20, psoRepack);
   let s21 := st(storeObj, 21, psoQuant64);
   let s23 := st(storeObj, 23, activeMask);
   let s26 := st(storeObj, 26, psoRepackMlx64);
+  let s27 := st(storeObj, 27, isInt8);
+  let s28 := st(storeObj, 28, psoRepackMlxQ8);
+  let s29 := st(storeObj, 29, 0);
   let idxPath := joinPath(dirH, Store.lit("model.safetensors.index.json"));
   let idxBuf := Files.readStore(idxPath, 0, Store.len(idxPath));
   let fp := Store.free(idxPath);
@@ -740,11 +780,12 @@ partial def stLoadEmbed(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 us
       let trB := stRequire(storeObj, kBi);
       let fw := Store.free(kW);
       let fb := Store.free(kBi);
-      let w0 := st(arr, base, 2);
+      let embKind := if ld(storeObj, 27) = 1 then 3 else 2;
+      let w0 := st(arr, base, embKind);
       let w1 := st(arr, chkAdd(base, 1), trW);
       let w2 := st(arr, chkAdd(base, 2), trSc);
       let w3 := st(arr, chkAdd(base, 3), trB);
-      2
+      embKind
     else
       let kW := strCat2(prefH, Store.lit(".weight"));
       let trW := stRequire(storeObj, kW);
@@ -773,9 +814,12 @@ partial def stLoadLinear(storeObj: u64, prefH: u64, arr: u64, base: u64) : u64 u
     let trW := stRequire(storeObj, kW);
     let isKp := isDraftKernelProj(kW, 0, Store.len(kW));
     let fw := Store.free(kW);
-    let isGs64 := if isKp = 1 then 1 else ld(storeObj, 10);
+    let flags := if isKp = 1 && ld(storeObj, 29) = 1 then 1
+                 else if ld(storeObj, 27) = 1 then 2
+                 else if isKp = 1 then 1
+                 else ld(storeObj, 10);
     let w0 := st(arr, base, 1);
     let w1 := st(arr, chkAdd(base, 1), trW);
     let w2 := st(arr, chkAdd(base, 2), 0);
-    let w3 := st(arr, chkAdd(base, 3), isGs64);
+    let w3 := st(arr, chkAdd(base, 3), flags);
     1

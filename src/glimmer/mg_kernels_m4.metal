@@ -5948,7 +5948,10 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
             float w2 = float(w_next[idx]);
             if (centered2 != 0u) w2 += 1.0f;
             const float yf = reg[i] * inv2 * w2;
-            if (write_ane_tmp != 0u) {
+            if (write_ane_tmp == 2u) {
+                ob[idx] = bfloat(yf);
+                ane_x_tmp[r0 + idx] = half(yf * ane_in_scale);
+            } else if (write_ane_tmp != 0u) {
                 ((device half *)ob)[idx] = half(yf * ane_in_scale);
             } else {
                 ob[idx] = bfloat(yf);
@@ -5959,7 +5962,10 @@ kernel void mg_m4_post_res_prenorm_ane_tmp(
             float w2 = float(w_next[idx]);
             if (centered2 != 0u) w2 += 1.0f;
             const float yf = reg[6] * inv2 * w2;
-            if (write_ane_tmp != 0u) {
+            if (write_ane_tmp == 2u) {
+                ob[idx] = bfloat(yf);
+                ane_x_tmp[r0 + idx] = half(yf * ane_in_scale);
+            } else if (write_ane_tmp != 0u) {
                 ((device half *)ob)[idx] = half(yf * ane_in_scale);
             } else {
                 ob[idx] = bfloat(yf);
@@ -6171,3 +6177,1208 @@ kernel void mg_cls_telemetry(
         out[5] = mg_cls_is_finite(p4) ? p4 : 0.0f;
     }
 }
+
+// ============================================================================
+// 12. Native INT8 (MLX-8bit, gs=64, flags=2) Metal 4 Kernels
+//     wp_tiled: [N/32, K/256, 32, 256] uchar (XOR-centered signed char: code ^ 0x80u)
+//     wso_gs64: [N/32, K/256, 4, 32] uint (lo16 = exact BF16 sc, hi16 = exact BF16 bi)
+//     Exact math: w = float(q_i8) * sc + fma(128.0f, sc, bi); 0 TG SRAM, 0 K-loop barriers!
+// ============================================================================
+__attribute__((always_inline)) inline float2 mg_m4_unpack_bf16_sc_mid(uint u) {
+    const float sc = as_type<float>((u & 0xFFFFu) << 16);
+    const float bi = as_type<float>(u & 0xFFFF0000u);
+    return float2(sc, fma(128.0f, sc, bi));
+}
+
+__attribute__((always_inline)) inline void q8_mma_8cols(
+    thread float2 &dot_acc, uint lo4_u, uint hi4_u, vec<bfloat, 8> bq)
+{
+    const bfloat4 blo = bfloat4(float4(as_type<char4>(lo4_u)));
+    const bfloat4 bhi = bfloat4(float4(as_type<char4>(hi4_u)));
+    thread const bfloat2 *b = reinterpret_cast<thread const bfloat2 *>(&bq);
+    sgmatrix::mma_acc<bfloat>(dot_acc, bfloat2(blo.x, bhi.x), b[0]);
+    sgmatrix::mma_acc<bfloat>(dot_acc, bfloat2(blo.y, bhi.y), b[1]);
+    sgmatrix::mma_acc<bfloat>(dot_acc, bfloat2(blo.z, bhi.z), b[2]);
+    sgmatrix::mma_acc<bfloat>(dot_acc, bfloat2(blo.w, bhi.w), b[3]);
+}
+
+// Register-direct INT8 gs=64 K-loop on wp_tiled uint4 (128-bit coalesced loads, M<=8)
+template <uint NF>
+__attribute__((always_inline)) inline void run_reg_mma_q8_gs64_kloop_u4(
+    device const vec<bfloat, 8> *X_t16,
+    device const uchar          *wp,
+    device const half2          *wso,
+    device const float          *x_sum,
+    uint K,
+    uint nt_base,
+    uint sg_off,
+    uint g0,
+    uint g1,
+    uint fm,
+    uint fn,
+    uint c,
+    uint xsum_s64,
+    thread float2 (&acc)[NF])
+{
+    const uint G = K >> 8;
+    const uint G_sum = (xsum_s64 == 2u) ? (K >> 5) : (K >> 6);
+
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) acc[nf] = float2(0.0f);
+    if (g0 >= g1) return;
+
+    uint nt_nf[NF];
+    uint nr_nf[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint local_row = sg_off + nf * 8u + fm;
+        nt_nf[nf] = nt_base + (local_row >> 5);
+        nr_nf[nf] = local_row & 31u;
+    }
+
+    device const float *xs0 = x_sum + uint64_t(fn) * uint64_t(G_sum);
+    device const float *xs1 = x_sum + uint64_t(fn + 1u) * uint64_t(G_sum);
+
+    device const uint4 *wp_u4  = reinterpret_cast<device const uint4 *>(wp);
+    device const uint  *wso_u32 = reinterpret_cast<device const uint *>(wso);
+    device const uint4 *pW[NF];
+    device const uint  *pWso[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint64_t tidx0 = uint64_t(nt_nf[nf]) * uint64_t(G) + uint64_t(g0);
+        pW[nf] = wp_u4 + tidx0 * 512ull + uint64_t(nr_nf[nf]) * 16ull + uint64_t(c);
+        pWso[nf] = wso_u32 + tidx0 * 128ull + uint64_t(nr_nf[nf]);
+    }
+
+    uint4 cur[NF], nxt[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) cur[nf] = *pW[nf];
+
+    device const vec<bfloat, 8> *xt = X_t16 + uint64_t(g0) * 256ull + uint64_t(fm * 4u + c);
+
+    for (uint g = g0; g < g1; ++g) {
+        float2 sums64[4];
+        if (xsum_s64 == 2u) {
+            const float4 a0 = reinterpret_cast<device const float4 *>(xs0)[g * 2u];
+            const float4 b0 = reinterpret_cast<device const float4 *>(xs0)[g * 2u + 1u];
+            const float4 a1 = reinterpret_cast<device const float4 *>(xs1)[g * 2u];
+            const float4 b1 = reinterpret_cast<device const float4 *>(xs1)[g * 2u + 1u];
+            sums64[0] = float2(a0.x + a0.y, a1.x + a1.y);
+            sums64[1] = float2(a0.z + a0.w, a1.z + a1.w);
+            sums64[2] = float2(b0.x + b0.y, b1.x + b1.y);
+            sums64[3] = float2(b0.z + b0.w, b1.z + b1.w);
+        } else {
+            const float4 vx0 = reinterpret_cast<device const float4 *>(xs0)[g];
+            const float4 vx1 = reinterpret_cast<device const float4 *>(xs1)[g];
+            sums64[0] = float2(vx0.x, vx1.x);
+            sums64[1] = float2(vx0.y, vx1.y);
+            sums64[2] = float2(vx0.z, vx1.z);
+            sums64[3] = float2(vx0.w, vx1.w);
+        }
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const bool more = (sub < 3u) || (g + 1u < g1);
+            if (sub < 3u) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) nxt[nf] = pW[nf][(sub + 1u) * 4u];
+            } else if (g + 1u < g1) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) { pW[nf] += 512u; nxt[nf] = *pW[nf]; }
+            }
+            float2 so_nf[NF];
+            float2 dot_acc[NF];
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                so_nf[nf] = mg_m4_unpack_bf16_sc_mid(pWso[nf][sub * 32u]);
+                dot_acc[nf] = float2(0.0f);
+            }
+            {
+                const vec<bfloat, 8> bq0 = xt[sub * 64u];
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) q8_mma_8cols(dot_acc[nf], cur[nf].x, cur[nf].y, bq0);
+            }
+            {
+                const vec<bfloat, 8> bq1 = xt[sub * 64u + 32u];
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) q8_mma_8cols(dot_acc[nf], cur[nf].z, cur[nf].w, bq1);
+            }
+            const float2 sum64 = sums64[sub];
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                acc[nf] = fma(sum64, so_nf[nf].y, fma(dot_acc[nf], so_nf[nf].x, acc[nf]));
+            }
+            if (more) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) cur[nf] = nxt[nf];
+            }
+        }
+        xt += 256u;
+        #pragma unroll
+        for (uint nf = 0u; nf < NF; ++nf) pWso[nf] += 128u;
+    }
+}
+
+// Register-direct INT8 gs=64 2-slab K-loop (M=9..16, reads each INT8 weight ONCE across both 8-row slabs)
+template <uint NF>
+__attribute__((always_inline)) inline void run_reg_mma_q8_gs64_kloop_u4_m16(
+    device const vec<bfloat, 8> *X_t16,
+    device const uchar          *wp,
+    device const half2          *wso,
+    device const float          *x_sum,
+    uint K,
+    uint nt_base,
+    uint sg_off,
+    uint g0,
+    uint g1,
+    uint fm,
+    uint fn,
+    uint c,
+    uint xsum_s64,
+    thread float2 (&acc0)[NF],
+    thread float2 (&acc1)[NF])
+{
+    const uint G = K >> 8;
+    const uint G_sum = (xsum_s64 == 2u) ? (K >> 5) : (K >> 6);
+
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) { acc0[nf] = float2(0.0f); acc1[nf] = float2(0.0f); }
+    if (g0 >= g1) return;
+
+    uint nt_nf[NF];
+    uint nr_nf[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint local_row = sg_off + nf * 8u + fm;
+        nt_nf[nf] = nt_base + (local_row >> 5);
+        nr_nf[nf] = local_row & 31u;
+    }
+
+    device const float *xs0 = x_sum + uint64_t(fn) * uint64_t(G_sum);
+    device const float *xs1 = x_sum + uint64_t(fn + 1u) * uint64_t(G_sum);
+    device const float *xs2 = x_sum + uint64_t(fn + 8u) * uint64_t(G_sum);
+    device const float *xs3 = x_sum + uint64_t(fn + 9u) * uint64_t(G_sum);
+
+    device const uint4 *wp_u4  = reinterpret_cast<device const uint4 *>(wp);
+    device const uint  *wso_u32 = reinterpret_cast<device const uint *>(wso);
+    device const uint4 *pW[NF];
+    device const uint  *pWso[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint64_t tidx0 = uint64_t(nt_nf[nf]) * uint64_t(G) + uint64_t(g0);
+        pW[nf] = wp_u4 + tidx0 * 512ull + uint64_t(nr_nf[nf]) * 16ull + uint64_t(c);
+        pWso[nf] = wso_u32 + tidx0 * 128ull + uint64_t(nr_nf[nf]);
+    }
+
+    uint4 cur[NF], nxt[NF];
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) cur[nf] = *pW[nf];
+
+    device const vec<bfloat, 8> *xt0 = X_t16 + uint64_t(g0) * 256ull + uint64_t(fm * 4u + c);
+    device const vec<bfloat, 8> *xt1 = xt0 + uint64_t(K);
+
+    for (uint g = g0; g < g1; ++g) {
+        float2 sums64_0[4], sums64_1[4];
+        if (xsum_s64 == 2u) {
+            const float4 a0 = reinterpret_cast<device const float4 *>(xs0)[g * 2u];
+            const float4 b0 = reinterpret_cast<device const float4 *>(xs0)[g * 2u + 1u];
+            const float4 a1 = reinterpret_cast<device const float4 *>(xs1)[g * 2u];
+            const float4 b1 = reinterpret_cast<device const float4 *>(xs1)[g * 2u + 1u];
+            const float4 a2 = reinterpret_cast<device const float4 *>(xs2)[g * 2u];
+            const float4 b2 = reinterpret_cast<device const float4 *>(xs2)[g * 2u + 1u];
+            const float4 a3 = reinterpret_cast<device const float4 *>(xs3)[g * 2u];
+            const float4 b3 = reinterpret_cast<device const float4 *>(xs3)[g * 2u + 1u];
+            sums64_0[0] = float2(a0.x + a0.y, a1.x + a1.y);
+            sums64_0[1] = float2(a0.z + a0.w, a1.z + a1.w);
+            sums64_0[2] = float2(b0.x + b0.y, b1.x + b1.y);
+            sums64_0[3] = float2(b0.z + b0.w, b1.z + b1.w);
+            sums64_1[0] = float2(a2.x + a2.y, a3.x + a3.y);
+            sums64_1[1] = float2(a2.z + a2.w, a3.z + a3.w);
+            sums64_1[2] = float2(b2.x + b2.y, b3.x + b3.y);
+            sums64_1[3] = float2(b2.z + b2.w, b3.z + b3.w);
+        } else {
+            const float4 vx0 = reinterpret_cast<device const float4 *>(xs0)[g];
+            const float4 vx1 = reinterpret_cast<device const float4 *>(xs1)[g];
+            const float4 vx2 = reinterpret_cast<device const float4 *>(xs2)[g];
+            const float4 vx3 = reinterpret_cast<device const float4 *>(xs3)[g];
+            sums64_0[0] = float2(vx0.x, vx1.x); sums64_0[1] = float2(vx0.y, vx1.y);
+            sums64_0[2] = float2(vx0.z, vx1.z); sums64_0[3] = float2(vx0.w, vx1.w);
+            sums64_1[0] = float2(vx2.x, vx3.x); sums64_1[1] = float2(vx2.y, vx3.y);
+            sums64_1[2] = float2(vx2.z, vx3.z); sums64_1[3] = float2(vx2.w, vx3.w);
+        }
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const bool more = (sub < 3u) || (g + 1u < g1);
+            if (sub < 3u) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) nxt[nf] = pW[nf][(sub + 1u) * 4u];
+            } else if (g + 1u < g1) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) { pW[nf] += 512u; nxt[nf] = *pW[nf]; }
+            }
+            float2 so_nf[NF], dot0[NF], dot1[NF];
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                so_nf[nf] = mg_m4_unpack_bf16_sc_mid(pWso[nf][sub * 32u]);
+                dot0[nf] = float2(0.0f);
+                dot1[nf] = float2(0.0f);
+            }
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                const bfloat4 blo = bfloat4(float4(as_type<char4>(cur[nf].x)));
+                const bfloat4 bhi = bfloat4(float4(as_type<char4>(cur[nf].y)));
+                const bfloat2 w0 = bfloat2(blo.x, bhi.x), w1 = bfloat2(blo.y, bhi.y);
+                const bfloat2 w2 = bfloat2(blo.z, bhi.z), w3 = bfloat2(blo.w, bhi.w);
+                {
+                    const vec<bfloat, 8> bq = xt0[sub * 64u];
+                    thread const bfloat2 *b = reinterpret_cast<thread const bfloat2 *>(&bq);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w0, b[0]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w1, b[1]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w2, b[2]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w3, b[3]);
+                }
+                {
+                    const vec<bfloat, 8> bq = xt1[sub * 64u];
+                    thread const bfloat2 *b = reinterpret_cast<thread const bfloat2 *>(&bq);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w0, b[0]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w1, b[1]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w2, b[2]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w3, b[3]);
+                }
+            }
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                const bfloat4 blo = bfloat4(float4(as_type<char4>(cur[nf].z)));
+                const bfloat4 bhi = bfloat4(float4(as_type<char4>(cur[nf].w)));
+                const bfloat2 w0 = bfloat2(blo.x, bhi.x), w1 = bfloat2(blo.y, bhi.y);
+                const bfloat2 w2 = bfloat2(blo.z, bhi.z), w3 = bfloat2(blo.w, bhi.w);
+                {
+                    const vec<bfloat, 8> bq = xt0[sub * 64u + 32u];
+                    thread const bfloat2 *b = reinterpret_cast<thread const bfloat2 *>(&bq);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w0, b[0]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w1, b[1]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w2, b[2]);
+                    sgmatrix::mma_acc<bfloat>(dot0[nf], w3, b[3]);
+                }
+                {
+                    const vec<bfloat, 8> bq = xt1[sub * 64u + 32u];
+                    thread const bfloat2 *b = reinterpret_cast<thread const bfloat2 *>(&bq);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w0, b[0]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w1, b[1]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w2, b[2]);
+                    sgmatrix::mma_acc<bfloat>(dot1[nf], w3, b[3]);
+                }
+            }
+            const float2 s64_0 = sums64_0[sub];
+            const float2 s64_1 = sums64_1[sub];
+            #pragma unroll
+            for (uint nf = 0u; nf < NF; ++nf) {
+                acc0[nf] = fma(s64_0, so_nf[nf].y, fma(dot0[nf], so_nf[nf].x, acc0[nf]));
+                acc1[nf] = fma(s64_1, so_nf[nf].y, fma(dot1[nf], so_nf[nf].x, acc1[nf]));
+            }
+            if (more) {
+                #pragma unroll
+                for (uint nf = 0u; nf < NF; ++nf) cur[nf] = nxt[nf];
+            }
+        }
+        xt0 += 256u;
+        xt1 += 256u;
+        #pragma unroll
+        for (uint nf = 0u; nf < NF; ++nf) pWso[nf] += 128u;
+    }
+}
+
+kernel void mg_m4_q8_gs64_candC_m8(
+    device const vec<bfloat, 8>   *X_t16   [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y_out   [[buffer(2)]],
+    device const float            *x_sum   [[buffer(3)]],
+    device coherent(device) float *PartSal [[buffer(4)]],
+    device atomic_uint            *locks   [[buffer(5)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint NF = 2u;
+    constexpr uint COLS_TG = 64u;
+    const uint M = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
+    const uint xsum_s64 = p.u[7];
+    const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
+    const uint sk = gid.z;
+    const uint n0 = gid.x * COLS_TG;
+    if (n0 >= N || sk >= SK) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = K >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint sg_row_base = n0 + sg * (NF * 8u);
+    const uint nt_base = sg_row_base >> 5;
+    const uint sg_off  = sg_row_base & 31u;
+
+    float2 acc[NF];
+    run_reg_mma_q8_gs64_kloop_u4<NF>(
+        X_t16, d.wp, d.wso, x_sum, K, nt_base, sg_off, g0, g1, fm, fn, c, xsum_s64, acc);
+
+    threadgroup uint arrival;
+    if (!sal_reduce_f32<NF, COLS_TG>(acc, PartSal, locks, gid.x, SK, sk, tid, sg, fm, fn, &arrival)) return;
+
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint col = sg_row_base + nf * 8u + fm;
+        if (col < N) {
+            if (fn < M) {
+                float v = acc[nf].x;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn) * uint64_t(N) + uint64_t(col)] = v;
+            }
+            if (fn + 1u < M) {
+                float v = acc[nf].y;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn + 1u) * uint64_t(N) + uint64_t(col)] = v;
+            }
+        }
+    }
+}
+
+kernel void mg_m4_q8_gs64_candC_m16(
+    device const vec<bfloat, 8>   *X_t16   [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y_out   [[buffer(2)]],
+    device const float            *x_sum   [[buffer(3)]],
+    device coherent(device) float *PartSal [[buffer(4)]],
+    device atomic_uint            *locks   [[buffer(5)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint NF = 1u;
+    constexpr uint COLS_TG = 32u;
+    const uint M = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
+    const uint xsum_s64 = p.u[7];
+    const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
+    const uint sk = gid.z;
+    const uint n0 = gid.x * COLS_TG;
+    if (n0 >= N || sk >= SK) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = K >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint sg_row_base = n0 + sg * (NF * 8u);
+    const uint nt_base = sg_row_base >> 5;
+    const uint sg_off  = sg_row_base & 31u;
+
+    float2 acc0[NF], acc1[NF];
+    run_reg_mma_q8_gs64_kloop_u4_m16<NF>(
+        X_t16, d.wp, d.wso, x_sum, K, nt_base, sg_off, g0, g1, fm, fn, c, xsum_s64, acc0, acc1);
+
+    threadgroup uint arrival;
+    if (!sal_reduce_f32_m16<NF>(acc0, acc1, PartSal, locks, gid.x, SK, sk, tid, &arrival)) return;
+
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint col = sg_row_base + nf * 8u + fm;
+        if (col < N) {
+            if (fn < M) {
+                float v = acc0[nf].x;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn) * uint64_t(N) + uint64_t(col)] = v;
+            }
+            if (fn + 1u < M) {
+                float v = acc0[nf].y;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn + 1u) * uint64_t(N) + uint64_t(col)] = v;
+            }
+            if (fn + 8u < M) {
+                float v = acc1[nf].x;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn + 8u) * uint64_t(N) + uint64_t(col)] = v;
+            }
+            if (fn + 9u < M) {
+                float v = acc1[nf].y;
+                if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                Y_out[uint64_t(fn + 9u) * uint64_t(N) + uint64_t(col)] = v;
+            }
+        }
+    }
+}
+
+kernel void mg_m4_q8_gs64_multi_m8(
+    device const vec<bfloat, 8>   *X_t16   [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y0      [[buffer(2)]],
+    device float                  *Y1      [[buffer(3)]],
+    device float                  *Y2      [[buffer(4)]],
+    device float                  *Y3      [[buffer(5)]],
+    device const float            *x_sum   [[buffer(6)]],
+    device coherent(device) float *PartSal [[buffer(7)]],
+    device atomic_uint            *locks   [[buffer(8)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint NF = 2u;
+    constexpr uint COLS_TG = 64u;
+    const uint M = p.u[0];
+    const uint K = p.u[1];
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint SK = (p.u[4] > 1u) ? p.u[4] : 1u;
+    const uint sk = gid.z;
+    if (sk >= SK) return;
+
+    const uint n_glob = gid.x * COLS_TG;
+    uint pi = 0u, local_n0 = 0u, acc_n = 0u;
+    for (uint i = 0u; i < n_projs; ++i) {
+        const uint Ni = descs[desc_base + i].N;
+        if (n_glob < acc_n + Ni) { pi = i; local_n0 = n_glob - acc_n; break; }
+        acc_n += Ni;
+    }
+    const MGLinearDesc d = descs[desc_base + pi];
+    const uint N = d.N;
+    if (local_n0 >= N) return;
+
+    const uint G = K >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint sg_row_base = local_n0 + sg * (NF * 8u);
+    const uint nt_base = sg_row_base >> 5;
+    const uint sg_off  = sg_row_base & 31u;
+
+    float2 acc[NF];
+    run_reg_mma_q8_gs64_kloop_u4<NF>(
+        X_t16, d.wp, d.wso, x_sum, K, nt_base, sg_off, g0, g1, fm, fn, c, 0u, acc);
+
+    threadgroup uint arrival;
+    if (!sal_reduce_f32<NF, COLS_TG>(acc, PartSal, locks, gid.x, SK, sk, tid, sg, fm, fn, &arrival)) return;
+
+    device float *Y = (pi == 0u) ? Y0 : (pi == 1u) ? Y1 : (pi == 2u) ? Y2 : Y3;
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint col = sg_row_base + nf * 8u + fm;
+        if (col < N) {
+            if (fn < M)      Y[uint64_t(fn)      * uint64_t(N) + uint64_t(col)] = acc[nf].x;
+            if (fn + 1u < M) Y[uint64_t(fn + 1u) * uint64_t(N) + uint64_t(col)] = acc[nf].y;
+        }
+    }
+}
+
+kernel void mg_m4_q8_gs64_multi_m16(
+    device const vec<bfloat, 8>   *X_t16   [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y0      [[buffer(2)]],
+    device float                  *Y1      [[buffer(3)]],
+    device float                  *Y2      [[buffer(4)]],
+    device float                  *Y3      [[buffer(5)]],
+    device const float            *x_sum   [[buffer(6)]],
+    device coherent(device) float *PartSal [[buffer(7)]],
+    device atomic_uint            *locks   [[buffer(8)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint NF = 1u;
+    constexpr uint COLS_TG = 32u;
+    const uint M = p.u[0];
+    const uint K = p.u[1];
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint SK = (p.u[4] > 1u) ? p.u[4] : 1u;
+    const uint sk = gid.z;
+    if (sk >= SK) return;
+
+    const uint n_glob = gid.x * COLS_TG;
+    uint pi = 0u, local_n0 = 0u, acc_n = 0u;
+    for (uint i = 0u; i < n_projs; ++i) {
+        const uint Ni = descs[desc_base + i].N;
+        if (n_glob < acc_n + Ni) { pi = i; local_n0 = n_glob - acc_n; break; }
+        acc_n += Ni;
+    }
+    const MGLinearDesc d = descs[desc_base + pi];
+    const uint N = d.N;
+    if (local_n0 >= N) return;
+
+    const uint G = K >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint sg_row_base = local_n0 + sg * (NF * 8u);
+    const uint nt_base = sg_row_base >> 5;
+    const uint sg_off  = sg_row_base & 31u;
+
+    float2 acc0[NF], acc1[NF];
+    run_reg_mma_q8_gs64_kloop_u4_m16<NF>(
+        X_t16, d.wp, d.wso, x_sum, K, nt_base, sg_off, g0, g1, fm, fn, c, 0u, acc0, acc1);
+
+    threadgroup uint arrival;
+    if (!sal_reduce_f32_m16<NF>(acc0, acc1, PartSal, locks, gid.x, SK, sk, tid, &arrival)) return;
+
+    device float *Y = (pi == 0u) ? Y0 : (pi == 1u) ? Y1 : (pi == 2u) ? Y2 : Y3;
+    #pragma unroll
+    for (uint nf = 0u; nf < NF; ++nf) {
+        const uint col = sg_row_base + nf * 8u + fm;
+        if (col < N) {
+            if (fn < M)      Y[uint64_t(fn)      * uint64_t(N) + uint64_t(col)] = acc0[nf].x;
+            if (fn + 1u < M) Y[uint64_t(fn + 1u) * uint64_t(N) + uint64_t(col)] = acc0[nf].y;
+            if (fn + 8u < M) Y[uint64_t(fn + 8u) * uint64_t(N) + uint64_t(col)] = acc1[nf].x;
+            if (fn + 9u < M) Y[uint64_t(fn + 9u) * uint64_t(N) + uint64_t(col)] = acc1[nf].y;
+        }
+    }
+}
+
+// Single-pass fused Gate + Up + SwiGLU + X_t16_B + 32-col x_sum (INT8 gs=64, M<=8, KS=2, tx=256)
+kernel void mg_m4_q8_gs64_gu_candC_m8(
+    device const vec<bfloat, 8> *X_t16     [[buffer(0)]],
+    device const MGLinearDesc   *descs     [[buffer(1)]],
+    device float                *x_sum_out [[buffer(2)]],
+    device const float          *x_sum_in  [[buffer(3)]],
+    device bfloat2              *X_t16_out [[buffer(4)]],
+    constant MGParams           &p         [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint KS = 2u;
+    const uint M = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint n0 = gid.x * 32u;
+    if (n0 >= N) return;
+
+    const MGLinearDesc d_g = descs[desc_base];
+    const MGLinearDesc d_u = descs[desc_base + 1u];
+    const uint G = K >> 8;
+    const uint G_sum = K >> 6;
+
+    const uint ks = sg >> 2;
+    const uint sg_n = sg & 3u;
+    const uint g0 = (ks * G) / KS;
+    const uint g1 = ((ks + 1u) * G) / KS;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint nt = gid.x;
+    const uint nr = sg_n * 8u + fm;
+    const uint col = n0 + nr;
+
+    float2 acc_g = float2(0.0f);
+    float2 acc_u = float2(0.0f);
+
+    if (g0 < g1) {
+        const uint64_t tidx0 = uint64_t(nt) * uint64_t(G) + uint64_t(g0);
+        const uint64_t off0 = tidx0 * 512ull + uint64_t(nr) * 16ull + uint64_t(c);
+        const uint64_t woff0 = tidx0 * 128ull + uint64_t(nr);
+        device const uint4 *pWg = reinterpret_cast<device const uint4 *>(d_g.wp) + off0;
+        device const uint4 *pWu = reinterpret_cast<device const uint4 *>(d_u.wp) + off0;
+        device const uint  *pWsoG = reinterpret_cast<device const uint *>(d_g.wso) + woff0;
+        device const uint  *pWsoU = reinterpret_cast<device const uint *>(d_u.wso) + woff0;
+        uint4 cur_g = *pWg;
+        uint4 cur_u = *pWu;
+
+        device const float *xs0 = x_sum_in + uint64_t(fn) * uint64_t(G_sum);
+        device const float *xs1 = x_sum_in + uint64_t(fn + 1u) * uint64_t(G_sum);
+        device const vec<bfloat, 8> *xt = X_t16 + uint64_t(g0) * 256ull + uint64_t(fm * 4u + c);
+
+        for (uint g = g0; g < g1; ++g) {
+            const float4 vx0 = reinterpret_cast<device const float4 *>(xs0)[g];
+            const float4 vx1 = reinterpret_cast<device const float4 *>(xs1)[g];
+            const float2 sums64[4] = {
+                float2(vx0.x, vx1.x), float2(vx0.y, vx1.y),
+                float2(vx0.z, vx1.z), float2(vx0.w, vx1.w)
+            };
+            #pragma unroll
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                const bool more = (sub < 3u) || (g + 1u < g1);
+                uint4 nxt_g, nxt_u;
+                if (sub < 3u) {
+                    nxt_g = pWg[(sub + 1u) * 4u];
+                    nxt_u = pWu[(sub + 1u) * 4u];
+                } else if (g + 1u < g1) {
+                    pWg += 512u; nxt_g = *pWg;
+                    pWu += 512u; nxt_u = *pWu;
+                }
+                const float2 so_g = mg_m4_unpack_bf16_sc_mid(pWsoG[sub * 32u]);
+                const float2 so_u = mg_m4_unpack_bf16_sc_mid(pWsoU[sub * 32u]);
+                float2 dot_g = float2(0.0f);
+                float2 dot_u = float2(0.0f);
+                {
+                    const vec<bfloat, 8> bq0 = xt[sub * 64u];
+                    q8_mma_8cols(dot_g, cur_g.x, cur_g.y, bq0);
+                    q8_mma_8cols(dot_u, cur_u.x, cur_u.y, bq0);
+                }
+                {
+                    const vec<bfloat, 8> bq1 = xt[sub * 64u + 32u];
+                    q8_mma_8cols(dot_g, cur_g.z, cur_g.w, bq1);
+                    q8_mma_8cols(dot_u, cur_u.z, cur_u.w, bq1);
+                }
+                const float2 sum64 = sums64[sub];
+                acc_g = fma(sum64, so_g.y, fma(dot_g, so_g.x, acc_g));
+                acc_u = fma(sum64, so_u.y, fma(dot_u, so_u.x, acc_u));
+                if (more) { cur_g = nxt_g; cur_u = nxt_u; }
+            }
+            xt += 256u;
+            pWsoG += 128u;
+            pWsoU += 128u;
+        }
+    }
+
+    threadgroup float4 sRed[KS - 1u][128];
+    const uint loc_tid = (sg_n << 5) | lane;
+    if (ks > 0u) {
+        sRed[ks - 1u][loc_tid] = float4(acc_g.x, acc_g.y, acc_u.x, acc_u.y);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float sg_s[4][8];
+    if (ks == 0u) {
+        const float4 rv = sRed[0][loc_tid];
+        acc_g += rv.xy;
+        acc_u += rv.zw;
+        float s0 = 0.0f, s1 = 0.0f;
+        if (col < N) {
+            bfloat v0 = bfloat(0.0f), v1 = bfloat(0.0f);
+            if (fn < M) {
+                const float g = acc_g.x;
+                v0 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u.x);
+                s0 = float(v0);
+            }
+            if (fn + 1u < M) {
+                const float g = acc_g.y;
+                v1 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u.y);
+                s1 = float(v1);
+            }
+            const uint vec_idx = (col & ~63u) | (((col >> 3) & 1u) << 5) | (((col >> 4) & 3u) << 3) | (((col >> 2) & 1u) << 2) | c;
+            X_t16_out[(uint64_t(vec_idx) << 2) | uint64_t(col & 3u)] = bfloat2(v0, v1);
+        }
+        s0 += simd_shuffle_xor(s0, 2u); s0 += simd_shuffle_xor(s0, 4u); s0 += simd_shuffle_xor(s0, 16u);
+        s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 4u); s1 += simd_shuffle_xor(s1, 16u);
+        if (fm == 0u) {
+            sg_s[sg_n][fn] = s0;
+            sg_s[sg_n][fn + 1u] = s1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint G32 = N >> 5;
+    if (tid < 8u) {
+        const float tot = (sg_s[0][tid] + sg_s[1][tid]) + (sg_s[2][tid] + sg_s[3][tid]);
+        x_sum_out[uint64_t(tid) * uint64_t(G32) + uint64_t(gid.x)] = tot;
+    }
+}
+
+// Single-pass fused Gate + Up + SwiGLU + X_t16_B + 32-col x_sum (INT8 gs=64, M=9..16, KS=1, tx=128)
+kernel void mg_m4_q8_gs64_gu_candC_m16(
+    device const vec<bfloat, 8> *X_t16     [[buffer(0)]],
+    device const MGLinearDesc   *descs     [[buffer(1)]],
+    device float                *x_sum_out [[buffer(2)]],
+    device const float          *x_sum_in  [[buffer(3)]],
+    device bfloat2              *X_t16_out [[buffer(4)]],
+    constant MGParams           &p         [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const uint M = p.u[0];
+    const uint N = p.u[1];
+    const uint K = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint n0 = gid.x * 32u;
+    if (n0 >= N) return;
+
+    const MGLinearDesc d_g = descs[desc_base];
+    const MGLinearDesc d_u = descs[desc_base + 1u];
+    const uint G = K >> 8;
+    const uint G_sum = K >> 6;
+
+    const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+    const uint fm = l.fm, fn = l.fn, c = fn >> 1;
+    const uint nt = gid.x;
+    const uint nr = sg * 8u + fm;
+    const uint col = n0 + nr;
+
+    float2 acc_g0 = float2(0.0f), acc_u0 = float2(0.0f);
+    float2 acc_g1 = float2(0.0f), acc_u1 = float2(0.0f);
+
+    const uint64_t tidx0 = uint64_t(nt) * uint64_t(G);
+    const uint64_t off0 = tidx0 * 512ull + uint64_t(nr) * 16ull + uint64_t(c);
+    const uint64_t woff0 = tidx0 * 128ull + uint64_t(nr);
+    device const uint4 *pWg = reinterpret_cast<device const uint4 *>(d_g.wp) + off0;
+    device const uint4 *pWu = reinterpret_cast<device const uint4 *>(d_u.wp) + off0;
+    device const uint  *pWsoG = reinterpret_cast<device const uint *>(d_g.wso) + woff0;
+    device const uint  *pWsoU = reinterpret_cast<device const uint *>(d_u.wso) + woff0;
+    uint4 cur_g = *pWg;
+    uint4 cur_u = *pWu;
+
+    device const float *xs0 = x_sum_in + uint64_t(fn) * uint64_t(G_sum);
+    device const float *xs1 = x_sum_in + uint64_t(fn + 1u) * uint64_t(G_sum);
+    device const float *xs2 = x_sum_in + uint64_t(fn + 8u) * uint64_t(G_sum);
+    device const float *xs3 = x_sum_in + uint64_t(fn + 9u) * uint64_t(G_sum);
+    device const vec<bfloat, 8> *xt0 = X_t16 + uint64_t(fm * 4u + c);
+    device const vec<bfloat, 8> *xt1 = xt0 + uint64_t(K);
+
+    for (uint g = 0u; g < G; ++g) {
+        const float4 vx0 = reinterpret_cast<device const float4 *>(xs0)[g];
+        const float4 vx1 = reinterpret_cast<device const float4 *>(xs1)[g];
+        const float4 vx2 = reinterpret_cast<device const float4 *>(xs2)[g];
+        const float4 vx3 = reinterpret_cast<device const float4 *>(xs3)[g];
+        const float2 sums64_0[4] = { float2(vx0.x, vx1.x), float2(vx0.y, vx1.y), float2(vx0.z, vx1.z), float2(vx0.w, vx1.w) };
+        const float2 sums64_1[4] = { float2(vx2.x, vx3.x), float2(vx2.y, vx3.y), float2(vx2.z, vx3.z), float2(vx2.w, vx3.w) };
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const bool more = (sub < 3u) || (g + 1u < G);
+            uint4 nxt_g, nxt_u;
+            if (sub < 3u) {
+                nxt_g = pWg[(sub + 1u) * 4u];
+                nxt_u = pWu[(sub + 1u) * 4u];
+            } else if (g + 1u < G) {
+                pWg += 512u; nxt_g = *pWg;
+                pWu += 512u; nxt_u = *pWu;
+            }
+            const float2 so_g = mg_m4_unpack_bf16_sc_mid(pWsoG[sub * 32u]);
+            const float2 so_u = mg_m4_unpack_bf16_sc_mid(pWsoU[sub * 32u]);
+            float2 dg0 = float2(0.0f), du0 = float2(0.0f);
+            float2 dg1 = float2(0.0f), du1 = float2(0.0f);
+            {
+                const vec<bfloat, 8> bq = xt0[sub * 64u];
+                q8_mma_8cols(dg0, cur_g.x, cur_g.y, bq);
+                q8_mma_8cols(du0, cur_u.x, cur_u.y, bq);
+            }
+            {
+                const vec<bfloat, 8> bq = xt1[sub * 64u];
+                q8_mma_8cols(dg1, cur_g.x, cur_g.y, bq);
+                q8_mma_8cols(du1, cur_u.x, cur_u.y, bq);
+            }
+            {
+                const vec<bfloat, 8> bq = xt0[sub * 64u + 32u];
+                q8_mma_8cols(dg0, cur_g.z, cur_g.w, bq);
+                q8_mma_8cols(du0, cur_u.z, cur_u.w, bq);
+            }
+            {
+                const vec<bfloat, 8> bq = xt1[sub * 64u + 32u];
+                q8_mma_8cols(dg1, cur_g.z, cur_g.w, bq);
+                q8_mma_8cols(du1, cur_u.z, cur_u.w, bq);
+            }
+            const float2 s64_0 = sums64_0[sub];
+            const float2 s64_1 = sums64_1[sub];
+            acc_g0 = fma(s64_0, so_g.y, fma(dg0, so_g.x, acc_g0));
+            acc_u0 = fma(s64_0, so_u.y, fma(du0, so_u.x, acc_u0));
+            acc_g1 = fma(s64_1, so_g.y, fma(dg1, so_g.x, acc_g1));
+            acc_u1 = fma(s64_1, so_u.y, fma(du1, so_u.x, acc_u1));
+            if (more) { cur_g = nxt_g; cur_u = nxt_u; }
+        }
+        xt0 += 256u; xt1 += 256u;
+        pWsoG += 128u; pWsoU += 128u;
+    }
+
+    threadgroup float sg_s[4][16];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (col < N) {
+        bfloat v0 = bfloat(0.0f), v1 = bfloat(0.0f), v2 = bfloat(0.0f), v3 = bfloat(0.0f);
+        if (fn < M) {
+            const float g = acc_g0.x;
+            v0 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u0.x);
+            s0 = float(v0);
+        }
+        if (fn + 1u < M) {
+            const float g = acc_g0.y;
+            v1 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u0.y);
+            s1 = float(v1);
+        }
+        if (fn + 8u < M) {
+            const float g = acc_g1.x;
+            v2 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u1.x);
+            s2 = float(v2);
+        }
+        if (fn + 9u < M) {
+            const float g = acc_g1.y;
+            v3 = bfloat((g / (1.0f + exp2(-g * 1.4426950408889634f))) * acc_u1.y);
+            s3 = float(v3);
+        }
+        const uint vec_idx = (col & ~63u) | (((col >> 3) & 1u) << 5) | (((col >> 4) & 3u) << 3) | (((col >> 2) & 1u) << 2) | c;
+        X_t16_out[(uint64_t(vec_idx) << 2) | uint64_t(col & 3u)] = bfloat2(v0, v1);
+        X_t16_out[((uint64_t(vec_idx) + uint64_t(N)) << 2) | uint64_t(col & 3u)] = bfloat2(v2, v3);
+    }
+
+    s0 += simd_shuffle_xor(s0, 2u); s0 += simd_shuffle_xor(s0, 4u); s0 += simd_shuffle_xor(s0, 16u);
+    s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 4u); s1 += simd_shuffle_xor(s1, 16u);
+    s2 += simd_shuffle_xor(s2, 2u); s2 += simd_shuffle_xor(s2, 4u); s2 += simd_shuffle_xor(s2, 16u);
+    s3 += simd_shuffle_xor(s3, 2u); s3 += simd_shuffle_xor(s3, 4u); s3 += simd_shuffle_xor(s3, 16u);
+
+    if (fm == 0u) {
+        sg_s[sg][fn] = s0;
+        sg_s[sg][fn + 1u] = s1;
+        sg_s[sg][fn + 8u] = s2;
+        sg_s[sg][fn + 9u] = s3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint G32 = N >> 5;
+    if (tid < 16u) {
+        const float tot = (sg_s[0][tid] + sg_s[1][tid]) + (sg_s[2][tid] + sg_s[3][tid]);
+        x_sum_out[uint64_t(tid) * uint64_t(G32) + uint64_t(gid.x)] = tot;
+    }
+}
+
+// Portable Double-Buffered TG-Staged BF16 x INT8 (gs=64) Prefill Kernels (Apple9 M3/M4 + Apple10 M5!)
+// 2 SGs (tx=64), 8 KB TG SRAM (stage[2][32][64] bfloat), 0 x_sum, exact gs=64 FP32->BF16 weight staging!
+// BM_SG=16 -> BM_TG=32; BM_SG=32 -> BM_TG=64.
+__attribute__((always_inline)) inline void m4_deq32_q8_to_tg_bf(
+    uint4 p0, uint4 p1, float sc, float mid, threadgroup bfloat *dst)
+{
+    threadgroup bfloat4 *d4 = reinterpret_cast<threadgroup bfloat4 *>(dst);
+    d4[0] = bfloat4(fma(float4(as_type<char4>(p0.x)), sc, mid));
+    d4[1] = bfloat4(fma(float4(as_type<char4>(p0.y)), sc, mid));
+    d4[2] = bfloat4(fma(float4(as_type<char4>(p0.z)), sc, mid));
+    d4[3] = bfloat4(fma(float4(as_type<char4>(p0.w)), sc, mid));
+    d4[4] = bfloat4(fma(float4(as_type<char4>(p1.x)), sc, mid));
+    d4[5] = bfloat4(fma(float4(as_type<char4>(p1.y)), sc, mid));
+    d4[6] = bfloat4(fma(float4(as_type<char4>(p1.z)), sc, mid));
+    d4[7] = bfloat4(fma(float4(as_type<char4>(p1.w)), sc, mid));
+}
+
+#define M4_Q8_STAGED_KLOOP(T_X, M0, BM_SG, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB2) \
+    do { \
+        device const uint4 *p_init = reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB2) * 32ull); \
+        uint4 q0 = p_init[0], q1 = p_init[1]; \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 8192ull + uint64_t(SUB2) * 32ull; \
+            device const uint *gwso = (BASE_WSO) + uint64_t(g) * 128ull; \
+            const int kbase = int(g << 8); \
+            { \
+                const float2 so = mg_m4_unpack_bf16_sc_mid(gwso[0u]); \
+                m4_deq32_q8_to_tg_bf(q0, q1, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB2) * 32u); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                device const uint4 *pn = reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+                q0 = pn[0]; q1 = pn[1]; \
+                auto sX0 = (T_X).template slice<64, BM_SG>(kbase + 0, (M0)); \
+                (OP).run(sX0, (B0), (ACC)); \
+            } \
+            { \
+                const float2 so = mg_m4_unpack_bf16_sc_mid(gwso[32u]); \
+                m4_deq32_q8_to_tg_bf(q0, q1, so.x, so.y, (STAGE) + 2048u + (ROW) * 64u + (SUB2) * 32u); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                device const uint4 *pn = reinterpret_cast<device const uint4 *>(gwp + 128ull); \
+                q0 = pn[0]; q1 = pn[1]; \
+                auto sX1 = (T_X).template slice<64, BM_SG>(kbase + 64, (M0)); \
+                (OP).run(sX1, (B1), (ACC)); \
+            } \
+            { \
+                const float2 so = mg_m4_unpack_bf16_sc_mid(gwso[64u]); \
+                m4_deq32_q8_to_tg_bf(q0, q1, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB2) * 32u); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                device const uint4 *pn = reinterpret_cast<device const uint4 *>(gwp + 192ull); \
+                q0 = pn[0]; q1 = pn[1]; \
+                auto sX2 = (T_X).template slice<64, BM_SG>(kbase + 128, (M0)); \
+                (OP).run(sX2, (B0), (ACC)); \
+            } \
+            { \
+                const float2 so = mg_m4_unpack_bf16_sc_mid(gwso[96u]); \
+                m4_deq32_q8_to_tg_bf(q0, q1, so.x, so.y, (STAGE) + 2048u + (ROW) * 64u + (SUB2) * 32u); \
+                threadgroup_barrier(mem_flags::mem_threadgroup); \
+                if (g + 1u < (G_CNT)) { \
+                    device const uint4 *pn = reinterpret_cast<device const uint4 *>(gwp + 8192ull); \
+                    q0 = pn[0]; q1 = pn[1]; \
+                } \
+                auto sX3 = (T_X).template slice<64, BM_SG>(kbase + 192, (M0)); \
+                (OP).run(sX3, (B1), (ACC)); \
+            } \
+        } \
+    } while (0)
+
+template <int BM_SG>
+kernel void mg_m4_q8_gs64_prefill_impl(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y     [[buffer(2)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int BM_TG = BM_SG * 2;
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
+
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    const int m0_tg = int(gid.y) * BM_TG;
+    const int m0 = m0_tg + int(sg) * BM_SG;
+    if (m0_tg >= M || n0 >= N) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
+    const int M_ext = ((M + BM_TG - 1) / BM_TG) * BM_TG;
+    const bool sg_active = (m0 < M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup bfloat stage[2 * 32 * 64];
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt0(stage, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt1(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(BM_SG, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = tX.template slice<64, BM_SG>(0, m0_safe);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
+
+    const uint row = tid >> 1;
+    const uint sub2 = tid & 1u;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G_w);
+    device const uchar *base_wp = d.wp + nt_g * 8192ull + uint64_t(row) * 256ull;
+    device const uint *base_wso = reinterpret_cast<device const uint *>(d.wso) + nt_g * 128ull + uint64_t(row);
+
+    M4_Q8_STAGED_KLOOP(tX, m0_safe, BM_SG, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub2);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + BM_SG <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        float v = acc[i];
+        if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+        Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = v;
+    }
+}
+
+template [[host_name("mg_m4_q8_gs64_prefill_m32")]]
+kernel void mg_m4_q8_gs64_prefill_impl<16>(
+    device const bfloat *, device const MGLinearDesc *, device float *, constant MGParams &, uint2, uint, uint);
+
+template [[host_name("mg_m4_q8_gs64_prefill_m64")]]
+kernel void mg_m4_q8_gs64_prefill_impl<32>(
+    device const bfloat *, device const MGLinearDesc *, device float *, constant MGParams &, uint2, uint, uint);
+
+template <int BM_SG>
+kernel void mg_m4_q8_gs64_multi_prefill_impl(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y0    [[buffer(2)]],
+    device float              *Y1    [[buffer(3)]],
+    device float              *Y2    [[buffer(4)]],
+    device float              *Y3    [[buffer(5)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int BM_TG = BM_SG * 2;
+    const int M = int(p.u[0]);
+    const int K = int(p.u[1]);
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const int m0_tg = int(gid.y) * BM_TG;
+    const int m0 = m0_tg + int(sg) * BM_SG;
+    if (m0_tg >= M) return;
+
+    const uint t0 = descs[desc_base + 0u].N >> 5;
+    const uint t1 = (n_projs > 1u) ? (descs[desc_base + 1u].N >> 5) : 0u;
+    const uint t2 = (n_projs > 2u) ? (descs[desc_base + 2u].N >> 5) : 0u;
+
+    uint proj_i, nt;
+    device float *Y_ptr;
+    if (gid.x < t0) { proj_i = 0u; nt = gid.x; Y_ptr = Y0; }
+    else if (gid.x < t0 + t1) { proj_i = 1u; nt = gid.x - t0; Y_ptr = Y1; }
+    else if (gid.x < t0 + t1 + t2) { proj_i = 2u; nt = gid.x - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt = gid.x - t0 - t1 - t2; Y_ptr = Y3; }
+
+    const MGLinearDesc d = descs[desc_base + proj_i];
+    const int N = int(d.N);
+    const int n0 = int(nt) * 32;
+    if (n0 >= N) return;
+
+    const uint G = uint(K) >> 8;
+    const int M_ext = ((M + BM_TG - 1) / BM_TG) * BM_TG;
+    const bool sg_active = (m0 < M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup bfloat stage[2 * 32 * 64];
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt0(stage, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt1(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(BM_SG, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = tX.template slice<64, BM_SG>(0, m0_safe);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
+
+    const uint row = tid >> 1;
+    const uint sub2 = tid & 1u;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    device const uchar *base_wp = d.wp + nt_g * 8192ull + uint64_t(row) * 256ull;
+    device const uint *base_wso = reinterpret_cast<device const uint *>(d.wso) + nt_g * 128ull + uint64_t(row);
+
+    M4_Q8_STAGED_KLOOP(tX, m0_safe, BM_SG, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub2);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + BM_SG <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        Y_ptr[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc[i];
+    }
+}
+
+template [[host_name("mg_m4_q8_gs64_multi_prefill_m32")]]
+kernel void mg_m4_q8_gs64_multi_prefill_impl<16>(
+    device const bfloat *, device const MGLinearDesc *,
+    device float *, device float *, device float *, device float *,
+    constant MGParams &, uint2, uint, uint);
+
+template [[host_name("mg_m4_q8_gs64_multi_prefill_m64")]]
+kernel void mg_m4_q8_gs64_multi_prefill_impl<32>(
+    device const bfloat *, device const MGLinearDesc *,
+    device float *, device float *, device float *, device float *,
+    constant MGParams &, uint2, uint, uint);
+
+// Fused Gate + Up + SwiGLU Portable TG-Staged BF16 x INT8 (gs=64) Prefill (tx=64, 8 KB TG SRAM, 0 x_sum!)
+template <int BM_SG>
+kernel void mg_m4_q8_gs64_gu_prefill_impl(
+    device const bfloat       *X        [[buffer(0)]],
+    device const MGLinearDesc *descs    [[buffer(1)]],
+    device bfloat             *out_bf16 [[buffer(2)]],
+    constant MGParams         &p        [[buffer(11)]],
+    uint2 gid                           [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int BM_TG = BM_SG * 2;
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    const int m0_tg = int(gid.y) * BM_TG;
+    const int m0 = m0_tg + int(sg) * BM_SG;
+    if (m0_tg >= M || n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+    const int M_ext = ((M + BM_TG - 1) / BM_TG) * BM_TG;
+    const bool sg_active = (m0 < M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup bfloat stage[2 * 32 * 64];
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt0(stage, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> bt1(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(BM_SG, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = tX.template slice<64, BM_SG>(0, m0_safe);
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
+
+    const uint row = tid >> 1;
+    const uint sub2 = tid & 1u;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    device const uchar *base_wpg = dg.wp + nt_g * 8192ull + uint64_t(row) * 256ull;
+    device const uchar *base_wpu = du.wp + nt_g * 8192ull + uint64_t(row) * 256ull;
+    device const uint *base_wsog = reinterpret_cast<device const uint *>(dg.wso) + nt_g * 128ull + uint64_t(row);
+    device const uint *base_wsou = reinterpret_cast<device const uint *>(du.wso) + nt_g * 128ull + uint64_t(row);
+
+    for (uint g = 0u; g < G; ++g) {
+        device const uchar *gwpg = base_wpg + uint64_t(g) * 8192ull + uint64_t(sub2) * 32ull;
+        device const uchar *gwpu = base_wpu + uint64_t(g) * 8192ull + uint64_t(sub2) * 32ull;
+        device const uint *gwsog = base_wsog + uint64_t(g) * 128ull;
+        device const uint *gwsou = base_wsou + uint64_t(g) * 128ull;
+        const int kbase = int(g << 8);
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            device const uint4 *pg = reinterpret_cast<device const uint4 *>(gwpg + uint64_t(s) * 64ull);
+            device const uint4 *pu = reinterpret_cast<device const uint4 *>(gwpu + uint64_t(s) * 64ull);
+            const float2 sog = mg_m4_unpack_bf16_sc_mid(gwsog[s * 32u]);
+            const float2 sou = mg_m4_unpack_bf16_sc_mid(gwsou[s * 32u]);
+            m4_deq32_q8_to_tg_bf(pg[0], pg[1], sog.x, sog.y, stage + row * 64u + sub2 * 32u);
+            m4_deq32_q8_to_tg_bf(pu[0], pu[1], sou.x, sou.y, stage + 2048u + row * 64u + sub2 * 32u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sX = tX.template slice<64, BM_SG>(kbase + int(s << 6), m0_safe);
+            op.run(sX, b0, acc_g);
+            op.run(sX, b1, acc_u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!sg_active) return;
+    const float l2e = 1.4426950408889634f;
+    const bool inside_m = (m0 + BM_SG <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc_g.is_valid_element(i)) continue;
+        auto idx = acc_g.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        const float gv = acc_g[i];
+        out_bf16[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] =
+            bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * acc_u[i]);
+    }
+}
+
+template [[host_name("mg_m4_q8_gs64_gu_prefill_m32")]]
+kernel void mg_m4_q8_gs64_gu_prefill_impl<16>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, constant MGParams &, uint2, uint, uint);
+
+template [[host_name("mg_m4_q8_gs64_gu_prefill_m64")]]
+kernel void mg_m4_q8_gs64_gu_prefill_impl<32>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, constant MGParams &, uint2, uint, uint);
+#undef M4_Q8_STAGED_KLOOP

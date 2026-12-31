@@ -25,7 +25,7 @@ const mongrelkv = @import("mongrelkv");
 const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.3.93";
+pub const version = "0.3.95";
 
 extern "c" fn isatty(c_int) c_int;
 extern "c" fn read(c_int, [*]u8, usize) isize;
