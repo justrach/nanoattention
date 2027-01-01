@@ -651,7 +651,7 @@ fn computeGeometrySig(engine: *const exec.Engine, derived: *const DerivedGeometr
             wh.update(&b);
         }
     }.mix;
-    addU64(&h, @intFromEnum(derived.geo.arch));
+    addU64(&h, @backingInt(derived.geo.arch));
     addU64(&h, derived.geo.num_hidden_layers);
     addU64(&h, engine.kv_dtype);
     addU64(&h, engine.gdn_dtype);
@@ -706,7 +706,7 @@ fn computeGeometrySig(engine: *const exec.Engine, derived: *const DerivedGeometr
 /// and materializes into `engine.caches` via zero-aliasing GPU D2D `copyFrom` (supporting
 /// both full hydration and pure-GQA partial-overlap slice materialization).
 pub const GpuHydratedCache = struct {
-    pub const default_max_bytes: usize = 256 * 1024 * 1024;
+    pub const default_max_bytes: usize = 2 * 1024 * 1024 * 1024;
     pub const default_max_entries: usize = 16;
 
     pub const Config = struct {
@@ -3849,4 +3849,22 @@ test "gpu: wave2 Issues 6, 7 & 11 RequestCache + bounded GpuHydratedCache + asyn
     gpu_cache.invalidate();
     try testing.expectEqual(@as(usize, 0), gpu_cache.snapshotStats().bytes_used);
     try testing.expectEqual(@as(usize, 0), gpu_cache.snapshotStats().entry_count);
+}
+
+test "GpuHydratedCache default sizing is 2 GiB with 16 max entries" {
+    const testing = std.testing;
+    const two_gib: usize = 2 * 1024 * 1024 * 1024;
+    try testing.expectEqual(two_gib, GpuHydratedCache.default_max_bytes);
+    try testing.expectEqual(@as(usize, 16), GpuHydratedCache.default_max_entries);
+
+    var cache = GpuHydratedCache.init(testing.allocator, .{});
+    defer cache.deinit();
+    try testing.expectEqual(two_gib, cache.cfg.max_bytes);
+    try testing.expectEqual(@as(usize, 16), cache.cfg.max_entries);
+    const st = cache.snapshotStats();
+    try testing.expectEqual(@as(u64, 0), st.hits);
+    try testing.expectEqual(@as(u64, 0), st.misses);
+    try testing.expectEqual(@as(u64, 0), st.evictions);
+    try testing.expectEqual(@as(usize, 0), st.bytes_used);
+    try testing.expectEqual(@as(usize, 0), st.entry_count);
 }
