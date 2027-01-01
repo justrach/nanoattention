@@ -9,7 +9,7 @@ const mk = @import("mongrelkv_c");
 extern "c" fn realpath([*:0]const u8, ?[*]u8) ?[*:0]u8;
 extern "c" fn free(?*anyopaque) void;
 
-pub const MAX_PAGE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MONGRELKV_SALT_PREFIX = "mongrelkv:";
 pub const STANDARD_ESCAPE_PREFIX = "standard:";
