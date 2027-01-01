@@ -2508,3 +2508,225 @@ test "mongrelkv wave2: Issue 4 partial-overlap slice-injection with captured_tok
         }
     }
 }
+
+test "mongrelkv fix2: stat-verified hydrated-first fast path, pin reject, strict_disk_reverify, symlink reject, and ctime tamper guard" {
+    const builtin = @import("builtin");
+    const c_fs = struct {
+        extern "c" fn symlink([*:0]const u8, [*:0]const u8) c_int;
+        extern "c" fn utimensat(c_int, [*:0]const u8, *const [2]std.c.timespec, c_int) c_int;
+        extern "c" fn nanosleep(*const std.c.timespec, ?*std.c.timespec) c_int;
+    };
+
+    const a = testing.allocator;
+    try testing.expectEqual(@as(usize, 1024), mongrelkv.RequestCache.default_max_path_meta_entries);
+
+    var lspecs = [_]mongrelkv.LayerSpec{
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+        .{ .kind = .full, .head_dim = 64, .n_kv_heads = 2, .rope_dim = 64, .rope_base = 10000.0, .rope_style = .neox },
+    };
+    const geo: mongrelkv.ModelGeometry = .{
+        .arch = .standard_or_gemma,
+        .num_hidden_layers = 2,
+        .max_context = 512,
+        .n_kv_heads = 2,
+        .head_dim = 64,
+        .layers = &lspecs,
+    };
+
+    const n_tokens: u32 = 4;
+    const elems: usize = @as(usize, n_tokens) * 2 * 64;
+    const kbuf = try a.alloc(f32, elems);
+    defer a.free(kbuf);
+    const vbuf = try a.alloc(f32, elems);
+    defer a.free(vbuf);
+    for (0..elems) |i| {
+        kbuf[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.0625;
+        vbuf[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 17)) - 8)) * 0.0625;
+    }
+    var inputs = [_]mk.mk_mkkv_layer_input_t{
+        .{ .layer_id = 0, .head_dim = 64, .is_global = 1, .quant = mk.MK_MKKV_QUANT_BF16, .k_f32 = kbuf.ptr, .v_f32 = vbuf.ptr },
+        .{ .layer_id = 1, .head_dim = 64, .is_global = 1, .quant = mk.MK_MKKV_QUANT_BF16, .k_f32 = kbuf.ptr, .v_f32 = vbuf.ptr },
+    };
+    var enc_ptr: [*c]u8 = null;
+    var enc_len: usize = 0;
+    try testing.expectEqual(@as(c_int, mk.MK_OK), mk.mk_mkkv_encode_v2(mk.MK_SCOPE_GENERIC_GLOBAL, n_tokens, 2, &inputs[0], inputs.len, 0, &enc_ptr, &enc_len));
+    defer mk.mk_free(enc_ptr);
+    const wire = enc_ptr[0..enc_len];
+    const good_sha = security.computeSha256Hex(wire);
+    const good_crc = security.computeCrc32(wire);
+
+    var tmpl = "/tmp/nano-mk-fix2-XXXXXX".*;
+    const tmp_dir = std.mem.span(mkdtemp(&tmpl) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(tmp_dir);
+
+    const page_path = try std.fmt.allocPrintSentinel(a, "{s}/page.mkkv", .{tmp_dir}, 0);
+    defer a.free(page_path);
+    defer _ = unlink(page_path);
+    try writeFileBytes(page_path, wire);
+
+    var req_cache = mongrelkv.RequestCache.init(a, .{});
+    defer req_cache.deinit();
+
+    var lcfg: mongrelkv.LaunchConfig = .{
+        .arena = std.heap.ArenaAllocator.init(a),
+        .allowed_dirs = &.{tmp_dir},
+        .immutable_page_cache = false,
+        .strict_disk_reverify = false,
+    };
+    defer lcfg.deinit();
+
+    const MockHydrated = struct {
+        resident: bool = false,
+        sha256: [64]u8 = @splat(0),
+        crc32: u32 = 0,
+
+        fn isResident(
+            raw: *const anyopaque,
+            summary: *const mongrelkv.VerifiedPageSummary,
+            _: u32,
+            _: i64,
+            _: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
+            _: [32]u8,
+        ) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.resident and self.crc32 == summary.page_crc32 and std.mem.eql(u8, &self.sha256, &summary.page_sha256);
+        }
+    };
+    var hydrated: MockHydrated = .{};
+    const probe: mongrelkv.HydratedResidencyProbe = .{
+        .ctx = &hydrated,
+        .is_resident_fn = MockHydrated.isResident,
+    };
+
+    const base_req: mongrelkv.DirectRequest = .{
+        .page_path = "page.mkkv",
+        .tenant_id = "tenant-a",
+        .expected_crc32 = good_crc,
+        .expected_sha256 = &good_sha,
+    };
+
+    // 1. Cold admission: hydrated miss -> 1 disk read, populates lightweight path_meta.
+    var adm1: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, base_req, &lcfg, &geo, null, probe, &adm1) == null);
+    defer adm1.?.deinit();
+    try testing.expect(!adm1.?.stat_path_hit);
+    try testing.expect(adm1.?.page_bytes != null);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    try testing.expectEqual(@as(usize, 1), req_cache.snapshotStats().path_meta_entries);
+
+    // Mark page resident in hydrated cache -> warm hit under default `immutable_page_cache=false`
+    // MUST perform ZERO disk blob reads and ZERO re-hash!
+    hydrated.resident = true;
+    hydrated.sha256 = adm1.?.page_sha256;
+    hydrated.crc32 = adm1.?.page_crc32;
+
+    var adm2: ?*mongrelkv.AdmittedRequest = null;
+    try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, base_req, &lcfg, &geo, null, probe, &adm2) == null);
+    defer adm2.?.deinit();
+    try testing.expect(adm2.?.stat_path_hit);
+    try testing.expect(adm2.?.page_bytes == null);
+    try testing.expectEqualSlices(u8, &adm1.?.page_sha256, &adm2.?.page_sha256);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().stat_path_hits);
+
+    // 2. Fail-closed digest-pin mismatch on warm stat-verified hit (ZERO disk read!).
+    {
+        var bad_sha = good_sha;
+        bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+        var bad_req = base_req;
+        bad_req.expected_sha256 = &bad_sha;
+        var adm_bad: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, bad_req, &lcfg, &geo, null, probe, &adm_bad) != null);
+        try testing.expect(adm_bad == null);
+
+        var bad_crc_req = base_req;
+        bad_crc_req.expected_crc32 = good_crc ^ 1;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, bad_crc_req, &lcfg, &geo, null, probe, &adm_bad) != null);
+        try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 3. `strict_disk_reverify=true` forces full disk re-read on every hit.
+    {
+        lcfg.strict_disk_reverify = true;
+        defer lcfg.strict_disk_reverify = false;
+        var adm_s: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, base_req, &lcfg, &geo, null, probe, &adm_s) == null);
+        defer adm_s.?.deinit();
+        try testing.expect(!adm_s.?.stat_path_hit);
+        try testing.expect(adm_s.?.page_bytes != null);
+        try testing.expectEqual(@as(u64, 2), req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 4. Symlink rejection (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`).
+    {
+        const sym_path = try std.fmt.allocPrintSentinel(a, "{s}/page_sym.mkkv", .{tmp_dir}, 0);
+        defer a.free(sym_path);
+        try testing.expectEqual(@as(c_int, 0), c_fs.symlink(page_path, sym_path));
+        defer _ = unlink(sym_path);
+        var sym_req = base_req;
+        sym_req.page_path = "page_sym.mkkv";
+        var adm_sym: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, sym_req, &lcfg, &geo, null, probe, &adm_sym) != null);
+        try testing.expect(adm_sym == null);
+    }
+
+    // 5. Per-tenant invalidation evicts only target tenant, keeping sibling tenant warm.
+    {
+        var req_b = base_req;
+        req_b.tenant_id = "tenant-b";
+        var adm_b: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, req_b, &lcfg, &geo, null, probe, &adm_b) == null);
+        defer adm_b.?.deinit();
+        const reads_before = req_cache.snapshotStats().disk_bundle_reads;
+        req_cache.invalidatePathMetaForTenant("tenant-b");
+
+        var adm_a2: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, base_req, &lcfg, &geo, null, probe, &adm_a2) == null);
+        defer adm_a2.?.deinit();
+        try testing.expect(adm_a2.?.stat_path_hit);
+        try testing.expectEqual(reads_before, req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 6. Same-size in-place O_WRONLY overwrite + mtime restore (`utimensat`) changing `ctime`
+    //    MUST detect corrupted bytes fail-closed!
+    if (builtin.os.tag == .linux) {
+        var st_before: std.os.linux.Statx = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.statx(std.c.AT.FDCWD, page_path, 0, .{ .INO = true, .SIZE = true, .ATIME = true, .MTIME = true, .CTIME = true }, &st_before));
+        const ts_sleep: std.c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+        _ = c_fs.nanosleep(&ts_sleep, null);
+
+        const tampered = try a.dupe(u8, wire);
+        defer a.free(tampered);
+        tampered[tampered.len - 1] ^= 0x01;
+        const wfd = std.c.open(page_path, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+        try testing.expect(wfd >= 0);
+        var written: usize = 0;
+        while (written < tampered.len) {
+            const n = std.c.write(wfd, tampered[written..].ptr, tampered.len - written);
+            try testing.expect(n > 0);
+            written += @intCast(n);
+        }
+        _ = std.c.close(wfd);
+        const restore_times: [2]std.c.timespec = .{
+            .{ .sec = @intCast(st_before.atime.sec), .nsec = @intCast(st_before.atime.nsec) },
+            .{ .sec = @intCast(st_before.mtime.sec), .nsec = @intCast(st_before.mtime.nsec) },
+        };
+        try testing.expectEqual(@as(c_int, 0), c_fs.utimensat(std.c.AT.FDCWD, page_path, &restore_times, 0));
+
+        var st_after: std.os.linux.Statx = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.statx(std.c.AT.FDCWD, page_path, 0, .{ .INO = true, .SIZE = true, .ATIME = true, .MTIME = true, .CTIME = true }, &st_after));
+        try testing.expectEqual(st_before.ino, st_after.ino);
+        try testing.expectEqual(st_before.size, st_after.size);
+        try testing.expectEqual(st_before.mtime.sec, st_after.mtime.sec);
+        try testing.expectEqual(st_before.mtime.nsec, st_after.mtime.nsec);
+        try testing.expect(st_before.ctime.sec != st_after.ctime.sec or st_before.ctime.nsec != st_after.ctime.nsec);
+
+        const stale_before = req_cache.snapshotStats().stat_path_stale_evictions;
+        const reads_before = req_cache.snapshotStats().disk_bundle_reads;
+        var adm_tamper: ?*mongrelkv.AdmittedRequest = null;
+        try testing.expect(request_mod.admitDirectWithProbe(&req_cache, a, base_req, &lcfg, &geo, null, probe, &adm_tamper) != null);
+        try testing.expect(adm_tamper == null);
+        try testing.expect(req_cache.snapshotStats().stat_path_stale_evictions > stale_before);
+        try testing.expect(req_cache.snapshotStats().disk_bundle_reads > reads_before);
+    }
+}

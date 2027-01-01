@@ -13,6 +13,8 @@ pub const Policy = security.Policy;
 pub const VerifiedPage = security.VerifiedPage;
 pub const SecurityError = security.SecurityError;
 pub const CachedBaseFingerprint = security.CachedBaseFingerprint;
+pub const FileStatIdentity = security.FileStatIdentity;
+pub const BundleStatIdentity = security.BundleStatIdentity;
 
 pub const PageFormat = page.PageFormat;
 pub const KvTargetDtype = page.KvTargetDtype;
@@ -36,6 +38,7 @@ pub const DirectRequest = request.DirectRequest;
 pub const RequestCache = request.RequestCache;
 pub const AdmittedRequest = request.AdmittedRequest;
 pub const VerifiedPageSummary = request.VerifiedPageSummary;
+pub const HydratedResidencyProbe = request.HydratedResidencyProbe;
 
 pub const CpuLayerCache = struct {
     initialized: bool = false,

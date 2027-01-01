@@ -15,10 +15,16 @@ pub const LaunchConfig = struct {
     expected_base_fingerprint: ?[]const u8 = null,
     allow_inline_pages: bool = false,
     max_inline_bytes: usize = security.MAX_PAGE_BYTES,
-    /// Opt-in immutable path cache (`false` by default). When `false`, disk pages are always
-    /// freshly read and hashed (TOCTOU-safe digest cache only). Enable ONLY for content-addressed
-    /// or strictly immutable page stores, and call `RequestCache.invalidateImmutableCache()` on rotation.
+    /// Opt-in immutable path cache (`false` by default). When `false`, disk pages use the
+    /// TOCTOU-safe stat-verified hydrated-first fast path (`O_NOFOLLOW` + `(dev, ino, size, mtime, ctime)`)
+    /// falling back to fresh disk read + SHA-256/CRC32 on stat change or hydrated miss.
+    /// Enable ONLY for content-addressed or strictly immutable page stores, and call
+    /// `RequestCache.invalidateImmutableCache()` on rotation.
     immutable_page_cache: bool = false,
+    /// Opt-in escape hatch (`false` by default) that bypasses the stat-verified path-metadata
+    /// fast path and forces a full confined disk re-read + SHA-256/CRC32 re-hash on every hit.
+    /// Also enabled via `NANO_MONGREL_KV_STRICT_DISK_REVERIFY` / `MONGRELKV_STRICT_DISK_REVERIFY`.
+    strict_disk_reverify: bool = false,
     /// Optional pre-loaded `mindfall_base_fingerprint.json` so request validation never re-reads it per turn.
     cached_base_fingerprint: ?security.CachedBaseFingerprint = null,
 
@@ -26,6 +32,38 @@ pub const LaunchConfig = struct {
         if (self.hmac_key) |k| std.crypto.secureZero(u8, k);
         self.arena.deinit();
     }
+};
+
+fn envFlagTruthy(name: [*:0]const u8) bool {
+    const ptr = std.c.getenv(name) orelse return false;
+    const raw = std.mem.trim(u8, std.mem.span(ptr), " \t\r\n");
+    return std.ascii.eqlIgnoreCase(raw, "1") or
+        std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "yes") or
+        std.ascii.eqlIgnoreCase(raw, "on");
+}
+
+pub fn effectiveStrictDiskReverify(launch_cfg: ?*const LaunchConfig) bool {
+    if (launch_cfg) |lc| {
+        if (lc.strict_disk_reverify) return true;
+    }
+    return envFlagTruthy("NANO_MONGREL_KV_STRICT_DISK_REVERIFY") or
+        envFlagTruthy("MONGRELKV_STRICT_DISK_REVERIFY");
+}
+
+/// Optional callback passed by the GPU hydration layer so `admitDirectWithProbe` can verify
+/// whether a stat-matched page is already resident in the hydrated cache BEFORE reading the
+/// page blob from disk.
+pub const HydratedResidencyProbe = struct {
+    ctx: *const anyopaque,
+    is_resident_fn: *const fn (
+        ctx: *const anyopaque,
+        summary: *const VerifiedPageSummary,
+        pos_offset: u32,
+        delta_pos: i64,
+        isolation_salt: [security.MONGRELKV_SALT_PREFIX.len + 64]u8,
+        policy_digest: [32]u8,
+    ) bool,
 };
 
 const SpinLock = struct {
@@ -86,12 +124,16 @@ pub const RequestCache = struct {
     pub const default_max_digest_bytes: usize = 64 * 1024 * 1024;
     pub const default_max_immutable_entries: usize = 256;
     pub const default_max_immutable_bytes: usize = 64 * 1024 * 1024;
+    pub const default_max_path_meta_entries: usize = 1024;
+    pub const default_max_path_meta_bytes: usize = 16 * 1024 * 1024;
 
     pub const Config = struct {
         max_digest_entries: usize = default_max_digest_entries,
         max_digest_bytes: usize = default_max_digest_bytes,
         max_immutable_entries: usize = default_max_immutable_entries,
         max_immutable_bytes: usize = default_max_immutable_bytes,
+        max_path_meta_entries: usize = default_max_path_meta_entries,
+        max_path_meta_bytes: usize = default_max_path_meta_bytes,
     };
 
     pub const Stats = struct {
@@ -101,6 +143,11 @@ pub const RequestCache = struct {
         digest_cache_misses: u64 = 0,
         immutable_cache_hits: u64 = 0,
         immutable_cache_misses: u64 = 0,
+        stat_path_hits: u64 = 0,
+        stat_path_misses: u64 = 0,
+        stat_path_stale_evictions: u64 = 0,
+        disk_bundle_reads: u64 = 0,
+        path_meta_entries: usize = 0,
         metadata_parses: u64 = 0,
     };
 
@@ -147,6 +194,24 @@ pub const RequestCache = struct {
         bytes_used: usize,
     };
 
+    /// Lightweight stat-verified path-metadata entry (stores ONLY file stat identities +
+    /// verified summary metadata; NEVER retains raw page blobs).
+    const PathMetaEntry = struct {
+        tenant_id: []u8,
+        page_path: []u8,
+        policy_digest: [32]u8,
+        strict_bolt_geometry: bool,
+        bundle_id: security.BundleStatIdentity,
+        summary: VerifiedPageSummary,
+        bytes_used: usize,
+    };
+
+    const PathMetaLookup = union(enum) {
+        hit: VerifiedPageSummary,
+        stale_evicted,
+        miss,
+    };
+
     allocator: std.mem.Allocator,
     cfg: Config,
     mu: SpinLock = .{},
@@ -156,6 +221,8 @@ pub const RequestCache = struct {
     immutable_lru: std.ArrayList(ImmutableEntry) = .empty,
     immutable_bytes: usize = 0,
     immutable_generation: u64 = 1,
+    path_meta_lru: std.ArrayList(PathMetaEntry) = .empty,
+    path_meta_bytes: usize = 0,
     stats: Stats = .{},
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) RequestCache {
@@ -175,14 +242,69 @@ pub const RequestCache = struct {
             e.summary.deinit();
         }
         self.immutable_lru.deinit(self.allocator);
+        for (self.path_meta_lru.items) |*e| {
+            self.allocator.free(e.tenant_id);
+            self.allocator.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.deinit(self.allocator);
         self.digest_bytes = 0;
         self.immutable_bytes = 0;
+        self.path_meta_bytes = 0;
     }
 
     pub fn snapshotStats(self: *RequestCache) Stats {
         self.mu.lock();
         defer self.mu.unlock();
-        return self.stats;
+        var s = self.stats;
+        s.path_meta_entries = self.path_meta_lru.items.len;
+        return s;
+    }
+
+    pub fn invalidatePathMetaCache(self: *RequestCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items) |*e| {
+            self.allocator.free(e.tenant_id);
+            self.allocator.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearRetainingCapacity();
+        self.path_meta_bytes = 0;
+    }
+
+    pub fn invalidatePathMetaForTenant(self: *RequestCache, tenant_id: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i: usize = 0;
+        while (i < self.path_meta_lru.items.len) {
+            if (std.mem.eql(u8, self.path_meta_lru.items[i].tenant_id, tenant_id)) {
+                var old = self.path_meta_lru.orderedRemove(i);
+                self.path_meta_bytes -|= old.bytes_used;
+                self.allocator.free(old.tenant_id);
+                self.allocator.free(old.page_path);
+                old.summary.deinit();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn invalidatePathMetaForPath(self: *RequestCache, page_path: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i: usize = 0;
+        while (i < self.path_meta_lru.items.len) {
+            if (std.mem.eql(u8, self.path_meta_lru.items[i].page_path, page_path)) {
+                var old = self.path_meta_lru.orderedRemove(i);
+                self.path_meta_bytes -|= old.bytes_used;
+                self.allocator.free(old.tenant_id);
+                self.allocator.free(old.page_path);
+                old.summary.deinit();
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub fn invalidateImmutableCache(self: *RequestCache) void {
@@ -196,6 +318,13 @@ pub const RequestCache = struct {
         self.immutable_lru.clearRetainingCapacity();
         self.immutable_bytes = 0;
         self.immutable_generation +%= 1;
+        for (self.path_meta_lru.items) |*e| {
+            self.allocator.free(e.tenant_id);
+            self.allocator.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearRetainingCapacity();
+        self.path_meta_bytes = 0;
     }
 
     pub fn invalidateAll(self: *RequestCache) void {
@@ -214,6 +343,165 @@ pub const RequestCache = struct {
         self.immutable_lru.clearRetainingCapacity();
         self.immutable_bytes = 0;
         self.immutable_generation +%= 1;
+        for (self.path_meta_lru.items) |*e| {
+            self.allocator.free(e.tenant_id);
+            self.allocator.free(e.page_path);
+            e.summary.deinit();
+        }
+        self.path_meta_lru.clearRetainingCapacity();
+        self.path_meta_bytes = 0;
+    }
+
+    fn lookupPathMetaStatVerified(
+        self: *RequestCache,
+        out_alloc: std.mem.Allocator,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        strict_bolt_geometry: bool,
+        current_bundle_id: security.BundleStatIdentity,
+    ) error{OutOfMemory}!PathMetaLookup {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.strict_bolt_geometry == strict_bolt_geometry and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                if (e.bundle_id.eql(current_bundle_id)) {
+                    const cloned = try e.summary.clone(out_alloc);
+                    if (idx + 1 < self.path_meta_lru.items.len) {
+                        const hit = self.path_meta_lru.orderedRemove(idx);
+                        self.path_meta_lru.appendAssumeCapacity(hit);
+                    }
+                    return .{ .hit = cloned };
+                }
+                // Stat mismatch (including same-size overwrite + restored mtime where ctime changes):
+                // evict stale entry fail-closed immediately.
+                var stale = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= stale.bytes_used;
+                self.allocator.free(stale.tenant_id);
+                self.allocator.free(stale.page_path);
+                stale.summary.deinit();
+                self.stats.stat_path_stale_evictions += 1;
+                return .stale_evicted;
+            }
+        }
+        self.stats.stat_path_misses += 1;
+        return .miss;
+    }
+
+    fn evictPathMeta(
+        self: *RequestCache,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        strict_bolt_geometry: bool,
+    ) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.strict_bolt_geometry == strict_bolt_geometry and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                var old = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= old.bytes_used;
+                self.allocator.free(old.tenant_id);
+                self.allocator.free(old.page_path);
+                old.summary.deinit();
+                return;
+            }
+        }
+    }
+
+    fn putPathMeta(
+        self: *RequestCache,
+        tenant_id: []const u8,
+        page_path: []const u8,
+        policy_digest: [32]u8,
+        strict_bolt_geometry: bool,
+        bundle_id: security.BundleStatIdentity,
+        summary: *const VerifiedPageSummary,
+    ) void {
+        if (self.cfg.max_path_meta_entries == 0 or self.cfg.max_path_meta_bytes == 0) return;
+        const entry_bytes = @sizeOf(PathMetaEntry) + tenant_id.len + page_path.len + summary.estimatedBytes();
+        if (entry_bytes > self.cfg.max_path_meta_bytes) return;
+
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        for (self.path_meta_lru.items, 0..) |*e, idx| {
+            if (e.strict_bolt_geometry == strict_bolt_geometry and
+                std.mem.eql(u8, &e.policy_digest, &policy_digest) and
+                std.mem.eql(u8, e.tenant_id, tenant_id) and
+                std.mem.eql(u8, e.page_path, page_path))
+            {
+                var old = self.path_meta_lru.orderedRemove(idx);
+                self.path_meta_bytes -|= old.bytes_used;
+                self.allocator.free(old.tenant_id);
+                self.allocator.free(old.page_path);
+                old.summary.deinit();
+                break;
+            }
+        }
+
+        const tcopy = self.allocator.dupe(u8, tenant_id) catch return;
+        const pcopy = self.allocator.dupe(u8, page_path) catch {
+            self.allocator.free(tcopy);
+            return;
+        };
+        const cloned = summary.clone(self.allocator) catch {
+            self.allocator.free(tcopy);
+            self.allocator.free(pcopy);
+            return;
+        };
+
+        while (self.path_meta_lru.items.len >= self.cfg.max_path_meta_entries or
+            (self.path_meta_bytes + entry_bytes > self.cfg.max_path_meta_bytes and self.path_meta_lru.items.len > 0))
+        {
+            var old = self.path_meta_lru.orderedRemove(0);
+            self.path_meta_bytes -|= old.bytes_used;
+            self.allocator.free(old.tenant_id);
+            self.allocator.free(old.page_path);
+            old.summary.deinit();
+        }
+        self.path_meta_lru.append(self.allocator, .{
+            .tenant_id = tcopy,
+            .page_path = pcopy,
+            .policy_digest = policy_digest,
+            .strict_bolt_geometry = strict_bolt_geometry,
+            .bundle_id = bundle_id,
+            .summary = cloned,
+            .bytes_used = entry_bytes,
+        }) catch {
+            var c = cloned;
+            c.deinit();
+            self.allocator.free(tcopy);
+            self.allocator.free(pcopy);
+            return;
+        };
+        self.path_meta_bytes += entry_bytes;
+    }
+
+    fn recordStatPathHit(self: *RequestCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.stats.stat_path_hits += 1;
+    }
+
+    fn recordStatPathMiss(self: *RequestCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.stats.stat_path_misses += 1;
+    }
+
+    fn recordDiskBundleRead(self: *RequestCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.stats.disk_bundle_reads += 1;
     }
 
     pub fn getOrLoadBaseFingerprint(
@@ -437,6 +725,7 @@ pub const AdmittedRequest = struct {
     cache_variant: u64 = 1,
     immutable_cache_hit: bool = false,
     digest_cache_hit: bool = false,
+    stat_path_hit: bool = false,
 
     pub fn deinit(self: *AdmittedRequest) void {
         const a = self.allocator;
@@ -832,6 +1121,27 @@ pub fn admitDirect(
     model_dir: ?[]const u8,
     out_admitted: *?*AdmittedRequest,
 ) ?Rejection {
+    return admitDirectWithProbe(cache, allocator, req, launch_cfg, geo, model_dir, null, out_admitted);
+}
+
+/// Zero-dequant fail-closed admission with optional hydrated-cache residency probe.
+/// Under default `immutable_page_cache == false` and `!effectiveStrictDiskReverify`:
+/// - Confines & stats the bundle via `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`.
+/// - When `probe` is supplied and `(dev, ino, size, mtime, ctime)` matches `RequestCache.path_meta_lru`,
+///   verifies caller digest pins / provenance in constant time and probes hydrated residency BEFORE
+///   reading the page blob from disk (zero disk read + zero SHA-256 re-hash on warm hydrated hit).
+/// - On stat mismatch (including same-size overwrite + mtime restore where ctime changes) or hydrated
+///   cache miss, evicts stale metadata fail-closed and falls back to full disk read with pre/post `fstat`.
+pub fn admitDirectWithProbe(
+    cache: ?*RequestCache,
+    allocator: std.mem.Allocator,
+    req: DirectRequest,
+    launch_cfg: ?*const LaunchConfig,
+    geo: *const page_mod.ModelGeometry,
+    model_dir: ?[]const u8,
+    probe: ?HydratedResidencyProbe,
+    out_admitted: *?*AdmittedRequest,
+) ?Rejection {
     out_admitted.* = null;
     if (!req.hasAnyField()) return null;
 
@@ -945,6 +1255,7 @@ pub fn admitDirect(
 
     const strict_bolt_geometry = false;
     const use_immutable_cache = (cache != null) and (launch_cfg != null and launch_cfg.?.immutable_page_cache);
+    const strict_disk_reverify = effectiveStrictDiskReverify(launch_cfg);
 
     var summary: VerifiedPageSummary = undefined;
     var summary_owned = false;
@@ -958,6 +1269,7 @@ pub fn admitDirect(
 
     var immutable_hit = false;
     var digest_hit = false;
+    var stat_hit = false;
 
     if (req.page_path) |p| {
         if (p.len == 0) return .{ .msg = "'mongrel_kv_page' must be a non-empty string" };
@@ -975,13 +1287,74 @@ pub fn admitDirect(
                 summary_owned = true;
                 immutable_hit = true;
             }
+        } else if (!strict_disk_reverify and cache != null and probe != null) {
+            // Stat-verified hydrated-first fast path under default `immutable_page_cache = false`:
+            // confine & stat via O_NOFOLLOW / AT_SYMLINK_NOFOLLOW BEFORE reading any blob bytes.
+            const current_bundle_id = security.statConfinedBundle(allocator, p, base_policy) catch |err| {
+                return .{ .msg = securityErrorMessage(err) };
+            };
+            const lookup = cache.?.lookupPathMetaStatVerified(
+                allocator,
+                req.tenant_id,
+                p,
+                policy_digest,
+                strict_bolt_geometry,
+                current_bundle_id,
+            ) catch return .{ .msg = "Out of memory looking up MongrelKV path metadata cache" };
+            switch (lookup) {
+                .hit => |hit_sum| {
+                    var cand = hit_sum;
+                    var cand_owned = true;
+                    defer if (cand_owned) cand.deinit();
+
+                    // Fail closed immediately on caller digest-pin / provenance mismatch without reading disk.
+                    if (verifySummaryAgainstRequestPolicy(&cand, req_policy, req.effective_system_prompt)) |rej| {
+                        return rej;
+                    }
+                    _ = page_mod.validatePageMetadata(allocator, &cand.meta, geo, .{
+                        .pos_offset = req.pos_offset,
+                        .tenant_id = req.tenant_id,
+                    }, cand.captured_token_origin) catch |err| {
+                        return .{ .msg = hydrateErrorMessage(err) };
+                    };
+                    const cand_delta: i64 = @as(i64, req.pos_offset) - @as(i64, cand.captured_token_origin);
+                    const cand_sha_slice = [_][]const u8{&cand.page_sha256};
+                    const cand_salt = security.computePrefixCacheIsolationSalt(
+                        req.tenant_id,
+                        &cand_sha_slice,
+                        if (cand.system_prompt_sha256) |*s| s else null,
+                        if (cand.vo_basis_sha256) |*b| b else null,
+                        req.pos_offset,
+                    );
+                    if (probe.?.is_resident_fn(
+                        probe.?.ctx,
+                        &cand,
+                        req.pos_offset,
+                        cand_delta,
+                        cand_salt,
+                        policy_digest,
+                    )) {
+                        summary = cand;
+                        cand_owned = false;
+                        summary_owned = true;
+                        stat_hit = true;
+                        cache.?.recordStatPathHit();
+                    } else {
+                        // Hydrated cache miss: evict unbacked path-metadata entry and fall back to disk.
+                        cache.?.evictPathMeta(req.tenant_id, p, policy_digest, strict_bolt_geometry);
+                        cache.?.recordStatPathMiss();
+                    }
+                },
+                .stale_evicted, .miss => {},
+            }
         }
 
-        if (!immutable_hit) {
+        if (!immutable_hit and !stat_hit) {
             var raw_bundle = security.readConfinedBundleRaw(allocator, p, base_policy) catch |err| {
                 return .{ .msg = securityErrorMessage(err) };
             };
             defer raw_bundle.deinit(allocator);
+            if (cache) |c| c.recordDiskBundleRead();
 
             const dkey: RequestCache.DigestKey = .{
                 .page_sha256 = raw_bundle.page_sha256,
@@ -1047,6 +1420,10 @@ pub fn admitDirect(
 
             if (use_immutable_cache) {
                 cache.?.putImmutable(req.tenant_id, p, policy_digest, strict_bolt_geometry, &summary);
+            } else if (!strict_disk_reverify and cache != null) {
+                if (raw_bundle.stable_bundle_id) |stable_id| {
+                    cache.?.putPathMeta(req.tenant_id, p, policy_digest, strict_bolt_geometry, stable_id, &summary);
+                }
             }
         }
     } else {
@@ -1185,6 +1562,7 @@ pub fn admitDirect(
         .cache_variant = security.variantFromIsolationSalt(&salt),
         .immutable_cache_hit = immutable_hit,
         .digest_cache_hit = digest_hit,
+        .stat_path_hit = stat_hit,
     };
     // Transfer ownership of `page_path_copy`, `page_bytes`, and `summary.meta`.
     page_path_copy = null;

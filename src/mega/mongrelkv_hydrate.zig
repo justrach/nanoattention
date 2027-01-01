@@ -808,6 +808,10 @@ pub const GpuHydratedCache = struct {
         return s;
     }
 
+    pub fn containsKey(self: *const GpuHydratedCache, key: Key) bool {
+        return self.findIndex(key) != null;
+    }
+
     fn findIndex(self: *const GpuHydratedCache, key: Key) ?usize {
         for (self.entries.items, 0..) |e, idx| {
             if (e.key.eql(key)) return idx;
@@ -1681,6 +1685,7 @@ pub const DirectHydrateOutcome = struct {
     gpu_cache_hit: bool = false,
     digest_cache_hit: bool = false,
     immutable_cache_hit: bool = false,
+    stat_path_hit: bool = false,
     isolation_salt: [mongrelkv.security.MONGRELKV_SALT_PREFIX.len + 64]u8,
 };
 
@@ -1718,9 +1723,67 @@ pub fn hydrateDirectCached(
 
     var layers_buf: [max_layers]mongrelkv.LayerSpec = undefined;
     const derived = deriveGeometry(engine, &layers_buf);
+    const geometry_sig = computeGeometrySig(engine, &derived);
+    const tenant_sha256 = mongrelkv.security.computeSha256Bytes(req.tenant_id);
+
+    const ProbeCtx = struct {
+        engine: *const exec.Engine,
+        gpu_cache: ?*GpuHydratedCache,
+        tenant_sha256: [32]u8,
+        geometry_sig: u64,
+        prefix_tokens: []const u32,
+        opts: HydrateOptions,
+
+        fn isResident(
+            raw: *const anyopaque,
+            summary: *const mongrelkv.VerifiedPageSummary,
+            pos_offset: u32,
+            delta_pos: i64,
+            isolation_salt: [mongrelkv.security.MONGRELKV_SALT_PREFIX.len + 64]u8,
+            policy_digest: [32]u8,
+        ) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const end_pos = std.math.add(u32, pos_offset, summary.meta.n_tokens) catch return false;
+            if (self.opts.allow_prefix_reuse and self.opts.keep_prefix_tokens == null and self.opts.fail_after_upload_idx == null) {
+                if (canExactReusePureGqa(self.engine, summary.meta.format, isolation_salt, pos_offset, end_pos, self.prefix_tokens)) {
+                    return true;
+                }
+            }
+            if (self.gpu_cache) |gc| {
+                if (self.opts.fail_after_upload_idx == null) {
+                    const key: GpuHydratedCache.Key = .{
+                        .tenant_sha256 = self.tenant_sha256,
+                        .page_sha256 = summary.page_sha256,
+                        .page_crc32 = summary.page_crc32,
+                        .format = summary.meta.format,
+                        .delta_pos = delta_pos,
+                        .kv_dtype = self.engine.kv_dtype,
+                        .gdn_dtype = self.engine.gdn_dtype,
+                        .geometry_sig = self.geometry_sig,
+                        .policy_digest = policy_digest,
+                        .generation = gc.generation,
+                    };
+                    if (gc.containsKey(key)) return true;
+                }
+            }
+            return false;
+        }
+    };
+    const probe_ctx: ProbeCtx = .{
+        .engine = engine,
+        .gpu_cache = gpu_cache,
+        .tenant_sha256 = tenant_sha256,
+        .geometry_sig = geometry_sig,
+        .prefix_tokens = prefix_tokens,
+        .opts = opts,
+    };
+    const probe: mongrelkv.HydratedResidencyProbe = .{
+        .ctx = &probe_ctx,
+        .is_resident_fn = ProbeCtx.isResident,
+    };
 
     var admitted_opt: ?*mongrelkv.AdmittedRequest = null;
-    if (mongrelkv.request.admitDirect(req_cache, allocator, req, launch_cfg, &derived.geo, model_dir, &admitted_opt)) |rej| {
+    if (mongrelkv.request.admitDirectWithProbe(req_cache, allocator, req, launch_cfg, &derived.geo, model_dir, probe, &admitted_opt)) |rej| {
         return .{ .rejected = rej };
     }
     const admitted = admitted_opt orelse return .none;
@@ -1741,20 +1804,21 @@ pub fn hydrateDirectCached(
                 .reused_prefix = true,
                 .digest_cache_hit = admitted.digest_cache_hit,
                 .immutable_cache_hit = admitted.immutable_cache_hit,
+                .stat_path_hit = admitted.stat_path_hit,
                 .isolation_salt = admitted.isolation_salt,
             } };
         }
     }
 
     const gpu_key: ?GpuHydratedCache.Key = if (gpu_cache) |gc| .{
-        .tenant_sha256 = mongrelkv.security.computeSha256Bytes(req.tenant_id),
+        .tenant_sha256 = tenant_sha256,
         .page_sha256 = admitted.page_sha256,
         .page_crc32 = admitted.page_crc32,
         .format = admitted.meta.format,
         .delta_pos = admitted.delta_pos,
         .kv_dtype = engine.kv_dtype,
         .gdn_dtype = engine.gdn_dtype,
-        .geometry_sig = computeGeometrySig(engine, &derived),
+        .geometry_sig = geometry_sig,
         .policy_digest = admitted.policy_digest,
         .generation = gc.generation,
     } else null;
@@ -1778,6 +1842,7 @@ pub fn hydrateDirectCached(
                 .gpu_cache_hit = true,
                 .digest_cache_hit = admitted.digest_cache_hit,
                 .immutable_cache_hit = admitted.immutable_cache_hit,
+                .stat_path_hit = admitted.stat_path_hit,
                 .isolation_salt = admitted.isolation_salt,
             } };
         }
@@ -3787,15 +3852,18 @@ test "gpu: wave2 Issues 6, 7 & 11 RequestCache + bounded GpuHydratedCache + asyn
     try eng.forward(&.{8}, 0);
     const ref_logits = try a.dupe(f32, try eng.logits(0));
 
-    // 2. Reset + warm hydration: hits BOTH digest cache AND GpuHydratedCache (D2D, ZERO CPU staging)!
+    // 2. Reset + warm hydration under default `immutable_page_cache=false`:
+    //    stat-verified hydrated-first fast path skips disk blob read & SHA-256 re-hash completely!
     eng.reset();
     const r2 = hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, req_t1, &lcfg, model_dir, &.{2}, false, null, .{});
     const o2 = switch (r2) {
         .ok => |o| o,
         else => return error.TestUnexpectedResult,
     };
-    try testing.expect(o2.digest_cache_hit);
+    try testing.expect(o2.stat_path_hit);
     try testing.expect(o2.gpu_cache_hit);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().stat_path_hits);
     try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().base_fp_disk_reads);
     try testing.expectEqual(@as(u64, 1), gpu_cache.snapshotStats().hits);
     const got_k0 = try a.alloc(u8, 6 * row_b);
@@ -3803,6 +3871,100 @@ test "gpu: wave2 Issues 6, 7 & 11 RequestCache + bounded GpuHydratedCache + asyn
     try testing.expectEqualSlices(u8, ref_k0, got_k0);
     try eng.forward(&.{8}, 0);
     try testing.expectEqualSlices(f32, ref_logits, try eng.logits(0));
+
+    // 2b. Fail-closed digest-pin mismatch on warm stat-verified hit (ZERO disk read!).
+    {
+        const good_sha = mongrelkv.security.computeSha256Hex(wire);
+        var bad_sha = good_sha;
+        bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
+        var bad_pin_req = req_t1;
+        bad_pin_req.expected_sha256 = &bad_sha;
+        try testing.expect(switch (hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, bad_pin_req, &lcfg, model_dir, &.{2}, false, null, .{})) {
+            .rejected => true,
+            else => false,
+        });
+        try testing.expectEqual(@as(u64, 1), req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 2c. Opt-in `strict_disk_reverify=true` forces full disk re-read + digest cache path!
+    {
+        lcfg.strict_disk_reverify = true;
+        defer lcfg.strict_disk_reverify = false;
+        eng.reset();
+        const r_strict = hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, req_t1, &lcfg, model_dir, &.{2}, false, null, .{});
+        const o_strict = switch (r_strict) {
+            .ok => |o| o,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(!o_strict.stat_path_hit);
+        try testing.expect(o_strict.digest_cache_hit);
+        try testing.expect(o_strict.gpu_cache_hit);
+        try testing.expectEqual(@as(u64, 2), req_cache.snapshotStats().disk_bundle_reads);
+    }
+
+    // 2d. Symlink rejection (`O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`).
+    {
+        const c_fs = struct {
+            extern "c" fn symlink([*:0]const u8, [*:0]const u8) c_int;
+        };
+        const sym_path = try std.fmt.allocPrintSentinel(a, "{s}/page_sym.mkkv", .{page_dir}, 0);
+        try testing.expectEqual(@as(c_int, 0), c_fs.symlink(ppath, sym_path));
+        defer _ = unlink(sym_path);
+        var sym_req = req_t1;
+        sym_req.page_path = "page_sym.mkkv";
+        try testing.expect(switch (hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, sym_req, &lcfg, model_dir, &.{2}, false, null, .{})) {
+            .rejected => true,
+            else => false,
+        });
+    }
+
+    // 2e. Same-size in-place O_WRONLY overwrite + mtime restore (`utimensat`) changing `ctime`
+    //     MUST evict stale path metadata and detect corrupted bytes fail-closed!
+    {
+        const c_fs = struct {
+            extern "c" fn utimensat(c_int, [*:0]const u8, *const [2]std.c.timespec, c_int) c_int;
+            extern "c" fn nanosleep(*const std.c.timespec, ?*std.c.timespec) c_int;
+        };
+        var st_before: std.os.linux.Statx = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.statx(std.c.AT.FDCWD, ppath, 0, .{ .INO = true, .SIZE = true, .ATIME = true, .MTIME = true, .CTIME = true }, &st_before));
+        const ts_sleep: std.c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+        _ = c_fs.nanosleep(&ts_sleep, null);
+
+        const tampered = try a.dupe(u8, wire);
+        tampered[tampered.len - 1] ^= 0x01;
+        const wfd = std.c.open(ppath, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+        try testing.expect(wfd >= 0);
+        var written: usize = 0;
+        while (written < tampered.len) {
+            const n = std.c.write(wfd, tampered[written..].ptr, tampered.len - written);
+            try testing.expect(n > 0);
+            written += @intCast(n);
+        }
+        _ = std.c.close(wfd);
+        const restore_times: [2]std.c.timespec = .{
+            .{ .sec = @intCast(st_before.atime.sec), .nsec = @intCast(st_before.atime.nsec) },
+            .{ .sec = @intCast(st_before.mtime.sec), .nsec = @intCast(st_before.mtime.nsec) },
+        };
+        try testing.expectEqual(@as(c_int, 0), c_fs.utimensat(std.c.AT.FDCWD, ppath, &restore_times, 0));
+
+        const stale_before = req_cache.snapshotStats().stat_path_stale_evictions;
+        const reads_before = req_cache.snapshotStats().disk_bundle_reads;
+        try testing.expect(switch (hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, req_t1, &lcfg, model_dir, &.{2}, false, null, .{})) {
+            .rejected => true,
+            else => false,
+        });
+        try testing.expect(req_cache.snapshotStats().stat_path_stale_evictions > stale_before);
+        try testing.expect(req_cache.snapshotStats().disk_bundle_reads > reads_before);
+
+        // Restore valid page for remaining checks.
+        try writeTestBytes(ppath, wire);
+        eng.reset();
+        const r_restore = hydrateDirectCached(&eng, gpa, &req_cache, &gpu_cache, req_t1, &lcfg, model_dir, &.{2}, false, null, .{});
+        try testing.expect(switch (r_restore) {
+            .ok => true,
+            else => false,
+        });
+    }
 
     // 3. Cross-tenant isolation + bounded LRU eviction: tenant-2 MUST MISS GPU cache and evict tenant-1!
     var req_t2 = req_t1;
