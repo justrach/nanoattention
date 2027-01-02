@@ -2905,12 +2905,12 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
   let loaded := if usePc = 1 then zalloc(chkMul(bSize, 8)) else 0;
   let probe := if usePc = 1 then pcRestoreBatch(eng, opts, cfgHash, pBoxes, startArr, firstTokArr, dCtxArr, loaded, 0) else 0;
   let uPre := prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr);
+  let tPre1 := Clock.ns();
+  let preNs := chkSub(tPre1, tPre0);
   let save := if usePc = 1 then
     let saved := pcStoreBatch(eng, opts, cfgHash, pBoxes, firstTokArr, dCtxArr, loaded, 0);
     Store.free(loaded)
   else 0;
-  let tPre1 := Clock.ns();
-  let preNs := chkSub(tPre1, tPre0);
 
   let genBoxes := zalloc(64);
   let bs := zalloc(640);
@@ -3099,6 +3099,9 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
   let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
   let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
+  -- Batch disables ANE. Record that choice in the engine too, so a GPU-only
+  -- scalar/session entry has the same configuration identity on native M4.
+  let uAneCfg := aneConfigure(eng, opts, modelDir);
   let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
   let uCal := applyAutoTreeCal(eng, opts);
