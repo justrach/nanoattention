@@ -795,7 +795,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let dumpPath := ld(opts, 13);
   let dumpPosRaw := ld(opts, 14);
   let dumpPos := if dumpPosRaw = u64Max() then chkSub(nPrompt, 1) else dumpPosRaw;
-  let usePc := if ld(opts, 25) != 0 && dumpPath = 0 && ld(opts, 46) = 0 && ld(opts, 47) = 0 && ld(eng, 232) = 1 && ld(eng, 240) = 1 && ld(eng, 259) = 0 && ld(eng, 270) = 0 then 1 else 0;
+  let usePc := pcEnabled(eng, opts);
   let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
   let pcRes4 := zalloc(32);
 
@@ -2872,7 +2872,7 @@ partial def freeGenBoxesLoop(genBoxes: u64, b: u64, bSize: u64) : u64 uses [Stor
     let f2 := Store.free(gb);
     freeGenBoxesLoop(genBoxes, chkAdd(b, 1), bSize)
 
-partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let ctx := ld(eng, 0);
   let bSize := ld(eng, 215);
   let uRst := resetActStats(eng);
@@ -2899,9 +2899,18 @@ partial def runOnceBatch(eng: u64, pBoxes: u64, opts: u64, metrics: u64) : u64 u
 
   let tPre0 := Clock.ns();
   let wPh0 := st(eng, 249, 0);
+  -- Reuse on a per-prompt basis. Mixed batches still use the ragged prefill scheduler.
+  let usePc := pcEnabled(eng, opts);
+  let cfgHash := if usePc = 1 then pcCfgHash(eng, opts) else 0;
+  let loaded := if usePc = 1 then zalloc(chkMul(bSize, 8)) else 0;
+  let probe := if usePc = 1 then pcRestoreBatch(eng, opts, cfgHash, pBoxes, startArr, firstTokArr, dCtxArr, loaded, 0) else 0;
   let uPre := prefillBatchLoop(eng, pBoxes, startArr, firstTokArr, dCtxArr, chunkSz, cBd, finLaneArr);
   let tPre1 := Clock.ns();
   let preNs := chkSub(tPre1, tPre0);
+  let save := if usePc = 1 then
+    let saved := pcStoreBatch(eng, opts, cfgHash, pBoxes, firstTokArr, dCtxArr, loaded, 0);
+    Store.free(loaded)
+  else 0;
 
   let genBoxes := zalloc(64);
   let bs := zalloc(640);
@@ -3047,7 +3056,7 @@ partial def printBatchStatsPrefixed(eng: u64, prefixH: u64, runIdx: u64, loadNs:
   let fl := sbFlushFd(2, sb);
   sbFree(sb)
 
-partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBoxes: u64) : u64 uses [Clock, Console.Write, Metal, Store] :=
+partial def runBatchRepeatsLoop(eng: u64, repState: u64, repIdx: u64, lastGenBoxes: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
   let nReps := ld(repState, 7);
   let bSize := ld(eng, 215);
   if repIdx >= nReps then lastGenBoxes
@@ -3090,6 +3099,9 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   let wantDraft := if draftDir != 0 && ld(opts, 19) = 0 then 1 else 0;
   let flagsPack := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
   let eng := engineLoad(modelDir, ld(opts, 18), ld(opts, 7), effChunk, flagsPack, bSize, schedCfg);
+  -- Batch disables ANE. Record that choice in the engine too, so a GPU-only
+  -- scalar/session entry has the same configuration identity on native M4.
+  let uAneCfg := aneConfigure(eng, opts, modelDir);
   let selFlags := chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2));
   let uDr := if wantDraft = 1 then draftLoad(eng, draftDir, ld(opts, 35), selFlags) else 0;
   let uCal := applyAutoTreeCal(eng, opts);
