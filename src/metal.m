@@ -1688,6 +1688,12 @@ int fm_blit_copy(void *opaque, void *src, size_t src_off, void *dst, size_t dst_
     }
 }
 
+int fm_warmup_pipeline(void *opaque, const char *name) {
+    FMContext *c = opaque;
+    if (!c || !name || !name[0]) return 0;
+    return lookup_pipeline(c, name) != nil ? 1 : 0;
+}
+
 static void fm_d2_cleanup_owner(void *opaque) {
     if (fm_d2_pending.owner == opaque) fm_d2_drain(opaque, 0);
     if (fm_d2_event.owner == opaque) {

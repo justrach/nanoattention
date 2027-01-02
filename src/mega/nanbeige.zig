@@ -305,6 +305,7 @@ pub const chat_template: chat.Template = .{
     .think_open = "<think>",
     .think_close = "</think>",
     .starts_in_think = true,
+    .default_system = default_system,
 };
 
 fn renderChat(a: Allocator, messages: []const chat.Message, options: chat.Options) ![]u8 {

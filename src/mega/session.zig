@@ -9,6 +9,8 @@ const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
 const loader = @import("loader.zig");
 const sample_mod = @import("sample.zig");
+const mongrelkv = @import("mongrelkv");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const cls_router = @import("cls/serving_router.zig");
 const cls_config = @import("cls/config.zig");
@@ -44,6 +46,8 @@ pub const Options = struct {
     tree_nodes: u32 = 7,
     cls_model_dir: ?[]const u8 = null,
     model_cfg_hash: u64 = 0,
+    mongrel_kv_launch_cfg: ?*const mongrelkv.LaunchConfig = null,
+    mongrel_kv_model_dir: ?[]const u8 = null,
 };
 
 pub const ClsCmd = enum {
@@ -92,6 +96,18 @@ pub const Request = struct {
     seed: ?u64 = null,
     max_thinking_tokens: u32 = 0,
     think_end_token: u32 = 0,
+    enable_thinking: ?bool = null,
+    system_prompt: ?[]const u8 = null,
+    cache_salt: ?[]const u8 = null,
+    mongrel_kv_page: ?[]const u8 = null,
+    mongrel_kv_page_b64: ?[]const u8 = null,
+    mongrel_kv_pos_offset: ?u32 = null,
+    mongrel_kv_system_prompt_sha256: ?[]const u8 = null,
+    mongrel_kv_base_fingerprint: ?[]const u8 = null,
+    mongrel_kv_expected_crc32: ?u32 = null,
+    mongrel_kv_expected_sha256: ?[]const u8 = null,
+    mongrel_kv_tenant_id: ?[]const u8 = null,
+    mongrel_kv_manifest_json: ?[]const u8 = null,
     tree: ?bool = null,
     tree_nodes: ?u32 = null,
     cls_cmd: ?ClsCmd = null,
@@ -106,6 +122,18 @@ pub const Request = struct {
     cls_salience: ?[]const u8 = null,
     cls_query_symbols: []const []const u8 = &.{},
     cls_strict: bool = false,
+
+    pub fn hasMongrelKvFields(self: Request) bool {
+        return self.mongrel_kv_page != null or
+            self.mongrel_kv_page_b64 != null or
+            self.mongrel_kv_pos_offset != null or
+            self.mongrel_kv_system_prompt_sha256 != null or
+            self.mongrel_kv_base_fingerprint != null or
+            self.mongrel_kv_expected_crc32 != null or
+            self.mongrel_kv_expected_sha256 != null or
+            self.mongrel_kv_tenant_id != null or
+            self.mongrel_kv_manifest_json != null;
+    }
 };
 
 pub const Response = struct {
@@ -252,6 +280,18 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
             "seed",
             "max_thinking_tokens",
             "think_end_token",
+            "enable_thinking",
+            "system_prompt",
+            "cache_salt",
+            "mongrel_kv_page",
+            "mongrel_kv_page_b64",
+            "mongrel_kv_pos_offset",
+            "mongrel_kv_system_prompt_sha256",
+            "mongrel_kv_base_fingerprint",
+            "mongrel_kv_expected_crc32",
+            "mongrel_kv_expected_sha256",
+            "mongrel_kv_tenant_id",
+            "mongrel_kv_manifest_json",
             "tree",
             "tree_nodes",
             "cls_cmd",
@@ -393,6 +433,18 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .seed = if (object.get("seed")) |v| try jsonU64(v) else null,
         .max_thinking_tokens = if (object.get("max_thinking_tokens")) |v| try jsonU32(v) else 0,
         .think_end_token = if (object.get("think_end_token")) |v| try jsonU32(v) else 0,
+        .enable_thinking = if (object.get("enable_thinking")) |v| try jsonBool(v) else null,
+        .system_prompt = if (object.get("system_prompt")) |v| try jsonString(v) else null,
+        .cache_salt = if (object.get("cache_salt")) |v| try jsonString(v) else null,
+        .mongrel_kv_page = if (object.get("mongrel_kv_page")) |v| try jsonString(v) else null,
+        .mongrel_kv_page_b64 = if (object.get("mongrel_kv_page_b64")) |v| try jsonString(v) else null,
+        .mongrel_kv_pos_offset = if (object.get("mongrel_kv_pos_offset")) |v| try jsonU32(v) else null,
+        .mongrel_kv_system_prompt_sha256 = if (object.get("mongrel_kv_system_prompt_sha256")) |v| try jsonString(v) else null,
+        .mongrel_kv_base_fingerprint = if (object.get("mongrel_kv_base_fingerprint")) |v| try jsonString(v) else null,
+        .mongrel_kv_expected_crc32 = if (object.get("mongrel_kv_expected_crc32")) |v| try jsonU32(v) else null,
+        .mongrel_kv_expected_sha256 = if (object.get("mongrel_kv_expected_sha256")) |v| try jsonString(v) else null,
+        .mongrel_kv_tenant_id = if (object.get("mongrel_kv_tenant_id")) |v| try jsonString(v) else null,
+        .mongrel_kv_manifest_json = if (object.get("mongrel_kv_manifest_json")) |v| try jsonString(v) else null,
         .tree = if (object.get("tree")) |v| try jsonBool(v) else null,
         .tree_nodes = tree_nodes,
         .cls_cmd = cls_cmd,
@@ -409,6 +461,91 @@ pub fn parse(a: Allocator, line: []const u8) !Request {
         .cls_strict = cls_strict,
     };
 }
+
+/// Compute the effective prefix-cache isolation salt for a session request per `spec/SECURITY.md` §5:
+/// MongrelKV requests use their normative `"mongrelkv:" || sha256` salt; standard requests escape
+/// any `"mongrelkv:"`-prefixed client salt to `"standard:mongrelkv:..."`.
+pub fn effectiveCacheSalt(a: Allocator, req: Request, prepared: ?*const mongrelkv.PreparedRequest) !?[]u8 {
+    if (prepared) |p| {
+        return try a.dupe(u8, &p.staged.isolation_salt);
+    }
+    if (req.cache_salt) |raw| {
+        return try mongrelkv.request.escapeStandardCacheSalt(a, raw);
+    }
+    return null;
+}
+
+/// Persistent cross-turn prefix-cache & MongrelKV isolation tracker (`spec/SECURITY.md` §5).
+/// Prevents standard turns from executing on top of MongrelKV-hydrated KV state without `reset: true`,
+/// prevents cross-tenant continuation across mismatched `cache_salt` values, and blocks `.nkv` export,
+/// multimodal vision, and thinking on MongrelKV-isolated state.
+pub const SessionIsolation = struct {
+    active_salt: ?[]u8 = null,
+    mongrel_kv: bool = false,
+
+    pub fn deinit(self: *SessionIsolation, gpa: Allocator) void {
+        if (self.active_salt) |s| gpa.free(s);
+        self.* = .{};
+    }
+
+    pub fn reset(self: *SessionIsolation, gpa: Allocator) void {
+        self.deinit(gpa);
+    }
+
+    pub fn setSalt(self: *SessionIsolation, gpa: Allocator, salt: ?[]const u8, is_mk: bool) !void {
+        const copy: ?[]u8 = if (salt) |s| try gpa.dupe(u8, s) else null;
+        if (self.active_salt) |old| gpa.free(old);
+        self.active_salt = copy;
+        self.mongrel_kv = is_mk;
+    }
+
+    pub fn checkTurn(
+        self: *const SessionIsolation,
+        engine_pos: u32,
+        engine_mk_isolated: bool,
+        request: Request,
+        req_has_mk: bool,
+        req_effective_salt: ?[]const u8,
+    ) error{
+        MongrelKvExportForbidden,
+        MongrelKvCartridgeConflict,
+        MongrelKvMultimodalUnsupported,
+        MongrelKvThinkingEnabled,
+        MongrelKvIsolationViolation,
+        CacheSaltMismatch,
+    }!void {
+        const live_mk = engine_mk_isolated or self.mongrel_kv;
+        if (request.kv_out != null and (req_has_mk or (live_mk and !request.reset))) {
+            return error.MongrelKvExportForbidden;
+        }
+        if (req_has_mk and request.kv_in != null) {
+            return error.MongrelKvCartridgeConflict;
+        }
+        if (req_has_mk) {
+            if (request.images.len > 0) return error.MongrelKvMultimodalUnsupported;
+            if (request.enable_thinking == true or request.max_thinking_tokens > 0) return error.MongrelKvThinkingEnabled;
+            return;
+        }
+        if (request.reset) {
+            return;
+        }
+        if (live_mk) {
+            if (request.kv_in != null) return error.MongrelKvCartridgeConflict;
+            if (request.images.len > 0) return error.MongrelKvMultimodalUnsupported;
+            if (request.enable_thinking == true or request.max_thinking_tokens > 0) return error.MongrelKvThinkingEnabled;
+            return error.MongrelKvIsolationViolation;
+        }
+        if (engine_pos > 0 or self.active_salt != null) {
+            const same = if (self.active_salt == null and req_effective_salt == null)
+                true
+            else if (self.active_salt != null and req_effective_salt != null)
+                std.mem.eql(u8, self.active_salt.?, req_effective_salt.?)
+            else
+                false;
+            if (!same) return error.CacheSaltMismatch;
+        }
+    }
+};
 
 pub const Preflight = struct { cache_before: u32, required: u64 };
 
@@ -652,8 +789,32 @@ const ClsState = struct {
     owned_tok: ?tokenizer_mod.Tokenizer = null,
     owned_tok_path: ?[]u8 = null,
     router: ?cls_router.HybridServingRouter = null,
+    session_salts: std.StringHashMapUnmanaged(?[]u8) = .{},
     model_cfg_hash: u64 = 0,
     max_resident_sessions: usize = 64,
+
+    fn saltsEqual(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null and b == null) return true;
+        if (a != null and b != null) return std.mem.eql(u8, a.?, b.?);
+        return false;
+    }
+
+    fn checkSessionSalt(self: *const ClsState, session_id: []const u8, salt: ?[]const u8) error{CacheSaltMismatch}!void {
+        if (self.session_salts.get(session_id)) |bound| {
+            if (!saltsEqual(bound, salt)) return error.CacheSaltMismatch;
+        }
+    }
+
+    fn bindSessionSalt(self: *ClsState, session_id: []const u8, salt: ?[]const u8) !void {
+        const gop = try self.session_salts.getOrPut(self.gpa, session_id);
+        if (!gop.found_existing) {
+            errdefer _ = self.session_salts.remove(session_id);
+            gop.key_ptr.* = try self.gpa.dupe(u8, session_id);
+            gop.value_ptr.* = if (salt) |s| try self.gpa.dupe(u8, s) else null;
+        } else {
+            if (!saltsEqual(gop.value_ptr.*, salt)) return error.CacheSaltMismatch;
+        }
+    }
 
     // Ordinary sessions never read tokenizer files or allocate a CLS tokenizer.
     fn loadDefaultTokenizer(self: *ClsState, a: Allocator) !void {
@@ -675,6 +836,12 @@ const ClsState = struct {
     }
 
     fn deinit(self: *ClsState, engine: *exec.Engine) void {
+        var it = self.session_salts.iterator();
+        while (it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |s| self.gpa.free(s);
+        }
+        self.session_salts.deinit(self.gpa);
         if (self.default_tok) |*t| t.deinit();
         if (self.router) |*r| {
             r.deinit(engine);
@@ -748,25 +915,46 @@ fn handle(
     kv_writer: *kv_cartridge.AsyncWriter,
     cls_state: *ClsState,
     opts: Options,
+    isolation: *SessionIsolation,
+    mk_req_cache: *mongrelkv.RequestCache,
+    mk_gpu_cache: *mongrelkv_hydrate.GpuHydratedCache,
 ) !void {
     cancel_requested.store(false, .seq_cst);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const request = try parse(a, line);
+    const has_mk = request.hasMongrelKvFields();
+    if (has_mk and request.cls_cmd != null) return error.MongrelKvClsConflict;
+    const std_salt: ?[]u8 = if (!has_mk) try effectiveCacheSalt(a, request, null) else null;
+    try isolation.checkTurn(engine.position, engine.mongrel_kv_isolated, request, has_mk, std_salt);
+
     const is_cls_query = request.cls_cmd != null and request.cls_cmd.? == .query;
 
     if (request.cls_cmd) |cmd| {
+        if (request.reset) {
+            if (cls_state.router) |*r| {
+                if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                    r.clearActive(engine);
+                }
+            }
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
+        }
         try cls_state.loadDefaultTokenizer(a);
         switch (cmd) {
             .ingest => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const ctx_file = request.cls_context_file.?;
                 const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
                 const context_bytes = try loader.readFile(a, ctx_file);
                 const router = try cls_state.ensureRouter(request, true);
                 const summary = try router.ingestAndStore(gpa, engine, tok, session_id, repo_id, context_bytes);
+                try cls_state.bindSessionSalt(session_id, std_salt);
+                try isolation.setSalt(gpa, std_salt, false);
                 if (draft) |d| d.reset();
                 const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
                     try router.saveSession(gpa, session_id, sp)
@@ -791,9 +979,11 @@ fn handle(
             },
             .load => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const load_path = request.cls_load_path.?;
                 const router = try cls_state.ensureRouter(request, false);
                 const summary = try router.loadAndStore(gpa, engine, session_id, load_path, request.cls_repo);
+                try cls_state.bindSessionSalt(session_id, std_salt);
                 const ev: ClsLoadEvent = .{
                     .id = request.id,
                     .cls_session = session_id,
@@ -812,12 +1002,15 @@ fn handle(
             },
             .diff => {
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const diff_file = request.cls_diff_file.?;
                 const tok = try cls_state.resolveTokenizer(a, request.cls_tokenizer_path);
                 const diff_bytes = try loader.readFile(a, diff_file);
                 const router = try cls_state.ensureRouter(request, false);
                 const summary = try router.applyDiffToSession(gpa, engine, tok, session_id, repo_id, diff_bytes);
+                try cls_state.bindSessionSalt(session_id, std_salt);
+                try isolation.setSalt(gpa, std_salt, false);
                 if (draft) |d| d.reset();
                 const saved_bytes: ?u64 = if (request.cls_save_path) |sp|
                     try router.saveSession(gpa, session_id, sp)
@@ -855,6 +1048,7 @@ fn handle(
             .query => {
                 if (request.kv_in != null) return error.ConflictingKvAndCls;
                 const session_id = request.cls_session.?;
+                try cls_state.checkSessionSalt(session_id, std_salt);
                 const repo_id = request.cls_repo orelse session_id;
                 const router = try cls_state.ensureRouter(request, false);
                 var decoded_query: std.ArrayList(u8) = .empty;
@@ -949,11 +1143,77 @@ fn handle(
         prompt_tokens = try expandImagePlaceholders(a, request.tokens, encoded_batch.?.counts, encoded_batch.?.total_tokens, enc.imageTokenId());
     }
 
+    var mk_hydrated_end: u32 = 0;
+    if (has_mk) {
+        const req_pos_offset = request.mongrel_kv_pos_offset orelse 0;
+        if (req_pos_offset >= prompt_tokens.len) return error.PrefixTooShort;
+        // Phase-1 preflight BEFORE mutating live GPU state: validate every token (prefix + suffix).
+        const vocab_limit = engine.program.meta.vocab;
+        for (prompt_tokens) |tok| if (tok >= vocab_limit) return error.InvalidToken;
+        const suffix_tokens = prompt_tokens[req_pos_offset..];
+        const mk_prefix_tokens = prompt_tokens[0..req_pos_offset];
+        const direct: mongrelkv.DirectRequest = .{
+            .page_path = request.mongrel_kv_page,
+            .page_b64 = request.mongrel_kv_page_b64,
+            .manifest_json = request.mongrel_kv_manifest_json,
+            .pos_offset = req_pos_offset,
+            .tenant_id = request.mongrel_kv_tenant_id orelse "",
+            .expected_system_prompt_sha256 = request.mongrel_kv_system_prompt_sha256,
+            .expected_base_fingerprint = request.mongrel_kv_base_fingerprint,
+            .expected_crc32 = request.mongrel_kv_expected_crc32,
+            .expected_sha256 = request.mongrel_kv_expected_sha256,
+            .effective_system_prompt = request.system_prompt,
+            .enable_thinking = request.enable_thinking orelse false,
+            .has_media = request.images.len > 0,
+        };
+        const res = mongrelkv_hydrate.hydrateDirectCached(
+            engine,
+            gpa,
+            mk_req_cache,
+            mk_gpu_cache,
+            direct,
+            opts.mongrel_kv_launch_cfg,
+            opts.mongrel_kv_model_dir,
+            mk_prefix_tokens,
+            false,
+            draft,
+            .{
+                .allow_prefix_reuse = !request.reset,
+                .extra_reserved_tokens = @as(u64, suffix_tokens.len) + @as(u64, request.max_tokens),
+            },
+        );
+        const outcome = switch (res) {
+            .ok => |o| o,
+            .rejected => |rej| {
+                std.debug.print("MongrelKV rejected: {s}\n", .{rej.msg});
+                return error.MongrelKvRejected;
+            },
+            .err => |err| return switch (err) {
+                error.ContextOverflow => error.ContextExhausted,
+                else => err,
+            },
+            .none => return error.MongrelKvRejected,
+        };
+        if (cls_state.router) |*r| {
+            if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                r.clearActive(engine);
+            }
+        }
+        prompt_tokens = suffix_tokens;
+        mk_hydrated_end = outcome.hydrated_end;
+        try isolation.setSalt(gpa, &outcome.isolation_salt, true);
+    }
+
     if (request.kv_in) |kv_path| {
         if (cls_state.router) |*r| {
             if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
                 r.clearActive(engine);
             }
+        }
+        if (request.reset) {
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
         }
         const DraftLoader = struct {
             d: ?*dflash2.Draft,
@@ -969,25 +1229,32 @@ fn handle(
                 try d.loadCartridge(a, df_path, engine.position);
             }
         }
+        try isolation.setSalt(gpa, std_salt, false);
     }
+
     var check_req = request;
     check_req.tokens = prompt_tokens;
-    if (request.kv_in != null or is_cls_query) check_req.reset = false;
-    const preflight = try validate(check_req, engine.position, engine.context, engine.program.meta.vocab);
-    if (engine.failed and !check_req.reset and request.kv_in == null and !is_cls_query) return error.ModelNeedsReset;
+    if (request.kv_in != null or has_mk or is_cls_query) check_req.reset = false;
+    const preflight = try validate(check_req, if (has_mk) mk_hydrated_end else engine.position, engine.context, engine.program.meta.vocab);
+    if (engine.failed and !check_req.reset and request.kv_in == null and !has_mk and !is_cls_query) return error.ModelNeedsReset;
     const vocab = engine.program.meta.vocab;
     const generated = try a.alloc(u32, request.max_tokens);
     const prefill_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
     const final_copy: ?[]f32 = if (request.return_logits) try a.alloc(f32, vocab) else null;
-    if (!is_cls_query and request.kv_in == null and request.reset) {
-        if (cls_state.router) |*r| {
-            if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
-                r.clearActive(engine);
+    if (request.kv_in == null and !has_mk) {
+        if (!is_cls_query and request.reset) {
+            if (cls_state.router) |*r| {
+                if (comptime @hasDecl(cls_router.HybridServingRouter, "clearActive")) {
+                    r.clearActive(engine);
+                }
             }
+            engine.reset();
+            if (draft) |d| d.reset();
+            isolation.reset(gpa);
         }
-        engine.reset();
-        if (draft) |d| d.reset();
+        try isolation.setSalt(gpa, std_salt, false);
     }
+    const active_draft = if (has_mk or engine.mongrel_kv_isolated) null else draft;
     if (encoded_batch) |eb| {
         if (eb.uses_mrope) try engine.enableMrope();
     }
@@ -1002,7 +1269,7 @@ fn handle(
     var forwards: usize = 0;
     const prefill_start = try io.now();
     var row: u32 = 0;
-    if (draft) |d| {
+    if (active_draft) |d| {
         const pf = try d.prefillWithVision(engine, prompt_tokens, if (vis_stream) |*vs| vs else null);
         dispatches += pf.dispatches;
         forwards += pf.forwards;
@@ -1101,7 +1368,7 @@ fn handle(
         const stop_tok: ?u32 = if (is_think_phase) request.think_end_token else null;
 
         if (count < phase_end) {
-            if (draft) |d| {
+            if (active_draft) |d| {
                 const first_tok = if (sampler_val) |*s|
                     try s.sample(gpa, try engine.logits(row))
                 else
@@ -1161,7 +1428,7 @@ fn handle(
                 const end_tok = request.think_end_token;
                 if (sampler_val) |*s| s.observeGenerated(&.{end_tok});
                 if (request.stream) try StreamEmitter.onToken(@ptrCast(&emitter), end_tok, false);
-                if (draft) |d| {
+                if (active_draft) |d| {
                     var cap = d.makeCapture(0, 1, 0);
                     engine.capture = &cap;
                     defer engine.capture = null;
@@ -1228,6 +1495,20 @@ pub fn runWithVision(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draf
     return runWithOptions(engine, gpa, draft, vision, .{});
 }
 
+pub fn runWithConfig(
+    engine: *exec.Engine,
+    gpa: Allocator,
+    draft: ?*dflash2.Draft,
+    vision: ?*const vision_mod.VisionEncoder,
+    launch_cfg: ?*const mongrelkv.LaunchConfig,
+    model_dir: ?[]const u8,
+) !void {
+    return runWithOptions(engine, gpa, draft, vision, .{
+        .mongrel_kv_launch_cfg = launch_cfg,
+        .mongrel_kv_model_dir = model_dir,
+    });
+}
+
 pub fn runWithOptions(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision: ?*const vision_mod.VisionEncoder, opts: Options) !void {
     if (opts.tree_nodes == 0 or opts.tree_nodes > 31) return error.InvalidTreeSize;
     if (draft) |d| if ((opts.tree or d.cfg.is_lfm3_dflash2) and !engine.supportsTree()) return error.UnsupportedTreeModel;
@@ -1241,6 +1522,11 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
     catchCancel();
     var kv_writer = kv_cartridge.AsyncWriter.init(gpa);
     defer kv_writer.deinit();
+    var isolation: SessionIsolation = .{};
+    defer isolation.deinit(gpa);
+    var mk_req_cache = mongrelkv.RequestCache.init(gpa, .{});
+    defer mk_req_cache.deinit();
+    const mk_gpu_cache = try mongrelkv_hydrate.getOrAttachGpuCache(engine);
     var cls_state: ClsState = .{
         .gpa = gpa,
         .default_tok_dir = opts.cls_model_dir,
@@ -1259,7 +1545,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
         }
         if (n == 0) {
             if (line_buf.items.len > 0) {
-                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts);
+                try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation, &mk_req_cache, mk_gpu_cache);
                 line_buf.clearRetainingCapacity();
             }
             return;
@@ -1270,7 +1556,7 @@ fn runImpl(engine: *exec.Engine, gpa: Allocator, draft: ?*dflash2.Draft, vision:
             const part = data[start..nl];
             if (line_buf.items.len + part.len > max_line_bytes) return error.LineTooLong;
             try line_buf.appendSlice(gpa, part);
-            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts);
+            try handle(engine, gpa, line_buf.items, draft, vision, &kv_writer, &cls_state, opts, &isolation, &mk_req_cache, mk_gpu_cache);
             line_buf.clearRetainingCapacity();
             start = nl + 1;
         }
@@ -1327,6 +1613,94 @@ test "session request parses images and expands image placeholders" {
     const passthrough = try expandImagePlaceholders(a, expanded, &.{ 3, 2 }, 5, 200054);
     try std.testing.expectEqualSlices(u32, expanded, passthrough);
     try std.testing.expectError(error.VisionTokenCountMismatch, expandImagePlaceholders(a, &.{ 1, 200054, 2 }, &.{ 3, 2 }, 5, 200054));
+}
+
+test "session request parses mongrel_kv fields and escapes mongrelkv: cache_salt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const r = try parse(a, "{\"tokens\":[1,2],\"mongrel_kv_page\":\"a.mkkv\",\"mongrel_kv_pos_offset\":4,\"mongrel_kv_tenant_id\":\"t1\",\"system_prompt\":\"sys\",\"enable_thinking\":false}");
+    try std.testing.expect(r.hasMongrelKvFields());
+    try std.testing.expectEqualStrings("a.mkkv", r.mongrel_kv_page.?);
+    try std.testing.expectEqual(@as(u32, 4), r.mongrel_kv_pos_offset.?);
+    try std.testing.expectEqualStrings("t1", r.mongrel_kv_tenant_id.?);
+    try std.testing.expectEqualStrings("sys", r.system_prompt.?);
+    try std.testing.expectEqual(false, r.enable_thinking.?);
+
+    const std_req = try parse(a, "{\"tokens\":[1],\"cache_salt\":\"mongrelkv:spoofed\"}");
+    try std.testing.expect(!std_req.hasMongrelKvFields());
+    const escaped = (try effectiveCacheSalt(a, std_req, null)).?;
+    try std.testing.expectEqualStrings("standard:mongrelkv:spoofed", escaped);
+
+    const normal_req = try parse(a, "{\"tokens\":[1],\"cache_salt\":\"tenant-a\"}");
+    const unescaped = (try effectiveCacheSalt(a, normal_req, null)).?;
+    try std.testing.expectEqualStrings("tenant-a", unescaped);
+}
+
+test "session isolation enforces MongrelKV-vs-standard and cross-tenant salt separation" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var iso: SessionIsolation = .{};
+    defer iso.deinit(gpa);
+
+    // 1. After MongrelKV hydration, standard turn with reset=false MUST fail closed (even with different salt, images, thinking, kv_out, kv_in).
+    try iso.setSalt(gpa, "mongrelkv:deadbeef", true);
+    const std_no_reset = try parse(a, "{\"tokens\":[1,2]}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_no_reset, false, null));
+    const std_other_salt = try parse(a, "{\"tokens\":[1,2],\"cache_salt\":\"tenant-b\"}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_other_salt, false, "tenant-b"));
+    const std_spoof_salt = try parse(a, "{\"tokens\":[1,2],\"cache_salt\":\"mongrelkv:deadbeef\"}");
+    const spoof_eff = (try effectiveCacheSalt(a, std_spoof_salt, null)).?;
+    try std.testing.expectEqualStrings("standard:mongrelkv:deadbeef", spoof_eff);
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, std_spoof_salt, false, spoof_eff));
+    const std_img = try parse(a, "{\"tokens\":[1,2],\"images\":[\"a.png\"]}");
+    try std.testing.expectError(error.MongrelKvMultimodalUnsupported, iso.checkTurn(8, true, std_img, false, null));
+    const std_think = try parse(a, "{\"tokens\":[1,2],\"enable_thinking\":true}");
+    try std.testing.expectError(error.MongrelKvThinkingEnabled, iso.checkTurn(8, true, std_think, false, null));
+    const std_export = try parse(a, "{\"tokens\":[1,2],\"kv_out\":\"/tmp/out.nkv\"}");
+    try std.testing.expectError(error.MongrelKvExportForbidden, iso.checkTurn(8, true, std_export, false, null));
+    const std_import = try parse(a, "{\"tokens\":[1,2],\"kv_in\":\"/tmp/in.nkv\"}");
+    try std.testing.expectError(error.MongrelKvCartridgeConflict, iso.checkTurn(8, true, std_import, false, null));
+    const cls_no_reset = try parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1,2]}");
+    try std.testing.expectError(error.MongrelKvIsolationViolation, iso.checkTurn(8, true, cls_no_reset, false, null));
+    const cls_with_mk = try parse(a, "{\"cls_cmd\":\"query\",\"cls_session\":\"s1\",\"tokens\":[1,2],\"mongrel_kv_page\":\"a.mkkv\"}");
+    try std.testing.expect(cls_with_mk.hasMongrelKvFields() and cls_with_mk.cls_cmd != null);
+
+    // 2. Explicit reset=true cleanly clears MongrelKV isolation and transitions to standard tenant-a.
+    const std_reset_a = try parse(a, "{\"tokens\":[1,2],\"reset\":true,\"cache_salt\":\"tenant-a\"}");
+    try iso.checkTurn(8, true, std_reset_a, false, "tenant-a");
+    iso.reset(gpa);
+    try iso.setSalt(gpa, "tenant-a", false);
+
+    // 3. Standard-to-standard continuation: same salt passes; mismatched or omitted salt fails closed without reset=true.
+    const cont_a = try parse(a, "{\"tokens\":[3],\"cache_salt\":\"tenant-a\"}");
+    try iso.checkTurn(4, false, cont_a, false, "tenant-a");
+    const cont_b = try parse(a, "{\"tokens\":[3],\"cache_salt\":\"tenant-b\"}");
+    try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_b, false, "tenant-b"));
+    const cont_none = try parse(a, "{\"tokens\":[3]}");
+    try std.testing.expectError(error.CacheSaltMismatch, iso.checkTurn(4, false, cont_none, false, null));
+    const reset_b = try parse(a, "{\"tokens\":[3],\"reset\":true,\"cache_salt\":\"tenant-b\"}");
+    try iso.checkTurn(4, false, reset_b, false, "tenant-b");
+
+    // 4. Parked CLS session cache_salt isolation: distinct tenants MUST NOT restore or overwrite each other's parked sessions.
+    var cls_s: ClsState = .{ .gpa = gpa };
+    defer {
+        var it = cls_s.session_salts.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |s| gpa.free(s);
+        }
+        cls_s.session_salts.deinit(gpa);
+    }
+    try cls_s.bindSessionSalt("s1", "tenant-a");
+    try cls_s.checkSessionSalt("s1", "tenant-a");
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.checkSessionSalt("s1", "tenant-b"));
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.checkSessionSalt("s1", null));
+    try std.testing.expectError(error.CacheSaltMismatch, cls_s.bindSessionSalt("s1", "tenant-b"));
 }
 
 test "session request parses DRY and loop_breaker_repeats fields strictly" {

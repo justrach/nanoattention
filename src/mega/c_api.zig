@@ -15,6 +15,8 @@ const io = @import("io.zig");
 const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
+const mongrelkv = @import("mongrelkv");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
@@ -63,10 +65,47 @@ pub const NanoImageInput = extern struct {
 
 pub const NanoTokenCallback = ?*const fn (u32, ?[*]const u8, usize, ?*anyopaque) callconv(.c) c_int;
 
+pub const NanoMongrelKvPolicy = extern struct {
+    allowed_dirs: ?[*]const ?[*:0]const u8 = null,
+    allowed_dir_count: usize = 0,
+    hmac_key_file: ?[*:0]const u8 = null,
+    expected_system_prompt_sha256: ?[*:0]const u8 = null,
+    expected_base_fingerprint: ?[*:0]const u8 = null,
+    allow_inline_pages: i32 = 0,
+};
+
+pub const NanoMongrelKvRequest = extern struct {
+    page_path: ?[*:0]const u8 = null,
+    page_b64: ?[*:0]const u8 = null,
+    manifest_json: ?[*:0]const u8 = null,
+    pos_offset: u32 = 0,
+    tenant_id: ?[*:0]const u8 = null,
+    expected_system_prompt_sha256: ?[*:0]const u8 = null,
+    expected_base_fingerprint: ?[*:0]const u8 = null,
+    system_prompt: ?[*:0]const u8 = null,
+    prefix_tokens: ?[*]const u32 = null,
+    prefix_len: usize = 0,
+};
+
+pub const NanoMongrelKvCapabilities = extern struct {
+    enabled: i32 = 0,
+    supports_mongrel_kv: i32 = 0,
+    supports_hybrid: i32 = 0,
+    format: [16]u8 = @splat(0),
+    num_layers: u32 = 0,
+    attn_layer_count: u32 = 0,
+    recr_layer_count: u32 = 0,
+    attn_layers: [256]u16 = @splat(0),
+    recr_layers: [256]u16 = @splat(0),
+};
+
 pub const NanoSession = struct {
     gpa: std.mem.Allocator,
     load_arena: *std.heap.ArenaAllocator,
     loaded: *loader.Loaded,
+    model_dir: []u8,
+    mongrel_kv_policy: ?mongrelkv.LaunchConfig = null,
+    mongrel_kv_req_cache: mongrelkv.RequestCache,
     vision: ?vision_mod.VisionEncoder = null,
     draft: ?*dflash2.Draft = null,
     tok: ?tokenizer.Tokenizer,
@@ -213,6 +252,12 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
         }
     }
 
+    const model_dir = gpa.dupe(u8, dir) catch {
+        setError("out of memory duplicating checkpoint_dir");
+        return null;
+    };
+    errdefer gpa.free(model_dir);
+
     const session = gpa.create(NanoSession) catch {
         setError("out of memory creating NanoSession");
         return null;
@@ -221,6 +266,8 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
         .gpa = gpa,
         .load_arena = load_arena,
         .loaded = loaded,
+        .model_dir = model_dir,
+        .mongrel_kv_req_cache = mongrelkv.RequestCache.init(gpa, .{}),
         .vision = vision,
         .tok = tok,
         .template = frontend.chatTemplate(loaded.program.meta.model_type),
@@ -235,9 +282,12 @@ pub export fn nano_close(session: ?*NanoSession) callconv(.c) void {
     const s = session orelse return;
     const gpa = s.gpa;
     const load_arena = s.load_arena;
+    if (s.mongrel_kv_policy) |*p| p.deinit();
+    s.mongrel_kv_req_cache.deinit();
     if (s.draft) |d| d.deinit();
     if (s.vision) |*v| v.deinit();
     if (s.tok) |*t| t.deinit();
+    gpa.free(s.model_dir);
     gpa.free(s.model_type);
     gpa.free(s.device_name);
     s.loaded.deinit();
@@ -351,7 +401,9 @@ fn generateWithVision(
     const disp_before = s.loaded.ctx.stats().dispatches;
     const t_start = io.now() catch 0;
 
-    if (s.draft) |d| {
+    // Never run unhydrated DFlash2 speculative draft over MongrelKV-hydrated state.
+    const active_draft = if (engine.mongrel_kv_isolated) null else s.draft;
+    if (active_draft) |d| {
         const DraftStreamCtx = struct {
             s: *NanoSession,
             stream: *tokenizer.Stream,
@@ -612,6 +664,10 @@ pub export fn nano_generate_tokens_with_images(
         setError("session is null");
         return -1;
     };
+    if (s.loaded.engine.mongrel_kv_isolated) {
+        setError("multimodal image generation is unsupported on MongrelKV-hydrated state (call nano_reset first)");
+        return -1;
+    }
     const tok_ptr = prompt_tokens orelse {
         setError("prompt_tokens is null");
         return -1;
@@ -761,6 +817,10 @@ pub export fn nano_generate_multimodal(
         setError("session is null");
         return -1;
     };
+    if (s.loaded.engine.mongrel_kv_isolated) {
+        setError("multimodal image generation is unsupported on MongrelKV-hydrated state (call nano_reset first)");
+        return -1;
+    }
     const tok = if (s.tok) |*t| t else {
         setError("session initialized with use_tokenizer=0");
         return -1;
@@ -847,4 +907,179 @@ pub export fn nano_generate_multimodal(
     };
     defer vis_stream.deinit();
     return generateWithVision(s, ids.items, &vis_stream, max_tokens, cb, user_data, out_stats);
+}
+
+pub export fn nano_mongrel_kv_capabilities(
+    session: ?*const NanoSession,
+    out_caps: ?*NanoMongrelKvCapabilities,
+) callconv(.c) c_int {
+    clearError();
+    const out = out_caps orelse {
+        setError("out_caps is null");
+        return -1;
+    };
+    out.* = .{};
+    const s = session orelse {
+        setError("session is null");
+        return -1;
+    };
+    const caps = mongrelkv_hydrate.capabilities(&s.loaded.engine);
+    const enabled = s.mongrel_kv_policy != null;
+    out.enabled = if (enabled) 1 else 0;
+    out.supports_mongrel_kv = if (caps.supports_mongrel_kv) 1 else 0;
+    out.supports_hybrid = if (caps.supports_hybrid) 1 else 0;
+    const fn_len = @min(caps.format.len, out.format.len - 1);
+    @memcpy(out.format[0..fn_len], caps.format[0..fn_len]);
+    out.format[fn_len] = 0;
+    out.num_layers = caps.num_layers;
+    out.attn_layer_count = @intCast(caps.attn_count);
+    out.recr_layer_count = @intCast(caps.recr_count);
+    for (0..caps.attn_count) |i| out.attn_layers[i] = caps.attn_layers[i];
+    for (0..caps.recr_count) |i| out.recr_layers[i] = caps.recr_layers[i];
+    return 0;
+}
+
+pub export fn nano_set_mongrel_kv_policy(
+    session: ?*NanoSession,
+    policy: ?*const NanoMongrelKvPolicy,
+) callconv(.c) c_int {
+    clearError();
+    const s = session orelse {
+        setError("session is null");
+        return -1;
+    };
+    if (policy == null) {
+        if (s.mongrel_kv_policy) |*old| old.deinit();
+        s.mongrel_kv_policy = null;
+        s.mongrel_kv_req_cache.invalidateAll();
+        if (s.loaded.engine.mongrel_kv_gpu_cache) |ptr| {
+            const gc: *mongrelkv_hydrate.GpuHydratedCache = @ptrCast(@alignCast(ptr));
+            gc.invalidate();
+        }
+        return 0;
+    }
+    const p = policy.?;
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var dirs: []const []const u8 = &.{};
+    if (p.allowed_dir_count > 0) {
+        const ptrs = p.allowed_dirs orelse {
+            setError("allowed_dirs is null with non-zero allowed_dir_count");
+            return -1;
+        };
+        if (p.allowed_dir_count > 16) {
+            setError("allowed_dir_count exceeds maximum (16)");
+            return -1;
+        }
+        const slice = a.alloc([]const u8, p.allowed_dir_count) catch {
+            setError("out of memory copying allowed_dirs");
+            return -1;
+        };
+        for (0..p.allowed_dir_count) |i| {
+            const cstr = ptrs[i] orelse {
+                setError("allowed_dirs contains a null entry");
+                return -1;
+            };
+            slice[i] = std.mem.span(cstr);
+        }
+        dirs = slice;
+    }
+
+    const flags: mongrelkv.LaunchFlags = .{
+        .dirs = dirs,
+        .hmac_key_file = if (p.hmac_key_file) |c| std.mem.span(c) else null,
+        .system_prompt_sha256 = if (p.expected_system_prompt_sha256) |c| std.mem.span(c) else null,
+        .base_fingerprint = if (p.expected_base_fingerprint) |c| std.mem.span(c) else null,
+        .allow_inline = p.allow_inline_pages != 0,
+    };
+
+    const built = mongrelkv.host.buildLaunchConfig(s.gpa, flags) catch |err| {
+        setErrorFmt("mongrelkv policy refused: {s}", .{@errorName(err)});
+        return -1;
+    };
+    if (s.mongrel_kv_policy) |*old| old.deinit();
+    s.mongrel_kv_policy = built;
+    s.mongrel_kv_req_cache.invalidateAll();
+    if (s.loaded.engine.mongrel_kv_gpu_cache) |ptr| {
+        const gc: *mongrelkv_hydrate.GpuHydratedCache = @ptrCast(@alignCast(ptr));
+        gc.invalidate();
+    }
+    return 0;
+}
+
+pub export fn nano_hydrate_mongrel_kv_page(
+    session: ?*NanoSession,
+    request: ?*const NanoMongrelKvRequest,
+    out_position: ?*u32,
+) callconv(.c) c_int {
+    clearError();
+    if (out_position) |op| op.* = 0;
+    const s = session orelse {
+        setError("session is null");
+        return -1;
+    };
+    const r = request orelse {
+        setError("request is null");
+        return -1;
+    };
+    const prefix: []const u32 = if (r.prefix_len > 0) blk: {
+        const ptr = r.prefix_tokens orelse {
+            setError("prefix_tokens is null with non-zero prefix_len");
+            return -1;
+        };
+        break :blk ptr[0..r.prefix_len];
+    } else &.{};
+
+    const direct: mongrelkv.DirectRequest = .{
+        .page_path = if (r.page_path) |c| std.mem.span(c) else null,
+        .page_b64 = if (r.page_b64) |c| std.mem.span(c) else null,
+        .manifest_json = if (r.manifest_json) |c| std.mem.span(c) else null,
+        .pos_offset = r.pos_offset,
+        .tenant_id = if (r.tenant_id) |c| std.mem.span(c) else "",
+        .expected_system_prompt_sha256 = if (r.expected_system_prompt_sha256) |c| std.mem.span(c) else null,
+        .expected_base_fingerprint = if (r.expected_base_fingerprint) |c| std.mem.span(c) else null,
+        .effective_system_prompt = if (r.system_prompt) |c| std.mem.span(c) else null,
+        .enable_thinking = false,
+        .has_media = false,
+    };
+
+    const engine = &s.loaded.engine;
+    const policy_ptr: ?*const mongrelkv.LaunchConfig = if (s.mongrel_kv_policy) |*p| p else null;
+    const gpu_cache = mongrelkv_hydrate.getOrAttachGpuCache(engine) catch {
+        setError("out of memory initializing MongrelKV GPU cache");
+        return -1;
+    };
+    const res = mongrelkv_hydrate.hydrateDirectCached(
+        engine,
+        s.gpa,
+        &s.mongrel_kv_req_cache,
+        gpu_cache,
+        direct,
+        policy_ptr,
+        s.model_dir,
+        prefix,
+        false,
+        s.draft,
+        .{ .allow_prefix_reuse = true },
+    );
+    switch (res) {
+        .ok => |outcome| {
+            if (out_position) |op| op.* = outcome.hydrated_end;
+            return 0;
+        },
+        .rejected => |rej| {
+            setError(rej.msg);
+            return -1;
+        },
+        .none => {
+            setError("mongrelkv request requires page_path or page_b64");
+            return -1;
+        },
+        .err => |err| {
+            setErrorFmt("mongrelkv hydration failed: {s}", .{@errorName(err)});
+            return -1;
+        },
+    }
 }

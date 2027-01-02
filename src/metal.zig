@@ -1,9 +1,23 @@
 const std = @import("std");
 pub const is_cuda = @import("build_options").cuda;
 
+pub const UploadSpan = struct {
+    dst: Buffer,
+    dst_off: usize,
+    data: []const u8,
+};
+
+const FcUploadSpan = extern struct {
+    dst_buf: *anyopaque,
+    dst_off: usize,
+    src_host: *const anyopaque,
+    bytes: usize,
+};
+
 const cuda_abi = if (is_cuda) struct {
     extern fn fc_zero(*anyopaque, *anyopaque, usize, usize) c_int;
     extern fn fc_upload(*anyopaque, *anyopaque, usize, *const anyopaque, usize) c_int;
+    extern fn fc_upload_batch_async(*anyopaque, [*]const FcUploadSpan, usize) c_int;
     extern fn fc_download(*anyopaque, *anyopaque, usize, *anyopaque, usize) c_int;
     extern fn fc_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
     extern fn fc_upload_tokens(*anyopaque, *anyopaque, u32, u32, [*]const u32, u32) c_int;
@@ -12,6 +26,9 @@ const cuda_abi = if (is_cuda) struct {
     extern fn fc_set_kv_dtype(*anyopaque, u32) void;
     extern fn fc_set_gdn_dtype(*anyopaque, u32) void;
     extern fn fc_set_slot_mode(*anyopaque, u32, ?[*]const u32, u32) c_int;
+    extern fn fc_set_swa_skip_pos(*anyopaque, [*]const u32, u32) c_int;
+    extern fn fc_warmup_mongrelkv(*anyopaque) c_int;
+    extern fn fc_graph_stats(*anyopaque, *u64, *u64) void;
     extern fn fc_fill_kv_seed(*anyopaque, *anyopaque, u32, u64, u32, u32) c_int;
     extern fn fc_graph_set_pos(*anyopaque, u32) c_int;
     extern fn fc_graph_try_launch(*anyopaque, u64, u32) c_int;
@@ -20,6 +37,8 @@ const cuda_abi = if (is_cuda) struct {
     extern fn fc_graph_abort_capture(*anyopaque) void;
     extern fn fc_wrap_aligned(*anyopaque, *const anyopaque, [*]const u64, [*]const u64, [*]const u64, usize, usize) ?*anyopaque;
 } else struct {};
+
+extern fn fm_warmup_pipeline(*anyopaque, [*:0]const u8) c_int;
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_close(*anyopaque) void;
@@ -151,7 +170,8 @@ pub const Buffer = struct {
     }
     pub fn zeroRange(self: Buffer, ctx: Context, byte_off: usize, bytes: usize) !void {
         if (bytes == 0) return;
-        if (byte_off + bytes > self.len) return error.InvalidDispatch;
+        const end_off = std.math.add(usize, byte_off, bytes) catch return error.InvalidDispatch;
+        if (end_off > self.len) return error.InvalidDispatch;
         if (is_cuda) {
             if (cuda_abi.fc_zero(ctx.handle, self.handle, byte_off, bytes) == 0) return failure();
         } else {
@@ -160,7 +180,8 @@ pub const Buffer = struct {
     }
     pub fn upload(self: Buffer, ctx: Context, byte_off: usize, data: []const u8) !void {
         if (data.len == 0) return;
-        if (byte_off + data.len > self.len) return error.InvalidDispatch;
+        const end_off = std.math.add(usize, byte_off, data.len) catch return error.InvalidDispatch;
+        if (end_off > self.len) return error.InvalidDispatch;
         if (is_cuda) {
             if (cuda_abi.fc_upload(ctx.handle, self.handle, byte_off, data.ptr, data.len) == 0) return failure();
         } else {
@@ -170,7 +191,8 @@ pub const Buffer = struct {
     }
     pub fn download(self: Buffer, ctx: Context, byte_off: usize, dst: []u8) !void {
         if (dst.len == 0) return;
-        if (byte_off + dst.len > self.len) return error.InvalidDispatch;
+        const end_off = std.math.add(usize, byte_off, dst.len) catch return error.InvalidDispatch;
+        if (end_off > self.len) return error.InvalidDispatch;
         if (is_cuda) {
             if (cuda_abi.fc_download(ctx.handle, self.handle, byte_off, dst.ptr, dst.len) == 0) return failure();
         } else {
@@ -180,7 +202,9 @@ pub const Buffer = struct {
     }
     pub fn copyFrom(self: Buffer, ctx: Context, dst_off: usize, src: Buffer, src_off: usize, bytes: usize) !void {
         if (bytes == 0) return;
-        if (dst_off + bytes > self.len or src_off + bytes > src.len) return error.InvalidDispatch;
+        const dst_end = std.math.add(usize, dst_off, bytes) catch return error.InvalidDispatch;
+        const src_end = std.math.add(usize, src_off, bytes) catch return error.InvalidDispatch;
+        if (dst_end > self.len or src_end > src.len) return error.InvalidDispatch;
         if (is_cuda) {
             if (cuda_abi.fc_copy(ctx.handle, self.handle, dst_off, src.handle, src_off, bytes) == 0) return failure();
         } else {
@@ -339,6 +363,61 @@ pub const Context = struct {
     }
     pub fn clearSlotMode(self: Context) void {
         if (is_cuda) _ = cuda_abi.fc_set_slot_mode(self.handle, 0, null, 0);
+    }
+    pub fn setSwaSkipPos(self: Context, host_skip: []const u32) !void {
+        if (host_skip.len == 0) return;
+        if (is_cuda) {
+            if (cuda_abi.fc_set_swa_skip_pos(self.handle, host_skip.ptr, @intCast(host_skip.len)) == 0) return failure();
+        }
+    }
+    pub fn uploadBatchAsync(self: Context, allocator: std.mem.Allocator, spans: []const UploadSpan) !void {
+        if (spans.len == 0) return;
+        for (spans) |sp| {
+            if (sp.data.len == 0) continue;
+            const end_off = std.math.add(usize, sp.dst_off, sp.data.len) catch return error.InvalidDispatch;
+            if (end_off > sp.dst.len) return error.InvalidDispatch;
+        }
+        if (is_cuda) {
+            var stack_spans: [256]FcUploadSpan = undefined;
+            const heap_spans: ?[]FcUploadSpan = if (spans.len > stack_spans.len)
+                try allocator.alloc(FcUploadSpan, spans.len)
+            else
+                null;
+            defer if (heap_spans) |hs| allocator.free(hs);
+            const c_spans: []FcUploadSpan = heap_spans orelse stack_spans[0..spans.len];
+            for (spans, 0..) |sp, i| {
+                c_spans[i] = .{
+                    .dst_buf = sp.dst.handle,
+                    .dst_off = sp.dst_off,
+                    .src_host = if (sp.data.len > 0) @ptrCast(sp.data.ptr) else sp.dst.handle,
+                    .bytes = sp.data.len,
+                };
+            }
+            if (cuda_abi.fc_upload_batch_async(self.handle, c_spans.ptr, c_spans.len) == 0) return failure();
+        } else {
+            for (spans) |sp| {
+                if (sp.data.len == 0) continue;
+                const dst: [*]u8 = @ptrCast(fm_contents(sp.dst.handle));
+                @memcpy(dst[sp.dst_off..][0..sp.data.len], sp.data);
+            }
+        }
+    }
+    pub fn warmupPipeline(self: Context, name: [:0]const u8) !void {
+        if (fm_warmup_pipeline(self.handle, name) == 0) return failure();
+    }
+    pub fn warmupMongrelKv(self: Context) !void {
+        if (is_cuda) {
+            if (cuda_abi.fc_warmup_mongrelkv(self.handle) == 0) return failure();
+        }
+    }
+    pub fn graphStats(self: Context) struct { launches: u64, captures: u64 } {
+        if (is_cuda) {
+            var l: u64 = 0;
+            var c: u64 = 0;
+            cuda_abi.fc_graph_stats(self.handle, &l, &c);
+            return .{ .launches = l, .captures = c };
+        }
+        return .{ .launches = 0, .captures = 0 };
     }
     pub fn graphSetPos(self: Context, pos: u32) !void {
         if (is_cuda) {

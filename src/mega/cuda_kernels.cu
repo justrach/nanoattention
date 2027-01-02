@@ -3543,8 +3543,12 @@ __global__ void k_mk_rope(
     x[j + half_rot] = a * s + b * c;
 }
 
-__global__ void k_mk_attention(float* arena, const float* K, const float* V, MK p, const uint32_t* __restrict__ d_pos) {
-    __shared__ float maxes[8], sums[8], outs[8][256];
+template <uint32_t MAX_DIM, uint32_t KV_DTYPE>
+__global__ void k_mk_attention_impl(
+    float* arena, const uint8_t* K_raw, const uint8_t* V_raw, MK p,
+    const uint32_t* __restrict__ d_pos, const uint32_t* __restrict__ d_swa_skip) {
+    constexpr uint32_t MAX_E = MAX_DIM >> 5;
+    __shared__ float maxes[8], sums[8], outs[8][MAX_DIM];
     uint32_t r = blockIdx.x / p.heads;
     uint32_t h = blockIdx.x % p.heads;
     if (r >= p.rows) return;
@@ -3555,22 +3559,33 @@ __global__ void k_mk_attention(float* arena, const float* K, const float* V, MK 
     uint32_t position = resolve_pos(p.pos, d_pos) + row;
     uint32_t kvh = h / (p.heads / p.kv_heads);
     uint32_t start = (p.window && position + 1u > p.window) ? (position + 1u - p.window) : 0u;
+    if (d_swa_skip != nullptr) {
+        uint32_t sk = *d_swa_skip;
+        if (sk > start) start = sk;
+    }
     uint32_t E = (p.dim + 31u) >> 5;
-    float q[8], o[8];
+    float q[MAX_E], o[MAX_E];
     const float* qp = arena + p.x + (uint64_t)row * p.xs + (uint64_t)h * p.dim;
     #pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
+    for (uint32_t e = 0u; e < MAX_E; ++e) {
         uint32_t d = lane + 32u * e;
         q[e] = (e < E && d < p.dim) ? (p.scale * qp[d]) : 0.0f;
         o[e] = 0.0f;
     }
+    const float* K_f = reinterpret_cast<const float*>(K_raw);
+    const float* V_f = reinterpret_cast<const float*>(V_raw);
+    const uint16_t* K_bf = reinterpret_cast<const uint16_t*>(K_raw);
+    const uint16_t* V_bf = reinterpret_cast<const uint16_t*>(V_raw);
     float m = -INFINITY, l = 0.0f;
     for (uint32_t t = start + warp; t <= position; t += 8u) {
         uint64_t base = (uint64_t)(t % p.capacity) * (p.kv_heads * p.dim) + (uint64_t)kvh * p.dim;
         float dot = 0.0f;
         for (uint32_t e = 0u; e < E; ++e) {
             uint32_t d = lane + 32u * e;
-            if (d < p.dim) dot += q[e] * K[base + d];
+            if (d < p.dim) {
+                float kv = (KV_DTYPE == 1u) ? mk_bf16_u16_to_f32(K_bf[base + d]) : K_f[base + d];
+                dot += q[e] * kv;
+            }
         }
         dot = warp_sum(dot);
         float nm = fmaxf(m, dot);
@@ -3580,7 +3595,10 @@ __global__ void k_mk_attention(float* arena, const float* K, const float* V, MK 
         l = l * f + es;
         for (uint32_t e = 0u; e < E; ++e) {
             uint32_t d = lane + 32u * e;
-            if (d < p.dim) o[e] = o[e] * f + es * V[base + d];
+            if (d < p.dim) {
+                float vv = (KV_DTYPE == 1u) ? mk_bf16_u16_to_f32(V_bf[base + d]) : V_f[base + d];
+                o[e] = o[e] * f + es * vv;
+            }
         }
     }
     if (lane == 0u) { maxes[warp] = m; sums[warp] = l; }
@@ -3590,10 +3608,14 @@ __global__ void k_mk_attention(float* arena, const float* K, const float* V, MK 
     }
     __syncthreads();
     if (warp != 0u) return;
-    float M = maxes[0];
-    for (uint32_t s = 1u; s < 8u; ++s) M = fmaxf(M, maxes[s]);
+    float M = -INFINITY;
+    for (uint32_t s = 0u; s < 8u; ++s) {
+        if (sums[s] > 0.0f) M = fmaxf(M, maxes[s]);
+    }
     float total = 0.0f;
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc[MAX_E];
+    #pragma unroll
+    for (uint32_t e = 0u; e < MAX_E; ++e) acc[e] = 0.0f;
     for (uint32_t s = 0u; s < 8u; ++s) {
         float f = (sums[s] == 0.0f) ? 0.0f : expf(maxes[s] - M);
         total += sums[s] * f;
@@ -3605,13 +3627,14 @@ __global__ void k_mk_attention(float* arena, const float* K, const float* V, MK 
     float* out = arena + p.y + (uint64_t)row * p.ys + (uint64_t)h * p.dim;
     for (uint32_t e = 0u; e < E; ++e) {
         uint32_t d = lane + 32u * e;
-        if (d < p.dim) out[d] = acc[e] / total;
+        if (d < p.dim) out[d] = (total > 0.0f) ? (acc[e] / total) : 0.0f;
     }
 }
 
 __global__ void k_mk_attention_gqa_splitk(
     float* __restrict__ arena, const float* __restrict__ K, const float* __restrict__ V,
-    float* __restrict__ part, MK p, const uint32_t* __restrict__ d_pos) {
+    float* __restrict__ part, MK p, const uint32_t* __restrict__ d_pos,
+    const uint32_t* __restrict__ d_swa_skip) {
     constexpr uint32_t SPLITS = 16u;
     __shared__ __align__(16) float s_k[256], s_v[256];
     pdl_wait();
@@ -3628,6 +3651,10 @@ __global__ void k_mk_attention_gqa_splitk(
     uint32_t row = p.row0 + r;
     uint32_t position = resolve_pos(p.pos, d_pos) + row;
     uint32_t start = (p.window && position + 1u > p.window) ? (position + 1u - p.window) : 0u;
+    if (d_swa_skip != nullptr) {
+        uint32_t sk = *d_swa_skip;
+        if (sk > start) start = sk;
+    }
     uint32_t E = (p.dim + 31u) >> 5;
     uint32_t d4 = p.dim >> 2;
 
@@ -3723,7 +3750,7 @@ __global__ void k_mk_attention_gqa_merge(
             acc += part[base_h + (uint64_t)s * (p.dim + 2u) + 2u + d] * f;
         }
     }
-    arena[p.y + (uint64_t)(p.row0 + r) * p.ys + (uint64_t)h * p.dim + d] = acc / total;
+    arena[p.y + (uint64_t)(p.row0 + r) * p.ys + (uint64_t)h * p.dim + d] = (total > 0.0f) ? (acc / total) : 0.0f;
     __syncthreads();
     if (d == 0u) pdl_trigger();
 }
@@ -3737,7 +3764,8 @@ __global__ void k_mk_attention_gqa_splitk_v2(
     MK p,
     uint32_t num_slots,
     const uint32_t* __restrict__ d_pos,
-    const uint32_t* __restrict__ d_slot_pos) {
+    const uint32_t* __restrict__ d_slot_pos,
+    const uint32_t* __restrict__ d_swa_skip) {
     __shared__ __align__(16) float s_k[8][256], s_v[8][256];
     pdl_wait();
     uint32_t kvh = blockIdx.x;
@@ -3755,6 +3783,10 @@ __global__ void k_mk_attention_gqa_splitk_v2(
     uint32_t slot_id = (d_slot_pos != nullptr) ? r : 0u;
     uint32_t position = (d_slot_pos != nullptr) ? d_slot_pos[r] : (resolve_pos(p.pos, d_pos) + row);
     uint32_t start = (p.window && position + 1u > p.window) ? (position + 1u - p.window) : 0u;
+    if (d_swa_skip != nullptr) {
+        uint32_t sk = *d_swa_skip;
+        if (sk > start) start = sk;
+    }
     uint32_t len = (position >= start) ? (position - start + 1u) : 0u;
     uint32_t t0 = start + (uint32_t)(((uint64_t)len * s) / SPLITS);
     uint32_t t1 = start + (uint32_t)(((uint64_t)len * (s + 1u)) / SPLITS);
@@ -4054,7 +4086,8 @@ __global__ __launch_bounds__(256, 1) void k_mk_attention_gqa_flash_prefill(
     float* __restrict__ part,
     MK p,
     uint32_t num_slots,
-    const uint32_t* __restrict__ d_pos) {
+    const uint32_t* __restrict__ d_pos,
+    const uint32_t* __restrict__ d_swa_skip) {
     constexpr uint32_t D = 256u, BQ = 16u, BK = 32u;
     constexpr uint32_t LDK = 264u, LDVT = 40u;
     __align__(16) __shared__ uint16_t s_k[BK][LDK];
@@ -4113,7 +4146,9 @@ __global__ __launch_bounds__(256, 1) void k_mk_attention_gqa_flash_prefill(
     float rsum0 = 0.0f, rsum1 = 0.0f;
     float qscale = p.scale * M_LOG2E_F;
 
+    uint32_t swa_skip = (d_swa_skip != nullptr) ? *d_swa_skip : 0u;
     uint32_t k_start = (p.window && min_q_pos + 1u > p.window) ? (min_q_pos + 1u - p.window) : 0u;
+    if (swa_skip > k_start) k_start = swa_skip;
     uint32_t k_end = max_q_pos + 1u;
     uint32_t total_k = (k_end > k_start) ? (k_end - k_start) : 0u;
     uint32_t total_tiles = (total_k + 31u) >> 5;
@@ -4293,7 +4328,8 @@ __global__ __launch_bounds__(256, 1) void k_mk_attention_gqa_flash_prefill(
                 mma_m16n8k16_bf16(s1, q_frag[db], bk1, s1);
             }
 
-            bool full_sub = (t_base + k_off + 16u <= min_q_pos + 1u) &&
+            bool full_sub = (t_base + k_off >= swa_skip) &&
+                            (t_base + k_off + 16u <= min_q_pos + 1u) &&
                             (t_base + k_off + 16u <= t_end) &&
                             (p.window == 0u || (t_base + k_off) + p.window > max_q_pos);
 
@@ -4311,7 +4347,7 @@ __global__ __launch_bounds__(256, 1) void k_mk_attention_gqa_flash_prefill(
             } else {
                 uint32_t kt_a = t_base + k_off + tid_in_grp * 2u;
                 auto eval_vis = [&](float raw, uint32_t kt, bool ok, uint32_t pos, float& out_s) -> bool {
-                    bool vis = ok && (kt < t_end) && (kt <= pos) && (p.window == 0u || (pos - kt) < p.window);
+                    bool vis = ok && (kt >= swa_skip) && (kt < t_end) && (kt <= pos) && (p.window == 0u || (pos - kt) < p.window);
                     out_s = vis ? (raw * qscale) : -INFINITY;
                     return vis;
                 };
@@ -12896,6 +12932,9 @@ int dispatch_inkling_kernel(
         if (p.rows == 0u) return 1;
         uint32_t kv_dt = (p.dtype > 0u) ? p.dtype : ctx->kv_dtype;
         if (kv_dt > 3u) kv_dt = 0u;
+        const uint32_t* d_swa_skip = (p.window != 0u && p.pad_r != 0u && ctx->d_swa_skip_pos != nullptr && p.pad_r < ctx->swa_skip_cap)
+            ? (ctx->d_swa_skip_pos + p.pad_r)
+            : nullptr;
         if (ctx->active_slots == 0u && !ctx->capturing && p.rows >= 16u &&
             p.kv_heads > 0u && (p.heads % p.kv_heads) == 0u &&
             (p.heads / p.kv_heads) == 8u && p.dim == 256u) {
@@ -12924,22 +12963,22 @@ int dispatch_inkling_kernel(
                     err = pdl_launch(ctx, gdim, dim3(256u), 0,
                         k_mk_attention_gqa_flash_prefill<S, 0u>,
                         (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr);
+                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr, d_swa_skip);
                 } else if (kv_dt == 1u) {
                     err = pdl_launch(ctx, gdim, dim3(256u), 0,
                         k_mk_attention_gqa_flash_prefill<S, 1u>,
                         (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr);
+                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr, d_swa_skip);
                 } else if (kv_dt == 2u) {
                     err = pdl_launch(ctx, gdim, dim3(256u), 0,
                         k_mk_attention_gqa_flash_prefill<S, 2u>,
                         (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr);
+                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr, d_swa_skip);
                 } else {
                     err = pdl_launch(ctx, gdim, dim3(256u), 0,
                         k_mk_attention_gqa_flash_prefill<S, 3u>,
                         (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr);
+                        ctx->d_attn_part, p, 1u, (const uint32_t*)nullptr, d_swa_skip);
                 }
                 if (err != cudaSuccess) {
                     cuda_set_error("gqa_flash_prefill: %s", cudaGetErrorString(err));
@@ -13000,22 +13039,22 @@ int dispatch_inkling_kernel(
                         err = pdl_launch(ctx, dim3(p.kv_heads, p.rows, S), dim3(gqa * 32u), 0,
                             k_mk_attention_gqa_splitk_v2<S, 0u>, (float*)bufs[0]->dev,
                             (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos);
+                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos, d_swa_skip);
                     } else if (kv_dt == 1u) {
                         err = pdl_launch(ctx, dim3(p.kv_heads, p.rows, S), dim3(gqa * 32u), 0,
                             k_mk_attention_gqa_splitk_v2<S, 1u>, (float*)bufs[0]->dev,
                             (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos);
+                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos, d_swa_skip);
                     } else if (kv_dt == 2u) {
                         err = pdl_launch(ctx, dim3(p.kv_heads, p.rows, S), dim3(gqa * 32u), 0,
                             k_mk_attention_gqa_splitk_v2<S, 2u>, (float*)bufs[0]->dev,
                             (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos);
+                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos, d_swa_skip);
                     } else {
                         err = pdl_launch(ctx, dim3(p.kv_heads, p.rows, S), dim3(gqa * 32u), 0,
                             k_mk_attention_gqa_splitk_v2<S, 3u>, (float*)bufs[0]->dev,
                             (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev,
-                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos);
+                            ctx->d_attn_part, p, num_slots, d_pos, d_slot_pos, d_swa_skip);
                     }
                     if (err != cudaSuccess) {
                         cuda_set_error("gqa_splitk_v2: %s", cudaGetErrorString(err));
@@ -13039,7 +13078,7 @@ int dispatch_inkling_kernel(
             else ok = launch_gqa_v2(MkSplitTag<256u>{});
             return ok ? 1 : 0;
         }
-        if (p.rows >= 1u && p.rows <= 8u && p.kv_heads > 0u &&
+        if (kv_dt == 0u && p.rows >= 1u && p.rows <= 8u && p.kv_heads > 0u &&
             (p.heads % p.kv_heads) == 0u && (p.heads / p.kv_heads) <= 8u &&
             (p.dim & 3u) == 0u && p.dim >= 32u && p.dim <= 256u) {
             constexpr uint32_t SPLITS = 16u;
@@ -13054,7 +13093,7 @@ int dispatch_inkling_kernel(
                     const uint32_t* d_pos = ctx->capturing ? ctx->d_step_pos : nullptr;
                     CUDA_OK(pdl_launch(ctx, dim3(p.kv_heads, p.rows, SPLITS), dim3(gqa * 32u), 0,
                         k_mk_attention_gqa_splitk, (float*)bufs[0]->dev, (const float*)bufs[1]->dev,
-                        (const float*)bufs[2]->dev, ctx->d_attn_part, p, d_pos));
+                        (const float*)bufs[2]->dev, ctx->d_attn_part, p, d_pos, d_swa_skip));
                     CUDA_OK(pdl_launch(ctx, dim3(mgrid), dim3(p.dim), 0,
                         k_mk_attention_gqa_merge, (float*)bufs[0]->dev, ctx->d_attn_part, p));
                 }
@@ -13062,7 +13101,30 @@ int dispatch_inkling_kernel(
             }
         }
         uint32_t grid = p.rows * p.heads;
-        if (grid > 0u) k_mk_attention<<<grid, 256, 0, ctx->stream>>>((float*)bufs[0]->dev, (const float*)bufs[1]->dev, (const float*)bufs[2]->dev, p, ctx->capturing ? ctx->d_step_pos : nullptr);
+        if (grid > 0u) {
+            const uint32_t* d_pos = ctx->capturing ? ctx->d_step_pos : nullptr;
+            if (p.dim > 512u || kv_dt > 1u) {
+                cuda_set_error("mk_attention unsupported dim=%u kv_dt=%u", p.dim, kv_dt);
+                return 0;
+            }
+            if (p.dim <= 256u) {
+                if (kv_dt == 1u) {
+                    k_mk_attention_impl<256u, 1u><<<grid, 256, 0, ctx->stream>>>(
+                        (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev, p, d_pos, d_swa_skip);
+                } else {
+                    k_mk_attention_impl<256u, 0u><<<grid, 256, 0, ctx->stream>>>(
+                        (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev, p, d_pos, d_swa_skip);
+                }
+            } else {
+                if (kv_dt == 1u) {
+                    k_mk_attention_impl<512u, 1u><<<grid, 256, 0, ctx->stream>>>(
+                        (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev, p, d_pos, d_swa_skip);
+                } else {
+                    k_mk_attention_impl<512u, 0u><<<grid, 256, 0, ctx->stream>>>(
+                        (float*)bufs[0]->dev, (const uint8_t*)bufs[1]->dev, (const uint8_t*)bufs[2]->dev, p, d_pos, d_swa_skip);
+                }
+            }
+        }
         CUDA_OK(cudaGetLastError());
         return 1;
     }
@@ -13348,4 +13410,26 @@ int dispatch_inkling_kernel(
         return 1;
     }
     return -1;
+}
+
+int cuda_warmup_attention_kernels(CudaCtx* ctx) {
+    (void)ctx;
+    cudaFuncAttributes attr{};
+    const void* funcs[] = {
+        (const void*)k_mk_attention_impl<256u, 0u>,
+        (const void*)k_mk_attention_impl<256u, 1u>,
+        (const void*)k_mk_attention_impl<512u, 0u>,
+        (const void*)k_mk_attention_impl<512u, 1u>,
+        (const void*)k_mk_attention_gqa_splitk,
+        (const void*)k_mk_attention_gqa_merge,
+        (const void*)k_mk_attention_gqa_splitk_v2<16u, 0u>,
+        (const void*)k_mk_attention_gqa_splitk_v2<16u, 1u>,
+        (const void*)k_mk_attention_gqa_merge_v2<16u>,
+        (const void*)k_mk_attention_gqa_flash_prefill<1u, 0u>,
+        (const void*)k_mk_attention_gqa_flash_prefill<1u, 1u>,
+    };
+    for (size_t i = 0; i < sizeof(funcs) / sizeof(funcs[0]); ++i) {
+        CUDA_OK(cudaFuncGetAttributes(&attr, funcs[i]));
+    }
+    return 1;
 }

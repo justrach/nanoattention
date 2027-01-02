@@ -102,6 +102,65 @@ int nano_generate_multimodal(
     void *user_data,
     NanoStats *out_stats);
 
+/* Opt-in MongrelKV (`MKKV` v1/v2 + `MHSP` v1/v2) policy & atomic hydration API.
+ * Disabled by default; call `nano_set_mongrel_kv_policy` to opt in (`NULL` disables). */
+typedef struct NanoMongrelKvPolicy {
+    const char *const *allowed_dirs;
+    size_t allowed_dir_count;
+    const char *hmac_key_file;
+    const char *expected_system_prompt_sha256;
+    const char *expected_base_fingerprint;
+    int32_t allow_inline_pages;
+} NanoMongrelKvPolicy;
+
+typedef struct NanoMongrelKvRequest {
+    /* Relative or allowed-dir path to .mkkv/.mhsp/.chsp (NULL if using page_b64). */
+    const char *page_path;
+    /* Optional base64-encoded inline page (requires allow_inline_pages != 0). */
+    const char *page_b64;
+    /* Optional inline manifest JSON (requires hmac_key_file). */
+    const char *manifest_json;
+    uint32_t pos_offset;
+    const char *tenant_id;
+    const char *expected_system_prompt_sha256;
+    const char *expected_base_fingerprint;
+    /* Effective system prompt text for system_prompt_sha256 binding (NULL = raw prompt). */
+    const char *system_prompt;
+    /* Prefix token ids [0..pos_offset) when pos_offset > 0 for MKKV pages. */
+    const uint32_t *prefix_tokens;
+    size_t prefix_len;
+} NanoMongrelKvRequest;
+
+typedef struct NanoMongrelKvCapabilities {
+    int32_t enabled;
+    int32_t supports_mongrel_kv;
+    int32_t supports_hybrid;
+    char format[16];
+    uint32_t num_layers;
+    uint32_t attn_layer_count;
+    uint32_t recr_layer_count;
+    uint16_t attn_layers[256];
+    uint16_t recr_layers[256];
+} NanoMongrelKvCapabilities;
+
+/* Query live, dynamically derived MongrelKV capabilities for `session`.
+ * Returns 0 on success, -1 on invalid arguments. */
+int nano_mongrel_kv_capabilities(
+    const NanoSession *session,
+    NanoMongrelKvCapabilities *out_caps);
+
+/* Configure MongrelKV policy on `session`. Passing NULL resets to disabled.
+ * Returns 0 on success, -1 on error (see `nano_last_error`). */
+int nano_set_mongrel_kv_policy(NanoSession *session, const NanoMongrelKvPolicy *policy);
+
+/* Verify, stage, and atomically hydrate a MongrelKV page into `session`'s engine.
+ * Marks the engine isolated from `.nkv` export and disables DFlash2 until `nano_reset`.
+ * Returns 0 on success (writing hydrated position to `out_position` if non-NULL), -1 on error. */
+int nano_hydrate_mongrel_kv_page(
+    NanoSession *session,
+    const NanoMongrelKvRequest *request,
+    uint32_t *out_position);
+
 #ifdef __cplusplus
 }
 #endif

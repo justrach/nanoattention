@@ -21,6 +21,8 @@ const tokenizer = @import("tokenizer.zig");
 const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
+const mongrelkv = @import("mongrelkv");
+const mongrelkv_hydrate = @import("mongrelkv_hydrate.zig");
 
 /// One turn of a conversation: `.system`, `.user` or `.assistant`, and its text.
 pub const Message = chat.Message;
@@ -52,6 +54,7 @@ pub const Model = struct {
     /// What the weight store and the program's setup were allocated from.
     arena: std.heap.ArenaAllocator,
     loaded: *loader.Loaded,
+    model_dir: []u8,
     tok: tokenizer.Tokenizer,
     template: chat.Template,
     /// The ids that open and close a reasoning segment, when the tokenizer has them.
@@ -61,6 +64,7 @@ pub const Model = struct {
     /// begins the same way (the same system message and examples) is only
     /// read from where it differs.
     held: std.ArrayList(u32) = .empty,
+    mk_req_cache: mongrelkv.RequestCache,
 
     pub fn load(gpa: std.mem.Allocator, directory: []const u8, options: Options) !*Model {
         const m = try gpa.create(Model);
@@ -85,6 +89,8 @@ pub const Model = struct {
             m.loaded.deinit();
             gpa.destroy(m.loaded);
         }
+        m.model_dir = try gpa.dupe(u8, directory);
+        errdefer gpa.free(m.model_dir);
 
         const map = try metal.Mapping.open(a, try std.fs.path.join(a, &.{ directory, "tokenizer.json" }));
         defer map.deinit();
@@ -93,13 +99,16 @@ pub const Model = struct {
         m.think_open = m.tok.addedId(m.template.think_open);
         m.think_close = m.tok.addedId(m.template.think_close);
         m.held = .empty;
+        m.mk_req_cache = mongrelkv.RequestCache.init(gpa, .{});
         return m;
     }
 
     pub fn deinit(m: *Model) void {
         const gpa = m.gpa;
+        m.mk_req_cache.deinit();
         m.held.deinit(gpa);
         m.tok.deinit();
+        gpa.free(m.model_dir);
         m.loaded.deinit();
         gpa.destroy(m.loaded);
         m.arena.deinit();
@@ -139,14 +148,14 @@ pub const Model = struct {
         if (prompt.items.len == 0) return error.EmptyPrompt;
         if (prompt.items.len >= engine.context) return error.PromptTooLong;
 
-        // What the state already holds of this prompt stays: back to where
-        // the two part (not all the way: the last token is read again, for
-        // its logits), or from nothing when that cannot be done.
+        // Never reuse MongrelKV-hydrated state for standard prefix-cached calls.
         var at: usize = 0;
-        while (at < m.held.items.len and at + 1 < prompt.items.len and m.held.items[at] == prompt.items[at]) at += 1;
-        if (at == 0 or engine.failed) at = 0 else engine.rewind(@intCast(at)) catch {
-            at = 0;
-        };
+        if (!engine.mongrel_kv_isolated) {
+            while (at < m.held.items.len and at + 1 < prompt.items.len and m.held.items[at] == prompt.items[at]) at += 1;
+            if (at == 0 or engine.failed) at = 0 else engine.rewind(@intCast(at)) catch {
+                at = 0;
+            };
+        }
         if (at == 0) engine.reset();
         m.held.clearRetainingCapacity();
         errdefer m.held.clearRetainingCapacity();
@@ -180,6 +189,109 @@ pub const Model = struct {
             } else if (!thinking) try stream.push(gpa, &m.tok, id, true, &out);
             if (limits.until) |end| if (std.mem.indexOf(u8, out.items, end) != null) break;
             // The last token is not fed back: nothing follows it.
+            if (made == limits.max_tokens or engine.position >= engine.context) break;
+            try engine.forward(&.{id}, 0);
+            row = 0;
+        }
+        try stream.finish(gpa, &out);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Opt-in MongrelKV-hydrated turn. Fails closed unless `policy` allows the page,
+    /// binds `system_prompt_sha256` against any `.system` message in `messages`,
+    /// disables thinking, isolates the engine from `m.held` prefix reuse, and runs
+    /// greedy continuation decode from the hydrated KV/hybrid state.
+    pub fn replyWithMongrelKv(
+        m: *Model,
+        gpa: std.mem.Allocator,
+        policy: ?*const mongrelkv.LaunchConfig,
+        req_in: mongrelkv.DirectRequest,
+        messages: []const Message,
+        limits: Limits,
+    ) ![]u8 {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const engine = &m.loaded.engine;
+
+        const clean = try a.alloc(Message, messages.len);
+        var sys_buf: std.ArrayList(u8) = .empty;
+        var saw_system = false;
+        for (clean, messages) |*c, msg| {
+            const s = try sanitized(a, msg.content);
+            c.* = .{ .role = msg.role, .content = s };
+            if (msg.role == .system) {
+                saw_system = true;
+                if (sys_buf.items.len > 0) try sys_buf.append(a, '\n');
+                try sys_buf.appendSlice(a, s);
+            }
+        }
+        var req = req_in;
+        if (req.effective_system_prompt == null) {
+            req.effective_system_prompt = if (saw_system) sys_buf.items else (m.template.default_system orelse "");
+        }
+
+        const text = try m.template.render(a, clean, .{ .thinking = false, .generate = true });
+        var prompt: std.ArrayList(u32) = .empty;
+        try m.tok.encode(a, text, &prompt);
+        if (prompt.items.len == 0) return error.EmptyPrompt;
+        if (req.pos_offset >= prompt.items.len) return error.PrefixTooShort;
+        const suffix = prompt.items[req.pos_offset..];
+
+        const gpu_cache = try mongrelkv_hydrate.getOrAttachGpuCache(engine);
+        const res = mongrelkv_hydrate.hydrateDirectCached(
+            engine,
+            gpa,
+            &m.mk_req_cache,
+            gpu_cache,
+            req,
+            policy,
+            m.model_dir,
+            prompt.items[0..req.pos_offset],
+            false,
+            null,
+            .{
+                .allow_prefix_reuse = true,
+                .extra_reserved_tokens = @as(u64, suffix.len) + 1,
+            },
+        );
+        switch (res) {
+            .ok => {},
+            .rejected, .none => return error.MongrelKvRejected,
+            .err => |err| return switch (err) {
+                error.ContextOverflow => error.PromptTooLong,
+                else => err,
+            },
+        }
+        m.held.clearRetainingCapacity();
+
+        var at: usize = 0;
+        var row: u32 = 0;
+        while (at < suffix.len) {
+            const n = @min(engine.batch, suffix.len - at);
+            const last = at + n == suffix.len;
+            try engine.forward(suffix[at..][0..n], if (last) @intCast(n - 1) else @intCast(n));
+            row = @intCast(n - 1);
+            at += n;
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var stream: tokenizer.Stream = .{};
+        defer stream.deinit(gpa);
+        var thinking = false;
+        var made: u32 = 0;
+        while (made < limits.max_tokens) {
+            if (limits.stop) |flag| if (flag.load(.acquire)) break;
+            const id = try engine.next(row);
+            made += 1;
+            if (std.mem.indexOfScalar(u32, m.loaded.program.meta.eos, id) != null) break;
+            if (m.think_open != null and id == m.think_open.?) {
+                thinking = true;
+            } else if (m.think_close != null and id == m.think_close.?) {
+                thinking = false;
+            } else if (!thinking) try stream.push(gpa, &m.tok, id, true, &out);
+            if (limits.until) |end| if (std.mem.indexOf(u8, out.items, end) != null) break;
             if (made == limits.max_tokens or engine.position >= engine.context) break;
             try engine.forward(&.{id}, 0);
             row = 0;

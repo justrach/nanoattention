@@ -27,6 +27,8 @@ pub const Template = struct {
     think_close: []const u8,
     /// Whether the generation prompt opens inside a reasoning segment (`<think>`).
     starts_in_think: bool = true,
+    /// Default system prompt rendered by `render` when the caller omits an explicit `.system` message.
+    default_system: ?[]const u8 = null,
 };
 
 fn pythonSpace(cp: u21) bool {
