@@ -5,6 +5,8 @@ python3 scripts/check_glimmer_session.py --bin build/glimmer/nano-glimmer --mode
 Add --draft DIR --draft-tree to check speculative decoding. No downloads.
 Use --check-partial-cache on engines with prefix caching and --check-second-cold
 to compare the extended prompt against another independent generation.
+Use --check-session-prefix --max-ctx 8192 to exercise a 7048-token prefix
+extended to 7533 tokens, followed by a single-token tail and a changed prefix.
 """
 
 import argparse
@@ -39,6 +41,7 @@ def generate(proc, prompt, count, *, start=None):
     print(f"GENERATE {count} {prompt}", file=proc.stdin, flush=True)
     size = prompt.count(",") + 1
     prefill = -1
+    initial = None
     decoded = 0
     partial = streaming = False
     while True:
@@ -46,8 +49,10 @@ def generate(proc, prompt, count, *, start=None):
         if parts[0] == "PREFILL":
             done, total = map(int, parts[1:])
             require(not decoded and prefill < done <= total == size, f"Bad prefill: {parts}")
-            if prefill == -1 and start is not None:
-                require(done == start, f"Expected prefill to start at {start}, got {parts}")
+            if initial is None:
+                initial = done
+                if start is not None:
+                    require(done == start, f"Expected prefill to start at {start}, got {parts}")
             prefill = done
             partial |= 0 < done < size
         elif parts[0] == "DECODE":
@@ -65,7 +70,7 @@ def generate(proc, prompt, count, *, start=None):
     require(streaming, "Missing decode progress before the final result")
     ids = tokens(frame(proc), count)
     require(decoded == len(ids), f"Last DECODE was {decoded} for {len(ids)} generated tokens")
-    print(f"PASS {size} prompt tokens, {count} generated, progress and stats in order", flush=True)
+    print(f"PASS prefill started at {initial}/{size}, {count} generated, progress and stats in order", flush=True)
     return ids
 
 
@@ -102,10 +107,12 @@ def check_cold(cmd, seconds, prompt, expected):
 
 
 def check(cmd, cache, args):
-    # The extended prompt probes the previous 64-token chunk boundary.
-    prompt = ",".join(str(100 + i % 97) for i in range(128))
-    extended = prompt + ",200,201,202"
-    cached = 128 if args.check_partial_cache else None
+    # The small case starts on a chunk boundary. The long case deliberately
+    # saves only 7048, so looking for 7533 and its floor (6144) cannot hit.
+    size, extra = (7048, 485) if args.check_session_prefix else (128, 3)
+    prompt = ",".join(str(100 + i % 97) for i in range(size))
+    extended = prompt + "".join(f",{200 + i % 31}" for i in range(extra))
+    cached = size if args.check_partial_cache or args.check_session_prefix else None
     with subprocess.Popen([cmd[0], "--session", *cmd[1:], "--prefix-cache", cache],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         signal.signal(signal.SIGALRM, timeout)
@@ -116,6 +123,16 @@ def check(cmd, cache, args):
             first = generate(proc, prompt, 24, start=0)
             check_malformed(proc, args.max_ctx)
             second = generate(proc, extended, 12, start=cached)
+            if cached:
+                # Both the floor and the previous length can hit in the small
+                # case. Only the longer hit leaves exactly one new token.
+                tail = extended + ",231"
+                third = generate(proc, tail, 12, start=size + extra)
+                exact = generate(proc, tail, 12, start=size + extra + 1)
+                require(exact == third, "Full hit changed the generated tokens")
+                # A longer request with different initial IDs must be cold.
+                changed = "232," + tail.split(",", 1)[1] + ",233"
+                generate(proc, changed, 12, start=0)
             repeat = generate(proc, prompt, 24, start=cached)
             require(first == repeat, "Repeating the first prompt changed the generated tokens")
             # Leave stdin open so an implementation that relies on EOF fails.
@@ -129,9 +146,12 @@ def check(cmd, cache, args):
 
     # Start the uncached reference only after releasing the resident weights.
     check_cold(cmd, args.timeout, prompt, first)
+    if cached:
+        # A partial hit must compute fresh logits for the last token.
+        check_cold(cmd, args.timeout, tail, third)
     if args.check_second_cold:
         check_cold(cmd, args.timeout, extended, second)
-    print("PASS one READY, three requests, malformed input recovery, QUIT and cold token parity")
+    print("PASS one READY, malformed input recovery, QUIT and cold token parity")
 
 
 def main():
@@ -143,7 +163,9 @@ def main():
     parser.add_argument("--draft-tree", action="store_true")
     parser.add_argument("--disable-ane", action="store_true")
     parser.add_argument("--check-partial-cache", action="store_true",
-                        help="Require a partial prefix hit followed by an exact hit")
+                        help="Check a short prefix chain, full hit and cold miss")
+    parser.add_argument("--check-session-prefix", action="store_true",
+                        help="Check a 7048 to 7533 token extension with 2048-token chunks")
     parser.add_argument("--check-second-cold", action="store_true",
                         help="Also compare the extended prompt to cold generation")
     parser.add_argument("--max-ctx", type=int, default=4096)
@@ -151,8 +173,10 @@ def main():
     args = parser.parse_args()
     if args.max_ctx < 152:
         parser.error("--max-ctx must fit 128 prompt tokens plus 24 generated tokens")
+    if args.check_session_prefix and args.max_ctx < 7547:
+        parser.error("--check-session-prefix needs --max-ctx 7547 or higher")
     cmd = [args.bin.resolve(), "--model", args.model, "--raw", "--max-ctx", str(args.max_ctx),
-           "--chunk", "64", "--ignore-eos"]
+           "--chunk", "2048" if args.check_session_prefix else "64", "--ignore-eos"]
     if args.shaders:
         cmd += ["--shaders", args.shaders]
     if args.draft:
