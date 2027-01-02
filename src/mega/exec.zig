@@ -12872,7 +12872,7 @@ pub fn q8Fast(w: weights.Weight, cols: u32) bool {
         cols % 16 == 0 and cols % q.group_size == 0 and q.scale_dtype <= 2 and q.bias_dtype <= 2;
 }
 
-/// Group size from config.json's MLX "quantization" object (0 = unquantized).
+/// Affine group size from config.json (0 = no affine groups).
 /// For mixed-quantization configs where top-level `mode` is non-affine (e.g.
 /// "nvfp4"), scan per-tensor overrides for an `"affine"` entry's `group_size`.
 pub fn quantGroup(a: std.mem.Allocator, config_bytes: []const u8) !u32 {
@@ -12899,11 +12899,24 @@ pub fn quantGroup(a: std.mem.Allocator, config_bytes: []const u8) !u32 {
             return 0;
         }
     }
-    const g = q.object.get("group_size") orelse return error.InvalidConfig;
+    const g = q.object.get("group_size") orelse {
+        // The official Inkling checkpoint records ModelOpt NVFP4 metadata
+        // here. Its native tensor layout has no MLX affine group size.
+        if (!parsed.object.contains("quantization") and !q.object.contains("mode") and
+            jsonStringIs(parsed.object.get("model_type"), "inkling2_loop") and
+            jsonStringIs(q.object.get("quant_method"), "modelopt") and
+            jsonStringIs(q.object.get("quant_algo"), "NVFP4")) return 0;
+        return error.InvalidConfig;
+    };
     return switch (g) {
         .integer => |n| std.math.cast(u32, n) orelse error.InvalidConfig,
         else => error.InvalidConfig,
     };
+}
+
+fn jsonStringIs(value: ?std.json.Value, expected: []const u8) bool {
+    const v = value orelse return false;
+    return v == .string and std.mem.eql(u8, v.string, expected);
 }
 
 const PleDeviceDesc = extern struct {
@@ -13113,6 +13126,35 @@ test "Engine d2_gate backoff helpers preserve spins<=16 stress tests and disable
     try std.testing.expect(!shouldDisableD2Gate(200_000, 1, 2));
     try std.testing.expect(shouldDisableD2Gate(200_000, 2, 0));
     try std.testing.expect(shouldDisableD2Gate(20_000_000, 0, 3));
+}
+
+test "quantGroup recognizes the official Inkling 2 Mini ModelOpt NVFP4 checkpoint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqual(@as(u32, 0), try quantGroup(a,
+        \\{"model_type":"inkling2_loop","quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}
+    ));
+}
+
+test "quantGroup keeps affine validation and the Inkling exception narrow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{
+        "{\"model_type\":\"other\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}",
+        "{\"model_type\":\"inkling2_loop\",\"quantization\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}",
+        "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"other\",\"quant_algo\":\"NVFP4\"}}",
+        "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"OTHER\"}}",
+        "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\",\"mode\":\"affine\"}}",
+        "{\"model_type\":\"inkling2_loop\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\",\"group_size\":\"bad\"}}",
+    }) |config| try std.testing.expectError(error.InvalidConfig, quantGroup(a, config));
+
+    try std.testing.expectEqual(@as(u32, 32), try quantGroup(a,
+        \\{"model_type":"inkling2_loop","quantization":{"group_size":32},"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}
+    ));
 }
 
 test "quantGroup supports unquantized, uniform affine, and mixed OptiQ quantization configs" {

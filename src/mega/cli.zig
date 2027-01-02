@@ -23,7 +23,7 @@ const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.3.95";
+pub const version = "0.3.96";
 
 extern "c" fn isatty(c_int) c_int;
 extern "c" fn read(c_int, [*]u8, usize) isize;

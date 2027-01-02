@@ -72,6 +72,8 @@ FIRELANG_ROOT=/path/to/firelang bash scripts/build_glimmer_fire.sh
   --prompt "Write an LRU cache in Python" --max-tokens 128
 ```
 
+For repeated INT4 or INT8 requests, use [resident Glimmer generation](docs/glimmer-session.md). The `--session` mode keeps the weights loaded and reports prompt and output token counts over stdout.
+
 Configure hybrid ANE prefill with `--ane-f <N>` (default `7168`), `--ane-s <N>` (default `0` = auto `512` for `768–1,535t` / `1024` for `>=1,536t`, lazy-skipped `<768t`), `--ane-cache <dir>`, or disable it with `--disable-ane` (pure-GPU `chunk=2048`); pass `--prefix-cache <dir>` for opt-in on-disk KV/draft prefix reuse; DFlash2 tree scoring auto-calibrates by draft group size (`gs=256` -> `92/20`, `BF16→gs=64` -> `100/0`, `inv_temp=0.70`) and can be overridden with `--tree-cal`, `--no-tree-cal`, `--tree-gamma <x100>`, and `--tree-tail <x10>`. See the [hill-climb log](benchmarks/muse-glimmer-1.5-30b-hillclimb.md) and [benchmark JSON](benchmarks/muse-glimmer-1.5-30b-vs-splash-mlx.json).
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.
