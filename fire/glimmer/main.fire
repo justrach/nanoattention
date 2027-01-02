@@ -1,6 +1,6 @@
 -- Nano-Glimmer CLI entry point: prefill, autoregressive & DFlash2 speculative chain/tree decode,
 -- 3/4-gram history lookup, resident --repeats N, logit dump, tokenize/detok, and STATS reporting.
--- opts struct (56 u64 words = 448 bytes):
+-- opts struct (57 u64 words = 456 bytes):
 --  0=modelDir, 1=draftDir, 2=draftBlock(0=auto), 3=prompt, 4=promptFile, 5=promptCsv,
 --  6=maxTok(64), 7=maxCtx(8192), 8=chunk(0=auto->aneS or 512 if ANE off), 9=warmup(0), 10=bench(0), 11=profile(0),
 --  12=forceM3(0), 13=dumpLogitsPath(0), 14=dumpPos(u64Max), 15=tokenizeText(0),
@@ -14,6 +14,7 @@
 --  41=loopScalePct(100), 42=skipDraftLayersStr(0), 43=loopAdapterPath(0), 44=traceStepsStr(0),
 --  45=aneVerify(0), 46=imageFeatsPath(0), 47=tempBits(0), 48=topPBits(1.0f), 49=seed(42)
 --  50=clsTelInPath(0), 51=clsTelOutPath(0), 52=maxSeq(0), 53=promptTokensFile(0), 54=rawOutputPath(0), 55=clsServe(0)
+--  56=session(0): persistent single-lane token generation on stdin/stdout
 
 partial def parseCliArgsD(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : u64 uses [Cli, Console.Write, Store] :=
   if strEq(a, Store.lit("--dump-layer-stats")) = 1 then
@@ -130,6 +131,9 @@ partial def parseCliArgsC(argc: u64, i: u64, opts: u64, a: u64, hasNext: u64) : 
   else if strEq(a, Store.lit("--raw-output")) = 1 && hasNext = 1 then
     let w := st(opts, 54, Cli.argStore(chkAdd(i, 1)));
     chkAdd(i, 2)
+  else if strEq(a, Store.lit("--session")) = 1 then
+    let w := st(opts, 56, 1);
+    chkAdd(i, 1)
   else if strEq(a, Store.lit("--cls-serve")) = 1 then
     let w := st(opts, 55, 1);
     chkAdd(i, 1)
@@ -383,6 +387,22 @@ partial def validateSamplingOpts(opts: u64) : u64 uses [Console.Write, Store] :=
 -- 3968 covers up to 38 Hybrid2 chunks (~78K tokens) with zero inter-chunk mSync under FIRE_ANE_MAX_JOBS=4096.
 def aneSafeJobWindow() : u64 := 3968
 
+-- Engine word 319 is zero outside --session. Report synchronized prefill
+-- chunks and committed output only (never unverified draft proposals).
+partial def sessionProgress(eng: u64, done: u64, total: u64) : u64 uses [Console.Write, Store] :=
+  if ld(eng, 319) = 0 then 0
+  else
+    let sb := sbNew(64);
+    let label := if total = 0 then Store.lit("DECODE ") else Store.lit("PREFILL ");
+    let a := sbPushStr(sb, label);
+    let b := sbPushU64(sb, done);
+    let c := if total = 0 then 0 else
+      let space := sbPushByte(sb, 32);
+      sbPushU64(sb, total);
+    let nl := sbPushByte(sb, 10);
+    let wr := sbFlushFd(1, sb);
+    sbFree(sb)
+
 -- Prefill prompt tokens in chunks of chunkSz. Commits traces to draft only for the last 2048 tokens (exact!).
 -- Uses single upfront token upload + offset-indexed eng[68] + mBarrier (non-blocking across chunks!).
 partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64, chunkSz: u64, dumpPath: u64, dumpPos: u64) : u64 uses [Clock, Console.Write, Disk.Write, Metal, Store] :=
@@ -443,6 +463,7 @@ partial def prefillChunks(eng: u64, promptIds: u64, nPrompt: u64, startIdx: u64,
     else 0;
 
     let wPos := st(eng, 15, endIdx);
+    let notify := if isLast = 0 then sessionProgress(eng, endIdx, nPrompt) else 0;
     prefillChunks(eng, promptIds, nPrompt, endIdx, chunkSz, dumpPath, dumpPos)
 
 -- Standard autoregressive target decode loop
@@ -463,6 +484,7 @@ partial def decodeAutoLoop(eng: u64, genBox: u64, curTok: u64, maxTok: u64, igno
         let nxtTok := Metal.readU32(ctx, ld(eng, 69), 0);
         let wPos := st(eng, 15, chkAdd(curPos, 1));
         let p := outPushTok(genBox, nxtTok);
+        let notify := sessionProgress(eng, ld(genBox, 1), 0);
         decodeAutoLoop(eng, genBox, nxtTok, maxTok, ignoreEos)
 
 -- Speculative linear chain acceptance loop
@@ -507,6 +529,7 @@ partial def decodeSpecLoop(eng: u64, genBox: u64, anchorTok: u64, blockR: u64, m
 
         let propP := chkSub(blockR, 1);
         let kAcc := acceptSpecChain(eng, genBox, 0, propP, maxTok, ignoreEos, res2);
+        let notify := sessionProgress(eng, ld(genBox, 1), 0);
         let nextAnchor := ld(res2, 0);
         let hitEos := ld(res2, 1);
         let nCommitted := chkAdd(kAcc, 1);
@@ -743,6 +766,7 @@ partial def decodeSpecTreeLoop(eng: u64, tState: u64, anchorTok: u64) : u64 uses
         let sy := mSync(ctx);
 
         let kAcc := acceptSpecTree(eng, tState, 0, 0, 0);
+        let notify := sessionProgress(eng, ld(genBox, 1), 0);
         let nextAnchor := ld(res3, 0);
         let hitEos := ld(res3, 1);
         let needCmp := ld(res3, 2);
@@ -782,6 +806,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
     pcTryLoad(eng, opts, cfgHash, promptIds, pFloor, nPrompt, pcRes4)
   else 0;
   let startIdx := if hitFull = 1 then nPrompt else if hitPart = 1 then pFloor else 0;
+  let initial := if startIdx < nPrompt then sessionProgress(eng, startIdx, nPrompt) else 0;
 
   let remToks := chkSub(nPrompt, startIdx);
   let aneInitNs := if startIdx < nPrompt && chunkSz >= chkDiv(ld(eng, 160), 2) then aneEnsureInit(eng, remToks) else 0;
@@ -798,6 +823,7 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let rawPreNs := chkSub(tPre1, tPre0);
   let preNs := if rawPreNs > aneInitNs then chkSub(rawPreNs, aneInitNs) else 0;
   let firstTok := if hitFull = 1 then ld(pcRes4, 1) else Metal.readU32(ctx, ld(eng, 69), 0);
+  let complete := sessionProgress(eng, nPrompt, nPrompt);
 
   let uPcLog := if usePc = 1 then
     if hitFull = 1 then
@@ -1241,6 +1267,7 @@ partial def runOnce(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, metrics: 
   let gw1 := st(genBox, 1, 0);
   let gw2 := st(genBox, 2, u64Max2(maxTok, 16));
   let pFirst := if maxTok > 0 then outPushTok(genBox, firstTok) else 0;
+  let firstProgress := if maxTok > 0 then sessionProgress(eng, 1, 0) else 0;
 
   let statsBox := zalloc(16);
   let res3 := zalloc(24);
@@ -1356,7 +1383,7 @@ partial def printStatsPrefixed(eng: u64, prefixH: u64, runIdx: u64, loadNs: u64,
   let a28 := sbPushStr(sb, Store.lit(" mean_acc_x100="));
   let a29 := sbPushU64(sb, meanAccX100);
   let a30 := sbPushByte(sb, 10);
-  let fl := sbFlushFd(2, sb);
+  let fl := if ld(eng, 319) = 1 then sbFlushFd(1, sb) else sbFlushFd(2, sb);
   sbFree(sb)
 
 -- Simple insertion sort on small u64 array of length n for exact median across repeats
@@ -3107,8 +3134,94 @@ partial def runBatchMain(modelDir: u64, opts: u64, schedCfg: u64) : u64 uses [Cl
   let cl := Metal.close(ld(eng, 0));
   Console.exit(0)
 
+partial def sessionLine(text: u64) : u64 uses [Console.Write, Store] :=
+  let sb := sbNew(64);
+  let msg := sbPushStr(sb, text);
+  let nl := sbPushByte(sb, 10);
+  let flush := sbFlushFd(1, sb);
+  sbFree(sb)
+
+-- The one-shot CSV reader tolerates arbitrary separators. A session must
+-- reject a malformed request in full before changing any inference state.
+partial def sessionIds(line: u64, pos: u64, end: u64, ids: u64, count: u64, limit: u64, vocab: u64, tmp: u64) : u64 uses [Store] :=
+  if pos >= end || count >= limit then 0
+  else
+    let stop := parseCsvSkipDigits(line, end, pos);
+    let ok := parseU64SliceTry(line, pos, chkSub(stop, pos), tmp);
+    if ok = 0 || ld(tmp, 0) >= vocab then 0
+    else
+      let w := st32(ids, count, ld(tmp, 0));
+      let next := chkAdd(count, 1);
+      if stop = end then next
+      else if ld8(line, stop) != 44 then 0
+      else sessionIds(line, chkAdd(stop, 1), end, ids, next, limit, vocab, tmp)
+
+partial def sessionGenerate(eng: u64, opts: u64, line: u64, fields: u64, ids: u64, tmp: u64) : u64 uses [Clock, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let valid := parseU64SliceTry(line, ld(fields, 2), ld(fields, 3), tmp);
+  let budget := ld(tmp, 0);
+  let context := ld(opts, 7);
+  if valid = 0 || budget = 0 || budget >= context then sessionLine(Store.lit("ERROR InvalidBudget"))
+  else
+    let start := ld(fields, 4);
+    let count := sessionIds(line, start, chkAdd(start, ld(fields, 5)), ids, 0, chkSub(context, budget), ld(ld(eng, 1), 6), tmp);
+    if count = 0 then sessionLine(Store.lit("ERROR InvalidPromptOrContext"))
+    else
+      let w := st(opts, 6, budget);
+      let metrics := zalloc(64);
+      let box := runOnce(eng, ids, count, opts, metrics);
+      let stats := printStatsPrefixed(eng, Store.lit("STATS "), 0, 0, count, ld(box, 1), metrics);
+      let sb := sbNew(512);
+      let prefix := sbPushStr(sb, Store.lit("GEN_TOKENS "));
+      let csv := printCsvIdsLoop(sb, ld(box, 0), 0, ld(box, 1));
+      let nl := sbPushByte(sb, 10);
+      let flush := sbFlushFd(1, sb);
+      let freeSb := sbFree(sb);
+      let freeIds := Store.free(ld(box, 0));
+      let freeBox := Store.free(box);
+      Store.free(metrics)
+
+-- Allow every u32 token plus a comma. readLineStore drains oversized
+-- lines and truncates to its limit, so reserve one extra byte to detect it.
+partial def sessionLoop(eng: u64, opts: u64, fields: u64, ids: u64, tmp: u64) : u64 uses [Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let cap := chkAdd(chkMul(ld(opts, 7), 11), 65);
+  let line := Console.readLineStore(cap);
+  if line = 0 then 0
+  else
+    let n := if Store.len(line) >= cap then 0 else splitLineTokensLoop(line, 0, Store.len(line), fields, 0);
+    let off := ld(fields, 0);
+    let len := ld(fields, 1);
+    if n = 1 && sliceEqLit(line, off, len, Store.lit("QUIT")) = 1 then Store.free(line)
+    else
+      let reply := if n = 3 && sliceEqLit(line, off, len, Store.lit("GENERATE")) = 1 then
+        sessionGenerate(eng, opts, line, fields, ids, tmp)
+      else sessionLine(Store.lit("ERROR ExpectedGenerateOrQuit"));
+      let freeLine := Store.free(line);
+      sessionLoop(eng, opts, fields, ids, tmp)
+
+partial def runSession(modelDir: u64, opts: u64, chunk: u64, schedCfg: u64) : u64 uses [Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
+  let context := ld(opts, 7);
+  let check := if context < 2 || context > 1048576 then die(Store.lit("Invalid session context")) else 0;
+  let draft := ld(opts, 1);
+  let wantDraft := if draft != 0 && ld(opts, 19) = 0 then 1 else 0;
+  let flags := chkAdd(chkAdd(ld(opts, 12), chkMul(ld(opts, 11), 2)), chkMul(wantDraft, 4));
+  -- Match the one-shot path's lookahead padding without changing the
+  -- user-visible limit. runOnce resets both target and draft positions.
+  let eng := engineLoad(modelDir, ld(opts, 18), chkAdd(context, 64), chunk, flags, 1, schedCfg);
+  let progress := st(eng, 319, 1);
+  let ane := aneConfigure(eng, opts, modelDir);
+  let load := if wantDraft = 1 then draftLoad(eng, draft, ld(opts, 35), chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2))) else 0;
+  let cal := applyAutoTreeCal(eng, opts);
+  let fields := zalloc(128);
+  let ids := Store.alloc(chkMul(context, 4));
+  let tmp := zalloc(8);
+  let ready := sessionLine(Store.lit("READY"));
+  let loop := sessionLoop(eng, opts, fields, ids, tmp);
+  let stop := aneShutdown(eng);
+  let close := Metal.close(ld(eng, 0));
+  Console.exit(0)
+
 partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Write, Files.Read, Metal, Store] :=
-  let opts := zalloc(448);
+  let opts := zalloc(456);
   let d2 := st(opts, 2, 0);
   let d6 := st(opts, 6, 64);
   let d7 := st(opts, 7, 8192);
@@ -3157,6 +3270,10 @@ partial def run() : u64 uses [Cli, Clock, Console.Read, Console.Write, Disk.Writ
   if modelDir = 0 then die(Store.lit("Usage: nano-glimmer --model DIR [--draft DIR] [--batch 1|2|4|8] [--prompt TEXT] ..."))
   else if (ld(opts, 55) != 0 || ld(opts, 50) != 0) && (bSize != 1 || ld(opts, 39) != 0 || ld(opts, 40) != 0 || ld(opts, 42) != 0 || ld(opts, 43) != 0 || ld(opts, 38) != 0 || ld(opts, 46) != 0 || ld(opts, 47) != 0 || ld(opts, 44) != 0) then die(Store.lit("CLS requires greedy text, a single lane and the full layer schedule"))
   else if bSize != 1 && (ld(opts, 53) != 0 || ld(opts, 54) != 0) then die(Store.lit("Raw token I/O requires --batch 1"))
+  else if ld(opts, 56) != 0 then
+    if bSize != 1 || ld(opts, 55) != 0 || ld(opts, 50) != 0 || ld(opts, 46) != 0 || ld(opts, 47) != 0 || ld(opts, 13) != 0 then
+      die(Store.lit("--session requires single-lane greedy text generation"))
+    else runSession(modelDir, opts, maxChunkReq, schedCfg)
   else if ld(opts, 55) != 0 then
     runClsServe(modelDir, opts, maxChunkReq, schedCfg)
   else if ld(opts, 50) != 0 then
