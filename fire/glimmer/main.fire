@@ -387,7 +387,8 @@ partial def validateSamplingOpts(opts: u64) : u64 uses [Console.Write, Store] :=
 -- 3968 covers up to 38 Hybrid2 chunks (~78K tokens) with zero inter-chunk mSync under FIRE_ANE_MAX_JOBS=4096.
 def aneSafeJobWindow() : u64 := 3968
 
--- Engine word 319 is zero outside --session. Report synchronized prefill
+-- Engine word 319 points to the last cached input length in --session
+-- and is zero outside it. Report synchronized prefill
 -- chunks and committed output only (never unverified draft proposals).
 partial def sessionProgress(eng: u64, done: u64, total: u64) : u64 uses [Console.Write, Store] :=
   if ld(eng, 319) = 0 then 0
@@ -801,11 +802,23 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
 
   let tPre0 := Clock.ns();
   let hitFull := if usePc = 1 then pcTryLoad(eng, opts, cfgHash, promptIds, nPrompt, nPrompt, pcRes4) else 0;
-  let pFloor := chkMul(chkDiv(nPrompt, chunkSz), chunkSz);
-  let hitPart := if usePc = 1 && hitFull = 0 && pFloor > 0 && pFloor < nPrompt then
-    pcTryLoad(eng, opts, cfgHash, promptIds, pFloor, nPrompt, pcRes4)
-  else 0;
-  let startIdx := if hitFull = 1 then nPrompt else if hitPart = 1 then pFloor else 0;
+  -- A tool result extends the previous input, which need not end on a chunk
+  -- boundary. Probe the two distinct shorter candidates longest first. Length
+  -- is only a hint: pcTryLoad still checks the configuration and every ID.
+  let session := ld(eng, 319);
+  let startIdx := if hitFull = 1 then nPrompt else if usePc = 0 then 0 else
+    let prev := if session != 0 then ld(session, 0) else 0;
+    let pPrev := if prev < nPrompt then prev else 0;
+    let floor := chkMul(chkDiv(nPrompt, chunkSz), chunkSz);
+    let pFloor := if floor < nPrompt then floor else 0;
+    let longer := u64Max2(pPrev, pFloor);
+    let shorter := u64Min(pPrev, pFloor);
+    if longer = 0 then 0
+    else if pcTryLoad(eng, opts, cfgHash, promptIds, longer, nPrompt, pcRes4) = 1 then longer
+    else if shorter = 0 || shorter = longer then 0
+    else if pcTryLoad(eng, opts, cfgHash, promptIds, shorter, nPrompt, pcRes4) = 1 then shorter
+    else 0;
+  let hitPart := if hitFull = 0 && startIdx > 0 then 1 else 0;
   let initial := if startIdx < nPrompt then sessionProgress(eng, startIdx, nPrompt) else 0;
 
   let remToks := chkSub(nPrompt, startIdx);
@@ -825,16 +838,19 @@ partial def prefillWithCache(eng: u64, promptIds: u64, nPrompt: u64, opts: u64, 
   let firstTok := if hitFull = 1 then ld(pcRes4, 1) else Metal.readU32(ctx, ld(eng, 69), 0);
   let complete := sessionProgress(eng, nPrompt, nPrompt);
 
-  let uPcLog := if usePc = 1 then
+  let cachedBytes := if usePc = 1 then
     if hitFull = 1 then
-      pcLogHit(1, nPrompt, 0, ld(pcRes4, 2), preNs)
+      let lFull := pcLogHit(1, nPrompt, 0, ld(pcRes4, 2), preNs);
+      ld(pcRes4, 2)
     else
       let lPart := if hitPart = 1 then pcLogHit(0, startIdx, chkSub(nPrompt, startIdx), ld(pcRes4, 2), preNs) else 0;
       let tSv0 := Clock.ns();
       let svBytes := pcSave(eng, opts, cfgHash, promptIds, nPrompt, firstTok);
       let tSv1 := Clock.ns();
-      if hitPart = 0 then pcLogMiss(nPrompt, svBytes, chkSub(tSv1, tSv0)) else 0
+      let lMiss := if hitPart = 0 then pcLogMiss(nPrompt, svBytes, chkSub(tSv1, tSv0)) else 0;
+      svBytes
   else 0;
+  let remember := if session != 0 && cachedBytes > 0 then st(session, 0, nPrompt) else 0;
 
   let fPc := Store.free(pcRes4);
   let w0 := st(out2, 0, preNs);
@@ -1383,7 +1399,7 @@ partial def printStatsPrefixed(eng: u64, prefixH: u64, runIdx: u64, loadNs: u64,
   let a28 := sbPushStr(sb, Store.lit(" mean_acc_x100="));
   let a29 := sbPushU64(sb, meanAccX100);
   let a30 := sbPushByte(sb, 10);
-  let fl := if ld(eng, 319) = 1 then sbFlushFd(1, sb) else sbFlushFd(2, sb);
+  let fl := if ld(eng, 319) != 0 then sbFlushFd(1, sb) else sbFlushFd(2, sb);
   sbFree(sb)
 
 -- Simple insertion sort on small u64 array of length n for exact median across repeats
@@ -3207,7 +3223,8 @@ partial def runSession(modelDir: u64, opts: u64, chunk: u64, schedCfg: u64) : u6
   -- Match the one-shot path's lookahead padding without changing the
   -- user-visible limit. runOnce resets both target and draft positions.
   let eng := engineLoad(modelDir, ld(opts, 18), chkAdd(context, 64), chunk, flags, 1, schedCfg);
-  let progress := st(eng, 319, 1);
+  let session := zalloc(8);
+  let progress := st(eng, 319, session);
   let ane := aneConfigure(eng, opts, modelDir);
   let load := if wantDraft = 1 then draftLoad(eng, draft, ld(opts, 35), chkAdd(ld(opts, 36), chkMul(ld(opts, 37), 2))) else 0;
   let cal := applyAutoTreeCal(eng, opts);
@@ -3216,6 +3233,7 @@ partial def runSession(modelDir: u64, opts: u64, chunk: u64, schedCfg: u64) : u6
   let tmp := zalloc(8);
   let ready := sessionLine(Store.lit("READY"));
   let loop := sessionLoop(eng, opts, fields, ids, tmp);
+  let releaseSession := Store.free(session);
   let stop := aneShutdown(eng);
   let close := Metal.close(ld(eng, 0));
   Console.exit(0)

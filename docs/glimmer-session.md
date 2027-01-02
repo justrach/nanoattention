@@ -9,6 +9,8 @@ build/glimmer/nano-glimmer --model "$MODEL" --draft "$DRAFT" --draft-tree \
 
 This mode runs one greedy text request at a time. Omit both draft flags to run the target alone. Add `--prefix-cache DIR` for the same optional disk cache as one-shot generation. Use a private directory and remove it when the session is over. A prompt can leave a cache entry on disk.
 
+With caching enabled, the session checks for an exact prompt hit first. It then tries the previous cached input length and the current chunk boundary, longest first. Each hit must match the configuration and token IDs. For example, extending a cached 7,048-token input to 7,533 tokens can begin at `PREFILL 7048 7533`. Only the remaining 485 tokens need prefill.
+
 ## Pipe protocol
 
 Read stdout one newline-terminated record at a time. Send commands on stdin and flush after each line. Stderr carries diagnostics. The following exchange shows the shape of the records, with illustrative token IDs.
@@ -40,3 +42,5 @@ python3 scripts/check_glimmer_session.py --bin build/glimmer/nano-glimmer \
   --model "$MODEL" --draft "$DRAFT" --draft-tree --disable-ane \
   --shaders build/glimmer
 ```
+
+Add `--check-partial-cache` for a short chain or `--check-session-prefix --max-ctx 8192` for the 7,048-token case. Both check a one-token extension against uncached generation, repeat an exact input and require a cold miss after changing the first token. Add `--check-second-cold` to compare the first extension with an uncached run too.
