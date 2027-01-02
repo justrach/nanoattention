@@ -792,6 +792,16 @@ fn parseCliArgs(a: Allocator, args: []const []const u8) !?CliArgs {
             cli.sample.presence_penalty = try std.fmt.parseFloat(f32, val);
         } else if (std.mem.eql(u8, flag, "--frequency-penalty")) {
             cli.sample.frequency_penalty = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, flag, "--dry-multiplier")) {
+            cli.sample.dry_multiplier = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, flag, "--dry-base")) {
+            cli.sample.dry_base = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, flag, "--dry-allowed-length")) {
+            cli.sample.dry_allowed_length = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--dry-penalty-last-n")) {
+            cli.sample.dry_penalty_last_n = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, flag, "--loop-breaker-repeats")) {
+            cli.sample.loop_breaker_repeats = try std.fmt.parseInt(u32, val, 10);
         } else if (std.mem.eql(u8, flag, "--seed")) {
             cli.sample.seed = try std.fmt.parseInt(u64, val, 10);
         } else {
@@ -1814,6 +1824,12 @@ test "CLI parser accepts cls alias, backend flags, dflash, DRY sampling, and rej
         "w1-L131072",
         "--warmup",
         "1",
+        "--dry-multiplier",
+        "0.8",
+        "--dry-base",
+        "1.75",
+        "--dry-allowed-length",
+        "2",
         "--context-file",
         "/tmp/ctx.txt",
         "--query-file",
@@ -1835,6 +1851,7 @@ test "CLI parser accepts cls alias, backend flags, dflash, DRY sampling, and rej
     try std.testing.expect(!parsed.cfg.ttt_enabled);
     try std.testing.expectEqual(@as(u32, 1024), parsed.cfg.max_hippo_tokens);
     try std.testing.expectEqual(@as(u32, 128), parsed.cfg.recency_tail_tokens);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), parsed.sample.dry_multiplier, 1e-6);
     try std.testing.expect(parsed.warmup);
 }
 
