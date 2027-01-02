@@ -45,3 +45,9 @@ Three tried, three killed, zero surviving. Each change was compiled separately a
 | Skip the stored token ID comparison. | BC-5 reported an extra full hit for the 64-token prompt at both widths. |
 
 These checks cover the static CLI and the per-prompt disk format. The synthetic runs did not exercise trained weights, live draft generation or long prompts that wrap a KV ring.
+
+## Retest
+
+After the fixes in `11b1ccc`, the 22 checks passed on M4 Pro with the small INT8 checkpoint, including both native cross-mode identity checks. A supplementary run restored the two fragments of a 4,097-token sliding ring into a reordered batch. An eight-lane run mixed three partial hits, three full hits and two identical new prompts. Both matched uncached output.
+
+A separate check on the trained Glimmer INT4 target and INT4 assistant filled two 512-token prompts, then switched their lane order in a fresh process. Both were full hits. All 12 generated IDs per lane matched the corresponding uncached result. The trained performance comparison in the PR uses the target alone. See [batch cache usage and benchmark commands](glimmer-batch-cache.md).
