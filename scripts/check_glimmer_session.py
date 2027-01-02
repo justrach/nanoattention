@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Check a local Glimmer checkpoint with one resident session and one cold run.
+"""Check a local Glimmer checkpoint against uncached generation.
 
 python3 scripts/check_glimmer_session.py --bin build/glimmer/nano-glimmer --model DIR
 Add --draft DIR --draft-tree to check speculative decoding. No downloads.
+Use --check-partial-cache on engines with prefix caching and --check-second-cold
+to compare the extended prompt against another independent generation.
 """
 
 import argparse
@@ -20,7 +22,7 @@ def require(condition, message):
 def frame(proc):
     for line in proc.stdout:
         parts = line.split()
-        if parts and parts[0] in ("READY", "PREFILL", "DECODE", "GEN_TOKENS", "ERROR"):
+        if parts:
             return parts
     raise SystemExit(f"Glimmer closed stdout before the next frame (exit {proc.wait()})")
 
@@ -33,68 +35,102 @@ def tokens(parts, count):
     return list(map(int, ids))
 
 
-def generate(proc, prompt, count, *, cold=False):
+def generate(proc, prompt, count, *, start=None):
     print(f"GENERATE {count} {prompt}", file=proc.stdin, flush=True)
     size = prompt.count(",") + 1
-    prefill = decoded = 0
+    prefill = -1
+    decoded = 0
     partial = streaming = False
     while True:
         parts = frame(proc)
         if parts[0] == "PREFILL":
             done, total = map(int, parts[1:])
-            require(not decoded and prefill <= done <= total == size, f"Bad prefill: {parts}")
+            require(not decoded and prefill < done <= total == size, f"Bad prefill: {parts}")
+            if prefill == -1 and start is not None:
+                require(done == start, f"Expected prefill to start at {start}, got {parts}")
             prefill = done
             partial |= 0 < done < size
         elif parts[0] == "DECODE":
             done, = map(int, parts[1:])
-            require(prefill == size and decoded <= done <= count, f"Bad decode: {parts}")
+            require(prefill == size and decoded < done <= count, f"Bad decode: {parts}")
             decoded = done
             streaming |= 0 < done < count
         else:
-            ids = tokens(parts, count)
-            require(not cold or partial, "Missing intermediate prefill on a multi-chunk prompt")
-            require(streaming, "Missing decode progress before the final result")
-            print(f"PASS {size} prompt tokens, {count} generated, progress in order", flush=True)
-            return ids
+            require(parts[0] == "STATS", f"Expected STATS after decode, got {parts}")
+            for key, expected in (("prompt_tok", size), ("gen_tok", count)):
+                fields = [field for field in parts[1:] if field.startswith(key + "=")]
+                require(fields == [f"{key}={expected}"], f"Wrong or missing {key} in {parts}")
+            break
+    require(start != 0 or partial, "Missing intermediate prefill on a multi-chunk prompt")
+    require(streaming, "Missing decode progress before the final result")
+    ids = tokens(frame(proc), count)
+    require(decoded == len(ids), f"Last DECODE was {decoded} for {len(ids)} generated tokens")
+    print(f"PASS {size} prompt tokens, {count} generated, progress and stats in order", flush=True)
+    return ids
 
 
 def timeout(signum, stack):
     raise SystemExit("Timed out waiting for Glimmer to reply")
 
 
-def check(cmd, cache, seconds):
-    # Cross two chunk boundaries without needing a long prompt or user data.
-    prompt = ",".join(str(100 + i % 97) for i in range(145))
-    count = 24
+def check_malformed(proc, max_ctx):
+    for request, reason in (
+        ("GENERATE bad 110,115", "InvalidBudget"),
+        ("GENERATE 0 110", "InvalidBudget"),
+        (f"GENERATE {max_ctx} 110", "InvalidBudget"),
+        (f"GENERATE {max_ctx - 1} 110,115", "InvalidPromptOrContext"),
+        ("GENERATE 2 110,broken,115", "InvalidPromptOrContext"),
+        ("GENERATE 2 110,,115", "InvalidPromptOrContext"),
+        ("GENERATE 2 110,", "InvalidPromptOrContext"),
+        ("GENERATE 2 -1", "InvalidPromptOrContext"),
+        ("GENERATE 2 4294967295", "InvalidPromptOrContext"),
+        ("GENERATE 2 18446744073709551616", "InvalidPromptOrContext"),
+        ("GENERATE 2 110 115", "ExpectedGenerateOrQuit"),
+    ):
+        print(request, file=proc.stdin, flush=True)
+        reply = frame(proc)
+        require(reply == ["ERROR", reason], f"Expected ERROR {reason} for {request}, got {reply}")
+
+
+def check_cold(cmd, seconds, prompt, expected):
+    count = len(expected)
+    reference = subprocess.run([*cmd, "--bench", "--prompt-tokens", prompt, "--max-tokens", str(count)],
+                               stdout=subprocess.PIPE, text=True, check=True, timeout=seconds)
+    rows = [line.split() for line in reference.stdout.splitlines() if line.startswith("GEN_TOKENS ")]
+    require(len(rows) == 1, f"Expected one cold token stream, got {len(rows)}")
+    require(tokens(rows[0], count) == expected, f"Cold generation differs for {count} output tokens")
+
+
+def check(cmd, cache, args):
+    # The extended prompt probes the previous 64-token chunk boundary.
+    prompt = ",".join(str(100 + i % 97) for i in range(128))
+    extended = prompt + ",200,201,202"
+    cached = 128 if args.check_partial_cache else None
     with subprocess.Popen([cmd[0], "--session", *cmd[1:], "--prefix-cache", cache],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         signal.signal(signal.SIGALRM, timeout)
-        signal.alarm(seconds)
+        signal.alarm(args.timeout)
         try:
             ready = frame(proc)
             require(ready == ["READY"], f"Expected READY, got {ready}")
-            first = generate(proc, prompt, count, cold=True)
-            for bad in ("GENERATE bad 110,115", "GENERATE 2 110,broken,115"):
-                print(bad, file=proc.stdin, flush=True)
-                error = frame(proc)
-                require(error[0] == "ERROR" and len(error) > 1, f"Expected ERROR, got {error}")
-            generate(proc, prompt + ",200,201,202", 12)
-            repeat = generate(proc, prompt, count)
+            first = generate(proc, prompt, 24, start=0)
+            check_malformed(proc, args.max_ctx)
+            second = generate(proc, extended, 12, start=cached)
+            repeat = generate(proc, prompt, 24, start=cached)
             require(first == repeat, "Repeating the first prompt changed the generated tokens")
             # Leave stdin open so an implementation that relies on EOF fails.
             print("QUIT", file=proc.stdin, flush=True)
             require(proc.wait(timeout=15) == 0, "QUIT did not exit cleanly")
+            require(not proc.stdout.read().strip(), "Unexpected frames after final token IDs")
         finally:
             signal.alarm(0)
             if proc.poll() is None:
                 proc.kill()
 
     # Start the uncached reference only after releasing the resident weights.
-    reference = subprocess.run([*cmd, "--bench", "--prompt-tokens", prompt, "--max-tokens", str(count)],
-                               stdout=subprocess.PIPE, text=True, check=True, timeout=seconds)
-    rows = [line.split() for line in reference.stdout.splitlines() if line.startswith("GEN_TOKENS ")]
-    require(len(rows) == 1, f"Expected one cold token stream, got {len(rows)}")
-    require(tokens(rows[0], count) == first, "Session tokens differ from cold generation")
+    check_cold(cmd, args.timeout, prompt, first)
+    if args.check_second_cold:
+        check_cold(cmd, args.timeout, extended, second)
     print("PASS one READY, three requests, malformed input recovery, QUIT and cold token parity")
 
 
@@ -106,9 +142,15 @@ def main():
     parser.add_argument("--draft", type=Path)
     parser.add_argument("--draft-tree", action="store_true")
     parser.add_argument("--disable-ane", action="store_true")
+    parser.add_argument("--check-partial-cache", action="store_true",
+                        help="Require a partial prefix hit followed by an exact hit")
+    parser.add_argument("--check-second-cold", action="store_true",
+                        help="Also compare the extended prompt to cold generation")
     parser.add_argument("--max-ctx", type=int, default=4096)
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
+    if args.max_ctx < 152:
+        parser.error("--max-ctx must fit 128 prompt tokens plus 24 generated tokens")
     cmd = [args.bin.resolve(), "--model", args.model, "--raw", "--max-ctx", str(args.max_ctx),
            "--chunk", "64", "--ignore-eos"]
     if args.shaders:
@@ -120,7 +162,7 @@ def main():
     if args.disable_ane:
         cmd.append("--disable-ane")
     with tempfile.TemporaryDirectory(prefix="glimmer-session-") as cache:
-        check(cmd, cache, args.timeout)
+        check(cmd, cache, args)
 
 
 if __name__ == "__main__":
