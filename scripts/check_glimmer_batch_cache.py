@@ -7,6 +7,7 @@ python3 scripts/check_glimmer_batch_cache.py --bin build/glimmer/nano-glimmer \
 
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
 import re
 import struct
@@ -25,20 +26,32 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run(args, root, prompts, cache=None):
-    prompt_file = root / "prompts.txt"
-    prompt_file.write_text("".join(",".join(map(str, row)) + "\n" for row in prompts))
+def invoke(args, root, prompts, cache, stats=None):
     cmd = [args.bin.resolve(), "--model", args.model, "--batch", str(len(prompts)),
-           "--batch-prompt-tokens", prompt_file, "--chunk", str(CHUNK), "--max-ctx", "512",
+           "--chunk", str(CHUNK), "--max-ctx", "512",
            "--bench", "--disable-ane", "--no-draft", "--ignore-eos", "--max-tokens", str(GENERATE)]
+    lines = [",".join(map(str, row)) for row in prompts]
+    if len(lines) == 1:
+        cmd += ["--prompt-tokens", lines[0]]
+    else:
+        prompt_file = root / "prompts.txt"
+        prompt_file.write_text("\n".join(lines) + "\n")
+        cmd += ["--batch-prompt-tokens", prompt_file]
     if args.shaders:
         cmd += ["--shaders", args.shaders]
     if args.force_m3:
         cmd.append("--force-m3")
     if cache:
         cmd += ["--prefix-cache", cache]
+    if stats:
+        cmd += ["--dump-layer-stats", stats]
     result = subprocess.run(cmd, text=True, capture_output=True, timeout=args.timeout)
     require(result.returncode == 0, f"Glimmer exited {result.returncode}: {result.stderr[-1500:]}")
+    return result
+
+
+def run(args, root, prompts, cache=None, stats=None):
+    result = invoke(args, root, prompts, cache, stats)
     rows = {}
     for line in result.stdout.splitlines():
         if line.startswith("GEN_TOKENS_LANE"):
@@ -86,6 +99,11 @@ def full(prompts):
     return [("full", len(row), 0) for row in prompts]
 
 
+def prompt_rows(batch):
+    return tuple(tuple(100 + (31 * i + 13 * j) % 701 for i in range(n))
+                 for j, n in enumerate((64, 64, 96, 128)[:batch]))
+
+
 def check(args, root, batch):
     cache = root / "cache"
     cache.mkdir()
@@ -109,8 +127,7 @@ def check(args, root, batch):
         print(f"PASS B={batch} {label}: {len(files)} files, {sum(hits.values())} hits", flush=True)
         return files
 
-    prompts = tuple(tuple(100 + (31 * i + 13 * j) % 701 for i in range(n))
-                    for j, n in enumerate((64, 64, 96, 128)[:batch]))
+    prompts = prompt_rows(batch)
     trial("cold", prompts, [])
     trial("reversed", prompts[::-1], full(prompts))
 
@@ -134,22 +151,91 @@ def check(args, root, batch):
     trial("repaired", prompts, full(prompts))
 
 
+def check_draft_flag(args, root, batch):
+    prompts = prompt_rows(batch)
+    cache = root / "cache"
+    cache.mkdir()
+    cold, _ = run(args, root, prompts, cache)
+    first = {row: cold[i][0] for i, row in enumerate(prompts)}
+    files = entries(cache, first)
+    with files[prompts[1]].open("r+b") as f:
+        f.seek(72)  # Low byte of hasDraft in the v1 header.
+        f.write(b"\x02")
+    actual, hits = run(args, root, prompts, cache)
+    require(hits == Counter(full(prompts[:1] + prompts[2:])), f"Invalid hasDraft accepted: {hits}")
+    require(actual == cold, "Repairing hasDraft changed output")
+    entries(cache, first)
+
+
+def check_duplicate_writes(args, root, batch):
+    row = prompt_rows(batch)[0]
+    prompts = (row,) * batch
+    cache = root / "cache"
+    cache.mkdir()
+    cold = invoke(args, root, prompts, cache)
+    writes = re.findall(r"^PREFIX_CACHE miss .*saved_bytes=([1-9]\d*)\b", cold.stderr, re.MULTILINE)
+    require(len(writes) == 1, f"Expected one successful write, got {len(writes)}")
+    actual, hits = run(args, root, prompts, cache)
+    require(hits == Counter(full(prompts)), f"Expected one hit per duplicate: {hits}")
+    require(len(set(actual.values())) == 1, "Duplicate lanes generated different tokens")
+    entries(cache, {row: actual[0][0]})
+
+
+def check_layer_stats(args, root, batch):
+    prompts = prompt_rows(batch)
+    cache = root / "cache"
+    cache.mkdir()
+    run(args, root, prompts, cache)
+    stats = root / "layers.json"
+    _, hits = run(args, root, prompts, cache, stats)
+    layers = json.loads(stats.read_text())["target"]
+    counts = {layer["prefill"]["count_rows"] for layer in layers}
+    expected = sum(map(len, prompts))
+    require(counts == {expected}, f"Expected {expected} prefill rows per layer, got {counts}")
+    require(not hits, "Layer stats must recompute every prompt")
+
+
+def check_native_identity(args, root, batch):
+    # Compare the cache identity only. The small synthetic model can round
+    # differently for scalar and batched M4 kernels.
+    native = argparse.Namespace(**{**vars(args), "force_m3": False})
+    prompts = prompt_rows(batch)
+    cache = root / "cache"
+    cache.mkdir()
+    invoke(native, root, (prompts[1],), cache)
+    files = list(cache.glob("kv_*.mgkv"))
+    require(len(files) == 1, "Scalar invocation did not write one entry")
+    before = files[0].stat().st_mtime_ns
+    _, hits = run(native, root, prompts, cache)
+    require(hits == Counter(full((prompts[1],))), f"Expected a native scalar-to-batch hit, got {hits}")
+    require(len(list(cache.glob("kv_*.mgkv"))) == batch, "Batch wrote a second key for the same prompt")
+    require(files[0].stat().st_mtime_ns == before, "Batch rewrote the scalar hit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--shaders", type=Path)
     parser.add_argument("--force-m3", action="store_true")
+    parser.add_argument("--check-native-identity", action="store_true",
+                        help="Also verify scalar-to-batch key reuse without --force-m3")
     parser.add_argument("--batch", type=int, choices=(2, 4), help="Run just one batch width")
     parser.add_argument("--timeout", type=int, default=180, help="Seconds per CLI invocation")
     args = parser.parse_args()
     failures = []
+    checks = [check, check_draft_flag, check_duplicate_writes, check_layer_stats]
+    if args.check_native_identity:
+        checks.append(check_native_identity)
     for batch in [args.batch] if args.batch else [2, 4]:
-        with tempfile.TemporaryDirectory(prefix="glimmer-batch-") as tmp:
-            try:
-                check(args, Path(tmp), batch)
-            except AssertionError as exc:
-                failures.append(f"B={batch}: {exc}")
+        for case in checks:
+            with tempfile.TemporaryDirectory(prefix="glimmer-batch-") as tmp:
+                try:
+                    case(args, Path(tmp), batch)
+                    if case is not check:
+                        print(f"PASS B={batch} {case.__name__}", flush=True)
+                except AssertionError as exc:
+                    failures.append(f"B={batch} {case.__name__}: {exc}")
     if failures:
         raise SystemExit("\n".join(failures))
 
